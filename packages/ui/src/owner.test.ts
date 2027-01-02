@@ -8,6 +8,7 @@ import { bindRules } from './bind.js'
 import { bundled, provedApp, type Loaded, type Others } from './device.js'
 import { checkers } from './lean.js'
 import { ownerOf, type Members } from './owner.js'
+import { keptInMemory } from './kept.js'
 import { chosen } from './local-verify.js'
 import { bindReleases, handIn, offer, offered, onlyItsWords, release, takeBack, type Asks, type Released } from './release.js'
 import { made, madeText } from './made.fixture.js'
@@ -103,7 +104,7 @@ it('has other apps beside its own, and a device runs one only after it checked i
   for (const more of ['a', 'b']) await offer(b, 'app', id(), new TextEncoder().encode(more), more)
   await expect(offer(b, 'app', id(), first, 'c')).rejects.toThrow('app:too_many_offers')
 
-  const store = new Map<string, string>(), kept = { get: async (key: string) => store.get(key) ?? null, set: async (key: string, value: string | null) => { if (value === null) store.delete(key); else store.set(key, value) } }
+  const store = new Map<string, string>(), kept = keptInMemory(store)
   const load = async (code: string) => ({ code }) as unknown as AppModule, source = chosen('app', 'Board', { kept, load }), pageOwn = await source.get(a)
   await expect(source.choose!(a, bad)).rejects.toThrow(); expect(store.size).toBe(0)
   await expect(source.choose!(a, own)).rejects.toThrow('Nobody offers this app')

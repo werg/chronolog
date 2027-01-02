@@ -10,7 +10,7 @@ import { assertionOf, AUTHORITY_DOMAIN, registryAt, type AuthorityRegisters } fr
 import type { AuthorityCheck } from './authority-sources.js'
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
-import type { LaneRecord, LaneSegment } from './lane-records.js'
+import { namedBindings, type LaneRecord, type LaneSegment } from './lane-records.js'
 import { SessionLanes, type LaneInput } from './log-session-lane.js'
 import { NO_LOG_ROWS } from './log-rows.js'
 import type { DomainLogGenesis } from './log-session-types.js'
@@ -77,7 +77,7 @@ export class OrderedRules {
     const registers = this.#replaced()?.registers ?? this.#view.settled()!
     return {
       lane: 'settled-sequence', from: Number.NEGATIVE_INFINITY, until: Number.POSITIVE_INFINITY,
-      bindings: registers.domainFinality.get(AUTHORITY_DOMAIN)!.map(({ goesOn, ...b }) => ({ ...b, ...(goesOn === undefined ? {} : { after: goesOn.votes[0]! }) })),
+      bindings: namedBindings(registers.domainFinality.get(AUTHORITY_DOMAIN)!).map(({ goesOn, ...b }) => ({ ...b, ...(goesOn === undefined ? {} : { after: goesOn.votes[0]! }) })),
     }
   }
 
@@ -96,7 +96,7 @@ export class OrderedRules {
       let i = 0
       for (const registers of this.#view.after(asked.afterMs, asked.entries)) {
         i++
-        const { goesOn, step } = registers.domainFinality.get(AUTHORITY_DOMAIN)!.at(-1)!
+        const { goesOn, step } = namedBindings(registers.domainFinality.get(AUTHORITY_DOMAIN)!).at(-1)!
         if (goesOn?.votes[0] !== asked.head) continue
         const next = this.#placed.find(b => b.atMs > asked.afterMs)
         if (next === undefined || !sameStep(next.step, step)) return { afterMs: asked.afterMs, entries: asked.entries.slice(0, i), registers, step }
@@ -137,7 +137,7 @@ export class HeldRules {
     this.#genesisMs = genesis.createdAtMs
   }
 
-  #resolve = (name: string, position: number) => registryAt(this.view.latest().registers, name, Math.max(position, GENESIS_POSITION))
+  #resolve = (name: string, position: number) => registryAt(this.view.latest().registers, name, Math.max(position, GENESIS_POSITION), '/')
 
   /** Whoever judges a batch of the rules, as far as these are known here. */
   bindings(): readonly SequenceBinding[] { return this.#lanes.bindings([this.#rules.segment()], this.#resolve) }

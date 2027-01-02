@@ -219,23 +219,27 @@ describe('Chronolog-as-Git release channels', () => {
           exportName: 'upgradePlanner',
           imports,
         })
-        const plan = await dstApp.query<{
-          hasUpdates: boolean
-          autoApply: { key: string }[]
-          advisories: { id: string }[]
-          shellUpdate: { to: string; sha256: string } | null
-        }>('planner', {
+        const ask = {
           channel: RELEASE_STREAMS.production,
           importedEntries: prodEntries,
           schemaVersions: { 'std/notes': '1' },
           shellPlatform: 'linux-x64',
           installedShellVersion: '0.9.0',
-        })
+        }
+        const plan = await dstApp.query<{
+          hasUpdates: boolean
+          autoApply: { key: string }[]
+          advisories: { id: string }[]
+          shellUpdate: { to: string; sha256: string } | null
+        }>('planner', ask)
         expect(plan.hasUpdates).toBe(true)
         expect(plan.autoApply.map(a => a.key)).toContain('std/notes')
         expect(plan.advisories.map(a => a.id)).toContain('sec-2026-01')
         expect(plan.shellUpdate?.to).toBe('1.0.0')
         expect(plan.shellUpdate?.sha256).toBe(binarySha256)
+        const held = await dstApp.query<{ autoApply: { key: string }[]; held: { key: string; reason: string }[] }>('planner', { ...ask, sealed: ['std/notes'] })
+        expect(held.autoApply.map(a => a.key)).not.toContain('std/notes')
+        expect(held.held).toContainEqual(expect.objectContaining({ key: 'std/notes', reason: 'TRACK_BLOCKED_BY_SEAL' }))
       } finally {
         await dstApp.close()
       }

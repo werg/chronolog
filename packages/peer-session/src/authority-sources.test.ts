@@ -13,10 +13,12 @@ import { AuthorityTree } from './authority-tree.js'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, isMember, type AuthorityAssertion } from './datalog-authority.js'
 import { authorityRegistersDigest } from './log-authority-view.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { audiencesOf, earlyGrounds, earlyNews, ownSeat, seatNews, type EarlyGrounds, type SeatNews } from './seat-news.js'
 import { shownCheck } from './shown-check.js'
+import * as Decides from './authority-decides.js'
 
-const check = shownCheck(keyOf), FROM = fromSubject('home', 'writer'), HOME = inDomain(src, AUTHORITY_DOMAIN)
+const check = { ...shownCheck(keyOf), decides: Decides }, FROM = fromSubject('home', 'writer'), HOME = inDomain(src, AUTHORITY_DOMAIN)
 const goesBy = (rule: Partial<SourceRule> = {}): AuthorityAssertion => {
   const { name, ...said } = sourceValue('home', { ...RULE, of: [src.from.log, AUTHORITY_DOMAIN], at: [['seats'], ['audience'], ['registers']], old: null, ...rule })
   return { relation: 'source', name: name as string, rule: said }
@@ -212,7 +214,7 @@ it('a source that is taken back, or that is another log now, leaves nobody in', 
 
 describe('on a page that approves who comes in', () => {
   /** A person with two devices there, on a page here that approves. */
-  const approving = (scope: 'every' | 'unnamed', unconfirmed = false) => {
+  const approving = (which: 'every' | 'unnamed', unconfirmed = false) => {
     const h = home(), p = here(h), [phone, laptop] = [createLogIdentity(), createLogIdentity()]
     h.ok(h.owner, [grant('acct:dora', 'writer')])
     for (const d of [phone, laptop]) {
@@ -220,7 +222,7 @@ describe('on a page that approves who comes in', () => {
       expect(h.regs().settledJoins.get(d.id)).toBe(false)
       if (!unconfirmed) h.ok(h.owner, [{ relation: 'admit', principalHex: d.id, accountId: 'dora' }])
     }
-    p.ok(p.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope }])
+    p.ok(p.owner, [ruleStatement(approvedFirst(which))])
     const enters = (d: LogPrincipalIdentity) => [outcome(p.enter(d)), p.regs().joinRequests.has(d.id), p.writes(d)]
     const approve = (d: LogPrincipalIdentity) => { p.ok(p.owner, [{ relation: 'admit', principalHex: d.id }]); expect(p.writes(d)).toBe(false); expect(enters(d)).toEqual(['ok', false, true]) }
     return { h, p, phone, laptop, enters, approve }
@@ -268,9 +270,9 @@ describe('on a page that approves who comes in', () => {
     expectReplay(p)
   })
   it('somebody who was removed here stays out in either case', () => {
-    for (const scope of ['unnamed', 'every'] as const) {
-      const { h, p, enters, approve, phone, laptop } = approving(scope)
-      if (scope === 'unnamed') expect(enters(phone)).toEqual(IN)
+    for (const which of ['unnamed', 'every'] as const) {
+      const { h, p, enters, approve, phone, laptop } = approving(which)
+      if (which === 'unnamed') expect(enters(phone)).toEqual(IN)
       else { enters(phone); approve(phone) }
       p.ok(p.owner, [{ relation: 'remove_person', seat: ['home', h.regs().seats.get('acct:dora')!.seat] }])
       expect([phone, laptop].map(enters)).toEqual([['AUTHORITY_SELF_ADMISSION_REJECTED', false, false], ['AUTHORITY_SELF_ADMISSION_REJECTED', false, false]])
@@ -462,7 +464,7 @@ describe('one key\'s word, before enough signers signed', () => {
 
   it('of a proof lets the one device in after an approval where the page approves every device', () => {
     const { h, p, tells, in: who } = olgas(), anew = createLogIdentity()
-    p.ok(p.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }])
+    p.ok(p.owner, [ruleStatement(approvedFirst('every'))])
     h.ok(h.owner, [{ relation: 'admit', principalHex: anew.id, accountId: 'olga' }, { relation: 'revoke_device', principalHex: phone.id }])
     expect(tells(passkey, { news: [placeOf(h, anew, [phone])], who: anew })).toEqual(['ok'])
     expect([p.writes(anew), p.regs().joinRequests.has(anew.id), who()[2]]).toEqual([false, true, false])

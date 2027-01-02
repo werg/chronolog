@@ -1,6 +1,6 @@
 /**
- * How a proposal is decided: the standard rule (docs/AUTHORITY_MODEL.md §2.9). A log's authority counts by it, and so does the program
- * `chronolog/votes`, which is bundled from this file. So there is one way of counting, wherever the voices stand.
+ * Whether enough agree (docs/POWERS.md §5). A log's authority counts by it, and so does the program `chronolog/votes`, which is bundled
+ * from this file. So there is one way of counting, wherever the voices stand. Whose voices they are, and for what, say the rules (`rule.ts`).
  *
  * It is a part of the protocol. Every device and service comes to the state of a log by it, so a release that counts differently, whatever
  * the reason, needs a new protocol number. Whoever wants another way of counting binds a program of their own to the domain of the voices.
@@ -21,17 +21,11 @@ export interface DecidingRule {
   /** How long voices come in: then it is decided, and not before. Without it a proposal has passed as soon as enough say yes. */
   readonly voteMs?: number
 }
-export interface DecidingRules extends DecidingRule {
-  /** Other rules for some kinds of change, by the names of their relations, and of the settings of a topic by their parts (`bind`, `settings.order`). */
-  readonly kinds?: Readonly<Record<string, DecidingRule>>
-}
 /** What somebody says of a proposal. `for`: this other voter's word counts for them too, whichever it is. */
 export type Says = 'yes' | 'no' | 'abstain' | { readonly for: string }
 
 export interface Asked {
-  /** What the proposal does. Each kind's rule has to be met. */
-  readonly kinds: readonly string[]
-  /** How many could vote when it was made. */
+  /** How many could vote when the ballot was opened. */
   readonly people: number
   readonly openedMs: number
   readonly nowMs: number
@@ -47,14 +41,8 @@ export const MAX_VOICES = 64
 /** Voices in a domain of their own stand in topics by the first digits of the voter's name, so that each stays small. */
 export const voiceShard = (voter: string, people: number): string => voter.slice(0, people > 4096 ? 2 : 1)
 
-const rulesOf = (rules: DecidingRules, kinds: readonly string[]): readonly DecidingRule[] =>
-  [...new Set(kinds.map(kind => (rules.kinds !== undefined && Object.hasOwn(rules.kinds, kind) ? rules.kinds[kind]! : rules)))]
-
 /** Up to when voices count (exclusive); null: until it has passed. */
-export function closesMs(rules: DecidingRules, kinds: readonly string[], openedMs: number): number | null {
-  const long = Math.max(0, ...rulesOf(rules, kinds).map(r => r.voteMs ?? 0))
-  return long === 0 ? null : openedMs + long
-}
+export const closesMs = ({ voteMs }: DecidingRule, openedMs: number): number | null => (voteMs === undefined ? null : openedMs + voteMs)
 
 /** How many say what, each who named another by that one's word. Those who only name each other say nothing. */
 export function tally(voices: ReadonlyMap<string, Says>): { readonly yes: number; readonly no: number; readonly abstain: number } {
@@ -76,23 +64,20 @@ export function tally(voices: ReadonlyMap<string, Says>): { readonly yes: number
   return out
 }
 
-/** Whether a proposal has passed, was refused, or is still open. */
-export function decide(rules: DecidingRules, { kinds, people, openedMs, nowMs, voices }: Asked): 'passed' | 'refused' | 'open' {
-  const closes = closesMs(rules, kinds, openedMs)
+/** Whether a ballot has passed, was refused, or is still open. */
+export function decide(rule: DecidingRule, { people, openedMs, nowMs, voices }: Asked): 'passed' | 'refused' | 'open' {
+  const { need, of, least = 0 } = rule, closes = closesMs(rule, openedMs)
   if (closes !== null && nowMs < closes) return 'open'
   const { yes, no, abstain } = tally(voices), took = yes + no + abstain
-  const met = ({ need, of, least = 0 }: DecidingRule): boolean =>
-    (typeof need === 'number' ? yes >= need : yes * need[1] > (of === 'voices' ? yes + no : people) * need[0]) &&
+  const met = (typeof need === 'number' ? yes >= need : yes * need[1] > (of === 'voices' ? yes + no : people) * need[0]) &&
     (typeof least === 'number' ? took >= least : took * least[1] >= people * least[0])
-  return rulesOf(rules, kinds).every(met) ? 'passed' : closes === null ? 'open' : 'refused'
+  return met ? 'passed' : closes === null ? 'open' : 'refused'
 }
 
-/** With fewer people than this some kind of change could never pass, if `people` may vote. */
-export function fewest(rules: DecidingRules, people: number): number {
-  return Math.max(...[rules, ...Object.values(rules.kinds ?? {})].map(({ need, of, least = 0 }) => Math.max(
-    typeof need === 'number' ? need : of === 'voices' ? 1 : Math.floor(people * need[0] / need[1]) + 1,
-    typeof least === 'number' ? least : Math.ceil(people * least[0] / least[1]))))
-}
+/** With fewer people than this nothing could ever pass, if `people` may vote. */
+export const fewest = ({ need, of, least = 0 }: DecidingRule, people: number): number => Math.max(
+  typeof need === 'number' ? need : of === 'voices' ? 1 : Math.floor(people * need[0] / need[1]) + 1,
+  typeof least === 'number' ? least : Math.ceil(people * least[0] / least[1]))
 
 const isCount = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= 1_000_000
 const readPart = (v: unknown): Part | null => {
@@ -101,31 +86,14 @@ const readPart = (v: unknown): Part | null => {
   return isCount(n) && isCount(d) && d <= 1000 && n < d && more.length === 0 ? [n, d] : null
 }
 
-/** One rule in the only form it has, or null. */
-function readRule(v: Readonly<Record<string, unknown>>): DecidingRule | null {
-  const need = readPart(v['need']), least = v['least'] === undefined ? undefined : readPart(v['least']), { of, voteMs } = v
+const RULE = ['need', 'of', 'least', 'voteMs']
+/** A rule from outside in the only form it has, or null. `voteMs` are whole minutes. */
+export function readDecidingRule(v: unknown): DecidingRule | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v) || Object.keys(v).some(k => !RULE.includes(k))) return null
+  const given = v as Readonly<Record<string, unknown>>, need = readPart(given['need']), least = given['least'] === undefined ? undefined : readPart(given['least']), { of, voteMs } = given
   if (need === null || least === null || (of !== undefined && (of !== 'voices' || typeof need === 'number'))) return null
   if (voteMs !== undefined && (!isCount(Number(voteMs) / 60_000) || typeof voteMs !== 'number' || voteMs > MAX_VOTE_MS)) return null
   // Without an end the first to speak would decide
   if ((of !== undefined || least !== undefined) && voteMs === undefined) return null
-  return { need, ...(of === undefined ? {} : { of: 'voices' }), ...(least === undefined ? {} : { least }), ...(voteMs === undefined ? {} : { voteMs: voteMs }) }
-}
-
-const RULE = ['need', 'of', 'least', 'voteMs']
-const isRecord = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v)
-/** Rules from outside in the only form they have, or null. `voteMs` are whole minutes. */
-export function readRules(v: unknown): DecidingRules | null {
-  if (!isRecord(v) || Object.keys(v).some(k => k !== 'kinds' && !RULE.includes(k))) return null
-  const rule = readRule(v), kinds: Record<string, DecidingRule> = {}
-  if (rule === null) return null
-  if (v['kinds'] === undefined) return rule
-  if (!isRecord(v['kinds'])) return null
-  const names = Object.keys(v['kinds']).sort()
-  if (names.length === 0 || names.length > 32) return null
-  for (const name of names) {
-    const given = v['kinds'][name], one = isRecord(given) && Object.keys(given).every(k => RULE.includes(k)) ? readRule(given) : null
-    if (one === null || !/^(?:(?!settings$)[a-z_]{1,64}|settings\.(?:order|readers|limits|allows))$/u.test(name)) return null
-    kinds[name] = one
-  }
-  return { ...rule, kinds }
+  return { need, ...(of === undefined ? {} : { of: 'voices' }), ...(least === undefined ? {} : { least }), ...(voteMs === undefined ? {} : { voteMs }) }
 }

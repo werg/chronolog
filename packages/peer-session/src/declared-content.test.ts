@@ -12,6 +12,7 @@ import { DeclaredContent } from './declared-content.js'
 import { handIn, give, written } from './entries.fixture.js'
 import { votedOn } from './entry-log.js'
 import { LogApplicationSession } from './log-application.js'
+import { SessionContent } from './log-session-content.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
@@ -95,7 +96,11 @@ describe('content that an entry declares', () => {
     // The fourth hears of nothing until the author is gone
     const [b, author, d] = c.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
     const hash = await author.cas.put(utf8('from me'), [], 'public')
-    const mute = vi.spyOn(author.session, 'peerContentNode'), fetched = vi.spyOn(away.session, 'fetchContent').mockRejectedValue(new Error('out of reach'))
+    const mute = vi.spyOn(author.session, 'peerContentNode'), fetchContent = Reflect.get(SessionContent.prototype, 'fetchContent'), fetched = vi.spyOn(SessionContent.prototype, 'fetchContent')
+    // Which one is the fourth's: everything in its session fetches there
+    await away.session.fetchContent([])
+    const own = fetched.mock.contexts[0]
+    fetched.mockImplementation(function (this: SessionContent, ...args) { return this === own ? Promise.reject(new Error('out of reach')) : fetchContent.apply(this, args) })
     const id = await c.naming(1, 'mine', [hash])
     for (const app of [b, d]) await vi.waitUntil(() => app.cas.getRaw(hash, 'public').then(b => b !== null), { timeout: 40_000, interval: 20 })
     await vi.waitUntil(() => c.settled(b, id), { timeout: 40_000, interval: 20 })

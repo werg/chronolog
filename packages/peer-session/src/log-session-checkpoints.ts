@@ -12,7 +12,7 @@ import { type LogRows, NO_LOG_ROWS } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { type ContentAddressedStore, contentResourceHashes, decodeCasNode, encodeCasNode } from '@chronolog/records'
-import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, type BindRegister, type FoldsOnto } from './datalog-authority.js'
+import { entersNamed, factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, type BindRegister, type FoldsOnto } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import type { AuthorityCheckpointBase, LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
@@ -27,7 +27,7 @@ import type { Since } from './sequence-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
-  /** Loads what the folds of these, and of others onto such registers, need (`LogSession.#readyFor`). */
+  /** Loads what the folds of these, and of others onto such registers, need (`SessionLaws.readyFor`). */
   readyFor(entries: readonly LogEntry[], registers?: FoldsOnto): Promise<void>
   readonly prunedBehind: Set<string>
   lacksContent(domain: string): boolean
@@ -90,7 +90,7 @@ export interface LogSessionCheckpointsAccess {
   votesBefore(domain: string, throughMs: number): EarlierVotes
   /** The latest time up to `ms` that somebody can start `domain` from: any, or a closing where each topic is settled by itself. */
   cutBy(domain: string, ms: number): number
-  /** `LogSession.#caughtUp`. */
+  /** `SessionPrograms.caughtUp`. */
   caughtUp(engine: DomainFoldEngine, domain: string, throughMs: number, atMs: number): Promise<DomainFoldEngine>
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
   askFirst(domain: string, ref: StateRef, at: { readonly positionMs: number; readonly throughMs: number }, queries: readonly PictureQuestion[]): Promise<FirstReads>
@@ -115,7 +115,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     // Behind the base this device started from: it has published or taken a later one
     if (throughMs < (view.base?.throughMs ?? session.genesis.createdAtMs)) return null
     const at = view.atTime(throughMs)
-    if (at.registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') return null
+    if (!entersNamed(at.registers) || !entersNamed(view.latest().registers)) return null
     let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
     for (const [id, entry] of view.entries()) if (view.positionOf(entry) > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
@@ -223,7 +223,7 @@ function checkPublished(session: LogSessionCheckpointsAccess, { checkpoint, bund
   if (named === null) throw new Error('CHECKPOINT_VOTES_INVALID')
   // Before the signatures, which take the time
   if (authorityFinal === null || named.cut.authorityMs > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
-  if (view.atTime(named.cut.authorityMs).registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
+  if (!entersNamed(view.atTime(named.cut.authorityMs).registers) || !entersNamed(view.latest().registers)) throw new Error('CHECKPOINT_PARANOID_LOG')
   const signedBy = keepSigners(session, checkRoot(session.signers(), domain, votes, session.keyOf))
   const { state } = decodeCheckpointBundle(bundle), isPublic = domainLabel(session.domainSpecs.get(domain)!) === 'public'
   if (state === undefined || state.root !== named.stateRoot || !HASH.test(state.hash) || (isPublic ? state.epoch !== undefined : !Number.isSafeInteger(state.epoch))) throw new Error('CHECKPOINT_STATE_INVALID')
@@ -308,7 +308,7 @@ async function installAuthority(session: LogSessionCheckpointsAccess, genesis: D
   const signedBy = keepSigners(session, checkRoot(session.signers(), AUTHORITY_DOMAIN, votes, session.keyOf))
   const registers = AuthorityRegisters.fromRecord(authority.registers)
   if (session.authorityRoots.rootOf(registers) !== named.stateRoot) throw new Error('CHECKPOINT_STATE_INVALID')
-  if (registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
+  if (!entersNamed(registers)) throw new Error('CHECKPOINT_PARANOID_LOG')
   // A device that follows the authority goes on from what it holds: a later checkpoint would tell it nothing, and take what answers for the time before it
   if (session.checkpointBases.has(AUTHORITY_DOMAIN) || [...(session.authorityView?.entries().values() ?? [])].some(entry => entry.head.at! <= named.cut.throughMs)) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
   const base = baseOf(session.logId, AUTHORITY_DOMAIN, named, { log: NO_LOG_ROWS, before, authority, signedBy })

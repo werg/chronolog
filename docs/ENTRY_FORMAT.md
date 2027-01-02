@@ -643,9 +643,10 @@ enters it in the authority first.
 `packages/peer-session/vectors/statements-v1.json` has one of each and more.
 
 - **People** are the 32 bytes of their key's id. In a field that also takes accounts, groups and other subjects (`who`, `people`), a key is these bytes and
-  everybody else is text: `acct:<id>`, `grp:<name>`, `@anyone`.
+  everybody else is text: `acct:<id>`, `grp:<name>`, `@anyone`. Whom a rule names is always text, a key too (`pid:<id>`).
+- **The id of a rule** is the SHA-256 of `chronolog/row/v1\0`, the id of its entry and its number among the statements there (u32, big-endian). For one that was proposed the proposal's id stands for the entry's, and for one of the genesis the log's.
 - **Ids, hashes, keys and signatures are bytes.** All others are plain values, and a time is a number of milliseconds.
-- **A field that has nothing to say is left out,** never `null`. Where leaving it out takes something away (a role's `caps`, a page's `quorum`), the table
+- **A field that has nothing to say is left out,** never `null`. Where leaving it out takes something away (a role's `caps`, a page's `guardians`), the table
   says so with *none*.
 - **There is one way to write each statement.** Sets are ascending and have nothing twice. A field that is unknown, missing or of another kind makes the
   whole entry invalid, and so does a nested value in any other form than the one it is written in.
@@ -662,10 +663,14 @@ enters it in the authority first.
 | `role` | `name`, `label`, `caps?` (*none*: the role goes) |
 | `capability` | `name`, `label`, `about?`, `roles?` |
 | `group_member` | `group`, `who`, `until?` or `remove?` |
-| `target_policy` | `target`, `inherit` |
+| `rule` | `at` (a place: `/`, a topic, `games/*`, `keys <group>`, `branch <name>`), `may` (words and acts), `to?`, `ways`, `fixed?` (`true`), `instead?` (the id of a rule). A way is `"above"`, `"here"`, `"named"` or { `agree`: { `of`, `need`, … } } ([rules](AUTHORITY_MODEL.md#27-rules)). No `ways`: nobody may |
+| `end` | `rule` (its id) |
+| `signers_rule` | `rule?` { `need`, `by`, `waitMs` } (*none*: none is decided) |
 | `join` | `account`, `issuer`, `from`, `until`, `signature`, `groups?`, `invite?` |
 | `open_join` | |
-| `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
+| `history_retention` | `at`, `retention?` (*none*: what stands above counts) |
+| `law_policy` | `at`, `policy?` { `liars`, `checkers` } (*none*: what stands above counts) |
+| `guardians` | `guardians?` (*none*: unset) |
 | `issuers` | `issuers` (up to 8 whole keys), `outFrom?` (a time) |
 | `hosts` | `hosts?`: 1 to 8 of [address, `"all"`, key] or [address, `"content"`], one of them with `"all"` (*none*: only the host it was opened at) |
 | `ban` | `who`, `banned` |
@@ -690,24 +695,22 @@ enters it in the authority first.
 | `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §1) |
 | `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, or `name` alone: it goes ([Going by another log](SHOWN.md) §4) |
 | `seated` | `source`, `audience`, `people` [{ `device`, `seat`, `cohort`, `until`, `slots` }]. The rows stand in the entry's `shown` parts |
-| `seal` | `action`, `resource` |
 | `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |
 | `release` | `branch`, `tree`, `entry`, `files`, `replaces?` |
-| `approval` | `approval?` { `origin`, `on`, `by?`, `need?` } (*none*: it goes) |
 | `unrelease` | `branch` |
 | `route` | `who`, `branch?` (*none*: it goes) |
 | `branch_policy` | `branch`, `policy?` (*none*: it goes) |
-| `admission_mode`, `approval_scope`, `default_role` | one field each: `mode`, `scope`, `role?` (*none*: unset) |
+| `default_role` | `role?` (*none*: unset) |
 | `approve_join` | `key`, `role?` |
-| `propose` | `nonce`, `until`, `statements`, `fallback?` (`true`) |
-| `voice` | `proposal`, `says`: `"yes"`, `"no"`, `"abstain"` or { `for`: a voter's name } |
-| `carry_out`, `withdraw_proposal` | `proposal` |
-| `outcome` | `proposal`. The entry shows the row `outcome` of `decision/<vote>` in the domain of the votes |
+| `propose` | `nonce`, `until`, `statements`, `at?` (a place: whose rules decide, if several could), `fallback?` (`true`) |
+| `voice` | `proposal`, `says`: `"yes"`, `"no"`, `"abstain"`, `"stop"` or { `for`: a voter's name } |
+| `carry_out` | `proposal`. Where voices stand in a domain of their own, the entry shows the row `outcome` of that vote's topic |
+| `withdraw_proposal` | `proposal` |
 | `recovery_request` | `wrapKey`, `commitments` (16), `label?`, `attestation?` |
 | `recovery_number` | `device`, `guardian`, `value` |
 | `recovery_share` | `key`, `share` |
 | `display_name` | `name?` (*none*: unset) |
-| `settings` | `topic`, and at least one of `order`, `readers`, `authorTime`, `limits` { `fuel?`, `guests?` }, `allows`, `rulesMs`. `rulesMs`, `fuel` and `guests` can be null: what stands above counts again |
-| `registry_entry` | `registry`, `name`, `ref`, `profile`, `body?` |
+| `settings` | `topic`, and at least one of `order`, `readers`, `authorTime`, `limits` { `fuel?`, `guests?`, `proposals?` }, `allows`, `rulesMs`. `rulesMs` and each of the `limits` can be null: what stands above counts again |
+| `registry_entry` | `at`, `registry`, `name`, `ref`, `profile`, `body?` |
 
 Within `changes`, a branch's `policy` and the settings, ids are hex text, since maps are keyed by them.

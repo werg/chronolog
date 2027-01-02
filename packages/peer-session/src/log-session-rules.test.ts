@@ -1,0 +1,80 @@
+import { describe, expect, it } from 'vitest'
+import { rowIdOf, type Enough, type Place, type Rule, type RuleRow } from '@chronolog/authority'
+import { agree, approvedFirst, holdsBack, isSealedAt, onlyHere, rulesAsked, ruleStatement, ruleWarnings, shortestWaitMs, waitsToEnter } from './log-session-rules.js'
+
+const DAY = 86_400_000
+/** Registers with these rules, each written by an entry of its own. */
+function registers(...rules: readonly Rule[]) {
+  const rows = rules.map((rule, i): RuleRow => ({ ...rule, id: rowIdOf((i + 1).toString(16).padStart(64, '0'), 0), by: null, author: 'acct:ann', madeMs: i }))
+  const ruleAt = new Map<Place, readonly string[]>()
+  for (const { at, id } of rows) ruleAt.set(at, [...ruleAt.get(at) ?? [], id].sort())
+  return { regs: { rules: new Map(rows.map(row => [row.id, row])), ruleAt }, ids: rows.map(({ id }) => id) }
+}
+const two = agree({ of: ['acct:ben', 'acct:ann'], need: 2 }), waits = (days: number) => agree({ of: ['acct:ann'], need: 1, waitMs: days * DAY })
+
+describe('which rules are asked', () => {
+  it('are those from the nearest place that governs itself down, for a power from above it those above too, and a sealed one always', () => {
+    const { regs, ids: [root, own, sealed, writes] } = registers(
+      { at: '/', may: ['govern'], ways: [two] }, { at: 'games/7', may: ['govern'], ways: [two] }, { at: '/', may: ['settings.order'], ways: [] }, { at: 'games/7', may: ['write'], ways: ['here'] })
+    const asked = (held: string, at: Place, given: Place = at) => rulesAsked(regs, held, at, given).map(({ id }) => id).sort()
+    expect(asked('govern', 'games/8')).toEqual([root])
+    expect(asked('govern', 'games/7')).toEqual([own])
+    expect(asked('govern', 'games/7/hall')).toEqual([own])
+    expect(asked('govern', 'games/7', '/')).toEqual([root, own].sort())
+    expect(asked('settings.order', 'games/7')).toEqual([own, sealed].sort())
+    expect(asked('write', 'games/7')).toEqual([writes])
+    expect(asked('bind', 'games/7')).toEqual([])
+    expect([isSealedAt(regs, 'settings.order', 'games/7'), isSealedAt(regs, 'govern', 'games/7')]).toEqual([true, false])
+  })
+
+  it('hold back a word, the acts that take it, and nothing that a rule about giving it names', () => {
+    const rule = (...may: readonly string[]): Pick<Rule, 'may' | 'to'> => ({ may })
+    expect(['registry:sequencer', 'registry', 'settings.order'].map(held => holdsBack(rule('registry'), held))).toEqual([true, true, false])
+    expect([holdsBack(rule('registry:sequencer'), 'registry:sequencer'), holdsBack(rule('registry:sequencer'), 'registry:other')]).toEqual([true, false])
+    expect([holdsBack(rule('govern'), 'route'), holdsBack(rule('bind'), 'release'), holdsBack(rule('govern'), 'release'), holdsBack(rule('govern'), 'renew')]).toEqual([true, true, false, false])
+    // `*` is every word, and doesn't keep anybody from coming in
+    expect([holdsBack(rule('*'), 'write'), holdsBack(rule('*'), 'route'), holdsBack(rule('*'), 'enter')]).toEqual([true, true, false])
+    expect(holdsBack({ may: ['write'], to: 'org:*' }, 'write')).toBe(false)
+  })
+
+  it('let whoever comes in wait, all of them or those nobody named', () => {
+    const of = (...rules: readonly Rule[]) => { const { regs } = registers(...rules); return [waitsToEnter(regs, true), waitsToEnter(regs, false)] }
+    expect([of(), of(approvedFirst('unnamed')), of(approvedFirst('every'))]).toEqual([[false, false], [false, true], [true, true]])
+  })
+})
+
+describe('how soon something can change at a place', () => {
+  it('is the shortest way of anybody, from `/` down', () => {
+    const days = (at: Place, ...rules: readonly Rule[]) => { const ms = shortestWaitMs(registers(...rules).regs, at); return ms === null ? null : ms / DAY }
+    const all = ['bind', 'govern', 'seal'], root: Rule = { at: '/', may: all, ways: [waits(7)] }
+    expect(days('games/7')).toBe(0)
+    expect(days('games/7', root)).toBe(7)
+    // Whoever governs there alone is quicker than the log
+    expect(days('games/7', root, { at: 'games/7', may: all, ways: [waits(2), 'above'] })).toBe(2)
+    // The log's own people are held by the rule there too, unless it lets them through
+    expect(days('games/7', { at: 'games/7', may: all, ways: [waits(2)] })).toBe(2)
+    expect(days('games/7', { at: 'games/7', may: all, ways: [waits(2), 'above'] })).toBe(0)
+    expect(days('games/7', { at: '/', may: all, ways: [] })).toBeNull()
+  })
+})
+
+describe('what an app writes', () => {
+  it('names people in any order, and is refused where it is no rule', () => {
+    expect(ruleStatement({ at: '/', may: ['govern', 'bind'], ways: [two] })).toEqual({ relation: 'rule', at: '/', may: ['bind', 'govern'], ways: [{ agree: { of: ['acct:ann', 'acct:ben'], need: 2 } }] })
+    expect(() => ruleStatement({ at: 'games 7', may: ['govern'], ways: [] })).toThrow('RULE_INVALID')
+    expect(ruleStatement(onlyHere('games/7'))).toMatchObject({ at: 'games/7', may: ['*'], ways: ['here', 'above'] })
+  })
+
+  it('says beforehand what can\'t be taken back, and who decides alone', () => {
+    const says = (rule: Partial<Rule>) => ruleWarnings({ at: '/', may: ['govern'], ways: [two], ...rule }).length
+    expect([says({}), says({ ways: [] }), says({ fixed: true }), says({ ways: [waits(1)] }), says({ may: ['write'], ways: [waits(1)] })]).toEqual([0, 1, 1, 1, 0])
+    expect(ruleWarnings({ at: 'games/7', may: ['bind'], ways: [] })).not.toEqual(ruleWarnings({ at: '/', may: ['bind'], ways: [] }))
+  })
+  it('and where too few are there to agree, at any place', () => {
+    const says = (enough: Enough, count: number, at = 'games/7') => ruleWarnings({ at, may: ['bind'], ways: ['above', agree(enough)] }, { voters: () => count, signers: 2 })
+    expect([says({ of: ['has:bind'], need: 2 }, 2), says({ of: ['has:bind'], need: 2 }, 1).length, says({ of: ['has:bind'], need: 2 }, 1, '/').length]).toEqual([[], 1, 1])
+    expect([says({ of: ['@signers'], need: 'signers' }, 1).length, says({ of: ['@signers'], need: 'signers' }, 2).length]).toEqual([1, 0])
+    // More than half of nobody is somebody
+    expect(says({ of: ['grp:none'], need: { part: [1, 2], of: 'all' } }, 0)).toHaveLength(1)
+  })
+})

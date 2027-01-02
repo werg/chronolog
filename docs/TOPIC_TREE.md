@@ -5,8 +5,10 @@ is found by its full name. A program above a topic runs with its changes only wh
 
 ## What goes down
 
-A right on a name holds for everything below it. Above `games/duel/board` stand, in this order, `games/duel/*`, `games/duel`, `games/*`, `games`, the domain and the page. `games/*` is
-everything below `games` without `games` itself. A right that is cut anywhere is cut for all below. A name that is in another domain passes nothing on.
+A right on a name holds for everything below it. Above `games/duel/board` stand, in this order, `games/duel/*`, `games/duel`, `games/*`, `games` and the page. `games/*` is
+everything below `games` without `games` itself. Where a domain begins makes no difference.
+
+A rule can keep a name apart from what was given above it, and then does so for all below ([authority model](AUTHORITY_MODEL.md#22-targets)). A rule about `govern` lets a name govern itself, with all below it ([rules](AUTHORITY_MODEL.md#27-rules)).
 
 ## Which domain a name is in
 
@@ -32,7 +34,7 @@ await createLog(host, {
 | `order` | Who orders and signs what is below, and when it is final ([FINALITY.md](FINALITY.md)) |
 | `readers` | `'public'`, or the group that it is sealed for |
 | `authorTime` | `'sealed'`: the time of an entry shows only inside |
-| `limits` | `fuel`: the most one command may use |
+| `limits` | `fuel`: the most one command may use. `guests`: what guests may write. `proposals`: how many can be open at all places below together |
 | `allows` | The interpreters and verifiers that may be used, by their names in the registry |
 
 What a topic leaves out is that of the nearest name above it with settings. `authority` is no topic: its one setting, `order`, is that of the log's rules. No topic is called `authority` or `votes`, or stands below them.
@@ -44,9 +46,10 @@ await session.setReducer({ topic: 'team/ledger', settings: { order: sequencerPol
 ```
 
 This says the settings to the log's rules, and then introduces the topic in the new domain, with its first commands (`then`). It waits for nobody: this device sends what is at or below the name to the new domain at once. If the log
-refuses the settings, those writes come back (`UNKNOWN_DOMAIN`) and count nowhere. The relation `settings` alone begins a domain without a topic.
+refuses the settings, those writes come back (`UNKNOWN_DOMAIN`) and count nowhere. `app.begin(name, { …settings, rules })` begins a domain without a topic, and its rules with it. Where `readers` is a group,
+both also write the rule that the domain is private to its own people: whoever was given something above has it there only if they govern above (`onlyHere`). The relation `settings` alone writes no rule.
 
-- **Who may.** Whoever holds `govern`. Or the log has settings for `game/*` (one `*`, at the end): then whoever may introduce `game/7` begins it with `settings: {}`, and it takes what `game/*` says. Each such game is a domain of the log
+- **Who may.** Whoever holds `govern` at the name or above it. Or the log has settings for `game/*` (one `*`, at the end): then whoever may introduce `game/7` begins it with `settings: {}`, and it takes what `game/*` says. Each such game is a domain of the log
   once it was begun, and is listed (`session.domains`).
 - **Where nothing is yet.** A name with a topic at or below it begins no domain, since its history would be in two (`DOMAIN_NAME_TAKEN`). The rules refuse what they know of: bindings and other domains. The device that says the settings refuses what
   it sees in the branch, with the names, and sends nothing.

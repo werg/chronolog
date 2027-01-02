@@ -4,8 +4,8 @@
  * The root of the authority's state is made from the one before (`AuthorityRoots`), and a service stores
  * the registers as rows of which a fact writes only those it changed (`registerRowChanges`). After every
  * random authority fact (admissions, removals, grants to accounts and on other targets, group
- * members, inheritance cuts, role definitions, wrap keys, group epochs and pseudonyms, invites,
- * admission settings, a quorum and its proposals):
+ * members, role definitions, wrap keys, group epochs and pseudonyms, invites, rules about what a place takes
+ * from above, about who comes in and about how many agree, and proposals under them):
  *   - the root equals that of the same registers built whole, as a device starting from a checkpoint does;
  *   - the stored rows, read back in any order, are the same registers and take the next fact the same way.
  */
@@ -29,10 +29,16 @@ import {
   registerRowChanges,
   registerRowPath,
   registersFromRows,
+  agree,
+  approvedFirst,
+  onlyHere,
+  ruleStatement,
   type AuthorityAssertion,
   type AuthorityGenesis,
   type RegisterRow,
+  type RuleParams,
 } from '@chronolog/peer-session'
+import { wholeCheck } from '../../peer-session/src/authority-page.fixture.js'
 
 function deviceHex(seed: string): string {
   let hex = ''
@@ -51,13 +57,13 @@ type Step =
   | { readonly kind: 'account_grant'; readonly account: number; readonly role: string; readonly revoke: boolean }
   | { readonly kind: 'target_grant'; readonly device: number; readonly group: number; readonly revoke: boolean }
   | { readonly kind: 'group_member'; readonly device: number; readonly remove: boolean }
-  | { readonly kind: 'cut'; readonly group: number; readonly inherit: boolean }
+  | { readonly kind: 'cut'; readonly group: number; readonly on: boolean }
   | { readonly kind: 'role'; readonly caps: readonly string[] | null }
   | { readonly kind: 'wrap_key'; readonly device: number; readonly key: number }
   | { readonly kind: 'epoch'; readonly group: number; readonly pseudonyms: number }
   | { readonly kind: 'pseudonyms'; readonly group: number; readonly count: number }
   | { readonly kind: 'invite'; readonly n: number; readonly role: string }
-  | { readonly kind: 'admission_mode'; readonly approval: boolean }
+  | { readonly kind: 'approval'; readonly on: boolean }
   | { readonly kind: 'default_role'; readonly role: string | null }
   | { readonly kind: 'quorum'; readonly on: boolean }
   | { readonly kind: 'propose'; readonly device: number }
@@ -69,13 +75,13 @@ const arbStep: fc.Arbitrary<Step> = fc.oneof(
   fc.record({ kind: fc.constant('account_grant' as const), account: fc.integer({ min: 0, max: 3 }), role: fc.constantFrom('writer', 'reader'), revoke: fc.boolean() }),
   fc.record({ kind: fc.constant('target_grant' as const), device: fc.integer({ min: 0, max: 9 }), group: fc.integer({ min: 0, max: 1 }), revoke: fc.boolean() }),
   fc.record({ kind: fc.constant('group_member' as const), device: fc.integer({ min: 0, max: 9 }), remove: fc.boolean() }),
-  fc.record({ kind: fc.constant('cut' as const), group: fc.integer({ min: 0, max: 1 }), inherit: fc.boolean() }),
+  fc.record({ kind: fc.constant('cut' as const), group: fc.integer({ min: 0, max: 1 }), on: fc.boolean() }),
   fc.record({ kind: fc.constant('role' as const), caps: fc.option(fc.constantFrom(['read'], ['read', 'write'], ['courier', 'read'])) }),
   fc.record({ kind: fc.constant('wrap_key' as const), device: fc.integer({ min: 0, max: 9 }), key: fc.integer({ min: 0, max: 3 }) }),
   fc.record({ kind: fc.constant('epoch' as const), group: fc.integer({ min: 0, max: 1 }), pseudonyms: fc.integer({ min: 0, max: 3 }) }),
   fc.record({ kind: fc.constant('pseudonyms' as const), group: fc.integer({ min: 0, max: 1 }), count: fc.integer({ min: 1, max: 3 }) }),
   fc.record({ kind: fc.constant('invite' as const), n: fc.integer({ min: 0, max: 1_000 }), role: fc.constantFrom('writer', 'reader') }),
-  fc.record({ kind: fc.constant('admission_mode' as const), approval: fc.boolean() }),
+  fc.record({ kind: fc.constant('approval' as const), on: fc.boolean() }),
   fc.record({ kind: fc.constant('default_role' as const), role: fc.option(fc.constantFrom('writer', 'reader')) }),
   fc.record({ kind: fc.constant('quorum' as const), on: fc.boolean() }),
   fc.record({ kind: fc.constant('propose' as const), device: fc.integer({ min: 0, max: 9 }) }),
@@ -118,7 +124,12 @@ describe('page-log authority: its root and its stored rows change by what a fact
         }
         save(null, regs)
         const epochs = new Map<string, string>()
-        // Two admins on accounts of their own first, so a quorum of admit holders can be reached and proposals stay pending
+        /** Write a rule, or end the one there is about the same. Where there is none, ending it is refused, and alike by both. */
+        const ruled = (on: boolean, rule: RuleParams): AuthorityAssertion => {
+          const there = (regs.ruleAt.get(rule.at) ?? []).find(id => regs.rules.get(id)!.may.join() === rule.may.join())
+          return on ? ruleStatement({ ...rule, ...(there === undefined ? {} : { instead: there }) }) : { relation: 'end', id: there ?? sha('no rule') }
+        }
+        // Two admins on accounts of their own first, so that two who hold `admit` can agree and proposals stay pending
         const seeded: Step[] = [{ kind: 'admit', device: 8, role: 'admin', account: 8 }, { kind: 'admit', device: 9, role: 'admin', account: 9 }]
         for (const step of [...seeded, ...steps]) {
           const g = GROUPS[(step as { group?: number }).group ?? 0]!
@@ -135,7 +146,7 @@ describe('page-log authority: its root and its stored rows change by what a fact
                     : step.kind === 'group_member'
                       ? [{ relation: 'group_member', group: 'grp:team', member: deviceSubjectOf(device), ...(step.remove ? { remove: true } : {}) }]
                       : step.kind === 'cut'
-                        ? [{ relation: 'target_policy', target: `keys:${g}`, inherit: step.inherit }]
+                        ? [ruled(step.on, onlyHere(`keys ${g}`))]
                         : step.kind === 'role'
                           ? [{ relation: 'role', name: 'member', label: 'Member', caps: step.caps }]
                           : step.kind === 'wrap_key'
@@ -146,17 +157,17 @@ describe('page-log authority: its root and its stored rows change by what a fact
                                 ? [{ relation: 'group_pseudonyms', group: g, epoch: epochs.get(g) ?? sha('no epoch'), pseudonyms: Array.from({ length: step.count }, (_, i) => sha(`q:${g}:${t}:${i}`)).sort() }]
                                 : step.kind === 'invite'
                                   ? [{ relation: 'invite', publicKeyHex: deviceHex(`invite:${step.n}`), role: step.role, maxUses: 2, expiresAtMs: 1_000_000 }]
-                                  : step.kind === 'admission_mode'
-                                    ? [{ relation: 'admission_mode', mode: step.approval ? 'approval' : 'attested' }]
+                                  : step.kind === 'approval'
+                                    ? [ruled(step.on, approvedFirst('unnamed'))]
                                     : step.kind === 'default_role'
                                       ? [{ relation: 'default_role', role: step.role }]
                                       : step.kind === 'quorum'
-                                        ? [{ relation: 'quorum', quorum: step.on ? { gated: ['govern'], need: 2, approvers: 'holders:admit' } : null }]
+                                        ? [ruled(step.on, { at: '/', may: ['govern'], ways: [agree({ of: ['has:admit'], need: 2 })] })]
                                         : [{ relation: 'propose', nonce: sha(`nonce:${t}`), expiresAtMs: 900_000, assertions: admitAs(device, 'admin') }]
           t += 1
           const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions })
-          const res = applyAuthorityEntry(genesis, regs, fact.said, t)
-          const again = applyAuthorityEntry(genesis, loaded, fact.said, t)
+          const res = applyAuthorityEntry(genesis, regs, fact.said, t, wholeCheck)
+          const again = applyAuthorityEntry(genesis, loaded, fact.said, t, wholeCheck)
           expect(again.ok ? 'ok' : again.code).toBe(res.ok ? 'ok' : res.code)
           if (!res.ok || !again.ok) continue
           for (const a of assertions) if (a.relation === 'group_epoch') epochs.set(g, a.epoch)

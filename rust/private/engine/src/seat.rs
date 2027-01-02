@@ -1,0 +1,238 @@
+//! A seat, as whoever carries its messages sees it.
+use crate::circuit::Circuit;
+use crate::drawn::Drawn;
+use crate::line::{low, Line, Stop};
+use crate::plan::Plan;
+use crate::rep3::{opened, Pair};
+use crate::ring::{self, Elem};
+use crate::run::run;
+use crate::three::Three;
+use crate::word::Bits;
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use chronolog_shares::dealing::{Key, Opener, Part};
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+
+/// Who computes. There is no way to make one that the rules of the engine don't allow.
+#[derive(Clone, Debug)]
+pub struct Group {
+    /// The points of drawn seats. None for three named ones.
+    seats: Vec<u8>,
+    t: u8,
+}
+impl Group {
+    pub fn three() -> Group {
+        Group { seats: Vec::new(), t: 1 }
+    }
+    /// **Exactly `2t + 1` seats,** with different numbers from 1 to 31. With more, a liar gets answers that it can compare (docs/PRIVATE_COMPUTE_PHASE2-4.md §2.4). The
+    /// others of a drawn group stand by and send nothing.
+    pub fn drawn(seats: &[u8], t: u8) -> Option<Group> {
+        let good = t > 0 && seats.len() == 2 * t as usize + 1 && !seats.contains(&0) && crate::shamir::fit(seats, seats.len());
+        good.then(|| Group { seats: seats.to_vec(), t })
+    }
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        if self.seats.is_empty() {
+            3
+        } else {
+            self.seats.len()
+        }
+    }
+    pub(crate) fn drawn_by(&self) -> Option<usize> {
+        (!self.seats.is_empty()).then_some(self.t as usize)
+    }
+}
+
+/// One seat's shares of a circuit's inputs or outputs, in its order: the words, and apart from them the bits, one in each byte.
+#[derive(Clone, Default)]
+pub struct Shares<P> {
+    pub words: Vec<P>,
+    pub bits: Vec<u8>,
+}
+impl Shares<Pair<u64>> {
+    /// From a dealing among three (`chronolog_shares::dealing::Dealing::held`), which has bits in lanes of 64. `count` of them are the circuit's.
+    pub fn from_parts(held: &Pair<Part>, count: usize) -> Option<Self> {
+        let words = held.own.words.iter().zip(&held.next.words).map(|(a, b)| Pair { own: *a, next: *b }).collect();
+        let at = |p: &Part, i: usize| Some(((p.bits.get(i / 64)?.lanes >> (i % 64)) & 1) as u8);
+        let bits = (0..count).map(|i| Some(at(&held.own, i)? | at(&held.next, i)? << 1)).collect::<Option<_>>()?;
+        Some(Shares { words, bits })
+    }
+}
+impl Shares<Elem<u64>> {
+    /// From a dealing to drawn seats, which has bits in lanes of 64. `count` of them are the circuit's.
+    pub fn from_lanes(words: Vec<Elem<u64>>, lanes: &[Elem<Bits>], count: usize) -> Option<Self> {
+        let bit = |i: usize| {
+            let e = lanes.get(i / 64)?;
+            Some([e.c0, e.c1, e.c2, e.c3, e.c4].iter().enumerate().fold(0, |sum, (j, c)| sum | (((c.lanes >> (i % 64)) & 1) as u8) << j))
+        };
+        Some(Shares { words, bits: (0..count).map(bit).collect::<Option<_>>()? })
+    }
+}
+
+pub enum Step<P> {
+    /// A message for each place of the group, this seat's own empty. Then it waits for one from each.
+    Send(Vec<Vec<u8>>),
+    /// Its shares of the outputs. **They go to whoever the output is for, sealed, and to nobody else.**
+    Done(Shares<P>),
+    Stopped(Stop),
+}
+
+pub struct Seat<P> {
+    line: Line,
+    n: usize,
+    run: Option<Pin<Box<dyn Future<Output = Result<Shares<P>, Stop>>>>>,
+    started: bool,
+}
+
+/// What everybody in a run has to give alike, but for `place` and `seed`.
+pub struct Run<'a> {
+    pub circuit: &'a Circuit,
+    /// The seat's place in the group, from 0.
+    pub place: usize,
+    /// A hash of the request, the attempt, the group and the circuit. Two runs never have the same.
+    pub context: Key,
+    /// From the device's source of random numbers, for this run alone. **With the same seed and another input, or other messages, a seat would give away shares.**
+    pub seed: Key,
+}
+
+fn planned<P>(run: &Run<'_>, group: &Group, inputs: &Shares<P>) -> Result<Plan, &'static str> {
+    run.circuit.kinds()?;
+    if run.place >= group.len() {
+        return Err("no such place in the group");
+    }
+    let plan = Plan::new(run.circuit, group.drawn_by().is_some());
+    if inputs.words.len() != plan.input_words || inputs.bits.len() != plan.input_bits {
+        return Err("these aren't shares of the circuit's inputs");
+    }
+    Ok(plan)
+}
+
+impl Seat<Pair<u64>> {
+    pub fn three(given: &Run<'_>, inputs: Shares<Pair<u64>>) -> Result<Self, &'static str> {
+        let plan = planned(given, &Group::three(), &inputs)?;
+        let line = Line::default();
+        let (mine, place, context, seed) = (line.clone(), given.place, given.context, given.seed);
+        Ok(Seat::new(line, 3, async move {
+            let s = Three::start(mine, place, &context, &seed).await?;
+            run(s, plan, inputs).await
+        }))
+    }
+}
+impl Seat<Elem<u64>> {
+    pub fn drawn(given: &Run<'_>, group: &Group, inputs: Shares<Elem<u64>>) -> Result<Self, &'static str> {
+        let t = group.drawn_by().ok_or("three named seats have shares of another kind")?;
+        let plan = planned(given, group, &inputs)?;
+        let line = Line::default();
+        let (mine, place, context, seed, seats) = (line.clone(), given.place, given.context, given.seed, group.seats.clone());
+        Ok(Seat::new(line, group.len(), async move {
+            let s = Drawn::start(mine, &seats, t, place, &context, &seed, &plan.need).await?;
+            run(s, plan, inputs).await
+        }))
+    }
+}
+impl<P> Seat<P> {
+    fn new(line: Line, n: usize, run: impl Future<Output = Result<Shares<P>, Stop>> + 'static) -> Self {
+        Seat { line, n, run: Some(Box::pin(run)), started: false }
+    }
+    /// One step. `inbox` has a message from each place, the seat's own empty. At the first step nothing of it is looked at.
+    ///
+    /// After an end or a stop the seat has forgotten its shares, and nothing makes it go on.
+    pub fn step(&mut self, mut inbox: Vec<Vec<u8>>) -> Step<P> {
+        let Some(run) = self.run.as_mut() else { return Step::Stopped(Stop::Over) };
+        if self.started {
+            if inbox.len() != self.n {
+                inbox = vec![Vec::new(); self.n];
+            }
+            self.line.0.borrow_mut().inn = Some(inbox);
+        }
+        self.started = true;
+        match run.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Pending => {
+                if let Some(out) = self.line.0.borrow_mut().out.take() {
+                    return Step::Send(out);
+                }
+                self.run = None;
+                Step::Stopped(Stop::Broken)
+            }
+            Poll::Ready(end) => {
+                self.run = None;
+                match end {
+                    Ok(shares) => Step::Done(shares),
+                    Err(stop) => Step::Stopped(stop),
+                }
+            }
+        }
+    }
+}
+
+/// How many words and bits come out.
+fn shape(circuit: &Circuit) -> (usize, usize) {
+    let words = circuit.outputs.iter().filter(|(k, of)| crate::circuit::is_word(*k) && of.len() == 1).count();
+    (words, circuit.outputs.iter().map(|(_, of)| of.len()).sum::<usize>() - words)
+}
+/// The outputs as numbers, from the words and the bits.
+fn assembled(circuit: &Circuit, words: Vec<u64>, bits: Vec<u8>) -> Option<Vec<u64>> {
+    let (mut words, mut bits) = (words.into_iter(), bits.into_iter());
+    circuit
+        .outputs
+        .iter()
+        .map(|(k, of)| {
+            if crate::circuit::is_word(*k) && of.len() == 1 {
+                words.next().map(|w| w & low(*k))
+            } else {
+                (0..of.len()).try_fold(0, |sum, i| Some(sum | u64::from(bits.next()?) << i))
+            }
+        })
+        .collect()
+}
+fn widths(circuit: &Circuit) -> impl Iterator<Item = u8> + '_ {
+    circuit.outputs.iter().filter(|(k, of)| crate::circuit::is_word(*k) && of.len() == 1).map(|(k, _)| *k)
+}
+
+/// What the asker of a run among three reads from the seats' shares. None if they don't fit together: then one of the seats lied after the check.
+pub fn open_three(circuit: &Circuit, seats: &[Shares<Pair<u64>>; 3]) -> Option<Vec<u64>> {
+    circuit.kinds().ok()?;
+    let (w, b) = shape(circuit);
+    if seats.iter().any(|s| s.words.len() != w || s.bits.len() != b) {
+        return None;
+    }
+    let [one, two, three] = seats;
+    let words = widths(circuit).enumerate().map(|(i, k)| {
+        let cut = |p: &Pair<u64>| Pair { own: p.own & low(k), next: p.next & low(k) };
+        opened(&cut(&one.words[i]), &cut(&two.words[i]), &cut(&three.words[i]))
+    });
+    let words = words.collect::<Option<Vec<_>>>()?;
+    let bits = (0..b).map(|i| {
+        let pair = |s: &Shares<Pair<u64>>| Pair { own: Bits { lanes: u64::from(s.bits[i] & 1) }, next: Bits { lanes: u64::from((s.bits[i] >> 1) & 1) } };
+        opened(&pair(one), &pair(two), &pair(three)).map(|b| b.lanes as u8)
+    });
+    let bits = bits.collect::<Option<Vec<_>>>()?;
+    assembled(circuit, words, bits)
+}
+
+/// The same for drawn seats, from all of them in their order.
+pub fn open_drawn(circuit: &Circuit, group: &Group, seats: &[Shares<Elem<u64>>]) -> Option<Vec<u64>> {
+    circuit.kinds().ok()?;
+    let (w, b) = shape(circuit);
+    if group.drawn_by().is_none() || seats.len() != group.len() || seats.iter().any(|s| s.words.len() != w || s.bits.len() != b) {
+        return None;
+    }
+    let (for_words, for_bits) = (Opener::<u64>::new(&group.seats, group.t)?, Opener::<Bits>::new(&group.seats, group.t)?);
+    let words = widths(circuit).enumerate().map(|(i, k)| {
+        // Times 2^(64 - k): shares modulo 2^k don't fit together above that
+        let up = 1u64 << (64 - k);
+        let e = for_words.open(&seats.iter().map(|s| ring::scale(&s.words[i], &up)).collect::<Vec<_>>())?;
+        ring::is_word(&e).then_some(e.c0 >> (64 - k))
+    });
+    let words = words.collect::<Option<Vec<_>>>()?;
+    let bits = (0..b).map(|i| {
+        let bit = |s: &Shares<Elem<u64>>, j: u8| Bits { lanes: u64::from((s.bits[i] >> j) & 1) };
+        let e = for_bits.open(&seats.iter().map(|s| Elem { c0: bit(s, 0), c1: bit(s, 1), c2: bit(s, 2), c3: bit(s, 3), c4: bit(s, 4) }).collect::<Vec<_>>())?;
+        ring::is_word(&e).then_some(e.c0.lanes as u8)
+    });
+    let bits = bits.collect::<Option<Vec<_>>>()?;
+    assembled(circuit, words, bits)
+}

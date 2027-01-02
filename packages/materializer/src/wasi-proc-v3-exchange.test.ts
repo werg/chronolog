@@ -199,6 +199,15 @@ describe('where nobody answers', () => {
       expect(await run(given(first, ...parts))).toEqual({ rejected: 'wasi:invalid_input' })
     }
   })
+  it('a one-shot run is refused an answer whose head is more than a line may hold', async () => {
+    const digest = requestDigest({ method: 'GET', url: URL, headers: [] }, null)
+    const run = (headers: [string, string][]) => oneShot(program(`${open()} ${put(m, GET)} ${$('tell', m)}`), undefined, undefined,
+      { answers: [{ digest, method: 'GET', url: URL, parts: [{ head: { status: 200, headers, url: URL } }, END] }] as unknown as JsonValue })
+    expect(await run([['a', 'b']])).toMatchObject({ exitCode: 0 })
+    for (const headers of [Array.from({ length: 2000 }, (): [string, string] => ['a', 'b']), [['a', 'b'.repeat(1 << 20)]] as [string, string][]]) {
+      expect(await run(headers)).toEqual({ rejected: 'wasi:invalid_input' })
+    }
+  })
   it('a one-shot run may be given 64 MiB of answers by reference', async () => {
     const bytes = new Uint8Array(5 * 1024 * 1024).fill(7), bodyRef = casRef(computeBlobDagHash(bytes)), digest = requestDigest({ method: 'GET', url: URL, headers: [] }, null)
     const run = (parts: number) => oneShot(program(`${open()} ${put(m, GET)}`), undefined, async cas => { await putBlobDag(cas, bytes, 'public'); return {} },

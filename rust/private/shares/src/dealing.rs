@@ -50,8 +50,8 @@ impl Mac {
 }
 
 /// Block `j` is `HMAC-SHA-256(key, tag ‖ 0 ‖ u64be(j))`, four words of 64 bits each, the lowest byte first. That is the counter mode of NIST SP 800-108: HKDF ends
-/// after 8,160 bytes.
-fn stream(key: &Key, tag: &[u8], count: usize) -> Vec<u64> {
+/// after 8,160 bytes. **One key and tag serve once.**
+pub fn stream(key: &Key, tag: &[u8], count: usize) -> Vec<u64> {
     let mac = Mac::new(key);
     let mut out = Vec::with_capacity(count);
     let mut j = 0u64;

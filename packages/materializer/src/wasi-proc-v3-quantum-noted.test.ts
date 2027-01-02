@@ -109,7 +109,7 @@ describe('noted quantum steps (Part A)', () => {
             timeMs: 1000 + stepNo, elapsedMs: stepNo,
             intentId: String(stepNo).padStart(64, '0'),
             quantum: {
-              entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel: 400,
+              entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400,
               ...(prev === undefined ? {} : { checkpointRoot: prev.checkpointRoot! }),
             },
           },
@@ -154,7 +154,7 @@ describe('noted quantum steps (Part A)', () => {
       inputs: {
         timeMs: 1000 + warm.length, elapsedMs: warm.length,
         intentId: String(warm.length).padStart(64, '0'),
-        quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel: 400, checkpointRoot: penultimate.checkpointRoot! },
+        quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, checkpointRoot: penultimate.checkpointRoot! },
       },
     })).output as unknown as WasiProcV3QuantumOutput
     expect(coldSaved).toEqual(stdinWait)
@@ -197,7 +197,7 @@ describe('noted quantum steps (Part A)', () => {
     for (let i = 1; i <= 3; i++) {
       const out = (await executeWasiProcV3({
         cas, descriptor, partition: 'public', context,
-        inputs: { timeMs: 1000 + i, elapsedMs: i, intentId: String(i).padStart(64, '0'), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel: 400, ...(root === undefined ? {} : { checkpointRoot: root }) } },
+        inputs: { timeMs: 1000 + i, elapsedMs: i, intentId: String(i).padStart(64, '0'), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, ...(root === undefined ? {} : { checkpointRoot: root }) } },
       })).output as unknown as WasiProcV3QuantumOutput
       expect(out.waitReason).toBe('quantum')
       expect(out.memoryRoot).toBeUndefined()
@@ -210,7 +210,7 @@ describe('noted quantum steps (Part A)', () => {
       cas: freshCas(), descriptor, partition: 'public', context,
       inputs: {
         timeMs: 2000, elapsedMs: 10, intentId: '9'.repeat(64),
-        quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel: 400, checkpointRoot: root!, deliveries: [{ kind: 'signal', signo: 2 }] },
+        quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, checkpointRoot: root!, deliveries: [{ kind: 'signal', signo: 2 }] },
       },
     })).output as unknown as WasiProcV3QuantumOutput
     expect(interrupted).toMatchObject({ status: 'exited', exitCode: 130, signal: 2 })
@@ -226,7 +226,7 @@ describe('noted quantum steps (Part A)', () => {
           cas: on, descriptor, partition: 'public', context,
           inputs: {
             timeMs: 1000 + stepNo, elapsedMs: stepNo, intentId: String(stepNo).padStart(64, '0'),
-            quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel: 400, checkpointRoot: cur, ...(stepNo > 4 ? {} : {}) },
+            quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, checkpointRoot: cur, ...(stepNo > 4 ? {} : {}) },
           },
         })).output as unknown as WasiProcV3QuantumOutput
         stepNo++
@@ -237,7 +237,7 @@ describe('noted quantum steps (Part A)', () => {
         cas: on, descriptor, partition: 'public', context,
         inputs: {
           timeMs: 1000 + stepNo, elapsedMs: stepNo, intentId: String(stepNo).padStart(64, '0'),
-          quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel: 100_000, checkpointRoot: out.checkpointRoot!, deliveries: [{ kind: 'stdin', data: byte }] },
+          quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 100_000, checkpointRoot: out.checkpointRoot!, deliveries: [{ kind: 'stdin', data: byte }] },
         },
       })).output as unknown as WasiProcV3QuantumOutput
     }
@@ -250,14 +250,6 @@ describe('noted quantum steps (Part A)', () => {
     expect(branchB.stdout?.[0]).toBe('B')
     // Same computed accumulator digit, different stdin byte!
     expect(branchA.stdout?.[1]).toBe(branchB.stdout?.[1])
-  })
-
-  it('saves each step for a process tree of an older release, whose log has that in its recorded steps', async () => {
-    const { step, fresh } = await machine(DRIVE_AND_WORK_WAT, { files: { 'in.txt': utf8('older-log') } })
-    const older = await step(fresh(), 1, { noted: false }), now = await step(fresh(), 1, {})
-    expect(older).toMatchObject({ status: 'suspended', waitReason: 'quantum', memoryRoot: expect.any(String) })
-    expect(now).toMatchObject({ status: 'suspended', waitReason: 'quantum' })
-    expect(now.memoryRoot).toBeUndefined()
   })
 
   it('refuses tampered quantum notes (changed effectsHash, used, q flag, or missing links)', async () => {
@@ -275,7 +267,7 @@ describe('noted quantum steps (Part A)', () => {
 
     const step1 = (await executeWasiProcV3({
       cas, descriptor, partition: 'public', context,
-      inputs: { timeMs: 1001, elapsedMs: 1, intentId: '1'.repeat(64), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel: 400 } },
+      inputs: { timeMs: 1001, elapsedMs: 1, intentId: '1'.repeat(64), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400 } },
     })).output as unknown as WasiProcV3QuantumOutput
     expect(step1.waitReason).toBe('quantum')
     const node = (await cas.get(parseCasRef(step1.checkpointRoot!), 'public'))!
@@ -286,7 +278,7 @@ describe('noted quantum steps (Part A)', () => {
       const forged = casRef(await cas.put(utf8(canonicalJson(obj as JsonValue)), links, 'public'))
       return (await executeWasiProcV3({
         cas: new ContentAddressedStore({ store }), descriptor, partition: 'public', context,
-        inputs: { timeMs: 1002, elapsedMs: 2, intentId: '2'.repeat(64), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel: 400, checkpointRoot: forged } },
+        inputs: { timeMs: 1002, elapsedMs: 2, intentId: '2'.repeat(64), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, checkpointRoot: forged } },
       })).output
     }
 
@@ -384,7 +376,7 @@ async function machine(wat: string, { maxMemoryBytes = 4 * 65_536, packages = {}
   } as const
   const step = async (on: ContentAddressedStore, n: number, quantum: Record<string, JsonValue>) => (await executeWasiProcV3({
     cas: on, descriptor, partition: 'public', context,
-    inputs: { timeMs: 1000 + n, elapsedMs: n, intentId: String(n).padStart(64, '0'), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel, ...quantum } },
+    inputs: { timeMs: 1000 + n, elapsedMs: n, intentId: String(n).padStart(64, '0'), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel, ...quantum } },
   })).output as unknown as WasiProcV3QuantumOutput
   /** Every step to the end, typing a byte whenever it is waited for. `before` gives the store of each step. */
   const run = async (before: (n: number) => ContentAddressedStore = () => cas, first: Record<string, JsonValue> = {}) => {
@@ -419,7 +411,7 @@ describe('a step on a device whose store is slow', () => {
     gate = new Promise(resolve => { open = resolve })
     const { output } = await executeWasiProcV3({
       cas, descriptor, partition: 'public', context: {},
-      inputs: { timeMs: 1000, elapsedMs: 0, intentId: '1'.padStart(64, '0'), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, noted: true, quantumFuel: 400, save: true } },
+      inputs: { timeMs: 1000, elapsedMs: 0, intentId: '1'.padStart(64, '0'), quantum: { entry: '_start', tty: { cols: 80, rows: 24, raw: true }, quantumFuel: 400, save: true } },
     })
     const { checkpointRoot } = output as unknown as WasiProcV3QuantumOutput
     expect(await cas.get(parseCasRef(checkpointRoot!), 'public')).not.toBeNull()

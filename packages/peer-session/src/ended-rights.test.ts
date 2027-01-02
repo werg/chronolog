@@ -11,6 +11,7 @@ import { AUTHORITY_DOMAIN, type AuthorityAssertion } from './datalog-authority.j
 import { reconcilePeerSessions } from './index.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { votesBy } from './votes.fixture.js'
@@ -41,7 +42,7 @@ async function page({ voter = 'service', strict = false, account = false }: { re
   }
   const module = 'cas:sha256-' + await desk.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...s, tx.payload.text] } }, query(s) { return s } }'), [], 'public')
   await desk.bindTopic({ topic: 'notes', module, initialState: [] })
-  if (strict) await said({ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' })
+  if (strict) await said(ruleStatement(approvedFirst('every')))
   const end = clock.t + DAY, subject = account ? 'acct:ann' : `pid:${ann.id}`
   const until = (untilMs?: number): AuthorityAssertion => ({ relation: 'grant', subject, role: 'writer', target: PAGE, ...(untilMs === undefined ? {} : { untilMs }) })
   if (!account) await said({ relation: 'admit', principalHex: ann.id })

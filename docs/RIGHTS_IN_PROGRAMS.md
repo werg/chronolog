@@ -176,12 +176,12 @@ Nothing here is needed for a program to work. Each is one line.
 | keep guests out | `if (tx.guest !== undefined) ctx.reject('guests')` |
 | keep agents out, or let only them in | `tx.agent` |
 | ask for more than a sign-in | `if (tx.confirmed !== true) ctx.reject('confirm_first')` |
-| keep what was given on the page out of a topic | `await app.setTargetPolicy('topic:salaries', { inherit: false })` |
+| keep what was given on the page out of a topic | `await app.rule({ at: 'salaries', may: ['*'], ways: ['here', 'above'] })` |
 | let only those who may bind give new topics a program | take `introduce` out of the `writer` role |
-| let several decide | a [quorum](AUTHORITY_MODEL.md#28-admission-invites-quorum-and-recovery-as-data) |
-| freeze it for good | a [seal](AUTHORITY_MODEL.md#27-seals) |
+| let several decide | a [rule](AUTHORITY_MODEL.md#27-rules) with `agree` |
+| freeze it for good | a [rule](AUTHORITY_MODEL.md#27-rules) without ways |
 
-**Below a cut** (`inherit: false`) only what was given at the topic or below it counts, and what somebody has by a role that gives `govern` on the page. In a public domain everybody goes on reading.
+**Below a rule with `here`** only what was given at its place or below it counts, and with `above` what was given higher up with `govern`. In a public domain everybody goes on reading.
 `ctx.can('bind', { at: '/' })` is then another question than `ctx.can('bind')`, and a program should mostly ask the second.
 
 ### Standard programs

@@ -41,7 +41,7 @@ async function bundle(contents: string, files: Made): Promise<string> {
   return made.outputFiles[0]!.text
 }
 /** What a tab loads: the entries by their names, and beside them the pieces of which few apps need each. */
-async function inTab(entryPoints: Readonly<Record<string, string>>, end: '.js' | '.mjs'): Promise<Readonly<Record<string, string>>> {
+export async function inTab(entryPoints: Readonly<Record<string, string>>, end: '.js' | '.mjs'): Promise<Readonly<Record<string, string>>> {
   const made = await build({ ...COMMON, entryPoints, outdir: '/', splitting: true, chunkNames: 'tab-[hash]', outExtension: { '.js': end }, loader: { '.css': 'text' }, external: NATIVE })
   return byName(made.outputFiles)
 }

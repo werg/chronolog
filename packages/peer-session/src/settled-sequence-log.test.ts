@@ -48,7 +48,7 @@ const namesState = (s: LogSession, domain: string) => s.attachAppState(domain, (
 
 /** What a log founded without a sequencer states before it names one. */
 const SEQUENCER = [
-  { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
+  { relation: 'registry_entry', at: '/', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
   { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'sequencer'].sort() },
 ] as const
 

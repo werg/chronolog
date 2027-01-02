@@ -6,6 +6,7 @@ import { SET_REDUCER, type DomainFoldEngine, type OwnTopic } from '@chronolog/ke
 import { contentResourceHashes } from '@chronolog/records'
 import { BranchHistory, branchEntry } from './branch-history.js'
 import { branchWrite } from './branch-write.js'
+import { placeOfDomain } from './authority-acts.js'
 import { domainUsesAt, registryAt, type BindRegister } from './datalog-authority.js'
 import type { LogAnswer, LogApplicationSession, LogOperation } from './log-application.js'
 import { commandOfUpdate, forkStateDigest, type LogBranch, type LogBranchEntry, type LogBranchOutcome, type LogBranchSubmitResult } from './log-branch.js'
@@ -131,13 +132,13 @@ async function beginnings(child: LogApplicationSession, domain: string, topics: 
 /** The name that the branch's log has for the interpreter of `b`. Where the parent's stands for another there, it is named first, and allowed. */
 async function interpreterIn(session: LogSession, { interpreter, interpreterRef, domain }: Pick<BindRegister, 'interpreter' | 'interpreterRef' | 'domain'>): Promise<string> {
   const now = () => session.authority!.latest().registers, last = Number.MAX_SAFE_INTEGER
-  const known = [interpreter, DEFAULT_INTERPRETER].find(name => registryAt(now(), name, last)?.ref === interpreterRef)
+  const known = [interpreter, DEFAULT_INTERPRETER].find(name => registryAt(now(), name, last, placeOfDomain(domain))?.ref === interpreterRef)
   if (known !== undefined) return known
   const must = async (...says: Parameters<LogSession['submitAuthority']>[0]) => {
     const said = await session.submitAuthority(says)
     if (!said.ok) throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${interpreter}:${said.code}`)
   }
-  await must({ relation: 'registry_entry', registry: 'interpreter', name: interpreter, ref: interpreterRef, profile: REDUCER_SANDBOX_PROFILE })
+  await must({ relation: 'registry_entry', at: '/', registry: 'interpreter', name: interpreter, ref: interpreterRef, profile: REDUCER_SANDBOX_PROFILE })
   for (const topic of new Set([ROOT_TOPIC, domain])) {
     const uses = domainUsesAt(now(), topic, last) ?? []
     if (!uses.includes(interpreter)) await must({ relation: 'settings', topic, allows: [...uses, interpreter].sort() })
@@ -150,14 +151,14 @@ async function builtinsIn(session: LogSession, { builtins, domain }: BindRegiste
   const sqliteRef = builtins['chronolog:sqlite']
   if (sqliteRef === undefined || !/^cas:sha256-[0-9a-f]{64}$/u.test(sqliteRef)) return builtins
   const now = () => session.authority!.latest().registers, last = Number.MAX_SAFE_INTEGER
-  const existing = [...now().registry.entries()].find(([, segs]) => segs.at(-1)?.registry === 'builtin' && segs.at(-1)?.ref === sqliteRef)?.[0]
+  const existing = [...now().registry.entries()].find(([name, segs]) => !name.includes(' ') && segs.at(-1)?.registry === 'builtin' && segs.at(-1)?.ref === sqliteRef)?.[0]
   if (existing !== undefined) return { ...builtins, 'chronolog:sqlite': existing }
   const name = DEFAULT_SQLITE_BUILTIN
   const must = async (...says: Parameters<LogSession['submitAuthority']>[0]) => {
     const said = await session.submitAuthority(says)
     if (!said.ok) throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${name}:${said.code}`)
   }
-  await must({ relation: 'registry_entry', registry: 'builtin', name, ref: sqliteRef, profile: SQLITE_BUILTIN_PROFILE })
+  await must({ relation: 'registry_entry', at: '/', registry: 'builtin', name, ref: sqliteRef, profile: SQLITE_BUILTIN_PROFILE })
   for (const topic of new Set([ROOT_TOPIC, domain])) {
     const uses = domainUsesAt(now(), topic, last) ?? []
     if (!uses.includes(name)) await must({ relation: 'settings', topic, allows: [...uses, name].sort() })

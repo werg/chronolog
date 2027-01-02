@@ -88,4 +88,35 @@ describe('a run lane', () => {
       expect(await run()).toBe(0)
     } finally { lane.close() }
   })
+
+  it('ends a proof that waits for another at once, and makes those after it', async () => {
+    const workers: { asked: number[]; prove: () => void; ended: boolean }[] = []
+    const lane = createWasiRunLane(() => {
+      let toSession: (message: unknown) => void = () => {}
+      const worker = { asked: [] as number[], prove: () => { toSession({ t: 'proved', value: worker.asked[0] }) }, ended: false }
+      workers.push(worker)
+      return {
+        postMessage: message => { worker.asked.push((message as { asked: Uint8Array }).asked[0]!) },
+        onMessage: listener => { toSession = listener; queueMicrotask(() => { listener({ t: 'ready' }) }) },
+        onError() {},
+        terminate() { worker.ended = true },
+      }
+    })
+    const settled = () => new Promise(resolve => { setTimeout(resolve, 0) })
+    const stop = new AbortController(), signal = new AbortController().signal
+    const first = lane.prove(new Uint8Array([1]), signal), second = lane.prove(new Uint8Array([2]), stop.signal), third = lane.prove(new Uint8Array([3]), signal)
+    await settled()
+    stop.abort(new Error('enough'))
+    await expect(second).rejects.toThrow('enough')
+    await expect(lane.prove(new Uint8Array([4]), stop.signal)).rejects.toThrow('enough')
+    expect(workers.map(({ asked, ended }) => ({ asked, ended }))).toEqual([{ asked: [1], ended: false }])
+    workers[0]!.prove()
+    expect(await first).toBe(1)
+    await settled()
+    // No worker was started for the one that was given up
+    expect(workers.map(({ asked, ended }) => ({ asked, ended }))).toEqual([{ asked: [1], ended: true }, { asked: [3], ended: false }])
+    workers[1]!.prove()
+    expect(await third).toBe(3)
+    lane.close()
+  })
 })

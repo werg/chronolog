@@ -38,8 +38,8 @@ const says = async (ask: BoundCodeAsk, name = 'bound-code') => {
   return stderr.trim()
 }
 
-/** A log that runs `module` at `notes`, and what it shows of it. */
-async function bound(module: Uint8Array): Promise<{ readonly log: string; readonly binding: ShownBinding }> {
+/** A log that runs `module` at `topic`, and what it shows of it. `sealAt`: where a rule seals that. */
+async function bound(module: Uint8Array, topic = 'notes', sealAt?: string): Promise<{ readonly log: string; readonly binding: ShownBinding }> {
   const owner = createLogIdentity(), service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 100, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
@@ -48,11 +48,12 @@ async function bound(module: Uint8Array): Promise<{ readonly log: string; readon
   open.push(app)
   await app.sync()
   const ref = casRef((await putBlobDag(app.cas, module, 'public')).hash)
-  expect(await app.session.bindTopic({ topic: 'notes', module: ref, initialState: {}, config: { secret: 7 } })).toMatchObject({ ok: true })
+  expect(await app.session.bindTopic({ topic, module: ref, initialState: {}, config: { secret: 7 } })).toMatchObject({ ok: true })
+  if (sealAt !== undefined) expect(await app.session.submitAuthority([{ relation: 'rule', at: sealAt, may: ['bind'], ways: [] }])).toMatchObject({ ok: true })
   for (let i = 0; i < 100; i++) {
     await app.sync()
-    const binding = await app.showBinding('notes')
-    if (binding !== null) return { log: genesis.logId, binding }
+    const binding = await app.showBinding(topic)
+    if (binding !== null && (sealAt === undefined || checkBinding(binding, { log: genesis.logId, topic }).sealed)) return { log: genesis.logId, binding }
     await new Promise(resolve => setTimeout(resolve, 50))
   }
   throw new Error('it was not shown in time')
@@ -87,6 +88,12 @@ describe('what is said of a program that stays hidden', () => {
     expect(await says({ ...ask, binding: { ...binding, program: other } })).toBe('bound-code:program')
     expect(await says({ ...ask, unchangedSinceMs: sinceMs - 1 })).toBe('bound-code:changed')
     expect(await says({ ...ask, claims: [['interpreter', 'another']] })).toBe('bound-code:claim')
+    // No rule on the way can be kept quiet, and none be taken from another log
+    for (let gone = 5; gone < part.rows.length; gone++) {
+      expect(await says({ ...ask, binding: { ...binding, shown: { ...binding.shown, rows: [{ ...part, rows: part.rows.filter((_, i) => i !== gone) }] } } })).toBe('bound-code:topic')
+    }
+    const [their] = (await bound(code)).binding.shown.rows
+    expect(await says({ ...ask, binding: { ...binding, shown: { ...binding.shown, rows: [{ ...part, proof: their!.proof }] } } })).toBe('bound-code:proof')
     // Claims of the module's bytes: without them, with another's, and with bytes that are no WebAssembly
     const claims = [['wasm-memory-pages', 1000]] as const
     expect(await says({ ...ask, claims })).toBe('bound-code:claim')
@@ -94,6 +101,11 @@ describe('what is said of a program that stays hidden', () => {
     expect(await says({ ...ask, claims, module: code })).toBe('bound-code:claim')
     // The small build reads no signatures
     expect(await says({ ...ask, among: [log] })).toBe('bound-code:proof')
+  }, 60_000)
+
+  it.each(['/', 'money/*', 'money/a/b'])('sees a seal at %s, as `checkBinding` does', async at => {
+    const { binding } = await bound(code, 'money/a/b', at)
+    expect(await says({ binding, among: null, topic: true })).toMatchObject({ topic: 'money/a/b', sealed: true })
   }, 60_000)
 
   it('reads what a module can call and how much memory it can have', async () => {

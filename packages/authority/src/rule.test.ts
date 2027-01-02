@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { decide } from './deciding.js'
-import { decidingOf, enoughProblem, governsItself, isHeld, isPlace, placeOfTarget, readRule, rowIdOf, ruleProblem, sealed, type Enough } from './rule.js'
+import { decidingOf, enoughProblem, governsItself, isHeld, readRule, rowIdOf, ruleProblem, sealed, type Enough } from './rule.js'
 
 const ann = 'acct:ann', ben = 'acct:ben', two: Enough = { of: [ann, ben], need: 2 }
 
@@ -23,7 +23,7 @@ describe('a rule', () => {
   it('is refused in any other form, and says why', () => {
     const rule = { at: 'crm', may: ['bind'], ways: ['above', { agree: two }] }, agree = (more: object) => ({ ...rule, ways: [{ agree: { ...two, ...more } }] })
     for (const [odd, why] of [
-      [{ ...rule, may: ['write', 'bind'] }, 'ascending'], [{ ...rule, may: ['administrator'] }, '`may`'], [{ ...rule, may: [] }, '`may`'], [{ ...rule, at: 'crm ' }, '`at`'],
+      [{ ...rule, may: ['write', 'bind'] }, 'ascending'], [{ ...rule, may: ['administrator'] }, '`may`'], [{ ...rule, may: [] }, '`may`'], [{ ...rule, at: 'crm ' }, '`at`'], [{ ...rule, to: 'has:govern' }, '`to`'], [{ ...rule, to: '@signers' }, '`to`'],
       [{ ...rule, at: '/' }, 'above `/`'], [{ ...rule, ways: ['above', 'above'] }, 'each word once'], [{ ...rule, ways: ['named'] }, 'come in'], [{ ...rule, fixed: false }, '`fixed`'],
       [{ ...rule, note: 1 }, 'a rule has'], [agree({ of: [ben, ann] }), 'ascending'], [agree({ need: 0 }), '`need`'], [agree({ need: 'signers' }), '`need`'],
       [agree({ need: { part: [2, 2], of: 'all' } }), '`need`'], [agree({ need: { part: [1, 2], of: 'voices' } }), 'first to speak'], [agree({ from: 'https://a.example' }), '`from`'],
@@ -49,11 +49,11 @@ describe('a rule', () => {
   })
 })
 
-describe('places and ids', () => {
-  it('reads a place, and the one of a target', () => {
-    for (const at of ['/', 'crm', 'games/*', 'games/duel', 'keys default', 'branch main', 'crm keys default']) expect(isPlace(at), at).toBe(true)
-    for (const at of ['', '/crm', 'crm/', 'a b', 'keys staff', 'x y keys default', 'games/* keys default', 'authority', 5]) expect(isPlace(at), String(at)).toBe(false)
-    expect([placeOfTarget('page'), placeOfTarget('topic:crm/eu'), placeOfTarget('branch:main')]).toEqual(['/', 'crm/eu', 'branch main'])
+describe('a rule as a row', () => {
+  it('reads one that stands at a place, and at nothing else', () => {
+    const at = (at: string) => readRule({ at, may: ['bind'], ways: [] })
+    expect(at('money/*')).toEqual({ at: 'money/*', may: ['bind'], ways: [] })
+    expect(at('money/*/*')).toBeNull()
   })
   it('gives each row of an entry an id of its own, the same on every device', () => {
     const ids = [rowIdOf('aa'.repeat(32), 0), rowIdOf('aa'.repeat(32), 1), rowIdOf('ab'.repeat(32), 0)]

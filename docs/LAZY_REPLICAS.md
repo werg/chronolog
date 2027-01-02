@@ -309,11 +309,11 @@ Status:
 
 | Site | What happens | Status |
 |---|---|---|
-| `peer-session/src/log-session.ts:422-476` | Tables never receive `proofs`, so a log session cannot take a process proof instead of executing | planned (step 2): a `proof` part or claim context carries the certificate; the table's `#fromProofs` takes it |
+| `peer-session/src/log-session-tables.ts` | Tables never receive `proofs`, so a log session cannot take a process proof instead of executing | planned (step 2): a `proof` part or claim context carries the certificate; the table's `#fromProofs` takes it |
 | `materializer/src/wasi-proc-v3.ts:1879-1892` | A run reads the whole program before looking up the compile cache, which is keyed by hash | kept: reading the program proves this log holds it. The compile cache is shared across logs, so a hit there must not skip the read. The bytes are local after the first run |
 | `materializer/src/wasm-continuation-prototype.ts:329-335` | Every quantum copies and hashes the program again (24 MiB per CPython step) | kept for now: the copy and hash stop a caller from changing the bytes during a quantum. Step 3 removes the cost where it matters: a trusting replica takes claimed steps and runs no quantum |
-| `peer-session/src/log-session.ts:3409-3478`, `log-session-sync.ts:191-199` | Every sync and every peer push refolds every readable domain with its reducers | later (materialize on demand): keep fact checks eager, mark unobserved domains stale |
-| `peer-session/src/log-session.ts:2957-2967` `#refold` | Any authority change refolds every domain | later: mark stale, fold on observation |
+| `peer-session/src/log-session-syncing.ts`, `log-session-sync.ts:191-199` | Every sync and every peer push refolds every readable domain with its reducers | later (materialize on demand): keep fact checks eager, mark unobserved domains stale |
+| `peer-session/src/log-session-refolding.ts` `refold` | Any authority change refolds every domain | later: mark stale, fold on observation |
 | QuickJS load at open (`materializer/src/quickjs-sandbox.ts:990`) | Loads the QuickJS Wasm when the sandbox is built | kept: a page has one domain and folds it at once; the load is shared |
 
 ### Content
@@ -321,9 +321,9 @@ Status:
 | Site | What happens | Status |
 |---|---|---|
 | `materializer/src/wasi-proc-v3-vfs.ts:117`, `vfs.ts:248,271,288` | Reading one file under `/pkg/<name>` fetches the whole package | later: mark per-file roots, so a miss fetches the file's tree |
-| `peer-session/src/log-application.ts:3202-3215` `#startFromCheckpointsNow` | Downloads the checkpoint of every empty domain at boot | later: per domain on first observation |
-| `peer-session/src/log-session.ts:911-945` `#applyNewBindings` | Fetches every bound program as soon as the binding is known | later: on the first fold that runs the topic |
-| `peer-session/src/log-session.ts:1646-1658` fold read-ahead | Up to 24 sibling nodes, 512 KiB, 16 windows per fold | kept: bounded, and it saves round trips |
+| `peer-session/src/log-application-checkpoint-starts.ts` `#startFromCheckpointsNow` | Downloads the checkpoint of every empty domain at boot | later: per domain on first observation |
+| `peer-session/src/log-session-programs.ts` `applyNewBindings` | Fetches every bound program as soon as the binding is known | later: on the first fold that runs the topic |
+| `peer-session/src/log-session-fold-work.ts` fold read-ahead | Up to 24 sibling nodes, 512 KiB, 16 windows per fold | kept: bounded, and it saves round trips |
 | `peer-session/src/content-fetch.ts:20` `CONTENT_TREE_FETCH_LIMITS` | Whole-tree fetch up to 1 GiB for readers that read whole trees | kept: a toolchain is read whole by its run; the bound is the largest toolchain |
 | `peer-session/src/http-sync.ts:598-609` | The server adds a bounded subgraph to a CAS answer | kept: bounded by the answer's size limits |
 
@@ -332,7 +332,7 @@ Status:
 | Site | What happens | Status |
 |---|---|---|
 | `peer-session/src/log-session-persistence.ts:79,92` | Reopen checks every fold snapshot and rebuilds every domain | later: restore the observed domains first |
-| `peer-session/src/log-application.ts:3311` `#checkpointIfDue` | An admin device exports a checkpoint every 256 final facts per domain, verifying every claimed answer | duty, kept; its verification follows the policy |
+| `peer-session/src/log-application-checkpoint-publishing.ts` `publishDue` | An admin device exports a checkpoint every 256 final facts per domain, verifying every claimed answer | duty, kept; its verification follows the policy |
 
 ## Plan
 

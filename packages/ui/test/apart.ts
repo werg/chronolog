@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
-import { chromium, firefox, webkit } from '@playwright/test'
+import { launch } from './page.js'
 
 const [engine = 'chromium'] = process.argv.slice(2)
 const worker = (await build({ stdin: { resolveDir: fileURLToPath(new URL('../src', import.meta.url)), loader: 'ts', contents: `
@@ -31,7 +31,7 @@ const worker = (await build({ stdin: { resolveDir: fileURLToPath(new URL('../src
     postMessage({ looks, never, breaks, wrong })
   }
 ` }, bundle: true, write: false, format: 'esm', platform: 'browser', target: 'es2022', minify: true })).outputFiles[0]!.text
-const browser = await { chromium, firefox, webkit }[engine as 'chromium'].launch()
+const browser = await launch(engine)
 try {
   const page = await browser.newPage()
   await page.route('http://localhost:8123/**', route => route.fulfill(route.request().url().endsWith('.mjs') ? { body: worker, contentType: 'text/javascript' } : { body: '<!doctype html><title>t</title>', contentType: 'text/html' }))

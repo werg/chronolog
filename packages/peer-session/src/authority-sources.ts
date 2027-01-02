@@ -55,7 +55,7 @@ export interface BarredDevice {
   readonly place: string | null
 }
 /** By these a source is set: by itself, or in a proposal, which any later voice may carry out. */
-const SETS: ReadonlySet<string> = new Set(['source', 'propose', 'voice', 'carry_out', 'outcome'])
+const SETS: ReadonlySet<string> = new Set(['source', 'propose', 'voice', 'carry_out'])
 /** Whether judging an entry can take the code for sources (`AuthorityCheck`): it shows something of another log, or may set a source. */
 export const needsSources = ({ shown, says }: { readonly shown: readonly unknown[]; readonly says: readonly { readonly relation: string }[] }): boolean =>
   shown.length > 0 || says.some(({ relation }) => SETS.has(relation))
@@ -89,7 +89,7 @@ export interface SeatShown {
 /** What checks an entry of the authority that shows other logs. It loads with the first such entry: until then the fold waits. */
 export interface AuthorityCheck extends ShownCheck {
   readonly rules: Pick<typeof SourceRules, 'readSources' | 'settleSources'>
-  /** How a log decides where that is more than a number of voices (`decidesMore`): it loads with the first such rule. */
+  /** Who counts for a rule that asks for agreement, and what came of it (`needsMore`): it loads with the first such rule. */
   readonly decides?: typeof Decides
   /** Deterministic proof-checker verification for `law_show` (`by: 'proof'`). */
   readonly lawProof?: LawProofCheck

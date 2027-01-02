@@ -24,6 +24,7 @@ import type { FoldedCut, PendingOutboxItem, ShownWithKeys } from './log-session-
 import type { DomainRecord } from './log-session-types.js'
 import { checkEntrySize } from './log-session-wire-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
+import type { SessionDomains } from './log-session-domains.js'
 import type { LogSession } from './log-session.js'
 
 /** The date of a write of this device that isn't out yet. No vote of this device closes past it for a moment, and then again once it is taken for good. */
@@ -62,7 +63,7 @@ export interface LogSessionAuthoringAccess {
   keepKeys(ids: readonly Uint8Array[]): void
   /** Who began the log. */
   readonly creator: () => PrincipalId
-  /** An approver, with this device's key beside it where the log takes two (`ApprovalRule.need`). */
+  /** An approver, with this device's key beside it where a rule takes one, too (`withDevice`). */
   /** Keep the whole key of somebody whose entry goes out from here. */
   learnKey(publicKey: Uint8Array): void
   readonly service: LogServiceApi | null
@@ -111,7 +112,7 @@ export interface LogSessionAuthoringAccess {
   writesUnsent(domain: string, entry: LogEntry): boolean
   /** Entries held and not stored yet: links are not given them. */
   readonly storing: Set<string>
-  readonly privacyAt: LogSession['privacyAt']
+  readonly privacyAt: SessionDomains['privacyAt']
   /** The seed of this member's pseudonym, and its id; null: it was given none. */
   pseudonymFor(group: string, epoch: string): { readonly seed: Uint8Array; readonly by: Uint8Array } | null
   readonly modulePrograms: ModulePrograms | null
@@ -508,7 +509,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     // From here on it is out: nobody takes it back
     options.signal?.throwIfAborted()
     // Before anything can refuse it: a write dated where the caller asked is never written again
-    // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`).
+    // at another time (a late one stays refused); a write dated by the clock is (`SessionRewriting.#requeueNow`).
     // A write of commands: an entry of claims alone answers to the write it serves
     options.onFactId?.(factId, entry)
     if (topics.length > 0 && options.signer === undefined) session.ownWrite(domain, factId, options.backdated ? null : at)
@@ -536,7 +537,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   } }
 }
 
-/** A write of this device said again at another time (`LogSession.#writeAgain`): the same request, a new entry. */
+/** A write of this device said again at another time (`SessionRewriting.#writeAgain`): the same request, a new entry. */
 export async function signAgain(session: LogSessionAuthoringAccess, domain: string, made: readonly ReturnType<typeof openOwn>[]): Promise<PendingOutboxItem[]> {
   const rows = await signOwn(session, made.map(({ open }) => ({ domain, open })))
   return made.map(({ entry }, i) => ({ domain, factId: entry.id, entry: { ...entry, copy: rows[i]!.copy }, row: rows[i]! }))

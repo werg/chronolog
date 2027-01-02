@@ -118,7 +118,28 @@ Without `langs` all is in English, and an owner whose words are in another langu
 - **What is read is what is sent.** The language is part of what the Guard knew as it drew. Once it is another one, a press on what stood there before sends nothing (`changed`), on the Guard's own sheet too.
 - **Screen readers.** The Guard marks each sentence and reason with its language (`World.lang`). A sentence can't say of itself which one it is in, so that can't be wrong but by `langs`.
 - **Apps.** An app has its own labels by `k.me.lang`, and it should take what its fields and places are called from the owner's words, as `Board.app` does: a form is sent only if its fields are called what the sentence calls them.
-- **`Together`.** Each part has its own languages. One that lacks somebody's says what it says in its own first one, and is marked so: under a German board the owner's acts are in English. The page's own few texts (Cancel, the folds below) are in English too.
+- **`Together`.** Each part has its own languages. One that lacks somebody's says what it says in its own first one, and is marked so: under a German board the owner's acts are in English. The page's own few texts (Cancel, the folds below, what became of something) are in English too.
+
+### What became of it
+
+Below the app stands what became of the last thing that somebody sent, and in a fold all that they sent from this device, the newest first: each in the words that the Guard had on it as it let it out (title, fields, button, language), with its time and the id of its entry in the log.
+Each can be copied or saved as a receipt. An app has nothing to do for it, and no say in it. It is there for every command of every app, also where the app itself can't be loaded.
+
+| Word | What it says |
+|---|---|
+| Pending | It is on its way, or this device doesn't know yet what comes of it |
+| Provisional | The program took it. Until it is final that can still change |
+| Taken, not final | The same in a log that names nobody who makes anything final. It never will be |
+| Final | Taken, and the log's own finality says that it stays so |
+| Refused | The program or the log didn't take it, and why, in the log's own words. If `why` has just these in one of the owner's languages, they stand there in the reader's. "Refused, not final" can still change |
+| Not sent | It came to no entry in the log, and why |
+| Answered | It went where this page can't follow it, such as what an owner does to the page itself. It is never called final |
+| Unknown | The page was closed before there was an answer, and here is no entry of it, or the log went on before it was decided |
+
+What becomes of an entry isn't kept: the log's session says it each time (`operations.subscribe`, which goes by `factStatus`). A `World` of your own gives `follow` for that. If it writes each command under the `id` that `send` is given, as the `operationId`,
+`followEntry(app, topic, id, tell)` is all of it. Without `follow` a page says "Answered", and nothing of it is ever called final.
+
+`provedApp(source, world, { kept })` says where it is kept. Without that it is in the browser's own database (`keptHere`), by log and key; `keptInProfile(id)` has it with the rest of a profile, and `wipeBrowserProfile(id)` deletes it. Other devices of the same person have their own.
 
 A name in a sentence says who gave it (`NameSource`), since anybody can call themselves "Ada". A command also has in it what somebody saw (`remove (key) (title)`), and `apply` refuses it if that is no longer so.
 
@@ -172,4 +193,4 @@ await main({ over: async module => ({ … }), page: module => ({ … }), beside:
 ## In the source tree
 
 `pnpm tsx tools/build-ui-lean.ts --check` builds the library and the apps in `lean`, proves all of it and compares it with `fixtures`; `--update` writes them anew. The tests in browsers are in `test`:
-`pnpm tsx packages/ui/test/board.ts chromium`, or `firefox` or `webkit`.
+`pnpm tsx packages/ui/test/board.ts chromium`, or `firefox` or `webkit`. `a11y.ts` goes through all of it with axe-core, by keyboard, as a screen reader presses, and on narrow screens.

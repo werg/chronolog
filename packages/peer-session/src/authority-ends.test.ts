@@ -9,6 +9,10 @@ import { createLogIdentity } from './log-session.js'
 
 const DAY = 24 * HOUR, FRIDAY = START + DAY
 const order = { verifier: 'none', policy: 'none' } as const, SETTINGS = { authority: { order }, '/': { order }, team: { readers: 'public' } } as const
+/** What is given further up lets nobody write in `team` who doesn't govern there too. */
+const OWN_WRITERS: AuthorityAssertion = { relation: 'rule', at: 'team', may: ['write'], ways: ['here', 'above'] }
+/** Who comes in waits for an approval, and with `named` only whom the log doesn't name. */
+const approved = (...named: 'named'[]): AuthorityAssertion => ({ relation: 'rule', at: '/', may: ['enter'], ways: [...named, { agree: { of: ['has:admit'], need: 1 } }] })
 const open = (more: Partial<AuthorityGenesis> = {}): Page => page({ settings: SETTINGS, ...more })
 const ends = (p: Page, domain = '/') => endsIn(p.genesis, p.regs(), domain)
 
@@ -36,13 +40,13 @@ describe('ends of rights', () => {
     expect(ends(p)).toEqual([])
   })
 
-  it('of any domain are ends of the authority too, also below a cut, where only those count who govern the page by the same grant', () => {
+  it('of any domain are ends of the authority too, also where a rule takes more than the word from above, and only those count who govern the page by the same grant', () => {
     const p = open()
-    p.ok(p.owner, [member('grp:a', 'acct:ann'), member('grp:b', 'acct:ann'), grant('grp:a', 'writer'), grant('grp:b', 'writer', PAGE, FRIDAY)])
-    p.ok(p.owner, [{ relation: 'role', name: 'chair', label: 'chair', caps: ['govern'] }])
-    p.ok(p.owner, [grant('grp:b', 'chair')])
+    p.ok(p.owner, [member('grp:a', 'acct:ann'), member('grp:b', 'acct:ann'), grant('grp:a', 'writer')])
+    p.ok(p.owner, [{ relation: 'role', name: 'chair', label: 'chair', caps: ['govern'] }, { relation: 'role', name: 'lead', label: 'lead', caps: ['govern', 'write'] }])
+    p.ok(p.owner, [grant('grp:b', 'chair'), grant('grp:b', 'lead', PAGE, FRIDAY)])
     expect([ends(p, 'team'), ends(p, 'authority')]).toEqual([[], []])
-    p.ok(p.owner, [{ relation: 'target_policy', target: 'topic:team', inherit: false }])
+    p.ok(p.owner, [OWN_WRITERS])
     expect([ends(p), ends(p, 'team'), ends(p, 'authority')]).toEqual([[], [FRIDAY], [FRIDAY]])
   })
 
@@ -69,7 +73,7 @@ describe('ends of rights', () => {
     expect(at(FRIDAY + 10 * MIN)[0]).toEqual({ t: FRIDAY + 11 * MIN, knownMs: FRIDAY + 11 * MIN + END_WAIT_MS })
     expect(at(FRIDAY + 89 * MIN)).toEqual([])
 
-    p.ok(p.owner, [{ relation: 'approval_scope', scope: 'every' }])
+    p.ok(p.owner, [approved()])
     expect(at(0).slice(0, 2)).toEqual([{ t: FRIDAY, knownMs: FRIDAY }, { t: FRIDAY + MIN, knownMs: FRIDAY + MIN }])
   })
 
@@ -89,7 +93,7 @@ it('until when somebody writes in a domain is one answer, however they come to i
   const p = open(), who = ['ann', 'ben', 'cleo', 'dan'], key = createLogIdentity()
   p.ok(p.owner, [member('grp:team', 'acct:ann', FRIDAY + 3), grant('grp:team', 'writer', 'topic:polls', FRIDAY + 5), grant('grp:team', 'reader')])
   p.ok(p.owner, [grant('acct:ben', 'writer', 'topic:team', FRIDAY), grant('acct:ben', 'writer', 'topic:team/plans', FRIDAY + 9), grant(SIGNED_IN, 'writer', 'topic:team/plans', FRIDAY + 1)])
-  p.ok(p.owner, [grant('acct:cleo', 'admin'), { relation: 'target_policy', target: 'topic:team', inherit: false }, responsible('job-1', 'cleo'), ...lend(key, 'ben', ['writer'])])
+  p.ok(p.owner, [grant('acct:cleo', 'admin'), OWN_WRITERS, responsible('job-1', 'cleo'), ...lend(key, 'ben', ['writer'])])
   const seen = new Set<number>()
   for (const subject of [...who.map(name => `acct:${name}`), pid(key), `pid:${createLogIdentity().id}`]) for (const domain of ['/', 'team']) {
     const until = withinUntil(p.state(), subject, 'write', domain)
@@ -157,7 +161,7 @@ describe('nobody passes on a right for longer than they have it', () => {
     const { p, says } = until('admin', [grant('grp:helpers', 'reader')]), key = createLogIdentity()
     expect(says(invite('reader'))).toMatch(NO_END)
     p.ok(p.owner, [invite('reader')])
-    p.ok(p.owner, [{ relation: 'admission_mode', mode: 'approval' }])
+    p.ok(p.owner, [approved('named')])
     expect(p.join(key, 'dan').ok).toBe(true)
     expect(says({ relation: 'approve_join', principalHex: key.id, role: 'reader' })).toMatch(NO_END)
     // With an end they give the role first, and then let in who has it

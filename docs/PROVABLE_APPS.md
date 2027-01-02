@@ -18,10 +18,18 @@ itself, that links and pictures give nothing away.
 
 **In somebody's language.** The owner may have words in several (`langs`). Which one somebody reads is part of what the Guard knows (`Known.me`, a `Reader`), beside the state. So `SameEffect` is proved for each language, a release's proof holds in all of them, and a spec pins them all with the rules. The page says what its person reads, from the browser or as they picked it, and the Guard picks among the owner's. Neither the app nor its library adds words by that: the page's code could at most ask for another of the owner's languages, and then everything is drawn and stamped anew, and what was read before sends nothing. The Guard says beside each sentence which language it is in, for screen readers. That a translation means the same as the original is not proved: what is proved is that no two effects share the same words in it. An app's own labels are its own in any language, and carry nothing out.
 
+**What became of it.** The Guard writes each command down before it lets it out, with the sentence that was read, the time and the order, and the page shows all of them below the app, with what became of each. So nobody has to take the app's word for it.
+
+- *What is kept, and where.* The words, the time by this device's clock, the command and the answer, on this device alone, by log and by key. It stays when the page is loaded anew. If the browser lets nothing be kept, the page says so, and it lasts until the page is closed.
+- *What isn't kept.* Where the entry stands. The log's session is asked for that each time, and it alone says "final". A log without finality never does, and then the page says that it never will. What can't be followed in a log is called answered, and not final.
+- *What an app can't do.* It runs in a Worker without an origin, and none of the messages between it and the Guard has anything to do with this. So it can add nothing, leave nothing out and change no order. The tab can read it and has no call that writes. Two pages at once get different places in the order, which doesn't go by the clock.
+- *What an app can do.* Draw a text of its own that says "Final", as it can draw any text. Only what stands below the app, outside of its part of the page, is the page's.
+- *What it isn't.* A proof for others. A receipt has the id of the entry and of the log, and whoever has the log can look it up. What was sent from another device, or by code that has the key and doesn't go through the Guard, isn't in it.
+
 | Part | Has | Held to it by |
 |---|---|---|
 | The owner (`Rules` or `Signed`, with `means`) | the state, the commands, their words, and laws over whole histories if wanted | the owner's own proof of `SameEffect` |
-| The Guard's Worker, beside the key | `means`, one command for each press, signing and writing | its size; how its answers are put together is a module proved in Rattle (`guard.wasm`) |
+| The Guard's Worker, beside the key | `means`, one command for each press, signing and writing, and what was sent | its size; how its answers are put together is a module proved in Rattle (`guard.wasm`) |
 | The app's Worker, apart from both and without an origin | the app: model, view, what comes next. It is ended if it hangs | two kernels, against the owner's laws |
 | The tab (`web/screen.ts`, `web/seen.ts`) | drawing the libraries' elements, and looking at what was before somebody's eyes | tests in three browsers |
 
@@ -74,7 +82,7 @@ What comes out is the program as the kernel read it. Whatever is missing, differ
 |---|---|
 | the browser and the device, ML-DSA and SHA-256 | that not both kernels take the same wrong proof |
 | the Guard's Worker, and `translate.ts`, which runs `means` in JavaScript | `translate.ts`, which runs the app |
-| the page's own code (`screen.ts`, `seen.ts`) and the libraries' builds | `lean-program.wasm`, for what is asked |
+| the page's own code (`screen.ts`, `seen.ts`, `sent.ts`) and the libraries' builds, also for what it shows of what was sent | `lean-program.wasm`, for what is asked |
 | that whoever brought the page brought this code | |
 
 **What no page can promise:** what another person's device signs without a page. For their entries the topic's rules hold, not an app's laws. And `SameEffect` says that the same words do the same, not that they are good words. That is for people

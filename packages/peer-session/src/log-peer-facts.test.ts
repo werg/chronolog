@@ -147,7 +147,7 @@ describe('program bodies on a link', () => {
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
     const body = globalThis.crypto.getRandomValues(new Uint8Array(1000))
     const ref = programRef(body)
-    expect(await a.session.submitAuthority([{ relation: 'registry_entry', registry: 'proof', name: 'test-verifier', ref, profile: 'test/v1', body }])).toMatchObject({ ok: true })
+    expect(await a.session.submitAuthority([{ relation: 'registry_entry', at: '/', registry: 'proof', name: 'test-verifier', ref, profile: 'test/v1', body }])).toMatchObject({ ok: true })
     return { a, b, body, ref }
   }
   const link = (session: LogApplicationSession['session'], lane: ReturnType<typeof memoryFrameLanePair>[0], options: { bodyBudgetBytes?: number } = {}) => {

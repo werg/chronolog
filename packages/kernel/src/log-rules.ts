@@ -34,6 +34,8 @@ export function lacksIn(reason: string): Pick<Lacks, 'word' | 'at'> | null {
 /** An open vote on a proposal of the log, as its programs are told (`ReducerTx.ballot` of `@chronolog/materializer`). */
 export interface Ballot {
   readonly vote: string
+  /** The place of the rule that counts it. */
+  readonly at: string
   readonly kinds: readonly string[]
   readonly openedMs: number
   readonly expiresMs: number

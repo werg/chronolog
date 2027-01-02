@@ -9,8 +9,8 @@
 import type { TopicIntroducer } from '@chronolog/kernel'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { encodeKernelCbor, type FactLabel, type GuestLimits, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, assertKnownOptions, compareBytes, domainLookup, equalBytes, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
-import type { FinalitySegment } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, assertKnownOptions, compareBytes, domainLookup, equalBytes, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId } from '@chronolog/canonical'
+import type { FinalitySegment, SegmentMade } from './datalog-authority.js'
 import { DEFAULT_GUEST_LIMITS, parseGuestLimits } from './authority-values.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, resolveSettlement, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainPrivacy, DomainRecord, LogSettings, OrderingLane, TopicLimits, TopicOptions, TopicSettings, VerifierBinding } from './log-session-types.js'
@@ -128,8 +128,9 @@ function genesisBindingProblem(binding: VerifierBinding, uses: readonly string[]
 
 /** Why `limits` are none that a topic can set, or null. */
 function limitsProblem(limits: unknown): string | null {
-  if (!isPlainObject(limits) || !onlyKeys(limits, ['fuel', 'guests'])) return 'limits are { fuel, guests }'
-  const { fuel, guests } = limits
+  if (!isPlainObject(limits) || !onlyKeys(limits, ['fuel', 'guests', 'proposals'])) return 'limits are { fuel, guests, proposals }'
+  const { fuel, guests, proposals } = limits
+  if (proposals !== undefined && !(typeof proposals === 'number' && Number.isSafeInteger(proposals) && proposals > 0)) return 'limits.proposals is an integer from 1'
   if (fuel !== undefined && !(typeof fuel === 'number' && Number.isSafeInteger(fuel) && fuel > 0 && fuel <= MAX_FACT_FUEL)) return `limits.fuel is an integer in 1..${MAX_FACT_FUEL}`
   return guests === undefined || parseGuestLimits(guests) !== null ? null : 'limits.guests are none'
 }
@@ -349,7 +350,7 @@ export function assertGenesisRecords(genesis: Parameters<typeof genesisRecordsPr
 
 const TOPIC_OPTIONS = optionKeys<TopicOptions>()(['order', 'readers', 'authorTime', 'limits', 'allows', 'rulesMs'])
 const READERS_OPTIONS = optionKeys<Exclude<DomainPrivacy['content'], 'public'>>()(['group'])
-const LIMITS_OPTIONS = optionKeys<TopicLimits>()(['fuel', 'guests'])
+const LIMITS_OPTIONS = optionKeys<TopicLimits>()(['fuel', 'guests', 'proposals'])
 
 /**
  * Where the topic `name` is read: the nearest domain at or above it that has it. That is another than the one the name is in (`domainOf`) for a topic made
@@ -449,9 +450,9 @@ export function segmentAt<S extends { readonly from: number }>(segments: readonl
 export type { AnchorBinding, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding }
 
 export const equal = (a: unknown, b: unknown): boolean => a === b || equalBytes(encodeKernelCbor(a ?? null), encodeKernelCbor(b ?? null))
-/** The segment that a domain goes on with once it stands as the record says. `own`: what its topic says itself. */
-export const finalityFrom = ({ finality, rulesMs }: DomainRecord, own: TopicSettings, from: number, { number, hash }: StepName): FinalitySegment =>
-  ({ from, verifier: finality, step: { number, hash }, ...(rulesMs === undefined ? {} : { rulesMs }), ...(own.order === undefined ? {} : { own: true }) })
+/** The segment that a domain goes on with once it stands as the record says. `own`: what its topic says itself. `by`: the signers' step, or the entry that the place itself decided. */
+export const finalityFrom = ({ finality, rulesMs }: DomainRecord, own: TopicSettings, from: number, by: SegmentMade): FinalitySegment =>
+  ({ from, verifier: finality, by: 'step' in by ? { step: { number: by.step.number, hash: by.step.hash } } : { decided: by.decided }, ...(rulesMs === undefined ? {} : { rulesMs }), ...(own.order === undefined ? {} : { own: true }) })
 /** How old the rules can be that a domain goes by under this order. */
 export const rulesAgeOf = ({ verifier: { policy }, rulesMs }: { readonly verifier: VerifierBinding; readonly rulesMs?: number }): number | undefined => rulesMs ?? (isSequencePolicy(policy) ? policy.windowMs : undefined)
 export const sameFinality = (a: FinalitySegment, b: FinalitySegment): boolean => a.own === b.own && rulesAgeOf(a) === rulesAgeOf(b) && equal(a.verifier, b.verifier)

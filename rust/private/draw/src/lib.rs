@@ -1,9 +1,9 @@
 //! Groups for private runs (docs/PRIVATE_COMPUTE_PHASE2-4.md §6): who is drawn, who takes a seat that fell empty, and how likely such a group can read. What is
 //! proved about these functions stands in `proof/`. `check.sh` runs everything.
 //!
-//! **What `risk` doesn't count:** it is for groups in which each set of people is as likely as any other. The limit for one provider bends that: where most of the
-//! honest are at one provider, those elsewhere get the seats that it may not have, and the liars with them. A provider is only declared, so nobody can reckon that
-//! away. `tests/draw.rs` has such a pool (`the_limit_can_favour_liars`). Nothing is declared about who lies, so this has to be said beside the number.
+//! **The limit for one provider bends the chances.** Where most of the honest are at one provider, those elsewhere get the seats that it may not have, and the liars
+//! among them. So there are two figures. `risk` is for a pool in which the limit never binds, and compares shapes before anybody is drawn. **`risk_of` is the one that
+//! people are shown before they seal:** it takes the group that was drawn, by `parts`, and is right whatever providers the liars declared and however they are spread.
 #![no_std]
 extern crate alloc;
 use alloc::vec::Vec;
@@ -153,21 +153,155 @@ fn one_before(after: &[u128], drawn: usize, honest: usize, left: usize) -> Vec<u
     }
     out
 }
-/// The chance that of `n` different people, drawn from the `awake`, `k` or more are among the `bad`. Never too small.
-pub fn risk(n: usize, k: usize, awake: usize, bad: usize) -> u128 {
-    if n > SEATS || awake > PEOPLE || n > awake || bad > awake { return ONE }
-    let (mut chances, mut drawn) = (at_the_end(n, k), n);
+/// The mean of `ends`, where `seats` are drawn from `people`, of whom `bad` are bad: `ends` has a chance for each number of bad ones who were drawn.
+fn back(ends: Vec<u128>, seats: usize, people: usize, bad: usize) -> u128 {
+    let (mut chances, mut drawn) = (ends, seats);
     while drawn > 0 {
         drawn -= 1;
-        chances = one_before(&chances, drawn, awake - bad, awake - drawn);
+        chances = one_before(&chances, drawn, people - bad, people - drawn);
     }
     chances[0]
 }
-/// The chance that a run is read at any time, which is what people are shown. It is tried `redos` times more, each time with another group, and in each group up to
-/// `replaced` seats pass to others. Somebody who sat there counts for good, as if they had kept their share.
-pub fn risk_of_run(n: usize, k: usize, awake: usize, bad: usize, redos: u32, replaced: usize) -> u128 {
-    if n > SEATS || replaced > SEATS { return ONE }
-    let once = risk(n + replaced, k, awake, bad);
-    let all = once * (redos as u128 + 1);
-    if all < ONE { all } else { ONE }
+/// The chance that of `n` different people, drawn from the `awake`, `k` or more are among the `bad`. Never too small, where each set of `n` is as likely as any other:
+/// where no provider has more people than seats it may have. For a group that was drawn there is `risk_of`.
+pub fn risk(n: usize, k: usize, awake: usize, bad: usize) -> u128 {
+    if n > SEATS || awake > PEOPLE || n > awake || bad > awake { return ONE }
+    back(at_the_end(n, k), n, awake, bad)
+}
+
+/// People of whom each is as likely as any other to have one of their `seats` in a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part { pub people: usize, pub seats: usize }
+
+/// How many of them are at that provider.
+fn how_many(of: &[Stand], provider: &Key) -> usize {
+    let (mut n, mut i) = (0, 0);
+    while i < of.len() {
+        let at = of[i].provider;
+        if alike(&at, provider) { n += 1 }
+        i += 1;
+    }
+    n
+}
+/// Nobody before number `who` has their provider.
+fn is_first(pool: &[Stand], who: usize) -> bool {
+    let mut i = 0;
+    while i < who {
+        if alike(&pool[i].provider, &pool[who].provider) { return false }
+        i += 1;
+    }
+    true
+}
+/// So many more seats, and no more than there are people.
+fn more_seats(seats: usize, more: usize, people: usize) -> usize {
+    if seats >= people { return seats }
+    if more < people - seats { seats + more } else { people }
+}
+/// What the draw of a group says about who sits in it. `pool` is everybody whom the groups of the hour were drawn from, and `sits` is any one of those groups.
+///
+/// The draw looks at nothing but the order and the providers. A provider with no more people than it may have seats never meets the limit, so all at such providers
+/// are alike to the draw: one part, the last. Each larger provider is a part of its own. Whoever swaps two people of one part gets the same seats with those two swapped.
+/// So once it is known where each part's people stand, each set of them is as likely as any other to have that part's seats.
+///
+/// `replaced`: how many people were or may be taken from those left over, or passed over there, for all groups of the hour together, since all take from the same queue.
+/// Each part counts so many more, because whoever gives up a seat may choose when, and so which part the next one is from. Who sat there once counts for good.
+pub fn parts(pool: &[Stand], sits: &[Stand], k: usize, replaced: usize) -> Vec<Part> {
+    let most = of_one_provider(k);
+    let (mut out, mut people, mut seats, mut i) = (Vec::new(), pool.len(), sits.len(), 0);
+    while i < pool.len() {
+        if is_first(pool, i) {
+            let provider = pool[i].provider;
+            let (there, here) = (how_many(pool, &provider), how_many(sits, &provider));
+            if there > most {
+                people -= there;
+                seats -= here;
+                let here = more_seats(here, replaced, there);
+                if here > 0 { out.push(Part { people: there, seats: here }) }
+            }
+        }
+        i += 1;
+    }
+    out.push(Part { people, seats: more_seats(seats, replaced, people) });
+    out
+}
+
+/// From so many bad ones on they are reckoned with in heaps, so that it takes no longer for a large pool. Each part's heaps are rounded up.
+const GRAINS: usize = 64;
+/// How many heaps there are, over `parts` parts. Each part may have one that isn't full.
+fn heaps_of(bad: usize, grain: usize, parts: usize) -> usize { if grain == 1 { bad } else { bad / grain + parts } }
+/// How many bad ones `heaps` are, and no more than there are people.
+fn in_heaps(heaps: usize, grain: usize, people: usize) -> usize { if heaps > people / grain { people } else { heaps * grain } }
+fn less(a: usize, b: usize) -> usize { if a > b { a - b } else { 0 } }
+fn higher(a: u128, b: u128) -> u128 { if a < b { b } else { a } }
+
+/// Whether these numbers can be reckoned with.
+fn sound(parts: &[Part]) -> bool {
+    let mut i = 0;
+    while i < parts.len() {
+        let p = parts[i];
+        if p.seats > SEATS || p.people > PEOPLE || p.seats > p.people { return false }
+        i += 1;
+    }
+    true
+}
+// A table has a row for each number of heaps, up to `units`, and in it a cell for each number of bad seats that are still needed, up to `width - 1`: the highest
+// chance that the parts so far have those seats, over every way to spread those heaps on them.
+/// The table before any part: what needs nobody is certain.
+fn of_none(units: usize, width: usize) -> Vec<u128> {
+    let (cells, mut out, mut i) = ((units + 1) * width, Vec::new(), 0);
+    while i < cells {
+        let chance = if i % width == 0 { ONE } else { 0 };
+        out.push(chance);
+        i += 1;
+    }
+    out
+}
+/// For each number of bad ones in the next part's `seats`, the chance that the parts before have the others, with `units` heaps.
+fn ends(before: &[u128], width: usize, units: usize, need: usize, seats: usize) -> Vec<u128> {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i <= seats {
+        out.push(before[units * width + less(need, i)]);
+        i += 1;
+    }
+    out
+}
+/// The highest chance over how many heaps of the `units` are in this part. The parts before have the others.
+fn highest(before: &[u128], width: usize, part: &Part, units: usize, need: usize, grain: usize) -> u128 {
+    let (mut most, mut heaps) = (0, 0);
+    while heaps <= units {
+        let ends = ends(before, width, units - heaps, need, part.seats);
+        most = higher(most, back(ends, part.seats, part.people, in_heaps(heaps, grain, part.people)));
+        heaps += 1;
+    }
+    most
+}
+fn with_part(before: &[u128], width: usize, part: &Part, units: usize, grain: usize) -> Vec<u128> {
+    let (cells, mut out, mut i) = ((units + 1) * width, Vec::new(), 0);
+    while i < cells {
+        out.push(highest(before, width, part, i / width, i % width, grain));
+        i += 1;
+    }
+    out
+}
+/// The chance that a group can read, which is what people are shown: that `k` or more of its seats are with bad ones, of whom there are at most `bad`. It is the
+/// highest over every way in which the bad ones may be spread over the parts, so they may have declared whatever they like. Never too small. With one part it is `risk`.
+pub fn risk_of(parts: &[Part], k: usize, bad: usize) -> u128 {
+    if parts.len() == 0 || parts.len() > SEATS || k > SEATS { return ONE }
+    if !sound(parts) { return ONE }
+    let last = parts[parts.len() - 1];
+    if parts.len() == 1 { return risk(last.seats, k, last.people, in_heaps(bad, 1, last.people)) }
+    let (grain, width) = (bad / GRAINS + 1, k + 1);
+    let units = heaps_of(bad, grain, parts.len());
+    let (mut table, mut i) = (of_none(units, width), 0);
+    while i < parts.len() - 1 {
+        table = with_part(&table, width, &parts[i], units, grain);
+        i += 1;
+    }
+    highest(&table, width, &last, units, k, grain)
+}
+
+/// The chance that a run is read at any time is at most the sum over its tries, each with the `risk_of` its own group. A person agrees to the highest that it may come to,
+/// and no try is sealed that would take `spent`, the sum so far, above it.
+pub fn adds(spent: u128, now: u128) -> u128 {
+    if spent >= ONE || now >= ONE - spent { ONE } else { spent + now }
 }

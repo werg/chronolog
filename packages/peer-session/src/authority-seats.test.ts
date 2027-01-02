@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ANYONE, NEVER, NOT_HELD, PAGE, SIGNED_IN, STANDARD_ROLES_REF, UNNAMED, OWN_CAPABILITIES, RUNTIME_CAPABILITIES, accountSubject, directCohort, jobCohort, passStands, secretCounts } from '@chronolog/authority'
+import { ANYONE, NEVER, NOT_HELD, PAGE, placeOfTarget, SIGNED_IN, STANDARD_ROLES_REF, UNNAMED, OWN_CAPABILITIES, RUNTIME_CAPABILITIES, accountSubject, directCohort, jobCohort, passStands, secretCounts } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { actsAs, can, cohortUntil, cohortsOf } from './authority-rights.js'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
@@ -16,13 +16,17 @@ import { genesisSigners } from './authority-signers.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { AuthorityTree, seatHolds } from './authority-tree.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { approvedFirst, onlyHere, ruleStatement } from './log-session-rules.js'
 import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 const G = `keys:${'a'.repeat(64)}`
 const NO_ORDER = { verifier: 'none', policy: 'none' } as const
 const leave = (group: string, who: string): AuthorityAssertion => ({ relation: 'group_member', group, member: who, remove: true })
 const role = (name: string, caps: string[]): AuthorityAssertion => ({ relation: 'role', name, label: name, caps: caps.sort() })
-const cut = (target: string, inherit: boolean): AuthorityAssertion => ({ relation: 'target_policy', target, inherit })
+/** What is given above a target counts there only for who governs above it. */
+const cut = (target: string): AuthorityAssertion => ruleStatement(onlyHere(placeOfTarget(target)))
+/** It counts there again: every rule of that place ends. */
+const uncut = (regs: AuthorityRegisters, target: string): AuthorityAssertion[] => (regs.ruleAt.get(placeOfTarget(target)) ?? []).map(id => ({ relation: 'end', id }))
 const ask = (name: string, target: string, ...caps: string[]): AuthorityAssertion => ({ relation: 'audience', name, question: { caps, target } })
 
 /** Until when (minutes) the rows give `who` the right that `name` asks for: what a reader of the state works out. */
@@ -145,7 +149,7 @@ describe('seats and audiences', () => {
             case 7: case 8: return own('member', member(pick(groups), someone(), end()))
             case 9: { const m = pick([...before.groupMembers.values(), { group: 'grp:a', member: 'acct:none' }]); return own('leave', leave(m.group, m.member)) }
             case 10: return own('role', role(pick(['odd', 'chair']), ['read', 'write', 'govern', 'admit', 'moderate'].filter(() => next(2) === 0).concat(next(2) === 0 ? [] : ['bind'])))
-            case 11: return own('cut', cut(pick(['topic:team', 'topic:team/plans', 'topic:notes', G]), next(2) === 0))
+            case 11: { const at = pick(['topic:team', 'topic:team/plans', 'topic:notes', G]), ended = next(2) === 0 ? uncut(before, at) : []; return ended.length > 0 ? own('uncut', ...ended) : own('cut', cut(at)) }
             case 12: return own('ban', { relation: 'ban', subject: next(2) === 0 ? `acct:${pick([...accounts, ...jobs])}` : `pid:${device.id}`, banned: next(3) > 0 })
             case 13: return own('remove a device', { relation: 'revoke_device', principalHex: device.id })
             case 14: return own('remove a person', { relation: 'remove_person', accountId: pick([...accounts, ...jobs]) })
@@ -180,7 +184,7 @@ describe('seats and audiences', () => {
       tree.release()
     }
     // The random facts reach every kind, or this test shows less than it says
-    expect([...kinds.keys()].sort()).toEqual(['accept', 'admit', 'ask', 'ban', 'cut', 'grant', 'job', 'join', 'leave', 'lend', 'member', 'new seat', 'refresh', 'remove a device', 'remove a person', 'revoke', 'role', 'secret', 'take back'])
+    expect([...kinds.keys()].sort()).toEqual(['accept', 'admit', 'ask', 'ban', 'cut', 'grant', 'job', 'join', 'leave', 'lend', 'member', 'new seat', 'refresh', 'remove a device', 'remove a person', 'revoke', 'role', 'secret', 'take back', 'uncut'])
     expect(applied).toBeGreaterThan(200)
   }, 240_000)
 
@@ -196,7 +200,7 @@ describe('seats and audiences', () => {
     same()
     expect([byRows(p.regs(), 'writer', 'acct:ann', p.now()) > 0, lost('writer')]).toEqual([true, start])
     // The cut takes the topic from those who do not govern
-    const at = p.ok(p.owner, only(cut('topic:team/plans', false)))
+    const at = p.ok(p.owner, only(cut('topic:team/plans')))
     same()
     expect([lost('plans'), lost('writer')]).toEqual([at, start])
     const later = p.ok(p.owner, only(revoke('grp:a', 'writer')))
@@ -341,7 +345,7 @@ describe('the secret of a seat', () => {
   it('waits with a join that waits', () => {
     const p = page({ grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }] })
     const ann = createLogIdentity()
-    p.ok(p.owner, only({ relation: 'admission_mode', mode: 'approval' }))
+    p.ok(p.owner, only(ruleStatement(approvedFirst('unnamed'))))
     expect(p.join(ann, 'ann', [secretOf(1), { relation: 'display_name', displayName: 'Ann' }])).toMatchObject({ ok: true })
     expect([p.seat('acct:ann'), p.regs().joinRequests.get(ann.id)?.displayName]).toEqual([undefined, 'Ann'])
     p.ok(p.owner, only({ relation: 'approve_join', principalHex: ann.id, role: 'writer' }))
@@ -560,8 +564,8 @@ describe('what a change writes', () => {
     const device = key(n)
     const writes = {
       grantToGroup: write('grant to all', grant('grp:all', 'writer')),
-      cut: write('cut', cut('topic:notes', false)),
-      open: write('open', cut('topic:notes', true)),
+      cut: write('cut', cut('topic:notes')),
+      open: write('open', ...uncut(regs, 'topic:notes')),
       roleOfAll: write('role of all', grant('grp:all', 'odd', 'topic:notes')),
       revokeFromGroup: write('revoke from all', revoke('grp:all', 'writer')),
       oneMore: write('one more', { relation: 'admit', principalHex: device, accountId: 'new' }, member('grp:all', 'acct:new')),

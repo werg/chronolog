@@ -21,6 +21,7 @@ import {
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import { createGuardians, deriveRecoveryKeyring, openRecoveryShare } from '@chronolog/peer-session/entrance'
+import { onlyHere, ruleStatement } from '../../peer-session/src/log-session-rules.js'
 
 const LOG = 'c'.repeat(64)
 /** A key group only a named group (`grp:ops`, empty here) is granted: below its cut, only governors read it. */
@@ -124,9 +125,9 @@ describe('guardian recovery (Layer 3)', () => {
       const pending = new Map<number, { at: number; shares: Set<string> }>()
       const recovered = new Set<number>()
       expect(submit(owner, [{ relation: 'guardians', guardians: sets[0]!.config }])).toBe('ok')
-      // A restricted key group: cut, and granted only to a named group
+      // A restricted key group: only what is given there counts, and that is given to a named group
       expect(submit(owner, [
-        { relation: 'target_policy', target: `keys:${OPS}`, inherit: false },
+        ruleStatement(onlyHere(`keys ${OPS}`)),
         { relation: 'grant', subject: 'grp:ops', role: 'reader', target: `keys:${OPS}` },
       ])).toBe('ok')
 

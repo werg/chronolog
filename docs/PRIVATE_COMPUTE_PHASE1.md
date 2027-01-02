@@ -7,9 +7,10 @@ Status: plan, 1 January 2027. Nothing here is built. It makes row 1 of [PRIVATE_
 - **One new object, the run request.** It names a run and how it may be run (`runs`). Derivation nodes, run records, `drvHash` and run ids stay as they are.
 - **One content key per request** seals the input to the executor. From it follow the salt that hides the run and its result, and the key of the output. Whoever can open the input can open the output and check both.
 - **Two places to ask,** with the same request, executor and checkers: `$builders` for unpaid work (one's own server, friends), and the ledger's contract `compute` for paid work.
-- **What is claimed is 40 bytes:** a hash of the outcome and the units of fuel. Whoever runs the request again gets the same 40 bytes, or the claim is wrong.
+- **What is claimed is 40 bytes:** a hash of the outcome and the units of fuel. Whoever runs the request again should get the same 40 bytes. Two who got different ones disagree, and that alone doesn't show who is wrong: that takes a judge.
 - **Peers check each other, and are paid for it.** In the paid market a coin that nobody knew before the claim decides whether other executors run the job again. They are paid whether or not they find anything, and risk only a stake that an honest one never loses (§5.3).
-- **Nobody arbitrates alone.** In `$builders` enough verifiers who ran it again decide. In the ledger enough checkers of the market's account do. If they say nothing, nobody is paid out of the escrow.
+- **Nobody arbitrates alone.** In `$builders` enough verifiers who ran it again decide. In the ledger enough checkers of the market's account do. It is their word, and the verdict says so; a run that the log makes itself, or a proof, comes later. If they say nothing, nobody is paid out of the escrow.
+- **Nothing is done again by itself.** A run that failed, was refused or came late is asked for anew. With drawn executors the request gets a number of redos, and after the last one the run fails and says so.
 - **Not in phase 1:** `split` and `keyed`, standing tasks, batched pay, drawn executors, standbys, model calls, outside services, anonymous asks, padding of sizes.
 
 ## 2. What the design said that the code does not
@@ -26,7 +27,7 @@ These are corrected in PRIVATE_COMPUTE.md too.
 | `$builders` needs deadlines; DERIVATIONS.md says there can be none | That text is older than `ctx.before` (docs/FINALITY.md): voters close the domain past each time a program asks about, so an entry can't be dated back | The deadline is enforced in the program |
 | Execution claims are new | Entry notes have had `execution` claims for the log's own steps (`@chronolog/derivations`). `$builders` has none | The notes stay. `$builders` gets the kind |
 | Half of the lost bond is destroyed (§8.2) | Not needed: the rest goes to the buyer, so challenging oneself costs that half as well | `slash_split` and its proof stay |
-| Bond of at least `gain / spot` (§8.1) | By challenging oneself one saves the challenger's share `c` | `gain / (spot · (1 − c))` |
+| Bond of at least `gain / spot` (§8.1) | By challenging oneself one saves the challenger's share `c`. Not every checker is honest: a share `h` of them is. And one bond over many open claims deters from none but the first | `gain / (spot · h · (1 − c))`, **locked for each open job** (`locked` of §6), never one sum for all of them. With drawn peers: §5.3 |
 | A presence seed picks the spot checks (§8.1) | No contract can read that seed: nothing in a program's question has it. It is also public an hour before its period, so a cheat could wait for an hour in which it isn't picked | The buyer's secret and the claim make the coin (§5.3) |
 | Docs disagree (§2) | Threads are built: WASI_PROCESSES.md line 272 is out of date. Private domains run derivations: PROC_HTTP.md line 115 is out of date | Package B corrects both lines |
 
@@ -136,15 +137,21 @@ What is decided stands in `packages/derivations/src/execution-rules.ts`: pure fu
 | `serve` | a member, for themselves | `{ key: base64 of 1,184 B, maxFuel }`, or `{ key: null }` to stop | `guests`, `signer_distrusted`, `invalid_executor`, `executor_limit` (256) |
 | `request` | a member | `{ request, deadlineMs }` | `guests`, `signer_distrusted`, `invalid_request` (form, or longer than 30 days), `executor_unknown`, `executor_distrusted`, `fuel_over` (above the executor's `maxFuel`), `deadline_passed`, `request_exists` (open or claimed), `request_limit` (64 open for each asker; 1,024 in all) |
 | `claim`, `kind: 'execution'` | the request's executor | `{ kind, drvRef, outputRef, mode, output: ref, runtime }` | as now, and `request_not_found`, `not_the_executor`, `other_mode`, `late`, `claimed_already`, `units_over`, `request_refused` |
-| `refuse` | the request's executor, before a claim | `{ request, code }`, `code` one of `unreadable`, `other_run`, `incomplete`, `too_much`, `terms`, `busy` | `request_not_found`, `not_the_executor`, `claimed_already`, `invalid_refusal` |
+| `refuse` | the request's executor, before a claim and the deadline | `{ request, code }`, `code` one of `unreadable`, `other_run`, `incomplete`, `too_much`, `terms`, `busy` | `request_not_found`, `not_the_executor`, `request_refused`, `claimed_already`, `late`, `invalid_refusal` |
+| `missing` | the request's asker, once, while the claim's time runs | `{ request }`: the output can't be had or opened | `request_not_found`, `not_a_party`, `not_claimed`, `asked_already`, `late` |
+| `show` | the request's executor, after `missing`, in time | `{ request, output: ref }` | `request_not_found`, `not_the_executor`, `not_asked`, `late`, `invalid_output` |
 | `open` | the request's asker or executor, while the request stands | `{ request, opening: ref }` | `request_not_found`, `not_a_party`, `invalid_opening` |
 | `challenge` | as now | `recomputedOutput` in the same form | as now |
 
 - **Deadline:** `request` asks `ctx.before(deadlineMs)`, which makes it a deadline of the topic, and `claim` asks it again. A request with neither claim nor refusal after that is late. Nothing has to write it: `query { kind: 'requests', state: 'late' }` tells.
-- **Accepted** once `executionWindowMs` (config, 24 h) has passed since the claim with no challenge. No entry. The claim can be challenged as long as it stands.
+- **Accepted** once `executionWindowMs` (config, 24 h) has passed since the claim with no challenge open. No entry. The claim can be challenged as long as it stands.
+- **Content kept back.** An executor can claim the right bytes and deliver nothing, and time would run for them. `missing` gives them one more window to `show` it. If they don't, the claim is `withheld` and never accepted; nobody is distrusted for it, since nobody else can tell who is right. Once shown, the time to challenge starts anew. What doesn't open is challenged with `ff`.
+- **Who is wrong** is never found by comparing two hashes. A challenge opens a dispute, the verifiers judge it, and the verdict has `basis: 'claimed'`.
+- **No bond here.** What is at stake is the executor's name: after one refuted claim none of their others counts as accepted (`doubted`), however many are open.
+- **Times need the final cut.** `late`, `withheld` and `accepted` are told by queries that bring `atMs`, the time up to which the domain is final. Without it they aren't told.
 - **Room:** 256 execution claims for each executor, apart from their other claims. One whose window has passed makes room, with its request. Ended requests without a claim make room, the oldest first. A server with more than 256 runs a day gets a second topic.
-- **Enough agree.** The own number `quorum` goes. The config has `verdict`, read by `readRules` and counted by `decide()` of `authority/src/deciding.ts` (no imports, so it can be bundled as `votes.mjs` does): one call for each output that was voted for, with the claim's kind as `kinds`. So execution can have another rule than builds. Default `{ need: 2 }`. Refused: `fewest(...) < 2`, and `voteMs`, since nothing counts by itself. `people` are the verifiers in the lists, without the two parties. Who counts stays `eligibleVerifier`. Once `rule.ts` can be bundled, `of` of an `Enough` takes its place.
-- Queries `executors`, `request`, `requests`. Events `$builders.requested`, `.refused`, `.opened`, and `.claimed` as now.
+- **Enough agree.** The own number `quorum` goes. The config has `verdict`, a rule read by `readDecidingRule` and counted by `decide()` of `authority/src/deciding.ts` (no imports, so it can be bundled as `votes.mjs` does), with one call for each output that was voted for. Under `kinds` the program keeps another rule for claims of a kind, so execution can have another one than builds. Default `{ need: 2 }`. Refused: any of these rules with `fewest(...) < 2`, and `voteMs`, since nothing counts by itself. Whatever the rule, one voice settles nothing. `people` are the verifiers in the lists, without the two parties. Who counts stays `eligibleVerifier`. Once `rule.ts` can be bundled, `of` of an `Enough` takes its place.
+- Queries `executors`, `request`, `requests`. Events `$builders.served`, `.requested`, `.refused`, `.opened`, `.missing`, `.shown`, and `.claimed` as now.
 - On a **private domain** the request and its claim are as private as all of the domain. The work is sealed all the same: the domain's members aren't all meant.
 
 ## 5. Who posts what, when
@@ -157,6 +164,7 @@ What is decided stands in `packages/derivations/src/execution-rules.ts`: pure fu
 | 1 | asker | `request` | the box, or the work |
 | 2 | executor, once it sees it | runs, then `claim`; or `refuse` | the output |
 | 3 | asker | nothing; opens the output and checks it with a coin | |
+| 3a | asker, if the output can't be had or opened | `missing`; the executor then has to `show` it in time | the output again |
 | 4 | anybody who got something else | `challenge`; asker or executor `open` if it is sealed | the opening |
 | 5 | verifiers | `vote` | |
 
@@ -268,6 +276,8 @@ Codes: 1 not named, 2 malformed, 3 not authorized, 4 not found, 5 barred, 6 not 
 | the same: no note | `verdictMs` passed | to the buyer | free, no fault | drawn peers: pay and stake. Challenger's bond: to the executor |
 
 A drawn peer who doesn't report or show loses `missBps` of the stake to the buyer, and its pay goes back to the buyer. If nobody of those drawn answers, the job goes on as one where nobody was drawn. Who said `ee` always gets its stake back, and its pay goes to the judges.
+
+**An output that nobody can get, where nobody was drawn.** Drawn peers look at the delivery. Without a draw only the buyer does, and the contract can't look whether the content is there: the window runs, and the executor is paid for a right claim that nobody can read. The buyer then has `challenge`, with a bond that is lost if the judges sleep. Package E settles this as §4 does: a question by the buyer, without a bond, once, within `windowMs`; the executor shows the content again within `showMs`, after which the window starts anew; and a question without an answer ends the job as one that wasn't shown.
 
 **Why silence ends so.** Today it pays the provider, so whoever can keep the arbitrator quiet is paid for anything. Now nobody earns from the escrow by silence, and judges earn only by speaking. A buyer can't use that either: a challenge costs them at least the escrow. With `wait: 1` the executor bears that risk; one that doesn't want it refuses.
 
@@ -402,13 +412,14 @@ In a ledger's `ask` the request itself is content, and its id and `work` stand i
 
 - **Owns** (chronolog): `packages/derivations/src/execution-rules.ts`, `execution-rules.test.ts`, `specs/tla/RunRequests*`, `packages/verify/src/tla-specs.test.ts`, `packages/verify/src/run-requests.property.test.ts`, `docs/VERIFICATION.md`, `packages/materializer/src/std/programs/shared/execution.mjs`, `programs/builders.mjs`, its line in `programs/manifest.ts` (release 9), `std/text/builders.generated.ts`, the builders' lines of `std-programs.generated.ts` and of `protocol/src/std-program-refs.generated.ts`, `std/builders.test.ts`, `std/builders-execution.test.ts`, `docs/DERIVATIONS.md`, `docs/PACKAGES_AND_DERIVATIONS.md`, the two stale lines of `docs/WASI_PROCESSES.md` and `docs/PROC_HTTP.md`.
 - **Careful:** `pnpm std:generate` also rewrites votes and upgrade-planner from their half-done state. Leave those two texts and their lines out of the commit.
-- **Uses** `deciding.ts` as it is (`readRules`, `decide`, `fewest`); A's vectors, for the request id.
+- **Uses** `deciding.ts` (`readDecidingRule`, `decide`, `fewest`); A's `runRequestId`, for the request id.
 - **Gives** the actions and queries of §4. **Drawn peers change nothing here.**
 - **Proved,** by a model that runs `execution-rules.ts` itself, as the ledger's `formal/tla/Wake.tla.ts` does (two executors, two askers, entries in any order, dates set back, voters closing late):
   - a claim counts only from the named executor, in the request's mode, before the deadline, once;
   - a request ends in one way: claimed, refused or late; late only when no claim can count any more;
   - no party to a dispute, and no single key, settles it;
-  - room is never made by dropping a claim whose window is open.
+  - room is never made by dropping a claim whose window is open;
+  - nothing is accepted before its time is over, or with a question or a dispute open; silence after a question never counts for the executor.
 
   Controls leave each rule out. If Chronolog's engine doesn't take models in TypeScript yet, adding that is part of B: it then serves every other program too. Else the model is written in TLA+, and `run-requests.property.test.ts` holds its steps to those of the functions.
 - **Compared:** the property test runs the real program in the sandbox on random sequences against a small second writing of §4.

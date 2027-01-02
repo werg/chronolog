@@ -76,7 +76,7 @@ export function baseOf(logId: string, domain: string, { stateRoot, cut }: Pick<L
   }
 }
 
-/** What a new device reads until it has asked them, and what it is told (`LogSession.#askFirst`). */
+/** What a new device reads until it has asked them, and what it is told (`SessionFinalReads.askFirst`). */
 export interface FirstReads {
   readonly parts: readonly string[]
   /** The answers, whole or not at all, and why not. */

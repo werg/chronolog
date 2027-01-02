@@ -33,12 +33,12 @@ const steps: Record<string, () => Promise<unknown>> = {
     begun = await call('begin', { proofs: keys.map(k => k.id), origin: location.origin })
     app = await connectLogApplication(worker)
     // The page and the owner's device by themselves
-    return Promise.all([app.publishRelease(begun.release), app.rebindTopic(begun.program), app.setRoute('default', 'other'), app.setApproval(null)].map(code))
+    return Promise.all([app.publishRelease(begun.release), app.rebindTopic(begun.program), app.setRoute('default', 'other'), app.askFirst(['branch main', 'notes'], null)].map(code))
   },
   release: () => app.publishRelease({ ...begun.release, approved: at(first, 'approval') }),
   program: async () => { await app.rebindTopic({ ...begun.program, approved: at(first, 'approval') }) },
   signers: async () => (await app.changeSigners([{ admit: begun.laptop, lists: { roots: 1 } }], { approved: at(first, 'approval') })).step !== null,
-  need: () => app.setApproval({ origin: location.origin, on: ['branch:main', 'topic:notes'], need: 2 }, { approved: at(first, 'approval') }),
+  need: () => app.askFirst(['branch main', 'notes'], { origin: location.origin, need: 2 }, { approved: at(first, 'approval') }),
   // Two windows, each opened by a click
   open2: async () => { other = at(second, 'approval2') },
   route: () => app.setRoute('default', 'other', { approved: alsoApproved(at(first, 'approval'), other!.second(keys[1]!.publicKey)) }),

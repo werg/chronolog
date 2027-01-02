@@ -8,7 +8,7 @@ know of a release. Builds on [one authority model](AUTHORITY_MODEL.md), [what on
 
 A repository is one topic bound to the `sourceRepo` export of `chronolog/source`. Bind the same program to other topics to give them independent commits and refs. The release channel's own
 source repository is the topic named `source`. Keep the private administration interface on a separate log from publicly readable release evidence.
-The log says which of them are guarded ([approvals](APPROVALS.md)): `setApproval({ origin, on: ['topic:source'] })`.
+The log says which of them are guarded ([approvals](APPROVALS.md)): `askFirst('source', { origin })`.
 
 1. Push a candidate to a different branch. Resolve conflicts in Git and push the revised proposal there. Branches other than the default one take no approval.
 2. Ask for the merge, a push of a commit that is there already:
@@ -17,7 +17,7 @@ The log says which of them are guarded ([approvals](APPROVALS.md)): `setApproval
 4. Each replica checks that signature and compares both refs. Without an approval a push to the default branch, its deletion and another default branch are refused (`source:approval_required`).
 
 Whoever holds a device can't put another program under a guarded topic either. A release line that the log follows still brings its releases. An approval of a merge says nothing about publication: guard the page's branch too
-(`branch:main`), and ask for both in one window.
+(`branch main`), and ask for both in one window.
 
 ## Hosted package releases
 
@@ -176,7 +176,7 @@ Installed replicas and agents subscribe to one or more pinned release channels w
 
 ### Agentic upgrade planning and safe execution loop
 
-`buildAgenticUpgradePlan()` connects verified `UpdateInbox` entries and advisories to a live `LogApplicationSession`'s bindings, seals, schemas, and `AgenticUpgradePolicy`:
+`buildAgenticUpgradePlan()` connects verified `UpdateInbox` entries and advisories to a live `LogApplicationSession`'s bindings, rules, schemas, and `AgenticUpgradePolicy`:
 
 | Classification | Meaning |
 | --- | --- |

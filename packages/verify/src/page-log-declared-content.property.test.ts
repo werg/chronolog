@@ -1,6 +1,7 @@
 import { written } from '../../peer-session/src/entries.fixture.js'
 import { packResults, packResultsFromNodes, takeResults } from '../../peer-session/src/log-result-nodes.js'
-import { describe, expect, it } from 'vitest'
+import { SessionPublishing } from '../../peer-session/src/log-session-publishing.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as fc from 'fast-check'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import {
@@ -13,6 +14,8 @@ import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicat
 import { claimNote } from '@chronolog/derivations'
 import { contentInStore, signHostRequest } from '@chronolog/peer-session/log-service'
 import { createInProcessSandbox } from '@chronolog/materializer'
+
+afterEach(() => { vi.restoreAllMocks() })
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -125,9 +128,16 @@ describe('page-log content reads: declared, held before settlement, never waited
           return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
         } }))
         const cas = writer.cas
-        const publish = writer.session.publishContent.bind(writer.session)
+        // Only the writer has what is hidden, so these stand in for its session's alone
+        vi.restoreAllMocks()
+        const publishContent = Reflect.get(SessionPublishing.prototype, 'publishContent'), inlineContent = Reflect.get(SessionPublishing.prototype, 'inlineContent')
         let holdingBack = false
-        writer.session.publishContent = (roots: readonly string[]) => (holdingBack ? Promise.resolve(0) : publish(roots.filter(r => r !== hidden)))
+        vi.spyOn(SessionPublishing.prototype, 'publishContent').mockImplementation(function (this: SessionPublishing, roots, ...rest) {
+          return holdingBack ? Promise.resolve(0) : publishContent.call(this, roots.filter(r => r !== hidden), ...rest)
+        })
+        vi.spyOn(SessionPublishing.prototype, 'inlineContent').mockImplementation(function (this: SessionPublishing, cas, roots, ...rest) {
+          return hidden !== null && roots.includes(hidden) ? Promise.resolve({ kind: 'separate' }) : inlineContent.call(this, cas, roots, ...rest)
+        })
         const put = async (text: string, hide: boolean): Promise<{ ref: JsonValue; id: string }> => {
           if (visibility === 'public') {
             const id = await cas.put(utf8(text), [], 'public')

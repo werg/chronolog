@@ -1,0 +1,183 @@
+{
+ "what": "What rows say of whether a binding is sealed (docs/SHOWN.md §8), for src/tests.rs and packages/peer-session/src/shown-binding.test.ts. Each row is a path below `registers` and what stands there: null for nothing, a text, or how many a list has. Before them stand the five rows of the binding itself. `rules`: those of the log, for which these are the rows that have to be shown. `sealed` null: refused.",
+ "cases": [
+  {
+   "name": "no rule anywhere", "topic": "notes", "domain": "/", "rules": [], "sealed": false,
+   "rows": [[["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], null]]
+  },
+  {
+   "name": "sealed against another program, and bind stays a right", "topic": "notes", "domain": "/", "sealed": true,
+   "rules": [{ "id": "r1", "at": "notes", "may": ["rebind"], "ways": [] }],
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "rebind"]
+   ]
+  },
+  {
+   "name": "sealed at its own place", "topic": "notes", "domain": "/", "sealed": true,
+   "rules": [{ "id": "r1", "at": "notes", "may": ["bind"], "ways": [] }],
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "bind"]
+   ]
+  },
+  {
+   "name": "sealed at the root, with every word", "topic": "notes", "domain": "/", "sealed": true,
+   "rules": [{ "id": "r1", "at": "/", "may": ["*"], "ways": [] }],
+   "rows": [
+    [["m/ruleAt/%2F"], { "list": 1 }], [["m/ruleAt/%2F", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "*"],
+    [["m/ruleAt/*"], null], [["m/ruleAt/notes"], null]
+   ]
+  },
+  {
+   "name": "sealed for all topics", "topic": "notes", "domain": "/", "sealed": true,
+   "rules": [{ "id": "r1", "at": "*", "may": ["bind", "govern"], "ways": [] }],
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], { "list": 1 }], [["m/ruleAt/*", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "bind"], [["m/ruleAt/notes"], null]
+   ]
+  },
+  {
+   "name": "sealed for all that begins below the topic above it", "topic": "money/a/b", "domain": "/", "sealed": true,
+   "rules": [{ "id": "r1", "at": "money/*", "may": ["anchor", "bind", "govern"], "ways": [] }],
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/money"], null], [["m/ruleAt/money%2F*"], { "list": 1 }], [["m/ruleAt/money%2F*", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "anchor"], [["m/rules/r1", "may", 1], "bind"],
+    [["m/ruleAt/money%2Fa"], null], [["m/ruleAt/money%2Fa%2F*"], null], [["m/ruleAt/money%2Fa%2Fb"], null]
+   ]
+  },
+  {
+   "name": "a name with more than one `*` goes by the place of its first", "topic": "team/ledger/*/*", "domain": "team/ledger", "sealed": true,
+   "rules": [{ "id": "r1", "at": "team/ledger/*", "may": ["bind"], "ways": [] }],
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/team"], null], [["m/ruleAt/team%2F*"], null], [["m/ruleAt/team%2Fledger"], null],
+    [["m/ruleAt/team%2Fledger%2F*"], { "list": 1 }], [["m/ruleAt/team%2Fledger%2F*", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "bind"]
+   ]
+  },
+  {
+   "name": "a template's own binding, sealed above it", "topic": "account/*", "domain": "/", "sealed": true,
+   "rules": [{ "id": "r1", "at": "account", "may": ["bind"], "ways": [] }],
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/account"], { "list": 1 }], [["m/ruleAt/account", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "bind"], [["m/ruleAt/account%2F*"], null]
+   ]
+  },
+  {
+   "name": "the root's own binding", "topic": "/", "domain": "/", "rules": [], "sealed": false,
+   "rows": [[["m/ruleAt/%2F"], null]]
+  },
+  {
+   "name": "a rule with a way is no seal", "topic": "notes", "domain": "/", "sealed": false,
+   "rules": [{ "id": "r1", "at": "notes", "may": ["bind"], "ways": ["here", "above"] }],
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"], [["m/rules/r1", "ways"], { "list": 2 }]
+   ]
+  },
+  {
+   "name": "seals of other words, which end before `bind` or go past it", "topic": "notes", "domain": "/", "sealed": false,
+   "rules": [{ "id": "r1", "at": "notes", "may": ["admit", "anchor"], "ways": [] }, { "id": "r2", "at": "notes", "may": ["admit", "govern", "seal"], "ways": [] }],
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 2 }],
+    [["m/ruleAt/notes", 0], "r1"], [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "admit"], [["m/rules/r1", "may", 1], "anchor"], [["m/rules/r1", "may", 2], null],
+    [["m/ruleAt/notes", 1], "r2"], [["m/rules/r2", "ways"], { "list": 0 }], [["m/rules/r2", "to"], null], [["m/rules/r2", "may", 0], "admit"], [["m/rules/r2", "may", 1], "govern"], [["m/rules/r2", "may", 2], "seal"]
+   ]
+  },
+  {
+   "name": "nobody may give `bind` to just anybody, and those who have it still bind", "topic": "notes", "domain": "/", "sealed": false,
+   "rules": [{ "id": "r1", "at": "/", "may": ["bind"], "to": "@anyone", "ways": [] }],
+   "rows": [
+    [["m/ruleAt/%2F"], { "list": 1 }], [["m/ruleAt/%2F", 0], "r1"], [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], "@anyone"],
+    [["m/ruleAt/*"], null], [["m/ruleAt/notes"], null]
+   ]
+  },
+  {
+   "name": "one seal among several rules", "topic": "notes", "domain": "/", "sealed": true,
+   "rules": [{ "id": "r1", "at": "/", "may": ["govern"], "ways": ["here"] }, { "id": "r2", "at": "/", "may": ["bind"], "ways": [] }, { "id": "r3", "at": "notes", "may": ["bind"], "ways": ["above"] }],
+   "rows": [
+    [["m/ruleAt/%2F"], { "list": 2 }], [["m/ruleAt/%2F", 0], "r1"], [["m/rules/r1", "ways"], { "list": 1 }],
+    [["m/ruleAt/%2F", 1], "r2"], [["m/rules/r2", "ways"], { "list": 0 }], [["m/rules/r2", "to"], null], [["m/rules/r2", "may", 0], "bind"],
+    [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r3"], [["m/rules/r3", "ways"], { "list": 1 }]
+   ]
+  },
+
+  {
+   "name": "the root is left out", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [[["m/ruleAt/*"], null], [["m/ruleAt/notes"], null]]
+  },
+  {
+   "name": "all topics are left out", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [[["m/ruleAt/%2F"], null], [["m/ruleAt/notes"], null]]
+  },
+  {
+   "name": "the topic itself is left out", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [[["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null]]
+  },
+  {
+   "name": "what begins below a topic on the way is left out", "topic": "money/a", "domain": "/", "sealed": null,
+   "rows": [[["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/money"], null], [["m/ruleAt/money%2Fa"], null]]
+  },
+  {
+   "name": "the name that binds a topic with others is none of its places", "topic": "money/a", "domain": "/", "sealed": null,
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/money"], null], [["m/ruleAt/money%2F*"], null], [["m/ruleAt/money%2F*%2F*"], null], [["m/ruleAt/money%2Fa"], null]
+   ]
+  },
+  {
+   "name": "nothing is said of rules", "topic": "notes", "domain": "/", "sealed": null, "rows": []
+  },
+  {
+   "name": "another topic's place", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [[["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/tasks"], null]]
+  },
+  {
+   "name": "a rule that is named isn't shown", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [[["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"]]
+  },
+  {
+   "name": "fewer are named than there are", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 2 }], [["m/ruleAt/notes", 0], "r1"], [["m/rules/r1", "ways"], { "list": 1 }]
+   ]
+  },
+  {
+   "name": "another rule than the one that is named", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"],
+    [["m/rules/r2", "ways"], { "list": 0 }], [["m/rules/r2", "to"], null], [["m/rules/r2", "may", 0], "bind"]
+   ]
+  },
+  {
+   "name": "a seal that no place on the way names", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], null],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "bind"]
+   ]
+  },
+  {
+   "name": "it isn't said that the seal is about giving", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "may", 0], "bind"]
+   ]
+  },
+  {
+   "name": "the words of a seal end too early", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "admit"]
+   ]
+  },
+  {
+   "name": "a rule that is not there", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"], [["m/rules/r1", "ways"], null]
+   ]
+  },
+  {
+   "name": "a place that has no list", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [[["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], "r1"]]
+  }
+ ]
+}

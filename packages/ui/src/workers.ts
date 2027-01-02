@@ -22,7 +22,7 @@ export interface GuardFrame {
 
 export type GuardStepResult =
   | { readonly kind: 'local'; readonly frame: GuardFrame }
-  | { readonly kind: 'send'; readonly command: Data; readonly sign: Sign; readonly frame: GuardFrame }
+  | { readonly kind: 'send'; readonly command: Data; readonly sign: Sign; readonly sentence: Sentence; readonly frame: GuardFrame }
   | { readonly kind: 'sheet'; readonly sheet: PendingSheet; readonly frame: GuardFrame }
   | { readonly kind: 'refused'; readonly why: Refusal; readonly frame: GuardFrame }
   | null
@@ -135,6 +135,9 @@ export class GuardWorkerController {
     })
   }
 
+  /** `CommandGuard.inWords`, by what is known now. */
+  inWords(command: Data, said: string): Reason | null { return this.#currentKnown && this.guard.inWords(this.#currentKnown, command, said) }
+
   #refused(why: Refusal): GuardStepResult { return { kind: 'refused', why, frame: this.#lastFrame } }
 
   did(tab: string, { at, name, event, drawn, press, read }: Did): Promise<GuardStepResult> {
@@ -160,9 +163,9 @@ export class GuardWorkerController {
 
   #forget(pendingId: number): void { this.appPort.postMessage({ type: 'discard', pendingId } satisfies GuardToApp) }
   /** The app hears that its command goes out, and draws what comes of that for itself. */
-  async #go({ command, sign }: Extract<Decision, { go: 'send' }>, pendingId: number | null): Promise<GuardStepResult> {
+  async #go({ command, sign, sentence }: Extract<Decision, { go: 'send' }>, pendingId: number | null): Promise<GuardStepResult> {
     const done = pendingId === null ? null : await this.#rpc({ type: 'commit', id: ++this.#reqId, pendingId })
-    return { kind: 'send', command, sign, frame: done?.type === 'drawn' ? this.#stamp(done.drawing) : this.#lastFrame = { ...this.#lastFrame, sheet: this.pendingSheet } }
+    return { kind: 'send', command, sign, sentence, frame: done?.type === 'drawn' ? this.#stamp(done.drawing) : this.#lastFrame = { ...this.#lastFrame, sheet: this.pendingSheet } }
   }
 
   /** A command that no place of the app stands for (`CommandGuard.propose`). */

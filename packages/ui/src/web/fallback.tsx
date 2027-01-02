@@ -8,7 +8,7 @@
  * Every sending place is still filled directly from the Guard's `means` and checked by `seen.ts`,
  * `Ui.Sentence.unread`, and `guard.wasm`.
  */
-import { createElement, Fragment, useId, type ReactNode } from 'react'
+import { createElement, Fragment, useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 import type { Event, HandlerKind, Inside, Node, PlaceKind, Val } from '../app.js'
 import type { Elements, Kind } from '../elements.js'
 import { Icon, Img } from './extra.js'
@@ -63,6 +63,35 @@ function textOfNode(places: ReadonlyMap<string, Node>, at: string): string {
   return parts.join(' ').trim()
 }
 
+function titleIn(places: ReadonlyMap<string, Node>, all: readonly Inside[]): string | undefined {
+  for (const x of all) {
+    const node = typeof x === 'string' ? places.get(x) : undefined
+    const found = typeof x === 'string' ? (node?.el === 'DialogTitle' ? textOfNode(places, x) : node && titleIn(places, node.inside)) : 'slot' in x ? titleIn(places, x.inside) : undefined
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
+/** What a table is made of. Without a library each of these is only a box, and its role says what it is. */
+const ROLES: Readonly<Record<string, string>> = { Table: 'table', TableHead: 'rowgroup', TableBody: 'rowgroup', TableRow: 'row', TableCell: 'cell', RxTable: 'table', RxTableRow: 'row', RxTableCell: 'cell' }
+
+/** Over the page: nothing behind it can be reached, Escape closes it, and the focus then goes back to where it was. */
+function FallbackModal({ uiKey, name, onClose, children }: { readonly uiKey: string; readonly name: string; readonly onClose?: (() => void) | undefined; readonly children?: ReactNode }): ReactNode {
+  const ref = useRef<HTMLDialogElement | null>(null)
+  useLayoutEffect(() => {
+    const d = ref.current
+    if (!d) return
+    d.showModal()
+    return () => { d.close() }
+  }, [])
+  return (
+    <dialog ref={ref} data-ui={uiKey} aria-label={name || undefined} className="ui-fb-modal" onCancel={e => { e.preventDefault(); onClose?.() }} onClose={() => { if (onClose) onClose(); else ref.current?.showModal() }}>
+      {onClose && <div className="ui-fb-modal-bar"><button type="button" lang="en" className="ui-fb-btn" onClick={onClose}>Close</button></div>}
+      {children}
+    </dialog>
+  )
+}
+
 function FallbackField({ label, value, type, multiline, disabled, onChange, onEnter, uiKey }: {
   readonly label: string
   readonly value: string
@@ -95,8 +124,9 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
     const is = node.is
     const h = held.get(at)
 
-    // Closed modals/drawers/popovers/menus are hidden
-    if (kind?.opens && is.shut) return null
+    // Closed modals/drawers/popovers/menus are hidden. Of what folds up its first line stays, by which it opens
+    const folds = node.el === 'Accordion'
+    if (kind?.opens && is.shut && !folds) return null
 
     const clickHandler = node.on.find(([n]) => n === 'onClick')
     const changeHandler = node.on.find(([n]) => n === 'onChange')
@@ -109,6 +139,16 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
       if ('text' in x) return [x.text]
       return [createElement('span', { key: `slot-${i}`, className: 'ui-fb-slot' }, ...renderInside(x.inside))]
     })
+
+    if (folds) {
+      const [first, ...others] = node.inside, text = typeof first === 'string' ? textOfNode(places, first) : ''
+      return (
+        <section key={at} data-ui={uiKey} className="ui-fb-section">
+          <button type="button" className="ui-fb-btn" aria-expanded={!is.shut} disabled={is.off || !changeHandler} onClick={() => { if (changeHandler) onSay(at, 'onChange', ['tells', ['flag', is.shut]], isSend(changeHandler[1]), changeHandler[2]) }}>{text || 'More'}</button>
+          {!is.shut && renderInside(others)}
+        </section>
+      )
+    }
 
     // 1. Pinned `<Icon>` and CAS `<Img>`
     if (node.el === 'Icon') {
@@ -153,7 +193,7 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
 
     // 4. Local clickable buttons/tabs/list items
     if (clickHandler && !changeHandler) {
-      const lbl = sayVal(node, 'label')
+      const lbl = sayVal(node, 'label'), called = lookVal(node, 'aria-label'), bare = !lbl && typeof called === 'string' && textOfNode(places, at) === ''
       return (
         <button
           key={at}
@@ -163,7 +203,7 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
           className="ui-fb-btn"
           onClick={() => onSay(at, 'onClick', ['here'], false)}
         >
-          {lbl ?? renderInside(node.inside)}
+          {lbl ?? renderInside(node.inside)}{bare && called}
         </button>
       )
     }
@@ -297,8 +337,8 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
           {items.length > 0 && lanes.length > 0 && (
             <div className="ui-fb-moves">
               {items.map(it => (
-                <div key={it.at} className="ui-fb-row">
-                  <span><span lang="en">Move</span> <strong>{it.label}</strong> <span lang="en">to:</span></span>
+                <div key={it.at} className="ui-fb-row" role="group" aria-labelledby={`${id}${it.at}-move`}>
+                  <span id={`${id}${it.at}-move`}><span lang="en">Move</span> <strong>{it.label}</strong> <span lang="en">to:</span></span>
                   {lanes.map(ln => (
                     <button key={ln.at} type="button" className="ui-fb-btn" onClick={() => onSay(at, 'onMove', ['moves', it.key, ln.key], sending, moveHandler[2])}>
                       {ln.label}
@@ -315,21 +355,11 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
     // 10. Open modal / drawer (rendered as a top-layer modal `<dialog>` so background siblings are inert)
     if (is.modal && !is.shut) {
       return (
-        <dialog
-          key={at}
-          open
-          data-ui={uiKey}
-          aria-modal="true"
-          className="ui-fb-modal"
-          onCancel={e => { e.preventDefault(); if (closeHandler) onSay(at, 'onClose', ['here'], false) }}
-        >
-          {closeHandler && (
-            <div className="ui-fb-modal-bar">
-              <button type="button" lang="en" className="ui-fb-btn" onClick={() => onSay(at, 'onClose', ['here'], false)}>Close</button>
-            </div>
-          )}
+        <FallbackModal key={at} uiKey={uiKey} name={String(lookVal(node, 'aria-label') ?? sayVal(node, 'title') ?? titleIn(places, node.inside) ?? textOfNode(places, at)).slice(0, 120)}
+          onClose={closeHandler ? () => onSay(at, 'onClose', ['here'], false) : undefined}>
+          {sayVal(node, 'title') && <h2 className="ui-fb-heading">{sayVal(node, 'title')}</h2>}
           {renderInside(node.inside)}
-        </dialog>
+        </FallbackModal>
       )
     }
 
@@ -339,8 +369,9 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
     const sub = sayVal(node, 'subheader')
     const extraSays = is.says.filter(([k, v]) => k !== 'title' && k !== 'subheader' && v !== '')
     const isAlert = node.el === 'Alert' || node.el === 'RxAlert'
+    const heads = node.el === 'DialogTitle' || /^h[1-6]$/u.test(String(lookVal(node, 'variant') ?? '')), role = isAlert ? 'alert' : heads ? 'heading' : ROLES[node.el]
     return (
-      <div key={at} data-ui={uiKey} role={isAlert ? 'alert' : undefined} className={isAlert ? 'ui-fb-alert' : 'ui-fb-box'}>
+      <div key={at} data-ui={uiKey} role={role} aria-level={heads && !isAlert ? 2 : undefined} className={isAlert ? 'ui-fb-alert' : 'ui-fb-box'}>
         {title && <h3 className="ui-fb-heading">{title}</h3>}
         {sub && <p className="ui-fb-sub">{sub}</p>}
         {extraSays.map(([k, v], i) => <span key={`${k}-${i}`} className="ui-fb-chip">{v}</span>)}

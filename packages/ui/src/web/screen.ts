@@ -9,20 +9,23 @@
  *   contrast/font-size/opacity, and scoped dwell stability (exempting dragging).
  */
 import * as material from '@mui/material'
-import { Component, createElement, Fragment, isValidElement, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ComponentType, type ErrorInfo, type ReactNode } from 'react'
+import { Component, createElement, Fragment, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent, type ComponentType, type ErrorInfo, type ReactNode } from 'react'
+import { createPortal, flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import table from '../../lean/Ui/elements.json' with { type: 'json' }
 import radixTable from '../../lean/Ui/radix.json' with { type: 'json' }
 import type { HandlerKind, Inside, Node, PlaceKind, Read, Reason, SentenceField, Val } from '../app.js'
-import type { Asked, Did, PendingSheet, Others, Shown } from '../device.js'
+import type { Asked, Did, PendingSheet, Others, Shown, ToldOfSent } from '../device.js'
 import type { Elements, Kind, Shape, Table } from '../elements.js'
 import { proofLines, screenPart, summarize, type Part } from '../proofs.js'
 import * as extra from './extra.js'
 import { FallbackView } from './fallback.js'
 import { Pictures, PicturesOf } from './pictures.js'
 import { Approvals, ApprovalSheet } from './approve.js'
-import { byHand, DwellTracker, press, readable, watchPresses } from './seen.js'
+import { broughtIntoSight, byHand, DwellTracker, press, readable, watchPresses } from './seen.js'
+import { Sent, SentList } from './sent.js'
 import { themeOfLibrary, themeVars, type UiTheme } from './theme.js'
+import { VarsOf } from './vars.js'
 
 const { elements: muiElements, styles } = table as unknown as Table
 const { elements: radixElements } = radixTable as unknown as Table
@@ -85,6 +88,9 @@ const AROUND_ONE: ReadonlySet<string> = new Set(['Tooltip', 'RxTooltip'])
 /** A line of a list, or a whole surface: nothing has a place beside it, so the reason why it can't be pressed stands on it. */
 const HOLDS_WHY: ReadonlySet<string> = new Set(['AccordionSummary', 'CardActionArea', 'ListItemButton', 'MenuItem', 'StepButton', 'TableSortLabel'])
 
+const EARLY = 'That had only just come up, so nothing was sent. Press it again.'
+const AWAY = 'That was out of sight, so nothing was sent. It is in sight now: press it again.'
+
 const isSendHandler = (h: HandlerKind): boolean => h.startsWith('send')
 const baseHandler = (h: HandlerKind): 'here' | 'tells' | 'picks' | 'moves' =>
   h === 'sendHere' ? 'here' : h === 'sendTells' ? 'tells' : h === 'sendPicks' ? 'picks' : h === 'sendMoves' ? 'moves' : h
@@ -125,6 +131,11 @@ export class Screen {
   #fallbackReason: string | null = null
   sheet: PendingSheet | null = null
   trouble: string | null = null
+  /** How often there was some, so that the same words are heard again. */
+  troubles = 0
+  /** What the Worker said last of it, and as of which count. */
+  #heard: string | null = null
+  #answered = 0
   newer = false
   /** The language that the app is drawn in, and those that there are. */
   lang = ''
@@ -156,7 +167,10 @@ export class Screen {
   /** Nothing was drawn yet. */
   get empty(): boolean { return this.#top.length === 0 }
   show({ drawn, answered, top, changed, gone, sheet, lang, langs, trouble, newer }: Omit<Shown, 'tab'>): void {
-    this.#drawn = drawn; this.#top = top; this.sheet = sheet ?? null; this.trouble = trouble; this.newer = newer; this.langs = langs
+    this.#drawn = drawn; this.#top = top; this.sheet = sheet ?? null; this.newer = newer; this.langs = langs
+    // Each change on the log comes here, and says again what was said already
+    if (trouble !== this.#heard || answered > this.#answered) { this.trouble = trouble; if (trouble !== null) this.troubles++ }
+    this.#heard = trouble; this.#answered = answered
     if (lang !== this.lang) { this.lang = lang; this.#made.clear() }
     if (this.sheet?.id !== this.#sheetId) {
       this.#sheetId = this.sheet?.id ?? null
@@ -171,6 +185,11 @@ export class Screen {
     for (const [at, { after }] of this.#held) if (after <= answered) { this.#held.delete(at); this.#stale(at) }
     this.#draw()
   }
+
+  /** Why a press did nothing. Without a word the page would look broken. */
+  #tell(why: string): void { this.trouble = why; this.troubles++; this.#draw() }
+  /** They have read it. It may also lie over what they want to press now, which nobody could read then. */
+  hush(): void { if (this.trouble === null) return; this.trouble = null; this.#draw() }
 
   #stale(place: string): void { for (let at: string | undefined = place; at !== undefined; at = this.#around.get(at)) this.#made.delete(at) }
   #draw(): void {
@@ -218,7 +237,9 @@ export class Screen {
   confirmSheet(sheetId: string, dialogEl: Element | null): void {
     if (!byHand(false) || !dialogEl) return
     if (dialogEl instanceof HTMLDialogElement && (!dialogEl.open || !dialogEl.matches(':modal'))) return
-    if (this.#sheetOpenedAt > 0 && (performance.now() - this.#sheetOpenedAt) < 200) return
+    if (this.#sheetOpenedAt > 0 && (performance.now() - this.#sheetOpenedAt) < 200) { this.#tell(EARLY); return }
+    const yes = dialogEl.querySelector('.ui-guard-confirm')
+    if (yes && broughtIntoSight(yes)) { this.#tell(AWAY); return }
     const words = [dialogEl.querySelector('.ui-guard-said'), dialogEl.querySelector('.ui-guard-confirm')].map(el => (el ? readable(el, true, true) : []))
     // Neither part may be empty, and nothing else lies in a sheet
     this.#cb.confirm?.(++this.#count, sheetId, press(), ['sheet', words.every(w => w.length > 0) ? words.flat() : []])
@@ -265,7 +286,8 @@ export class Screen {
       const how = baseHandler(rawHow), sending = isSendHandler(rawHow)
       const says = Object.hasOwn(kind.on, name) ? kind.on[name]! : no(`${node.el} with ${name}`)
       if (how !== (says === 'flag' || says === 'num' || says === 'text' ? 'tells' : says)) no(`${node.el} with ${name} for something else`)
-      if (how === 'here' && props['aria-label'] !== undefined && (own || node.inside.length > 0) && node.el !== 'IconButton' && node.el !== 'RxIconButton') no(`${node.el} with a text and another name`)
+      // What opens is called so as a whole, and nobody presses it
+      if (how === 'here' && !kind.opens && props['aria-label'] !== undefined && (own || node.inside.length > 0) && node.el !== 'IconButton' && node.el !== 'RxIconButton') no(`${node.el} with a text and another name`)
       if (name === 'onEnter') put('onKeyDown', (event: React.KeyboardEvent) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && props['multiline'] !== true) { event.preventDefault(); this.#say(at, name, ['here'], sending, sendKind) } })
       else put(name, (event: unknown, value: unknown) => {
         if (says === 'here') this.#say(at, name, ['here'], sending, sendKind)
@@ -287,6 +309,7 @@ export class Screen {
     }
     // Material UI puts it on the box around the field, where nobody hears it
     if ((node.el === 'TextField' || node.el === 'Select') && props['aria-label'] !== undefined) { props['slotProps'] = { htmlInput: { ...(props['slotProps'] as { htmlInput?: object } | undefined)?.htmlInput, 'aria-label': props['aria-label'] } }; delete props['aria-label'] }
+    this.#name(node, props)
     const lay = (all: readonly Inside[]): ReactNode[] => all.flatMap((x): ReactNode[] => {
       if (typeof x === 'string') return AROUND_ONE.has(node.el) ? [this.#make(x)] : this.#placed(x)
       if ('text' in x) return [x.text]
@@ -342,6 +365,27 @@ export class Screen {
     return made
   }
 
+  /** Material UI puts some names on boxes without a role, where no screen reader says them, and knows of no title in a drawer. */
+  #name({ el, inside }: Node, props: Record<string, unknown>): void {
+    const called = props['aria-label']
+    if (el === 'Rating') {
+      if (props['readOnly'] !== true) props['role'] = 'radiogroup'
+      else if (typeof called === 'string') props['aria-label'] = `${called}: ${JSON.stringify(props['value'] ?? 0)} / ${JSON.stringify(props['max'] ?? 5)}`
+    }
+    if (!['Dialog', 'Drawer', 'Menu', 'Popover'].includes(el) || (el === 'Drawer' && (props['variant'] ?? 'temporary') !== 'temporary')) return
+    const name = called ?? (el === 'Drawer' || el === 'Popover' ? this.#title(inside) : undefined)
+    if (typeof name !== 'string' || name === '') return
+    delete props['aria-label']
+    props['slotProps'] = el === 'Menu' ? { list: { 'aria-label': name } } : { paper: { 'aria-label': name, ...(el === 'Popover' ? { role: 'dialog' } : {}) } }
+  }
+  #title(all: readonly Inside[]): string | undefined {
+    for (const x of all) {
+      const found = typeof x !== 'string' ? ('slot' in x ? this.#title(x.inside) : undefined) : this.#places.get(x)!.el === 'DialogTitle' ? this.#words(x) : this.#title(this.#places.get(x)!.inside)
+      if (found !== undefined) return found
+    }
+    return undefined
+  }
+
   #at(place: string): Element | null { return document.querySelector(`[data-ui="${CSS.escape(this.id + place)}"]`) }
 
   #find(place: string, by: 'value' | 'place', key: string): string | null {
@@ -359,13 +403,9 @@ export class Screen {
     // NEVER allow deferred `userActivation` fallback for anything that sends a command
     if (!byHand(!sending && event[0] === 'tells', event[0] === 'moves', event[0] === 'tells' && elements[this.#places.get(at)!.el]!.typed === true)) return
     const root = this.#at(at)
+    if (sending && event[0] !== 'moves' && name !== 'onEnter' && root && broughtIntoSight(root)) { this.#tell(AWAY); return }
     // Scoped dwell check: only on click/pointer sending places (exempting dragging, direct inputs, and Enter-to-submit while typing)
-    if (sending && event[0] !== 'moves' && sendKind !== 'input' && name !== 'onEnter' && !this.#dwell.isStable(at, root)) {
-      // A press that does nothing without a word looks like a broken page
-      this.trouble = 'That had only just come up, so nothing was sent. Press it again.'
-      this.#draw()
-      return
-    }
+    if (sending && event[0] !== 'moves' && sendKind !== 'input' && name !== 'onEnter' && !this.#dwell.isStable(at, root)) { this.#tell(EARLY); return }
     if (event[0] === 'here' && root) this.#last = root
     const count = ++this.#count, { is } = this.#places.get(at)!
     if (hold && [...is.says, ...is.looks].some(([n]) => n === hold[0])) { this.#held.set(at, { prop: hold[0], value: hold[1], after: count }); this.#stale(at); this.#draw() }
@@ -437,32 +477,52 @@ async function load(changed: Readonly<Record<string, Node>>): Promise<void> {
   await Promise.all([...wanted].map(async from => { LOADED[from] = await LATER[from]!() }))
 }
 
-/** Guard-rendered confirmation sheet in the browser's native Top Layer (`<dialog>` + `showModal()`). */
-function GuardSheet({ sheet, screen }: { readonly sheet: PendingSheet | null; readonly screen: Screen }): ReactNode {
-  const ref = useRef<HTMLDialogElement | null>(null)
-  useEffect(() => {
+/**
+ * Guard-rendered confirmation sheet in the browser's native Top Layer (`<dialog>` + `showModal()`). It lies beside the page, since a library hides all of the page from screen readers
+ * while one of its own dialogs is open.
+ */
+function GuardSheet({ sheet, screen, vars }: { readonly sheet: PendingSheet; readonly screen: Screen; readonly vars: Vars | undefined }): ReactNode {
+  const ref = useRef<HTMLDialogElement | null>(null), title = useId()
+  useLayoutEffect(() => {
     const d = ref.current
     if (!d) return
-    if (sheet && !d.open) d.showModal()
-    else if (!sheet && d.open) d.close()
-  }, [sheet])
-  if (!sheet) return null
+    d.showModal()
+    // Only what is closed while it is still in the page gives the focus back to where it was. So each sheet is a component of its own, which goes as a whole
+    return () => { d.close() }
+  }, [])
   const { sentence } = sheet
-  return createElement('dialog', {
+  return createPortal(createElement('dialog', {
     ref,
     className: 'ui-guard-sheet',
+    style: vars,
+    'aria-labelledby': title,
     'data-guard-sheet': sheet.id,
     onCancel: (e: Event) => { e.preventDefault(); screen.cancelSheet(sheet.id) },
+    onClose: () => { screen.cancelSheet(sheet.id) },
   },
-    createElement('div', { className: 'ui-guard-said', lang: sentence.lang },
-      createElement('h2', { className: 'ui-guard-title' }, sentence.title),
+    // A long one scrolls, and keys scroll only what has the focus
+    createElement('div', { className: 'ui-guard-said', lang: sentence.lang, role: 'group', 'aria-labelledby': title, tabIndex: 0 },
+      createElement('h2', { className: 'ui-guard-title', id: title }, sentence.title),
       sentence.fields.length > 0 && createElement('dl', { className: 'ui-guard-fields' },
         ...sentence.fields.flatMap((f, i) => [createElement('dt', { key: `dt-${i}` }, f.label), createElement('dd', { key: `dd-${i}` }, f.value)]))),
     createElement('div', { className: 'ui-guard-actions' },
       createElement('button', { type: 'button', className: 'ui-guard-cancel', lang: 'en', onClick: () => screen.cancelSheet(sheet.id) }, 'Cancel'),
       createElement('button', { type: 'button', className: 'ui-guard-confirm', lang: sentence.lang, onClick: () => screen.confirmSheet(sheet.id, ref.current) }, sentence.confirm ?? sentence.title),
     ),
-  )
+  ), document.body)
+}
+
+/** Colours and sizes that a page chose, for what lies beside it. */
+type Vars = object
+
+/**
+ * Why a press did nothing. It is made anew each time, where screen readers hear it: in the dialog that is open over all else, or beside the page. In the page it would be hidden with it
+ * while a library's dialog is open.
+ */
+function Trouble({ text, count }: { readonly text: string | null; readonly count: number }): ReactNode {
+  const [into, setInto] = useState<Element | null>(null)
+  useLayoutEffect(() => { setInto(text === null ? null : [...document.querySelectorAll('dialog:modal')].at(-1) ?? document.body) })
+  return text === null || into === null ? null : createPortal(createElement('div', { key: count, role: 'alert', lang: 'en', className: 'ui-trouble-bar' }, text), into)
 }
 
 /** React ErrorBoundary around third-party UI libraries: any render crash immediately fails over to Fallback Display. */
@@ -473,7 +533,18 @@ class LibraryErrorBoundary extends Component<{ readonly onCrash: (reason: string
   override render(): ReactNode { return this.state.crashed ? null : this.props.children }
 }
 
-const LOOKS: material.ThemeOptions = { colorSchemes: { light: true, dark: true }, typography: { button: { textTransform: 'none' }, overline: { textTransform: 'none' } } }
+/** The library's own blue is too light for small text on the page's grey, its red for text on a dark drawer, its focus can hardly be seen on a card, and it moves things for people who asked that nothing moves. */
+const LOOKS: material.ThemeOptions = {
+  colorSchemes: { light: { palette: { primary: { main: '#1565c0' } } }, dark: { palette: { error: { main: '#ff8a80' } } } }, typography: { button: { textTransform: 'none' }, overline: { textTransform: 'none' } },
+  focusVisible: true, motion: { reducedMotion: 'system' },
+  // What a field asks for is too pale to be read, and a line of a menu, with the reason on it, is cut off on a narrow screen
+  components: { MuiInputBase: { styleOverrides: { input: { '&::placeholder': { opacity: 0.7 } } } }, MuiMenuItem: { styleOverrides: { root: { whiteSpace: 'normal' } } } },
+}
+/** In one piece: the library takes no `colorSchemes` from a second one. */
+const themeOf = (chosen: UiTheme | undefined): material.Theme => {
+  const own = chosen ? themeOfLibrary(chosen) : {}
+  return material.enhanceHighContrast(material.createTheme({ ...LOOKS, ...own, typography: { ...LOOKS.typography as material.TypographyVariantsOptions, ...own.typography as material.TypographyVariantsOptions | undefined } }))
+}
 
 /** Until there is something to show. The first time a device also checks the app's proof, which takes a while. */
 function Waiting(): ReactNode {
@@ -486,7 +557,7 @@ function Waiting(): ReactNode {
 const inIts = (lang: string, theme: material.Theme): material.Theme => (lang === '' ? theme : { ...theme, components: { ...theme.components,
   MuiPopover: { ...theme.components?.MuiPopover, defaultProps: { ...theme.components?.MuiPopover?.defaultProps, lang } }, MuiPopper: { ...theme.components?.MuiPopper, defaultProps: { ...theme.components?.MuiPopper?.defaultProps, lang } } } })
 
-function Whole({ screen, theme, pictures, container, again }: { readonly screen: Screen; readonly theme: material.Theme; readonly pictures: Pictures; readonly container: Element; readonly again: () => void }): ReactNode {
+function Whole({ screen, theme, vars, pictures, container, again }: { readonly screen: Screen; readonly theme: material.Theme; readonly vars: Vars | undefined; readonly pictures: Pictures; readonly container: Element; readonly again: () => void }): ReactNode {
   const all = useSyncExternalStore(screen.on, screen.whole), lang = useSyncExternalStore(screen.on, () => screen.lang), its = useMemo(() => inIts(lang, theme), [lang, theme])
   useEffect(() => { screen.observeDwell() }, [all, screen])
   useEffect(() => {
@@ -501,14 +572,20 @@ function Whole({ screen, theme, pictures, container, again }: { readonly screen:
       page.defaultView?.removeEventListener('resize', settle, how)
     }
   }, [screen, container])
+  useEffect(() => {
+    // At once, since the same press may be on what lies below it
+    const hush = (e: Event) => { if (e.isTrusted && screen.trouble !== null && (!(e instanceof KeyboardEvent) || ['Enter', ' ', 'Escape'].includes(e.key))) flushSync(() => { screen.hush() }) }, on = ['pointerdown', 'keydown', 'click']
+    for (const name of on) addEventListener(name, hush, true)
+    return () => { for (const name of on) removeEventListener(name, hush, true) }
+  }, [screen])
   const content = screen.isFallback
     ? createElement(PicturesOf.Provider, { value: pictures }, all)
     : createElement(LibraryErrorBoundary, { onCrash: reason => screen.useFallback(reason) },
-        createElement(material.ThemeProvider, { theme: its }, createElement(PicturesOf.Provider, { value: pictures }, all)))
+        createElement(material.ThemeProvider, { theme: its }, createElement(VarsOf.Provider, { value: vars }, createElement(PicturesOf.Provider, { value: pictures }, all))))
   return createElement('div', { className: 'ui-shell', lang: lang || undefined }, content,
     screen.empty && screen.trouble === null && createElement(Waiting),
-    createElement(GuardSheet, { sheet: screen.sheet, screen }),
-    screen.trouble !== null && createElement('div', { role: 'alert', lang: 'en', className: 'ui-trouble-bar' }, screen.trouble),
+    screen.sheet !== null && createElement(GuardSheet, { key: screen.sheet.id, sheet: screen.sheet, screen, vars }),
+    createElement(Trouble, { text: screen.trouble, count: screen.troubles }),
     screen.newer && createElement('div', { role: 'status', lang: 'en', className: 'ui-newer-bar' }, 'There is a newer version. ', createElement('button', { type: 'button', onClick: again }, 'Use it')))
 }
 
@@ -575,8 +652,8 @@ export interface Session { readonly extensions: { call(name: string, args: unkno
 /** Show the app that the page's Guard Worker serves (`provedApp`) in an element. */
 export async function show(element: Element, session: Session, options: ScreenOptions = {}): Promise<() => void> {
   const { theme: chosen, fallback, approval } = options
-  const theme = material.createTheme(LOOKS, chosen ? themeOfLibrary(chosen) : {})
-  if (chosen && element instanceof HTMLElement) for (const [name, value] of Object.entries(themeVars(chosen))) element.style.setProperty(name, value)
+  const theme = themeOf(chosen), vars = chosen && themeVars(chosen)
+  if (vars && element instanceof HTMLElement) for (const [name, value] of Object.entries(vars)) element.style.setProperty(name, value)
   watchPresses()
   let closed = false, generation = 0
   let close = await start()
@@ -587,10 +664,12 @@ export async function show(element: Element, session: Session, options: ScreenOp
       confirm: (count, sheetId, press, read) => { session.extensions.call('app.confirm', [tab, count, sheetId, press, read]).catch((error: unknown) => console.error(error)) },
       cancel: sheetId => { session.extensions.call('app.cancel', [tab, sheetId]).catch((error: unknown) => console.error(error)) },
     }, { fallback }), root = createRoot(element), pictures = new Pictures(async hash => await session.extensions.call('app.picture', [tab, hash]) as Uint8Array | null)
+    const sent = new SentList(most => session.extensions.call('app.sent', [tab, most]))
     const approvals = new Approvals((name, args) => session.extensions.call(name, args), tab, approval)
     let last = Promise.resolve()
     const deaf = session.extensions.subscribe(message => {
       if ((message as Partial<Asked> | null)?.askedOf === tab) { approvals.asked(message as Asked); return }
+      if ((message as Partial<ToldOfSent> | null)?.sentOf === tab) { sent.take(message as ToldOfSent); return }
       const shown = message as Shown
       if ((message as Partial<Shown> | null)?.tab === tab) last = last.then(async () => {
         if (!screen.isFallback) {
@@ -614,10 +693,12 @@ export async function show(element: Element, session: Session, options: ScreenOp
       element.classList.add('ui')
     // What is sent is what stood there, so nothing may put other words in their place. Dialogs and menus lie beside the element
     element.ownerDocument.body.setAttribute('translate', 'no')
-    root.render([createElement(Whole, { key: 'app', screen, theme, pictures, container: element, again: reload }), createElement(ApprovalSheet, { key: 'approval', approvals }),
-      createElement(Languages, { key: 'languages', screen, pick: lang => { session.extensions.call('app.speak', [tab, reads(lang)]).catch((error: unknown) => console.error(error)) } }), createElement(OtherApps, { key: 'others', call: (name, args) => session.extensions.call(name, args) }),
+    root.render([createElement(Whole, { key: 'app', screen, theme, vars, pictures, container: element, again: reload }), createElement(ApprovalSheet, { key: 'approval', approvals, vars }),
+      createElement(Sent, { key: 'sent', list: sent }), createElement(Languages, { key: 'languages', screen, pick: lang => { session.extensions.call('app.speak', [tab, reads(lang)]).catch((error: unknown) => console.error(error)) } }), createElement(OtherApps, { key: 'others', call: (name, args) => session.extensions.call(name, args) }),
       createElement(Proofs, { key: 'proofs', screen, call: async () => await session.extensions.call('app.proofs', [tab]) as readonly Part[] })])
     try {
+      // Before there is an app, which may not come
+      await sent.ask(1)
       await session.extensions.call('app.open', [tab, reads()])
       await approvals.passkey()
     } catch (error) {

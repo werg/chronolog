@@ -257,7 +257,7 @@ left if the page dies in it. Two tabs over one store never both move a write.
 
 **A reader who holds both copies shows one.** The new fact carries the id of the request, its author
 and its commands, so a device that gets it before the signers' votes leaves the old copy out of what it
-shows (`LogSession.#writtenAgain`). This decides nothing: which of them counts is up to the signers, and
+shows (`SessionFolding.#writtenAgain`). This decides nothing: which of them counts is up to the signers, and
 the same on every device. Somebody else's write under the same id takes nothing out.
 
 **The wait.** A newer write that was handed to a link, or sent without an answer, may still count.
@@ -689,8 +689,8 @@ or else at its next sync. Until there is one, a new device waits and says so (`H
 
 Each domain's record binds a verifier and its policy (`DomainRecord.finality`, a `VerifierBinding`;
 so far only the anchor quorum: `{ verifier: 'anchor-quorum', policy }`). The genesis has them in its
-`settings`, as the `order` of the topic a domain begins at and of `authority`, and whoever governs changes one with a
-`settings` fact, which `seal` with action `settings.order` can freeze
+`settings`, as the `order` of the topic a domain begins at and of `authority`, and whoever governs there changes one with a
+`settings` fact, which a rule about `settings.order` can hold back or freeze
 ([sovereign domains](SOVEREIGN_DOMAINS.md)). `createLog`'s `finality` option is the policy of the
 root and of the authority. A topic in `settings` with an `order` has that one, and a domain without one has that of the nearest name above it:
 
@@ -1016,7 +1016,7 @@ show neither such a fact folded by mistake nor one that is missing: a later fact
 it did. So the checkpoint names the facts it was folded from by a digest over their ids in log order
 (`authority.history`, `LogAuthorityView.historyThrough`), and only facts with that digest, which fold
 to its registers, are its history. Where the service holds others too, a session of its own, starting
-from no checkpoint, decides by the signers' votes which counted (`LogSession.#decidedAuthority`).
+from no checkpoint, decides by the signers' votes which counted (`loadHistory` in `authority-history.ts`).
 A checkpoint that the decided history does not make was forged, and so is one that names exactly the
 facts the service gives while they fold to something else: it is dropped with every domain
 checkpoint taken under it, and the device replays the log. Any other difference shows nothing: a
@@ -1145,7 +1145,7 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | Feature | Where | Fold or local | Time it reads |
 | --- | --- | --- | --- |
 | Authority order and permission positions | `log-authority-view.ts`, `domain-fold.ts` | Fold | Author time, with votes bounding backdating (the revocation window) |
-| Finality, `queryFinal`, settled history | `log-session.ts` | Fold boundary | The final cut from votes |
+| Finality, `queryFinal`, settled history | `log-session-decisions.ts`, `log-session-folding.ts` | Fold boundary | The final cut from votes |
 | Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts` | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and votes bound expiry stretching to what isn't closed yet |
 | Guest attestation (`guestStanding`, 30 s PoP skew) | `datalog-authority.ts` | Fold | Author time in both. Votes bound expiry |
 | Invites (`expiresAtMs`, `maxUses`) | `datalog-authority.ts` | Fold | Author time with votes. Use counts are order-only |

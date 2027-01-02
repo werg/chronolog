@@ -43,7 +43,7 @@ async function inLog(approved: ApprovalWindow): Promise<unknown> {
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const route = () => app.routes()['default'] ?? null
   try {
-    await app.setApproval({ origin: location.origin, on: ['branch:main'] })
+    await app.askFirst('branch main', { origin: location.origin })
     const alone = await app.setRoute('default', 'other').then(() => 'taken', (error: { code?: string }) => error.code), before = route()
     await app.setRoute('default', 'other', { approved })
     await app.sync()

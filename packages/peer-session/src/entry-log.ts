@@ -357,7 +357,7 @@ export interface EntryLogHost {
   judge(domain: string, entry: LogEntry, epoch: string | null, source: EntrySource): Promise<Verdict>
   /** Those of `entries` to take, by their copies: each was tried behind all that is held (`EntryTrials`). `from`: the link that brought them. */
   tried(domain: string, entries: readonly LogEntry[], from: object | undefined): Promise<ReadonlySet<string>>
-  /** Before an entry is held, wherever it came from: whatever a fold of it needs is loaded (`LogSession.#readyFor`). */
+  /** Before an entry is held, wherever it came from: whatever a fold of it needs is loaded (`SessionLaws.readyFor`). */
   ready(entries: readonly LogEntry[]): Promise<void>
   /** A copy is held now. `isNew`: its entry can be read and wasn't here in any copy. */
   held(domain: string, row: KeptEntry, entry: LogEntry | null, isNew: boolean): void

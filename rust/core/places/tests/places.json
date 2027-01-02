@@ -1,0 +1,22 @@
+{
+ "what": "Which places stand above which (docs/POWERS.md §2), for places.rs beside it and packages/authority/src/place.test.ts. `ways`: all above a place from `/` down, and itself last. `apart`: neither is above the other. `names`: the name of a binding, and the place where it is judged.",
+ "ways": [
+  ["/"],
+  ["/", "*"],
+  ["/", "*", "shop"],
+  ["/", "*", "shop", "shop/*"],
+  ["/", "*", "shop", "shop/*", "shop/a"],
+  ["/", "*", "shop", "shop/*", "shop/a", "shop/a/*"],
+  ["/", "*", "shop", "shop/*", "shop/a", "shop/a/*", "shop/a/b"],
+  ["/", "*", "gämes", "gämes/*", "gämes/ä"],
+  ["/", "keys 3f"],
+  ["/", "branch main"],
+  ["/", "branch a/b"],
+  ["/", "*", "shop", "shop keys 3f"],
+  ["/", "*", "shop", "shop/*", "shop/a", "shop/a branch a/b"]
+ ],
+ "apart": [
+  ["shop", "shops"], ["shop/*", "shops/a"], ["shop/a", "shop/b"], ["shop/a/*", "shop/b"], ["*", "keys 3f"], ["shop/*", "shop keys 3f"], ["shop keys 3f", "shop/a"], ["keys 3f", "shop keys 3f"], ["branch a", "branch a/b"]
+ ],
+ "names": [["/", "/"], ["shop", "shop"], ["shop/a", "shop/a"], ["shop/*", "shop/*"], ["shop/*/*", "shop/*"], ["team/shop/*/*/*", "team/shop/*"]]
+}

@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/ui",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -12,6 +12,8 @@
     "./guard-wasm": "./src/guard-wasm.ts",
     "./workers": "./src/workers.ts",
     "./check": "./src/check.ts",
+    "./kept": "./src/kept.ts",
+    "./sent": "./src/sent.ts",
     "./local-verify": "./src/local-verify.ts",
     "./web/theme": "./src/web/theme.ts",
     "./serve": "./src/serve.ts",

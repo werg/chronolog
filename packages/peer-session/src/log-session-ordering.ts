@@ -266,7 +266,7 @@ export class SessionOrdering {
     const base = this.#s.checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY
     const placed = new Set(lane.order)
     const taken = Math.max(chain.floorMs, segment.from)
-    // The first one is later than the bindings: until it comes, the state they start with is the final one (`#start`)
+    // The first one is later than the bindings: until it comes, the state they start with is the final one (`start`)
     const bound = chain.height === 0 ? this.#s.boundSince(domain) ?? Number.NEGATIVE_INFINITY : Number.NEGATIVE_INFINITY
     // Nor is the first one under a step from before it
     const last = Math.max(chain.atMs, bound, lane.begun ? Number.NEGATIVE_INFINITY : (lane.epoch ?? 0) - 2)
@@ -493,7 +493,7 @@ export class SessionOrdering {
     if (!sameStep(batch.step, lane.step)) return 'wait'
     // It names entries under an authority from too long ago, or one from before its own step
     if ((batch.ids.length > 0 && rulesTooOld(batch, lane.rulesMs)) || batch.authorityMs < (lane.epoch ?? 0) - 1) return 'invalid'
-    // What was final before the first batch stays so (`#start`)
+    // What was final before the first batch stays so (`start`)
     if (chain.height === 0 && batch.authorityMs < (this.#s.boundSince(domain) ?? Number.NEGATIVE_INFINITY)) return 'invalid'
     if (domain === AUTHORITY_DOMAIN) return this.#judgeRules(batch, chain, policy, by)
     const quiet = this.#s.quietRoot(domain, policy.stateBefore)
@@ -525,7 +525,7 @@ export class SessionOrdering {
     const registers = this.#s.authorityView!.registersAt(batch.authorityMs), state = batch.stateBefore
     if (batch.programs !== programsRoot(registers.bindings, domain)) return 'invalid'
     if (state === undefined) return 'valid'
-    return this.#s.authorityRoots.signedAs(registers, state.authority) === null ? 'invalid' : this.#judgeStateKey(domain, state.key, chain, batch.authorityMs)
+    return this.#s.authorityRoots.rootOf(registers) !== state.authority ? 'invalid' : this.#judgeStateKey(domain, state.key, chain, batch.authorityMs)
   }
 
   sequenceHost(domain: string): SequenceHost {

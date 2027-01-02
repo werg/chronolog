@@ -9,7 +9,8 @@ import { testApprovalWindow } from './approved-by.js'
 import { admitAs } from './datalog-authority.js'
 import { give, handIn, said, sealed, written } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
-import { isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
+import { asksRules, LogApplicationSession, type RuleAsksError } from './log-application.js'
+import { agree } from './log-session-rules.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import type { ShownWithKeys } from './log-session-types.js'
@@ -239,23 +240,23 @@ it('where several decide about the programs, they decide whom these go by, and n
   await shop.final(1)
   await here.app.admitMember({ principalHex: second.id, role: 'admin', accountId: 'ben' })
   await here.app.setSource('shop', is, { for: '/' })
-  expect(await here.app.setQuorum({ gated: ['bind', 'govern'], need: 2, approvers: 'holders:bind' })).toBe(null)
+  expect(await here.app.rule({ at: '/', may: ['bind', 'govern'], ways: [agree({ of: ['has:bind'], need: 2 })] })).toMatchObject({ proposal: null })
   const ben = await here.device(second), shown = await shows(shop, [PRICE], 'shop')
   const pays = async (key: string) => { const { outcome, rejectionCode } = await (await here.app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key } }], shown })).materialized(); return rejectionCode ?? outcome }
   expect(await pays('a')).toBe('accepted')
   // Another log under that name, or none, takes both
   const asked: unknown[] = []
   for (const app of [here.app, ben]) for (const to of [{ ...is, logId: other.log }, null]) await app.setSource('shop', to, { for: '/' }).catch((e: unknown) => asked.push(e))
-  expect(asked.map(isQuorumRequired)).toEqual([true, true, true, true])
+  expect(asked.map(asksRules)).toEqual([true, true, true, true])
   // Nor is there a way around it, by an entry of the domain that says so
   const said = sourceValue('shop', rule(other.log)), entry = written(here.owner, { logId: here.log, domain: '/', at: Date.now(), commands: [], says: [{ relation: 'source', value: said }] })
   expect(await handIn(here.host, here.log, { domain: '/', ...entry })).toMatchObject({ ok: false, code: 'UNAUTHORIZED', reason: expect.stringContaining('ENTRY_SAYS') })
   await here.app.sync()
   expect(await pays('b')).toBe('accepted')
-  const { proposalId } = await here.app.propose((asked[0] as QuorumRequiredError).assertions)
+  const { proposalId } = await here.app.propose((asked[0] as RuleAsksError).assertions)
   await ben.sync()
   expect(await pays('c')).toBe('accepted')
-  expect(await ben.endorse(proposalId)).toEqual({ proposalId, applied: true })
+  expect(await ben.voice(proposalId, 'yes')).toEqual({ proposalId, applied: true })
   await here.app.sync()
   expect(await pays('d')).toBe('shown:word')
   // So does a device that never heard of a source before: what a voice carries out it judges like all others
@@ -273,18 +274,18 @@ it('whoever guards a program guards the names it goes by, too: another log behin
   const helper = createLogIdentity()
   expect((await here.app.session.submitAuthority(admitAs(helper.id, 'admin', 'helper'))).ok).toBe(true)
   const other = await here.device(helper)
-  await here.app.setApproval({ origin, on: ['branch:main'] })
+  await here.app.askFirst('branch main', { origin })
   await other.sync()
   await other.setSource('stock', is, { for: '/' })
-  await here.app.setApproval({ origin, on: ['branch:main', 'topic:payments'] }, { approved: window.approver })
+  await here.app.askFirst(['branch main', 'payments'], { origin }, { approved: window.approver })
   await other.sync()
   // Only the program is named, and nobody changes what it goes by alone, neither its owner nor one who may bind
-  for (const app of [here.app, other]) for (const name of ['shop', 'stock']) await expect(app.setSource(name, { ...is, old: 1 }, { for: '/' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+  for (const app of [here.app, other]) for (const name of ['shop', 'stock']) await expect(app.setSource(name, { ...is, old: 1 }, { for: '/' })).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS', together: true })
   expect(sources()).toBe(false)
   await here.app.setSource('shop', is, { for: '/', approved: window.approver })
   expect(sources()).toBe(true)
   expect(window.shown.at(-1)!.writes[0]).toMatchObject({ title: 'Change which log shop is?', facts: expect.arrayContaining([['For the programs of', '/'], ['Log', shop.log]]) })
-  await expect(here.app.setSource('shop', null, { for: '/' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+  await expect(here.app.setSource('shop', null, { for: '/' })).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS', together: true })
 }, 60_000)
 
 it('the rule of a source is said in the authority, and its record stands in the state of the domain', async () => {

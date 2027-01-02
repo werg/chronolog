@@ -8,6 +8,19 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Runs on split data: `@chronolog/derivations/split` deals hidden inputs to three named seats, runs them and reads
+  what they give back. Its protocol has had no review from outside.
+- **Breaking: who counts for a rule is worked out in one place**, by the module that decides rights. A rule's row also
+  says `keys`, `each`, `notAuthor`, `together`, `least` and `acts`. What only a person's keyring was given gives the
+  person no voice. A rule that too few could ever meet is refused (`AUTHORITY_QUORUM_LOCKOUT`), also where that is
+  because of the kind of key it asks for, and so is taking the last such key away. A rule met by using a word asks
+  nobody who has the word, and an app may still propose it: the proposer's own voice passes it. `ruleWarnings` says
+  where too few are there to agree.
+- **Breaking:** a grant or a rule may name a place with one `*`, at its end. One at `a/*/*` is refused. Binding or
+  rebinding the program of a template also asks the rules of the topics below it.
+- **What became of what somebody sent** (`@chronolog/ui`): below each proved app stands whether the last command is pending, provisional, final or refused, and why, and in a fold all that was sent from this device, in the words that the Guard had on it, with time and entry id, to copy or save as a receipt. Only the log's own finality makes one final (`World.follow`, `followEntry`). `Kept` has `add` and `last` and moved with `keptHere` and `keptInProfile` to `@chronolog/ui/kept`.
+- **Accessibility of proved apps** (`@chronolog/ui`): confirmation sheets and the word on a press that was left out are heard over open dialogs, the focus goes back to where it was, Enter and Space press a chip or a line of a menu or list again, a press by a screen reader on what is out of sight brings it there and counts the second time, and names, colours, focus rings, forced colours and plain dialogs were mended (`test/a11y.ts`).
+- **`@chronolog/ui/proofs` is published** (`@chronolog/ui`): 0.23.0 exports it in its source and left it out of the package. What is published is now every module the package exports.
 - **A proved app in several languages** (`@chronolog/ui`): the owner's words may be in several (`langs`), `means` and `why` are told who reads and in which language (`Reader`: `me.who`, `me.lang`), and `SameEffect` holds for each. The Guard picks the best that somebody reads, marks each sentence with its language for screen readers (`Sentence` in Lean has no `lang` any more), and sends nothing that was read in another one. Below the app there is a field to change it (`app.speak`). Specs and releases have to be made anew.
 - **An app's rules say why something can't be sent** (`@chronolog/ui`): `why` beside `means`, such as "You have 50.00". The page shows it beside the button that can't be pressed, and screen readers say it there. It is shown only for what `means` refuses, in any app. Specs and releases have to be made anew.
 - **Typing and pressing in a proved app** (`@chronolog/ui`): a field may say which keys a phone shows for it (`inputMode`: `decimal`, `numeric`, `tel`, `email`, `url`, `search`). A press that is left out because the button had only just come up now says so, instead of doing nothing. The page asks the browser not to translate it: a translated page would show words that nobody proved anything about.
@@ -51,6 +64,34 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
   New besides: `ctx.need`, `ctx.inCircle`, `needs` of a command, `app.needOf(topic, command)`, `app.rights({ at, who })`, `agent` in `app.members()`. A client in another window answers `can` at once for itself everywhere and for others on the
   page; for others elsewhere it throws `RIGHTS_NOT_HERE`, and `await client.rights({ who, at })` has it.
+- **Breaking: rules by place, and subtrees that govern themselves** ([rules](docs/AUTHORITY_MODEL.md#27-rules), [several agree](docs/AUTHORITY_MODEL.md#29-several-agree-and-changes-that-wait)). One kind of statement says how something is done at a place and below it: who has to
+  agree, how long a change waits, who may stop it, or that nobody may. It takes the place of the quorum, approvals, seals, cuts and the settings of who waits for an approval. A topic with a rule about `govern` has voters, waits and settings of its own, and what it decides counts there and below only.
+
+  | Until now | From now on |
+  | --- | --- |
+  | `setQuorum({ gated, need, approvers })` | `app.rule({ at: '/', may: gated, ways: [agree({ of: approvers, need })] })`. `holders:<cap>` is `has:<cap>`, `approvers: 'signers'` is `of: ['@signers'], need: 'signers'` |
+  | `gated: ['@anyone', '@invite', 'org:*']` | a rule with `to: '@anyone'`, and so on |
+  | `kinds` of a quorum | a rule of its own for each act, such as `may: ['settings.order']` |
+  | `noticeMs` | `waitMs` of an `agree`, for the words that the rule names: `admit`, `bind`, `govern` and `seal` for a ledger |
+  | `votes: 'decision'`, topics `decision/<vote>` | `votes: '<topic>'`, topics `<topic>/<vote>`, and `votesBinding(votes, rule)` |
+  | `renewOwnKeyrings: true` | the default: people renew their own recovery keys and ask nobody. A rule at `/` about `renew` locks it |
+  | `setApproval({ origin, on: ['topic:source', 'branch:main'] })` | `askFirst(['source', 'branch main'], { origin })`. Whoever governs may set it, and no longer only the owner's device |
+  | `{ relation: 'seal', action: 'bind', resource: 'x' }` | `app.rule({ at: 'x', may: ['bind'], ways: [] })`. Below `/` whoever governs above can lift it. `role` is now `words:<name>`, `grants` is `admit` |
+  | `setTargetPolicy('topic:x', { inherit: false })` | `app.rule(onlyHere('x'))` |
+  | `setAdmissionMode`, `setApprovalScope` | `approveNewcomers('unnamed' \| 'every' \| null)`, and `approvesNewcomers` |
+  | `endorse(id)` | `voice(id, 'yes')` |
+  | the statement `outcome`, `sayOutcome` | `carryOut(id, shown?)` |
+  | `AUTHORITY_QUORUM_REQUIRED`, `APPROVAL_REQUIRED`, `isQuorumRequired` | `AUTHORITY_RULE_ASKS` with the `rules` that aren't met, `asksRules`. `app.decided(how => …)` does a change or proposes it |
+  | withdrawing a passed proposal by another one | changed voices, or `stop` where a rule names who may |
+  | `history_retention`, `registry_entry`, `law_policy` | the same with `at`, the place they hold for |
+
+  - **A right now reaches into the domains that begin below its place.** Nothing passed from one domain to another until now. `app.begin` and `setReducer` write the rule `onlyHere` for a domain with a group of readers. Whoever says `settings` by hand, or names such a domain in a genesis, adds it themselves: without it, whoever may read above is sealed its keys too.
+  - **Settings, retention, registries and laws are asked for at their own place,** `withdraw` and `hide` at the topic that the domain begins at. So a grant of `govern` or `moderate` on a topic is enough there.
+  - A place that governs itself decides who orders its domains (`settings { order }`), with no step of the log's signers. Segments name what began them: `by: { step }` or `by: { decided }`.
+  - New besides: `endRule`, `rules(at)`, `whoDecides(word, at)` with the shortest wait, `begin(topic, { readers, rules })`, `stop`, `voterOf(at, person)`, `limits.proposals`, `rules` of a genesis, and the statement `signers_rule`.
+  - Not built yet: powers with ids that can be lent, and people, groups, roles and sources of a place. Only `/` lets people in ([the design](docs/POWERS.md)).
+- **Run modes and standing tasks** are `@chronolog/derivations/modes` (with `runs.wasm`) and `@chronolog/derivations/standing`: what a run reveals to whom, and the records, slots, leaves and sealed boxes of a task that runs again and again.
+- **Runs that somebody else makes** (`chronolog/builders` release 9): a member names who may run requests for them, asks, and gets a claim that counts after a window unless somebody who ran it again disagrees. Requests can be sealed to the executor (`@chronolog/derivations/runs`). The number `quorum` in the config is gone: say `verdict`.
 - **New package `@chronolog/relay`:** [a log service or executor sees what is asked and not from which address](packages/relay/README.md). Oblivious HTTP with ML-KEM-768 over a relay, a chain of relays or Tor, as the person sets it. Not reviewed from outside.
 - **New package `@chronolog/he`:** [computing on encrypted data](docs/HOMOMORPHIC.md). `loadHe()` gives a person's own key, sealing to windows and labels, and contributions; `Keyholder` and `Duties` say what a keyholder posts and when.
 - Private content that names a `topic` (`app.content.put(x, { topic })`) is sealed for the readers of that topic's own domain. In a log with several private domains it went to the readers of the first one. `group` no longer needs `deduplicate: true`.
@@ -94,6 +135,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### On-log modules
 
 - **`policy: { word }` for `accounts`, `sql`, `workflow`, `builders`, `publications`, `release-channel`, `source`, `vfs`, `proc-tree` and `registry`** names a word that they ask for in place of `bind` ([a word in place of `bind`](docs/RIGHTS_IN_PROGRAMS.md#a-word-in-place-of-bind)). Without it nothing changes. `componentProgram` asks its component's `describe(state, ctx)` for the needs, so they can rest on the config.
+- **Breaking: rules by place** (the table above). `rights.wasm` is another, so a log that was made with an earlier release doesn't open any more (`RIGHTS_UNKNOWN`), and all devices and services of a log need this release.
+  - `chronolog/votes` (release 4) is bound below any topic, and its config has one `rule` in place of `rules` with `kinds`. `tx.ballot` has `at`, the place whose ballot it is.
+  - The upgrade planner (release 4) takes `sealed`, the releases that a seal holds back, in place of `seals`.
 - **Breaking: programs ask for words at a place** (the table above), so all devices of a log need this release, and every program that asks for a role needs a new version.
   - The runtimes are `sqlite-bridge@2` and `quickjs-bridge@2`. A binding that names version 1 is refused by name (`UNSUPPORTED_REDUCER_RUNTIME`): bind its topic again with this release's builtins and the new program. The state stays.
   - A right that somebody has on one topic alone counts there, where programs had seen only what was given on the page. And below a cut (`setTargetPolicy(…, { inherit: false })`) what was given on the page no longer counts for a program either, except by a role that gives `govern`.

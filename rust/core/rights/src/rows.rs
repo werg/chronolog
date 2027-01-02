@@ -3,14 +3,16 @@
 //! | Table | Key | Value |
 //! |---|---|---|
 //! | `WHO` | a kind (1) and a set's number (4), or the 32 bytes of a person or a key | [`Row`]: what they are, the sets they are in, what they were given themselves |
-//! | `CONDITION` | a place | [`Rule`]s: for these words, one of these ways has to be met |
-//! | `VOICES` | the same place | nothing: some rule there counts people, or doesn't let pass what somebody was given on the page together with `govern` |
+//! | `CONDITION` | a place | [`Rule`]s: for these words, one of these ways has to be met (docs/POWERS.md §2.3) |
+//! | `VOICES` | whose voice, and the place of the rule that counts it (`index.rs`) | nothing |
 //! | `TOPIC` | a topic's name | [`Topic`]: that it began, and the program that runs it and all below it |
 //! | `HELD` | a place, 0, a word (4) | how many rows give this word there |
 //!
-//! A place is `/`, the page and all of it; `*`, all topics; `shop`, a topic and all below it; `shop/*`, only what is below; or a kind, a space and a name
-//! (`branch main`, `keys 3f…`, `set 0000001f`), which stands right below `/`. No topic has a space in its name.
+//! What a place is says `chronolog_places`.
 use alloc::vec::Vec;
+use chronolog_grants as grants;
+pub use chronolog_grants::{Depth, Id};
+pub use chronolog_places::{above, depth, way, ROOT, TOPICS};
 
 pub const WHO: u8 = 1;
 pub const CONDITION: u8 = 2;
@@ -32,8 +34,10 @@ pub const VISITORS: u32 = 3;
 /// Every organization, and whoever takes an invitation: only conditions name them.
 pub const ORGS: u32 = 4;
 pub const INVITED: u32 = 5;
+/// Who signs for the log, by their keys. A rule that names them names whoever is here of them, and nobody one by one.
+pub const SIGNERS: u32 = 6;
 
-/// A number: below 32 one of the words that the runtime knows (a bit in `Power::words`), from 32 on an app's.
+/// A number: below 32 one of the words that the runtime knows (a bit in `Power::words`), from 32 on an app's, or the name of an act (`settings.order`).
 pub type Word = u32;
 pub const READ: Word = 0;
 pub const WRITE: Word = 1;
@@ -50,6 +54,8 @@ pub const MODERATE: Word = 10;
 pub const VOUCH: Word = 11;
 /// Come in by oneself.
 pub const ENTER: Word = 12;
+/// Put a keyring of one's own in the place of another, like for like. Everybody may: only a rule at `/` about it is asked.
+pub const RENEW: Word = 13;
 pub const FIRST_APP: Word = 32;
 const fn bits(words: &[Word]) -> u32 {
     let (mut m, mut i) = (0, 0);
@@ -90,6 +96,14 @@ pub const INVITATION: u16 = 1024;
 pub const ORG: u16 = 2048;
 /// Who is in it another log says.
 pub const ELSEWHERE: u16 = 4096;
+// What kind of key or account it is, as whoever writes the rows knows it. It is no right: nobody is asked for it
+/// A passkey. A keyring that is none is a code.
+pub const PASSKEY: u16 = 4;
+/// A code of the owner's that is no keyring.
+pub const CODE: u16 = 8192;
+/// The account of an agent that a host runs. Like what works for somebody it is none of a crowd, and counts only where it is named.
+pub const HOSTED: u16 = 16384;
+pub const KINDS: u16 = PASSKEY | CODE | HOSTED;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Limit {
@@ -133,54 +147,144 @@ pub struct Row {
     pub may: Vec<Power>,
 }
 
+/// Somebody whom an `agree` names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Whom {
+    /// Whoever is in this set.
+    Set(u32),
+    /// Whoever was given this word here, or above it in the same place that governs itself.
+    Word(Word),
+}
+
+// By which keys somebody agrees (`Agree::keys`)
+pub const BY_CODE: u8 = 1;
+pub const BY_DEVICE: u8 = 2;
+pub const BY_PASSKEY: u8 = 4;
+// What else an `agree` says (`Agree::says`)
+/// What works for somebody counts by the head.
+pub const EACH_AGENT: u8 = 1;
+/// Whoever asks for it counts as none, nor does what works for them.
+pub const NOT_AUTHOR: u8 = 2;
+/// By the signatures of one entry: there each key that is named itself is one.
+pub const TOGETHER: u8 = 4;
+/// It is for some statements, and writing or ending a rule is none of them.
+pub const NO_RULES: u8 = 8;
+/// It says more that the module has no use for: a time, some statements, a page, or where the voices stand.
+pub const MORE: u8 = 16;
+/// `need` in `of` is a part of those who say yes or no, and not of all.
+pub const OF_VOICES: u8 = 32;
+
+/// So many of all in `counted` agree, each once however many of these they are. With `of`: more than `need` in `of` parts of them. Who counts the voices
+/// tells the ids of the rules that are met; who has one says `voters.rs`.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Agree {
+    pub need: u16,
+    pub of: u16,
+    /// So many, or so many in `least_of` parts, have to say something at least.
+    pub least: u16,
+    pub least_of: u16,
+    /// 0: by any.
+    pub keys: u8,
+    pub says: u8,
+    pub counted: Vec<Whom>,
+    /// Who may stop what was agreed, or takes the place of voters that are gone. They don't count, and who comes in among them or leaves is as much for the
+    /// rule to decide.
+    pub guarded: Vec<Whom>,
+}
+impl Agree {
+    pub fn is(&self, says: u8) -> bool {
+        self.says & says != 0
+    }
+    /// Whether it asks no more than that one who has a word does it: then whoever uses the word meets it (`voters::uses`).
+    pub fn is_use(&self) -> bool {
+        (self.need, self.of, self.least, self.keys) == (1, 0, 0, 0) && !self.is(NOT_AUTHOR | TOGETHER | NO_RULES | MORE) && self.counted.iter().all(|w| matches!(w, Whom::Word(_)))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Way {
     /// The power is given at this place or below it.
     Here,
-    /// It is given together with the word that governs the page: in one row of somebody's own, or by one set.
-    Governs,
-    /// It is given on the page itself.
-    Page,
-    /// It is given for all that begins right beside this place (`games/*` for `games/7`).
-    Beside,
-    /// So many of a set agree. With `of`: `need` in `of` parts of all who are in it, and one more than that isn't whole.
-    Agree { set: u32, need: u16, of: u16, wait: u64 },
-    /// The same of all who hold a word on the page.
-    Holders { word: Word, need: u16, of: u16, wait: u64 },
+    /// The power gives `govern` too, and is given strictly above this place.
+    Above,
+    /// Enough of these people agree.
+    Agree(Agree),
     /// Whoever comes in was given `read` somewhere, by themselves or in a set that doesn't take in everybody.
     Named,
 }
 impl Way {
     pub fn counts(&self) -> bool {
-        matches!(self, Way::Agree { .. } | Way::Holders { .. })
+        self.kind() == grants::Way::Agree
+    }
+    pub fn kind(&self) -> grants::Way {
+        match self {
+            Way::Here => grants::Way::Here,
+            Way::Above => grants::Way::Above,
+            Way::Agree(_) => grants::Way::Agree,
+            Way::Named => grants::Way::Named,
+        }
+    }
+    /// Who counts, and who is guarded without counting.
+    pub fn voices(&self) -> [&[Whom]; 2] {
+        match self {
+            Way::Agree(a) => [&a.counted, &a.guarded],
+            _ => [&[], &[]],
+        }
     }
 }
 
-/// Why a rule is there, for whoever may change it.
-pub const PLAIN: u8 = 0;
-/// A topic with a history of its own begins here: what is given between it and the page stops.
-pub const BEGINS: u8 = 1;
-/// A rule of the page's quorum under which a person puts a keyring of theirs in the place of another, like for like, without the others.
-pub const RENEWS: u8 = 2;
+/// The words of apps, and the acts, that a rule holds back.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Apps {
+    All,
+    These(Vec<Word>),
+}
 
+/// So many rules can stand at one place.
+pub const MAX_RULES: usize = 16;
+
+/// Of several that name a word all have to be met, each by one of its ways. One without ways is a seal.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Rule {
-    pub kind: u8,
+    pub id: Id,
     pub words: u32,
-    /// Every word of an app too.
-    pub apps: bool,
+    pub apps: Apps,
+    /// It holds back giving these words to this set, and not having them. 0: nobody in particular. With `admit` it holds back giving them anything.
+    pub to: u32,
+    pub fixed: bool,
     pub ways: Vec<Way>,
 }
 impl Rule {
-    /// Whether it holds back even what somebody was given on the page together with `govern`. Few places have such a rule, and every private topic one that lets it pass.
-    pub fn firm(&self) -> bool {
-        self.counts() || !self.ways.iter().any(|w| matches!(w, Way::Governs | Way::Page))
+    pub fn names(&self, w: Word) -> bool {
+        if w < 32 {
+            return self.words >> w & 1 == 1;
+        }
+        match &self.apps {
+            Apps::All => true,
+            Apps::These(some) => some.contains(&w),
+        }
     }
+    /// Whether it says how this word is used. What is about giving it to somebody isn't.
     pub fn about(&self, w: Word) -> bool {
-        if w < 32 { self.words >> w & 1 == 1 } else { self.apps }
+        self.to == 0 && self.names(w)
+    }
+    /// A word that it names, for whoever is told of it.
+    pub fn first(&self) -> Word {
+        match &self.apps {
+            _ if self.words != 0 => self.words.trailing_zeros(),
+            Apps::These(some) => some.first().copied().unwrap_or(GOVERN),
+            Apps::All => GOVERN,
+        }
     }
     pub fn counts(&self) -> bool {
         self.ways.iter().any(Way::counts)
+    }
+    pub fn sealed(&self) -> bool {
+        self.ways.is_empty()
+    }
+    /// Only who stands above its place ends it.
+    pub fn fast(&self) -> bool {
+        grants::holds_fast(self.sealed(), self.fixed)
     }
 }
 
@@ -355,126 +459,108 @@ impl Row {
         o
     }
 }
+/// The rules of a place, as `authority-rows.ts` writes them from the registers:
+///
+/// ```text
+/// rules = n u8, then n rules by their ids in ascending order, each id once
+/// rule  = id      32 bytes
+///         flags   u8     1: fixed, 2: every word of an app and every act
+///         words   u32    bits of the runtime's words: `read` 0 … `moderate` 10, `vouch` 11, `enter` 12, `renew` 13. `*` has those of all words that can be
+///                        given, and neither `enter` nor `renew`
+///         to      u32    the number of a set: whom giving is held back to. 0: the rule isn't about giving
+///         n u8, n words  u32 each, from 32 on: words of apps, and acts. None with flag 2
+///         n u8, n ways
+/// way   = 0                                         here
+///       | 1                                         above
+///       | 2   need u16   of u16   least u16   least_of u16   keys u8   says u8   whom   whom
+///                                                   so many agree: of whom they count, and who is guarded and doesn't count
+///       | 4                                         named
+/// whom  = n u8, then n of: kind u8, u32             0: the number of a set, 1: a word, for whoever was given it
+/// keys  = 1: a code, 2: a device, 4: a passkey; 0: any
+/// says  = 1: agents count by the head, 2: whoever asks for it doesn't count, 4: by the signatures of one entry, 8: not for writing or ending rules,
+///         16: more that isn't said here (`voteMs`, `waitMs`, `votes`, `from`, `acts`), 32: `need` in `of` is of
+///         those who say yes or no
+/// ```
+///
+/// All numbers are little-endian. `of` is 0 where `need` is a number of people, else more than `need` in `of` parts have to agree; `least` and `least_of` are the
+/// same for how many have to say something, and both 0 where the rule doesn't ask for that. A number that doesn't fit
+/// is written as the highest: the module doesn't count who agreed, it only looks whether enough are left. Those whom an `agree` names one by one are
+/// in a set of its own, and those of its `stop` and `fallback` in another. A place without rules has no row.
 pub fn read_rules(b: &[u8]) -> Option<Vec<Rule>> {
     let mut r = Reader::new(b);
-    let rules = (0..r.u8())
-        .map_while(|_| {
-            r.1.then(|| Rule {
-                kind: r.u8(),
-                words: r.u32(),
-                apps: r.u8() == 1,
-                ways: (0..r.u8())
-                    .map_while(|_| {
-                        r.1.then(|| match r.u8() {
-                            0 => Way::Here,
-                            1 => Way::Governs,
-                            2 => Way::Page,
-                            3 => Way::Beside,
-                            4 => Way::Agree { set: r.u32(), need: r.u16(), of: r.u16(), wait: r.u64() },
-                            6 => Way::Named,
-                            _ => Way::Holders { word: r.u32(), need: r.u16(), of: r.u16(), wait: r.u64() },
-                        })
-                    })
-                    .collect(),
+    let mut known = true;
+    let mut rules: Vec<Rule> = Vec::new();
+    for _ in 0..r.u8() {
+        let (id, flags, words, to) = (r.id(), r.u8(), r.u32(), r.u32());
+        let some: Vec<Word> = (0..r.u8()).map(|_| r.u32()).collect();
+        known &= flags < 4 && some.iter().all(|w| *w >= FIRST_APP) && (flags & 2 == 0 || some.is_empty()) && rules.last().is_none_or(|o| o.id < id);
+        let ways = (0..r.u8())
+            .map(|_| match r.u8() {
+                0 => Way::Here,
+                1 => Way::Above,
+                2 => {
+                    let (need, of, least, least_of, keys, says) = (r.u16(), r.u16(), r.u16(), r.u16(), r.u8(), r.u8());
+                    let [counted, guarded] = [read_whom(&mut r), read_whom(&mut r)];
+                    known &= counted.is_some() && guarded.is_some() && keys < 8 && says < 64;
+                    Way::Agree(Agree { need, of, least, least_of, keys, says, counted: counted.unwrap_or_default(), guarded: guarded.unwrap_or_default() })
+                }
+                kind => {
+                    known &= kind == 4;
+                    Way::Named
+                }
             })
-        })
-        .collect();
-    r.done().then_some(rules)
+            .collect();
+        rules.push(Rule { id, words, apps: if flags & 2 != 0 { Apps::All } else { Apps::These(some) }, to, fixed: flags & 1 != 0, ways });
+    }
+    (r.done() && known).then_some(rules)
+}
+fn read_whom(r: &mut Reader) -> Option<Vec<Whom>> {
+    let all: Vec<(u8, u32)> = (0..r.u8()).map(|_| (r.u8(), r.u32())).collect();
+    let whom = |(kind, n)| match kind {
+        0 => Some(Whom::Set(n)),
+        1 => Some(Whom::Word(n)),
+        _ => None,
+    };
+    all.into_iter().map(whom).collect()
 }
 pub fn write_rules(rules: &[Rule]) -> Vec<u8> {
     let mut o = alloc::vec![rules.len() as u8];
     for rule in rules {
-        o.push(rule.kind);
+        let some: &[Word] = if let Apps::These(some) = &rule.apps { some } else { &[] };
+        o.extend(rule.id);
+        o.push(rule.fixed as u8 | ((rule.apps == Apps::All) as u8) << 1);
         o.extend(rule.words.to_le_bytes());
-        o.push(rule.apps as u8);
+        o.extend(rule.to.to_le_bytes());
+        o.push(some.len() as u8);
+        for w in some {
+            o.extend(w.to_le_bytes())
+        }
         o.push(rule.ways.len() as u8);
         for way in &rule.ways {
-            let (kind, of, need, parts, wait) = match *way {
-                Way::Here => (0, 0, 0, 0, 0),
-                Way::Governs => (1, 0, 0, 0, 0),
-                Way::Page => (2, 0, 0, 0, 0),
-                Way::Beside => (3, 0, 0, 0, 0),
-                Way::Named => (6, 0, 0, 0, 0),
-                Way::Agree { set, need, of, wait } => (4, set, need, of, wait),
-                Way::Holders { word, need, of, wait } => (5, word, need, of, wait),
-            };
-            o.push(kind);
-            if way.counts() {
-                o.extend(of.to_le_bytes());
-                o.extend(need.to_le_bytes());
-                o.extend(parts.to_le_bytes());
-                o.extend(wait.to_le_bytes())
-            }
-        }
-    }
-    o
-}
-
-// Places
-
-pub const ROOT: &[u8] = b"/";
-pub const TOPICS: &[u8] = b"*";
-/// The place at which a set stands: whoever may give there says who is in it and what it has.
-pub fn set_place(set: u32) -> Vec<u8> {
-    let mut p = b"set ".to_vec();
-    p.extend((0..8).rev().map(|i| b"0123456789abcdef"[(set >> (4 * i) & 15) as usize]));
-    p
-}
-fn topic(place: &[u8]) -> bool {
-    place != ROOT && !place.contains(&b' ')
-}
-/// Whether `place` is `at` or stands above it.
-pub fn above(place: &[u8], at: &[u8]) -> bool {
-    if place == at || place == ROOT {
-        return true;
-    }
-    if !topic(at) || !topic(place) || at == TOPICS {
-        return false;
-    }
-    if place == TOPICS {
-        return true;
-    }
-    let name = place.strip_suffix(b"*").unwrap_or(place);
-    // `shop/` is above `shop/x`, and `shop` above `shop/…`
-    at.len() > name.len() && at.starts_with(name) && (name.ends_with(b"/") || at[name.len()] == b'/')
-}
-/// How far down a place stands: of two that both are above a third, the lower one has the higher number.
-pub fn depth(place: &[u8]) -> usize {
-    if place == ROOT {
-        0
-    } else if place == TOPICS {
-        1
-    } else {
-        let parts = place.iter().filter(|c| **c == b'/').count();
-        if place.ends_with(b"/*") { 2 * parts + 1 } else { 2 * parts + 2 }
-    }
-}
-/// All that stands above `at`, from `/` down, and itself last.
-pub fn way(at: &[u8]) -> Vec<Vec<u8>> {
-    let mut w = alloc::vec![ROOT.to_vec()];
-    if at == ROOT {
-        return w;
-    }
-    if topic(at) && at != TOPICS {
-        w.push(TOPICS.to_vec());
-        for (i, c) in at.iter().enumerate() {
-            if *c == b'/' {
-                w.push(at[..i].to_vec());
-                if &at[i..] != b"/*" {
-                    let mut all = at[..i].to_vec();
-                    all.extend(b"/*");
-                    w.push(all)
+            match way {
+                Way::Here => o.push(0),
+                Way::Above => o.push(1),
+                Way::Named => o.push(4),
+                Way::Agree(a) => {
+                    o.push(2);
+                    for n in [a.need, a.of, a.least, a.least_of] {
+                        o.extend(n.to_le_bytes())
+                    }
+                    o.extend([a.keys, a.says]);
+                    for some in way.voices() {
+                        o.push(some.len() as u8);
+                        for whom in some {
+                            let (kind, n) = match whom {
+                                Whom::Set(n) => (0, n),
+                                Whom::Word(w) => (1, w),
+                            };
+                            o.push(kind);
+                            o.extend(n.to_le_bytes())
+                        }
+                    }
                 }
             }
         }
     }
-    w.push(at.to_vec());
-    w
-}
-/// `games/*` for `games/7`, `*` for `games`.
-pub fn beside(place: &[u8]) -> Vec<u8> {
-    match place.iter().rposition(|c| *c == b'/') {
-        Some(i) if i > 0 => [&place[..i], b"/*"].concat(),
-        _ => TOPICS.to_vec(),
-    }
+    o
 }

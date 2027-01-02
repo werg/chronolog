@@ -6,7 +6,7 @@ publish = false
 license = "MIT"
 description = "How a run may be done: the form of `runs`, who can read under it, and what is never weaker (docs/PRIVATE_COMPUTE.md §3.2, §12.7)"
 
-# No cdylib here: without std that has no panic handler. tools of packages/runs build the module with `cargo rustc --crate-type cdylib --features module`
+# No cdylib here: without std that has no panic handler. tools/build-runs-wasm.ts builds the module with `cargo rustc --crate-type cdylib --features module`
 
 [features]
 # What is proved goes without any of these, and needs no allocator
@@ -15,3 +15,7 @@ default = []
 form = []
 # The exports of runs.wasm, with std's allocator
 module = ["form"]
+
+# Written as the translator to Lean can follow it (the proofs are about this source), which isn't always the shortest way
+[lints.clippy]
+manual_is_multiple_of = "allow"

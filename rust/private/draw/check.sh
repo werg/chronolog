@@ -31,10 +31,16 @@ its size~(k - 1) / 2~k / 2
 pools in order~if !ordered(pool) { return None }~
 only full groups~if sits.len() == n {~if sits.len() <= n {
 nobody comes back~if is_gone(gone, &s.name) { return false }~
-different people~chances = one_before(&chances, drawn, awake - bad, awake - drawn)~chances = one_before(&chances, drawn, awake - bad, awake)
+different people~chances = one_before(&chances, drawn, people - bad, people - drawn)~chances = one_before(&chances, drawn, people - bad, people)
 rounded up~ + (all - 1)) / all~) / all
-redos count~once * (redos as u128 + 1)~once * (redos as u128).max(1)
-new seats count~risk(n + replaced, k~risk(n, k
+larger providers apart~if there > most {~if there > pool.len() {
+new seats count~more_seats(here, replaced, there)~here
+new seats count for the others too~more_seats(seats, replaced, people)~seats
+the worst spread~while heaps <= units {~while heaps < units {
+the other parts' share~units - heaps, need~units, need
+what is still needed~less(need, i)~need
+heaps rounded up~{ bad / grain + parts }~{ bad / grain }
+tries add up~{ spent + now }~{ now }
 RULES
   echo "$n rules, and a test fails without each"
 }

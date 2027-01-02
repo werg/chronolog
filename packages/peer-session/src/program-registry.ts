@@ -78,20 +78,6 @@ export const STANDARD_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'
   [BATCH_INTERPRETER, { registry: 'interpreter', ref: BATCH_INTERPRETER_REF, profile: 'batch-program/v1' }],
 ] as const)
 
-/**
- * The standard programs of releases 0.21.1 to 0.22.4, which were under the root of a log's authority then. They only tell what was signed by then
- * (`AuthorityRoots.signedAs`) and never change: this build's own are above.
- */
-export const REGISTRY_0_22_4: ReadonlyMap<string, Omit<RegistrySegment, 'from'>> = new Map([
-  ['anchor-quorum', { registry: 'finality', ref: 'cas:sha256-ee300263b677e81be7fb7267c1523302c7f828705208f73d2fa100c134b604d3', profile: 'finality-verifier-v1/anchor-quorum' }],
-  ['wasm-native', { registry: 'proof', ref: 'cas:sha256-cfe7b6d370379c29e6c5807f04bd3adfb89bc788b2055370f3e6b9ce6cd78be8', profile: 'wasm-native/v1' }],
-  ['lean-kernel', { registry: 'proof', ref: 'cas:sha256-bd8900dfc7fb74dd94b8ad12dc5bd4aafdc538da05aabfc8a509a9faee897976', profile: 'lean4-kernel/v1' }],
-  ['zk-shown', { registry: 'proof', ref: 'cas:sha256-e5bae1d533efebc288527fbf744a6393203ea211ccf7947de7d160eb011c1966', profile: 'zk-shown/v1' }],
-  ['batch', { registry: 'interpreter', ref: BATCH_INTERPRETER_REF, profile: 'batch-program/v1' }],
-] as const)
-/** The sequence verifier of then (`SEQUENCE_REGISTRY`), which a log had that began under it. */
-export const SEQUENCE_REF_0_22_4 = 'cas:sha256-7cc16971a4548f5d6ed58392c9220e315202e20f80850d177163de6eed00f91a'
-
 /** The byte ABI of a `settled-sequence` verifier program for certificates of `kind`. */
 export const sequenceProfile = (kind: SequenceKind): string => `finality-verifier-v1/sequence/${kind}`
 

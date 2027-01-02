@@ -243,12 +243,14 @@ PC §5.3 has a checker in the manner of CT-Wasm, a compiler and a test. That wou
 
 ### 5.12 The numbers that people are shown (from phase 1)
 
-`risk(n, k, pool, bad)` gives the chance as a power of two, **rounded up**, for drawing `n` *different* people.
+`risk(n, k, pool, bad)` gives the chance as a power of two, **rounded up**, for drawing `n` *different* people. It compares shapes. `risk_of(parts, k, bad)` is the figure for a group that was drawn, where the limit for one provider bends the chances ([phases 2 to 4](PRIVATE_COMPUTE_PHASE2-4.md) §6.2).
 
 | Property | By |
 |---|---|
 | The result is at least the share of all groups with `k` or more bad members | Lean by counting subsets. `bad_group_draws` exists and isn't enough: it counts draws with repetition by a sum that is too large, **7.4 times** for 11-of-21 at 20% and **38 times** for 13-of-31 (calculated). Too large is safe, but a page shouldn't frighten by that much, and comparing shapes by it gives a wrong order |
-| More draws: the chance over `K` groups is at most `K` times one's | Lean |
+| `risk_of` is at least the share of bad groups for any spread of the bad ones over the parts, each set of a part's people being as likely as any other | Lean |
+| The draw can't tell people of one part apart | Lean: the same seats, whoever of a part stands at a place. That `parts` names those parts, and with a seat that passes on: tests over every order of a small pool, and the evaluator |
+| More draws: the chance over several groups is at most the sum of theirs | Lean |
 | The table of PC §12.1 | compared with the function, in a test (`rust/private/draw/tests/draw.rs`) |
 | **What is shown before sealing has the mode, who can read, the shape, the risk at 1, 5 and 20%, the leaks by name and the price, and the number is this function's** (**before value** of `split`) | the page's `means`, with `noHiddenTerms` and `SameEffect` of `@chronolog/ui`: the command carries the `runs` that was read, so a changed one is refused |
 | "Nobody can read this" is never said; it says "unless 11 of these 21 work together" | the sentence follows from `readers` (§5.1), so it can't promise more than the field gives |

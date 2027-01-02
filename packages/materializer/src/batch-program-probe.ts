@@ -1,5 +1,5 @@
 /**
- * What a batch program and the signature check do in any JavaScript engine, for `tools/test-batch-programs.mjs` (Node, Chromium, Firefox, WebKit).
+ * What a batch program and the signature check do in any JavaScript engine, for `tools/test-batch-programs.ts` (Node, Chromium, Firefox, WebKit).
  * Everything that `probeOutcomes` returns has to be the same in each.
  */
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'

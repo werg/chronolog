@@ -17,6 +17,7 @@ import { BatchModules } from '../../peer-session/src/batch-binding.js'
 import { topicPathInTree } from '../../peer-session/src/domain-tree.js'
 import { MAX_WAITING, outerEntry } from '../../peer-session/src/entry-log.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
+import { ruleStatement } from '../../peer-session/src/log-session-rules.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { createInProcessSandbox } from '@chronolog/materializer'
 
@@ -783,7 +784,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     expect(await a.bindTopics([{ ...wrong }])).toMatchObject([{ ok: false, code: 'BATCH_GENESIS_REFUSED' }])
     // An act that says more than that is tried alike
     const { topic: topics, ...own } = wrong, act = { relation: 'bind' as const, topics, exportName: 'default', imports: {}, builtins: {}, ...own }
-    expect(await a.submitAuthority([act, { relation: 'seal', action: 'bind', resource: 't9' }])).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
+    expect(await a.submitAuthority([act, ruleStatement({ at: 't9', may: ['bind'], ways: [] })])).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
     expect(a.bindings()).toEqual([])
     await bindAnyway(a, clock.t, wrong)
     clock.t += 10

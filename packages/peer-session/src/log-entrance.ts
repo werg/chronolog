@@ -143,13 +143,13 @@ export class LogEntrance {
 
   /**
    * Let this waiting device in with a keyring its person enrolled (a recovery code, `enrollKeyring`), which
-   * signs the approval. Under a quorum it signs a proposal, or says yes to the one there is, as its
-   * person's vote: not `applied` while other approvers have to confirm (`LogStanding.approval`).
+   * signs the approval. Where a rule asks others too it signs a proposal, or says yes to the one there is, as its
+   * person's vote: not `applied` while they have to confirm (`LogStanding.approval`).
    */
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean; readonly standing: LogStanding }> {
     const approve = { relation: 'approve_join', principalHex: this.#o.identity.id } as const
     const res = await this.#submit(keyring, () => [approve])
-    if (!res.ok && res.code !== 'AUTHORITY_QUORUM_REQUIRED') throw refusal(res)
+    if (!res.ok && res.code !== 'AUTHORITY_RULE_ASKS') throw refusal(res)
     if (!res.ok) await this.#endorse(keyring, approve)
     const standing = await this.standing()
     return { applied: !standing.waits, standing }

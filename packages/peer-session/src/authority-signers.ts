@@ -33,6 +33,7 @@ import {
 import { AUTHORITY_DOMAIN, bytesToHex, principalOf, hexToBytes, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
+import { placeOfDomain, sealedAt } from './authority-acts.js'
 import { workerOf } from './authority-members.js'
 import type { LogSettings, TopicSettings, VerifierBinding } from './log-session-types.js'
 import { domainsOf, finalityFrom, hasOrder, LogDomains, sameFinality, settlesTopics, verifierBindingProblem, whoOrders, withSegment } from './domain-records.js'
@@ -169,6 +170,23 @@ function finalityIn(hex: string): VerifierBinding | string {
   return verifierBindingProblem(value) ?? (bytesToHex(encodeKernelCbor(value)) === hex ? value as VerifierBinding : 'not in canonical bytes')
 }
 
+/** Who orders some domain now, and who ever did, before anything is changed. */
+export interface Ordering { readonly now: ReadonlySet<string>; readonly ever: ReadonlySet<string> }
+export function orderingNow(regs: AuthorityRegisters): Ordering {
+  const all = [...regs.domainFinality.values()]
+  return { now: new Set(all.flatMap(segments => orderersOf(segments.slice(-1)))), ever: new Set(all.flatMap(orderersOf)) }
+}
+/** Why nobody can let `domain` go on from these segments with `next`, whoever decides it, or null. That its keys are in order and its names known, the fold looks at. */
+export function orderProblem(regs: AuthorityRegisters, { now, ever }: Ordering, domain: string, segments: readonly FinalitySegment[], next: FinalitySegment): string | null {
+  const last = segments.at(-1)!
+  // What goes back with a step may leave other times to be set again, and no sealed rule keeps a thief in for that
+  if (whoOrders(last.verifier) !== whoOrders(next.verifier) && sealedAt(regs, null, placeOfDomain(domain), ['settings.order']) !== undefined) return `who orders ${domain} is sealed`
+  const here = new Set(orderersOf(segments)), stay = new Set(orderersOf([last]))
+  // Its old batches would stand beside its new ones, and it was let go for a reason
+  const back = orderersOf([next]).find(key => !stay.has(key) && (here.has(key) || (ever.has(key) && !now.has(key))))
+  return back === undefined ? null : `${back.slice(0, 16)} ordered here before and was replaced`
+}
+
 /**
  * What each topic sets and the finality segments of each domain after `step`, or why it can't be. It begins a new one where `orders` reaches: in the
  * domains it names and those that follow them (`changed`). So it does in every other that has an order: whoever orders names the log's last step in
@@ -181,8 +199,7 @@ export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<st
 } | SignersRefusal {
   const refuse = (reason: string): SignersRefusal => ({ code: 'SIGNERS_INVALID', reason })
   const finality = new Map<string, readonly FinalitySegment[]>(), settings = new Map<string, TopicSettings>(regs.settings), changed: string[] = []
-  const all = [...regs.domainFinality.values()]
-  const ordering = new Set(all.flatMap(segments => orderersOf(segments.slice(-1)))), ordered = new Set(all.flatMap(orderersOf))
+  const ordering = orderingNow(regs)
   for (const [topic, hex] of Object.entries(orders)) {
     const own = regs.settings.get(topic)
     if (own === undefined) return refuse(`no domain ${topic}`)
@@ -192,14 +209,10 @@ export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<st
     settings.set(topic, { ...own, order })
   }
   for (const record of new LogDomains(settings).all) {
-    const { domain } = record, segments = regs.domainFinality.get(domain)!, last = segments.at(-1)!, next = finalityFrom(record, settings.get(domain)!, nowMs + 1, step)
+    const { domain } = record, segments = regs.domainFinality.get(domain)!, last = segments.at(-1)!, next = finalityFrom(record, settings.get(domain)!, nowMs + 1, { step })
     if (!sameFinality(last, next)) {
-      // What goes back with a step may leave other times to be set again, and no seal keeps a thief in for that
-      if (whoOrders(last.verifier) !== whoOrders(next.verifier) && regs.isSealed('settings.order', domain)) return refuse(`who orders ${domain} is sealed`)
-      const here = new Set(orderersOf(segments)), now = new Set(orderersOf([last]))
-      // Its old batches would stand beside its new ones, and it was let go for a reason
-      const back = orderersOf([next]).find(key => !now.has(key) && (here.has(key) || (ordered.has(key) && !ordering.has(key))))
-      if (back !== undefined) return refuse(`${back.slice(0, 16)} ordered here before and was replaced`)
+      const problem = orderProblem(regs, ordering, domain, segments, next)
+      if (problem !== null) return refuse(problem)
       changed.push(domain)
     } else if (!hasOrder([last])) continue
     finality.set(domain, withSegment(segments, next))
@@ -231,7 +244,7 @@ export function endsAfter(log: string, regs: AuthorityRegisters, made: ReadonlyM
     if (atMs >= nowMs) return refuse(`${domain} goes on from a time before the step`)
     if (atMs < last.from - 1) return refuse(`${domain} went on after that time already`)
     const { goesOn: _, ...rule } = last
-    out.set(domain, [...segments, { ...rule, from: atMs + 1, step, goesOn: { votes, atMs: nowMs } }])
+    out.set(domain, [...segments, { ...rule, from: atMs + 1, by: { step }, goesOn: { votes, atMs: nowMs } }])
   }
   return out
 }

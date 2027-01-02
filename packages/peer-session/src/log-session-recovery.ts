@@ -19,6 +19,7 @@ import { encodeCheckpointBundle, type LogCheckpointBase } from './log-session-ch
 import { rootNamed, rootsList, showRoot, signersOf } from './signed-root.js'
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
 import { errorMessage } from './log-session-wire-limits.js'
+import type { SessionJudging } from './log-session-judging.js'
 import type { LogSession } from './log-session.js'
 import { compareCopies, endCopy, sendCopy, type CopiesDiffer, type CopyRequest, type HostLacks } from './log-copies.js'
 import { asSent, shownOpenly, signerKeys, type EntryLogs, type KeptEntry } from './entry-log.js'
@@ -69,7 +70,7 @@ export interface LogSessionRecoveryAccess {
   readonly cas: ContentAddressedStore | undefined
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
-  readonly contentGone: LogSession['contentGone']
+  readonly contentGone: SessionJudging['contentGone']
   readonly holdFact: LogSession['holdFact']
 }
 

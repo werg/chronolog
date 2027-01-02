@@ -223,7 +223,7 @@ Salting is the default: `putDerivationNode(cas, node, 'public')` rejects an unsa
 A claim is a member's word that a derivation has an output. It is an ordinary command, and whoever wrote the command says it: there is no signature besides the log's own, and nothing to relay for somebody else.
 
 ```ts
-{ action: 'claim', kind: 'build' | 'publication', drvRef, outputRef, runtime }   // on $builders
+{ action: 'claim', kind: 'build' | 'publication', drvRef, outputRef, runtime }   // on $builders. A third kind, 'execution', is below
 ```
 
 | Kind | Derivation | Output |
@@ -267,6 +267,32 @@ Mirrors serve content by its hash and no claims: a claim counts by who may write
   - **In a private domain** a run comes to the same as in a public one: it names the files and lists it writes by their own hashes, and nothing in its record depends on the group's key.
     The claim also says where the sealed copies lie (`context.sealed`), for the readers of the domain alone, since the claim is sealed too.
 
+## Runs that somebody else makes
+
+A member can have a named other one run something: a server of their own, or a friend's. The input can be sealed to that executor. All of it is commands on `$builders`; the forms of request, box, output and opening are in `@chronolog/derivations/runs`. What is decided here stands in `packages/derivations/src/execution-rules.ts`, which the program is bundled from and the models run.
+
+| Command | Who | Input | Refused with |
+|---|---|---|---|
+| `serve` | a member, for themselves | `{ key, maxFuel }`: their ML-KEM-768 key in base64, and the most fuel for a run. `{ key: null }` ends it | `invalid_executor`, `executor_limit` (256) |
+| `request` | a member | `{ request, deadlineMs }` | `invalid_request` (also if it is given more than 30 days), `executor_unknown`, `executor_distrusted`, `fuel_over`, `deadline_passed`, `request_exists`, `request_limit` (64 open for each asker, 1,024 without a claim in all) |
+| `claim`, `kind: 'execution'` | the executor whom the request names | `{ kind, drvRef, outputRef, mode, output, runtime }` | `invalid_claim`, `request_not_found`, `not_the_executor`, `request_refused`, `claimed_already`, `other_mode`, `late`, `units_over`, `claim_limit` |
+| `refuse` | the executor, before a claim and the deadline | `{ request, code }`: `unreadable`, `other_run`, `incomplete`, `too_much`, `terms` or `busy` | `request_not_found`, `not_the_executor`, `request_refused`, `claimed_already`, `late`, `invalid_refusal` |
+| `missing` | the asker, once, while the claim's time runs | `{ request }` | `request_not_found`, `not_a_party`, `not_claimed`, `asked_already`, `late` |
+| `show` | the executor, after `missing` and in time | `{ request, output }` | `request_not_found`, `not_the_executor`, `not_asked`, `late`, `invalid_output` |
+| `open` | asker or executor of a sealed request | `{ request, opening }` | `request_not_found`, `not_a_party`, `invalid_opening` |
+
+Guests need `guests: true` in the config for each of them. Who is distrusted can't serve, ask or claim (`signer_distrusted`).
+
+- **What is claimed** is 40 bytes in hex: a hash of the result, and the units of fuel. `drvRef` is the request's id, `output` the content itself, sealed if the request is. Nobody may claim 40 bytes `ff`: that is what checkers say of an output that can't be had or opened.
+- **Deadlines hold.** The program asks `ctx.before(deadlineMs)`, so the voters close the domain past it, and a claim can't be dated back afterwards ([finality](FINALITY.md)).
+- **A request ends one way:** claimed, refused or late. Once it was refused or is late, the same may be asked again.
+- **Accepted** is a claim after `executionWindowMs` (24 hours unless the config says otherwise, from a minute to 30 days) without an open challenge. It can be challenged for as long as it stands, also after that.
+- **An output that nobody gets.** An executor can claim the right bytes and keep the content back. The asker then says `missing`, and the executor has one more window to `show` it. Silence loses: the claim is `withheld`, and never accepted. Nobody is distrusted for that alone, since no one else can tell who is right. If what is shown doesn't open, or somebody else can't get it, they challenge with `ff`, and the verifiers judge. Once it was shown, the time to challenge starts anew.
+- **Room:** 256 execution claims are kept for each executor, apart from their other claims. One whose time is over and which isn't in dispute makes room for a new one, and its request goes with it. Of the requests without a claim the oldest ended one makes room.
+- **Nothing is asked again by itself.** If a run fails or is late, the asker asks anew, or asks somebody else.
+
+`query { kind: 'executors' }` names who serves. `{ kind: 'request', id, atMs }` gives one request with its claim (`said`) and its `state`, `{ kind: 'requests', state, atMs }` all in a state: `open`, `late`, `refused`, `claimed`, `disputed`, `refuted`, `withheld`, `doubted` (the executor is distrusted), `accepted`. `atMs` is the time up to which the domain is final, `session.finality().finalThroughMs`, and never the clock: nothing writes that a time is over. Without it `late`, `withheld` and `accepted` aren't told.
+
 ## Verification policy
 
 `evaluateClaims(derivation, entries, policy, replayFn?, sanctionedSigners?)` decides whether a derived output is usable and says on what basis:
@@ -288,17 +314,19 @@ A challenge is a command on `$builders`:
 
 The command's author is the challenger, and `claim` is the id of a claim that stands in `$builders`. The reducer never re-derives anything itself. One challenge exists per claim, and each challenger may hold at most `maxOpenChallenges` (default 8) open.
 
-**Quorum resolution is an explicit governance policy, not independent computational proof.** Eligible verifiers re-derive outside consensus, and each says what they got:
+**What resolves a challenge is an explicit governance policy, not independent computational proof.** That two people got different outputs shows that they disagree, not who is wrong, so a challenge alone decides nothing. Eligible verifiers re-derive outside consensus, and each says what they got:
 
 ```ts
 { action: 'vote', challenge: id, outputRef, runtime }
 ```
 
-Builders, auditors, `verifiers` and whoever may `bind` there are eligible. Guests aren't, unless the config says `guests: true`. The claim's author, the challenger and any distrusted key are not. One verifier has one vote in a round. The first output that `quorum` (minimum 2) distinct verifiers agree on resolves the challenge:
+Builders, auditors, `verifiers` and whoever may `bind` there are eligible. Guests aren't, unless the config says `guests: true`. The claim's author, the challenger and any distrusted key are not. One verifier has one vote in a round. The first output that enough of them agree on resolves the challenge, and the verdict says that it rests on their word (`basis: 'claimed'`):
 
 - `claim-refuted`: the challenger was right, and the claim's signer is sanctioned;
 - `claim-upheld`: the challenge was false, and the challenger is sanctioned;
-- `both-refuted`: the quorum found a third output, and both parties are sanctioned.
+- `both-refuted`: they found a third output, and both parties are sanctioned.
+
+How many are enough says `verdict` in `configure`, a rule as the log's own decisions have them ([powers](POWERS.md)): `{ need: 2 }` unless said otherwise, a number up to 64, or more than a part of the named verifiers, `{ need: [2, 3] }`. `kinds` has other rules for claims of a kind: `{ need: 2, kinds: { execution: { need: 3 } } }`. Each of them has to take two voices or more, and whatever the rule says, one voice never settles anything. No `voteMs`: nothing here counts by itself.
 
 A verifier who voted for a different output is sanctioned as well. Every replica folds the same ops in canonical order, so all peers agree once they hold the refutation and its evidence.
 
@@ -319,7 +347,7 @@ The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.o
 
 A bug in a reducer, the replay engine, the bundler or a verifier can make honest parties disagree, so no verdict is final.
 
-- **Reopen:** `{ action: 'reopen', challenge, outputRef?, runtime?, evidence? }` reopens a settled or faulted verdict. It must bring something new: the vote of a verifier who has not voted on it before, a verifier `runtime` (version) not used before, or an `evidence` ref not cited before. An identical re-challenge is rejected (`reopen_not_new`). The new round needs its own quorum. When it settles, the previous round's sanctions are lifted, and everyone now shown wrong is sanctioned: the claim's signer, the challenger, or a voter of any round. At most 8 rounds per challenge.
+- **Reopen:** `{ action: 'reopen', challenge, outputRef?, runtime?, evidence? }` reopens a settled or faulted verdict. It must bring something new: the vote of a verifier who has not voted on it before, a verifier `runtime` (version) not used before, or an `evidence` ref not cited before. An identical re-challenge is rejected (`reopen_not_new`). The new round needs enough voices of its own. When it settles, the previous round's sanctions are lifted, and everyone now shown wrong is sanctioned: the claim's signer, the challenger, or a voter of any round. At most 8 rounds per challenge.
 - **Fault, not fraud:** whoever may `bind` there declares `{ action: 'fault', fn, challenges, notes? }`, naming the buggy function's hash. Every sanction those verdicts applied is lifted, no one is sanctioned instead, and the verdicts become `faulted`. `$builders.faults[fn]` flags every derivation using `fn`. Clients re-derive those whatever their policy, under the fixed version. A faulted verdict can be reopened once a fixed verifier exists.
 - Every peer folds the same ops in canonical order, so all of them agree on each round, lift and fault.
 
@@ -329,11 +357,11 @@ A bug in a reducer, the replay engine, the bundler or a verifier can make honest
 
 ## Design notes and trade-offs
 
-- **Why there are no deadlines.** Nothing waits on a timeout. Author time is self-asserted and could be backdated anyway. An open quorum challenge simply stays open, and every verdict can be reopened.
-- **No single party flips state.** The quorum is at least 2 and excludes both parties, and the vote of somebody who may `bind` counts as one vote. Until the quorum lands, a challenge changes nothing on-log. A client with a quorum-trust policy keeps its fast path: a lone false challenger cannot degrade it.
+- **What has a deadline.** A requested run and the time in which a claim of it can't be accepted yet: voters close the domain past them. A challenge has none. It simply stays open until enough verifiers agree, what it is about isn't accepted meanwhile, and every verdict can be reopened.
+- **No single party flips state.** It takes at least two verifiers and neither party, and the vote of somebody who may `bind` counts as one vote. Until enough agree, a challenge sanctions nobody. A client with a quorum-trust policy keeps its fast path: a lone false challenger cannot degrade it.
 - **Local before global.** Each client acts on its own recomputation at once (it uses its own output and distrusts the signer locally). The on-log sanction comes later and applies to everyone.
-- **Rejected alternatives.** Administrator-only confirmation lets one key flip a verdict. In-consensus re-derivation for small derivations would split the fuel and dependency model into two cases. Timeouts that settle unanswered challenges are not objective.
-- **Future work: proofs for disputes.** Claims are settled by quorum plus reopen, and cautious clients re-derive locally. Two options would let one bounded step settle a dispute:
+- **Rejected alternatives.** Administrator-only confirmation lets one key flip a verdict. In-consensus re-derivation for small derivations would split the fuel and dependency model into two cases. A timeout that settles an unanswered challenge would let whoever keeps the verifiers quiet win.
+- **Future work: proofs for disputes.** Claims are settled by verifiers' votes plus reopen, and cautious clients re-derive locally. Two options would let one bounded step settle a dispute:
   - **Per-module derivation chains:** one drv per bundled module or chunk, so a dispute re-runs one module in consensus.
   - **WASM execution checkpoints:** a Merkle root over linear memory and machine state every K instructions, with one-step re-execution. This is general but a large job.
 - **Governance stays trusted.** Administrators choose who may verify. A compromised administrator quorum can appoint colluding verifiers. That risk is the same as for any change to the log's authority.

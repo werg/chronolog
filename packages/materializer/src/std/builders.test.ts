@@ -121,6 +121,32 @@ describe('chronolog/builders on a page log', () => {
     expect(Object.keys(vm.state().distrusted).sort()).toEqual([bob, dan])
   })
 
+  it('a log says how many verifiers settle it, also by kind, and never fewer than two', async () => {
+    const { vm, claim, vote } = await disputed()
+    const configure = (input: Record<string, JsonValue>) => vm.reduce(admin, { action: 'configure', ...input })
+    for (const verdict of [
+      { need: 1 }, { need: 65 }, { need: 2, kinds: { execution: { need: 1 } } }, { need: 3, kinds: { build: { need: 1 } } }, { need: 2, kinds: { audit: { need: 2 } } },
+      // One of the three who are named would do
+      { need: [1, 4] }, { need: 2, kinds: { publication: { need: [1, 4] } } }, { need: 2, voteMs: 60_000 }, { need: [1, 2], of: 'voices', voteMs: 60_000 }, { need: 2, kinds: [] }, {}, null, 2,
+    ] as JsonValue[]) expect(await configure({ verdict }), JSON.stringify(verdict)).toMatchObject(no('invalid_builders_input'))
+    expect(await configure({ verdict: { need: 2, kinds: { build: { need: 3 } } } })).toMatchObject({ ok: true, events: [{ payload: { verdict: { need: 2, kinds: { build: { need: 3 } } } } }] })
+    for (const who of [cas1, dan]) await vote(who, '3')
+    expect(vm.state().challenges[claim]!.status).toBe('open')
+    await vote(admin, '3')
+    expect(vm.state().challenges[claim]!.status).toBe('claim-refuted')
+  })
+
+  it('a part of those who are named is never one voice, however few are left of them', async () => {
+    const { vm, claim, vote } = await disputed()
+    // Cas and Dan, without the two parties. More than a third of them is one
+    expect(await vm.reduce(admin, { action: 'configure', verifiers: [cas1, dan, eve], verdict: { need: [1, 3] } })).toMatchObject({ ok: true })
+    expect(await vm.reduce(admin, { action: 'configure', verifiers: [cas1, dan] })).toMatchObject({ ok: true })
+    await vote(cas1, '3')
+    expect(vm.state().challenges[claim]!.status).toBe('open')
+    await vote(dan, '3')
+    expect(vm.state().challenges[claim]!.status).toBe('claim-refuted')
+  })
+
   it('nobody gets rid of a claim by making many: a new one takes the place of one of theirs that is a month old', async () => {
     const claims = Object.fromEntries(Array.from({ length: 256 }, (_, i) => [i.toString(16).padStart(64, '0'), { signer: ann, kind: 'build', drvRef: ref('1'), outputRef: ref('5'), runtime: `${i}`, atMs: i, opId: 'x' }]))
     const vm = await builders({ claims })

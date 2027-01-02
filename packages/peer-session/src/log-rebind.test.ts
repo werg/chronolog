@@ -156,7 +156,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     // The authority refuses it too, whatever the client checked
     const unbound = await a.session.submitAuthority([{ relation: 'rebind', topics: ['nowhere'], module: v2, exportName: 'default', imports: {}, builtins: {}, from: { programHash: before!, revision: 0 } }])
     expect(unbound).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_UNBOUND' })
-    expect((await a.session.submitAuthority([{ relation: 'seal', action: 'bind', resource: 'board' }])).ok).toBe(true)
+    expect((await a.session.submitAuthority([{ relation: 'rule', at: 'board', may: ['bind'], ways: [] }])).ok).toBe(true)
     expect(await a.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
     expect(boundHash(a.session)).toBe(before)
   }, 120_000)
@@ -333,7 +333,7 @@ describe('the interpreter a binding runs under', () => {
     expect(binding()).toMatchObject({ interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF })
     await post(a.session, 'one')
     expect((await a.session.submitAuthority([
-      { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: other, profile: REDUCER_SANDBOX_PROFILE },
+      { relation: 'registry_entry', at: '/', registry: 'interpreter', name: 'other-js', ref: other, profile: REDUCER_SANDBOX_PROFILE },
       { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'other-js'].sort() },
     ])).ok).toBe(true)
     // The same module under another interpreter is another program
@@ -343,7 +343,7 @@ describe('the interpreter a binding runs under', () => {
     expect(boundHash(a.session)).not.toBe(before)
     await post(a.session, 'two')
     // Rotating its entry moves no binding: the topic keeps the ref it resolved to
-    expect((await a.session.submitAuthority([{ relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: QUICKJS_INTERPRETER_REF, profile: REDUCER_SANDBOX_PROFILE }])).ok).toBe(true)
+    expect((await a.session.submitAuthority([{ relation: 'registry_entry', at: '/', registry: 'interpreter', name: 'other-js', ref: QUICKJS_INTERPRETER_REF, profile: REDUCER_SANDBOX_PROFILE }])).ok).toBe(true)
     await post(a.session, 'three')
     expect(binding()?.interpreterRef).toBe(other)
     // Bound again under the name, it runs what the name stands for now

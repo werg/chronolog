@@ -110,6 +110,35 @@ it('reads committed private files in a suspended quantum and reopens against the
   expect(second.output).toMatchObject({ status: 'exited', stdout: 'AB', commands: [] })
 })
 
+it('goes on once nothing came in time, and waits no more while it works', async () => {
+  // Waits 1 s, works for longer than a step, waits again, and says how that went
+  const { cas, descriptor } = await fixture(`(local $n i32) (local $got i32)
+    (local.set $got (call $wait (i32.const 1000)))
+    (local.set $n (i32.const 2000))
+    (loop $work (br_if $work (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (local.set $got (i32.add (local.get $got) (i32.mul (call $wait (i32.const 500)) (i32.const 2))))
+    (i32.store8 (i32.const 512) (i32.add (i32.const 48) (local.get $got)))
+    (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 1))
+    ${check('(call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16))')}`)
+  type Output = { status: string; waitReason?: string; waitTimeoutMs?: number | null; checkpointRoot?: string; stdout: string }
+  const step = async (elapsedMs: number, checkpointRoot?: string, deliveries: JsonValue[] = []): Promise<Output> => {
+    const quantum = { entry: '_start', quantumFuel: 1_000, ...(checkpointRoot === undefined ? {} : { checkpointRoot, deliveries }) }
+    return (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { timeMs: 5_000 + elapsedMs, elapsedMs, quantum } })).output as unknown as Output
+  }
+  let last = await step(0)
+  expect(last).toMatchObject({ status: 'suspended', waitTimeoutMs: 1000 })
+  expect(last.waitReason).not.toBe('quantum')
+  // It works now: each step ends with its fuel, until it waits anew for the whole time
+  last = await step(1000, last.checkpointRoot)
+  let worked = 0
+  for (; last.waitReason === 'quantum' && worked < 100; worked++) last = await step(1000, last.checkpointRoot)
+  expect(worked).toBeGreaterThan(1)
+  expect(last).toMatchObject({ status: 'suspended', waitTimeoutMs: 500 })
+  // What comes in time is its answer
+  expect(await step(1100, last.checkpointRoot, [{ kind: 'message', data: 'go' }])).toMatchObject({ status: 'exited', stdout: '2' })
+  expect(await step(1500, last.checkpointRoot)).toMatchObject({ status: 'exited', stdout: '0' })
+})
+
 it('restores a large open file from a linked checkpoint after the drive changes', async () => {
   const { cas, drive, run } = await fixture(`${check(open(64, 11))} ${wait} ${read.slice(read.indexOf('(i32.store'))}`)
   const initial = drive('A'.repeat(100_000))

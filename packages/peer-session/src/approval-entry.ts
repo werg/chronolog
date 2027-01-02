@@ -123,7 +123,7 @@ export function entryKind(readers: readonly EntryReader[], now: () => number = D
 }
 
 /**
- * An entry that another key of the person approved, in another window (`ApprovalRule.need`). This one shows it from what is signed as well, and signs along: so
+ * An entry that another key of the person approved, in another window (`AskedFirst.need`). This one shows it from what is signed as well, and signs along: so
  * neither window gets anything into the log that the other didn't show.
  */
 export function alsoKind(readers: readonly EntryReader[], now: () => number = Date.now): ApprovalKind {

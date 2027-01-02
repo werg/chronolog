@@ -2,17 +2,20 @@
  * What a session does for an entry that somebody approves (`log-approver.ts`), and for the rule that asks for it (docs/APPROVALS.md).
  * A file of its own: most pages never load it.
  */
-import { bytesToHex, hexToBytes, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, isTemplate, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { draftParts, encodeEntry, readEntry, type EntryDraft, type RootVote } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { agreesOf, SIGNERS, type Held, type Place, type Rule, type RuleRow } from '@chronolog/authority'
 import type { ApprovalObject } from './approval.js'
+import type { RuleRegisters } from './authority-acts.js'
 import { writeStatement } from './authority-relations.js'
-import { admitKeyringAs, approversOf, AUTHORITY_DOMAIN, displayNameKey, said, type ApprovalRule, type AuthorityAssertion, type AuthoredEntry, type AuthorityRegisters } from './datalog-authority.js'
+import { admitKeyringAs, AUTHORITY_DOMAIN, deviceSubjectOf, displayNameKey, said, type AuthorityAssertion, type AuthoredEntry, type AuthorityRegisters } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { votesDomain } from './entry-log.js'
 import { alsoApproved, sealApproved, signsAlso, type ApprovedSigner, type Approver } from './log-approver.js'
 import { declarations, type LogSessionAuthoringAccess } from './log-session-authoring.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
+import { agree, ruleStatement } from './log-session-rules.js'
 import type { LogSession } from './log-session.js'
 import { programBytes, proposalBytes, releaseBytes } from './named-bytes.js'
 
@@ -20,9 +23,10 @@ export { sealApproved }
 
 const random = (): Uint8Array => globalThis.crypto.getRandomValues(new Uint8Array(32))
 
-/** `approver`, with whom this device signs along where an approval takes two keys and nobody else was named. */
-export function withDevice(approver: Approver, regs: Pick<AuthorityRegisters, 'approval' | 'signers'> | undefined, device: LogPrincipalIdentity): Approver {
-  return (regs?.approval?.need ?? 1) === 1 || approver.also !== undefined || !(device.id in regs!.signers.devices) ? approver : alsoApproved(approver, signsAlso(device))
+/** `approver`, with whom this device signs along where a rule takes a key of a device beside the one in the window, and nobody else was named. */
+export function withDevice(approver: Approver, regs: RuleRegisters | undefined, device: LogPrincipalIdentity): Approver {
+  const me = deviceSubjectOf(device.id), asks = (rule: RuleRow): boolean => agreesOf(rule).some(({ together, keys, of }) => together === true && keys?.join() === 'device' && of.includes(me))
+  return approver.also !== undefined || regs === undefined || ![...regs.rules.values()].some(asks) ? approver : alsoApproved(approver, signsAlso(device))
 }
 
 interface Asks { readonly logId: string; readonly creator: PrincipalId; readonly approver: Approver }
@@ -67,14 +71,71 @@ export async function askApprover(
   return { draft: { ...draft, approved: { from: signer.askedFrom }, ...(approver.also === undefined ? {} : { along: [principalIdSync(approver.also)] }) }, signer }
 }
 
-/** What to say, one entry each, so that `rule` stands: whoever approves under it is let in first. `approved`: the entry that takes an approval where a rule stands. */
-export function ruleChanges(regs: AuthorityRegisters | undefined, rule: ApprovalRule | null): readonly { readonly says: readonly AuthorityAssertion[]; readonly approved: boolean }[] {
-  const next = rule === null ? null : { ...rule, on: [...new Set(rule.on)].sort(), ...(rule.by === undefined ? {} : { by: [...new Set(rule.by.map(principalOf))].sort() }) }
-  const out = next === null || regs === undefined || regs.signers.need !== null ? [] : approversOf(regs, next).filter(key => !regs.devices.has(principalOf(key)))
-  return [
-    ...(out.length > 0 ? [{ says: out.flatMap(key => admitKeyringAs(key, 'owner', 'approval', false)), approved: false }] : []),
-    ...(canonicalJson(next) === canonicalJson((regs?.approval ?? null) as JsonValue) ? [] : [{ says: [{ relation: 'approval', approval: next } as const], approved: true }]),
+/** Who is asked first (`LogApplicationSession.askFirst`). */
+export interface AskedFirst {
+  /** The page that may ask: what another one gets signed counts for nothing. */
+  readonly origin: string
+  /** Whose approval counts, by their keys. Left out: the owner's passkeys that sign for the log. A log that a group has names them. */
+  readonly by?: readonly string[]
+  /** Two keys of the owner: the passkey in the window, and a device that signs for the log or a second passkey. */
+  readonly need?: 2
+}
+/** What takes an approval at a guarded place: its programs, its releases, where those come from, and taking back what was written. */
+const GUARDED: readonly Held[] = ['bind', 'release', 'sources', 'withdraw']
+
+/** Whether a rule asks for nothing but an approval in a window, or the second key beside it, or for the log's signers in its place. */
+const asksWindow = (rule: Rule): boolean => agreesOf(rule).some(a => a.from !== undefined || (a.together === true && a.keys?.join() === 'device')) && rule.ways.every(w => typeof w === 'object' && (w.agree.together === true || w.agree.of.join() === SIGNERS))
+const sameRule = ({ at, may, to, ways, fixed }: Rule): string => canonicalJson({ at, may, to: to ?? null, ways, fixed: fixed ?? false } as unknown as JsonValue)
+
+/**
+ * What to say so that whatever changes at the places `on` is approved first, by `ask`; null: no longer. `lets` goes first, in an entry of its own: whoever approves has to be in. Said again it takes
+ * in a passkey that came since. Some of what changes a guarded place is said elsewhere: at `/` which branch somebody gets, and which log stands behind a name whose releases a program
+ * may follow; and in the whole domain what is taken back. A rule there goes along with the first place that needs it, and ends with the last.
+ */
+export function approvalChanges(regs: AuthorityRegisters, on: readonly Place[], ask: AskedFirst | null): { readonly lets: readonly AuthorityAssertion[]; readonly changes: readonly AuthorityAssertion[] } {
+  const { signers } = regs, group = signers.need !== null
+  if (ask !== null && group && ask.by === undefined) throw Object.assign(new Error('APPROVAL_NOBODY: a group has this log, so the rule names whose approval counts (`by`)'), { code: 'APPROVAL_NOBODY' })
+  const passkeys = ask?.by?.map(key => principalOf(key)) ?? Object.entries(signers.proofs).flatMap(([key, kind]) => (kind === 'passkey' ? [principalOf(key)] : []))
+  if (ask !== null && passkeys.length === 0) throw Object.assign(new Error('APPROVAL_NOBODY: nobody of this log could approve anything: it takes a passkey that signs here'), { code: 'APPROVAL_NOBODY' })
+  const of = passkeys.map(deviceSubjectOf), devices = Object.keys(signers.devices).map(key => deviceSubjectOf(principalOf(key)))
+  const rules = (at: Place, may: readonly Held[]): readonly Rule[] => {
+    if (ask === null) return []
+    const window = { together: true, from: ask.origin } as const, asGroup = group ? [agree({ of: [SIGNERS], need: 'signers' })] : []
+    const first: Rule = { at, may, ways: [agree({ of, need: 1, keys: ['passkey'], ...window }), ...asGroup] }
+    if (ask.need === undefined) return [first]
+    if (devices.length === 0 && of.length < 2) throw Object.assign(new Error('APPROVAL_NOBODY: nobody could approve anything: it takes a second key of the owner'), { code: 'APPROVAL_NOBODY' })
+    // A rule beside the first one, which asks for the window, asks for the second key: a device, which no window has, or two of the passkeys. A key that a rule names counts as itself, whoever's it is
+    const second = [...(devices.length === 0 ? [] : [agree({ of: devices, need: 1, keys: ['device'], together: true })]), ...(of.length < 2 ? [] : [agree({ of, need: 2, keys: ['passkey'], ...window })])]
+    return [first, { at, may, ways: [...second, ...asGroup] }]
+  }
+  const windowsAt = (at: Place, may: readonly Held[]): readonly RuleRow[] =>
+    (regs.ruleAt.get(at) ?? []).flatMap(id => regs.rules.get(id) ?? []).filter(rule => rule.may.join() === may.join() && asksWindow(rule)).sort((a, b) => a.ways.length - b.ways.length || (sameRule(a) < sameRule(b) ? -1 : 1))
+  const put = (at: Place, may: readonly Held[], wanted: readonly Rule[]): readonly AuthorityAssertion[] => {
+    const have = [...windowsAt(at, may)], left = wanted.filter(rule => {
+      const same = have.findIndex(row => sameRule(row) === sameRule(rule))
+      if (same >= 0) have.splice(same, 1)
+      return same < 0
+    })
+    return [...left.map((rule, i) => ruleStatement({ ...rule, ...(have[i] === undefined ? {} : { instead: have[i].id }) })), ...have.slice(left.length).map(({ id }) => ({ relation: 'end', id }) as const)]
+  }
+  const places = [...new Set(on)].sort(), isBranch = (at: Place): boolean => /(?:^| )branch [^ ]+$/u.test(at), isTopic = (at: Place): boolean => at !== '/' && !at.includes(' ')
+  const all = [...new Set([...places, ...regs.ruleAt.keys()])]
+  /** The rules that stand elsewhere for guarded places, each once for all of them: which place, and about what. */
+  const beside: readonly (readonly [at: Place, may: Held, needs: (at: Place) => boolean])[] = [
+    ['/', 'route', isBranch], ['/', 'sources', isTopic],
+    // What was written is taken back in its whole domain, as an id alone doesn't say which topic it is of. The act is held back and not `moderate`: giving somebody that word takes no approval
+    ...[...new Set(places.flatMap(at => (isTopic(at) && !isTemplate(at) && regs.domainOf(at) !== at ? [regs.domainOf(at)] : [])))].map(name => [name, 'withdraw', (at: Place) => isTopic(at) && !isTemplate(at) && at !== name && regs.domainOf(at) === name] as const),
   ]
+  const stillNeeds = (needs: (at: Place) => boolean): boolean => all.some(at => needs(at) && (places.includes(at) ? ask !== null : windowsAt(at, GUARDED).length > 0))
+  const changes = [
+    ...places.flatMap(at => put(at, GUARDED, rules(at, GUARDED))),
+    ...beside.flatMap(([at, may, needs]) => (!places.some(needs) || (ask === null && stillNeeds(needs)) ? [] : put(at, [may], rules(at, [may])))),
+  ]
+  const out = ask === null || group ? [] : passkeys.filter(key => !regs.devices.has(key))
+  return {
+    lets: out.flatMap(key => admitKeyringAs(key, 'owner', 'approval', false)),
+    changes,
+  }
 }
 
 /** What the approval window wants to look at, as far as the log has it (`LogApplicationSession.approvalObject`). */

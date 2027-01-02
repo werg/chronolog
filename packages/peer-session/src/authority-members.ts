@@ -31,8 +31,6 @@ export interface Members {
   readonly devices: ReadonlyMap<string, ReadonlyMap<string, true>>
   /** What works for an account: keys and jobs, removed ones too. */
   readonly workers: ReadonlyMap<string, ReadonlyMap<string, true>>
-  /** Those kept for a scope. */
-  readonly keyrings: ReadonlyMap<string, ReadonlyMap<string, true>>
   /** Members with their ends: of each group, and of each cohort of people's own grants (`isOwnCohort`). */
   readonly members: ReadonlyMap<string, ReadonlyMap<string, number>>
   /** The other way round: which groups and own cohorts somebody, or a set, is in. */
@@ -55,7 +53,7 @@ export interface MemberChanges {
   readonly ways: boolean
 }
 
-export const setTarget = (subject: string, target: string): string => `${subject}\u0000${target}`
+const setTarget = (subject: string, target: string): string => `${subject}\u0000${target}`
 const NOWHERE: readonly Until[] = []
 
 /** Whom a key acts for: its account's subject, or itself. */
@@ -82,7 +80,7 @@ class Nested<V> {
 }
 
 const EMPTY: Members = {
-  devices: new LayeredMap(), workers: new LayeredMap(), keyrings: new LayeredMap(), members: new LayeredMap(), memberOf: new LayeredMap(), setGrants: new LayeredMap(),
+  devices: new LayeredMap(), workers: new LayeredMap(), members: new LayeredMap(), memberOf: new LayeredMap(), setGrants: new LayeredMap(),
   leading: new LayeredMap(), ends: new LayeredMap(),
 }
 const NO_REGISTERS: MemberRegisters = {
@@ -100,7 +98,6 @@ const count = <K>(of: LayeredMap<K, number>, key: K, by: 1 | -1): void => {
 export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_REGISTERS, now: MemberRegisters): Members & { readonly changes: MemberChanges } {
   const devices = new Nested(before.devices)
   const workers = new Nested(before.workers)
-  const keyrings = new Nested(before.keyrings)
   const members = new Nested(before.members)
   const memberOf = new LayeredMap(before.memberOf), setGrants = new LayeredMap(before.setGrants)
   const leading = new LayeredMap(before.leading), ends = new LayeredMap(before.ends)
@@ -149,12 +146,10 @@ export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_R
   for (const hex of keysChanged(was.revoked, now.revoked)) touch(hex)
   for (const who of keysChanged(was.banned, now.banned)) people.add(personOf(was, who)).add(personOf(now, who))
   for (const hex of keysChanged(was.keyringScopes, now.keyringScopes)) {
-    const [a, b] = [was.keyringScopes.get(hex), now.keyringScopes.get(hex)]
-    if (a === b) continue
-    const device = deviceSubjectOf(hex)
-    if (a !== undefined) keyrings.change(a, k => k.delete(device))
-    if (b !== undefined) { keyrings.change(b, k => k.set(device, true)); named.add(keyringSubject(b)) }
-    people.add(device)
+    const scope = now.keyringScopes.get(hex)
+    if (was.keyringScopes.get(hex) === scope) continue
+    if (scope !== undefined) named.add(keyringSubject(scope))
+    people.add(deviceSubjectOf(hex))
   }
   for (const account of keysChanged(was.joinGroups, now.joinGroups)) {
     people.add(`acct:${account}`)
@@ -190,5 +185,5 @@ export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_R
 
   // What works for somebody may do more or less when they may
   for (const who of [...people]) for (const subject of workers.all.get(who)?.keys() ?? []) people.add(subject)
-  return { devices: devices.all, workers: workers.all, keyrings: keyrings.all, members: members.all, memberOf, setGrants, leading, ends, changes: { people, named, ways } }
+  return { devices: devices.all, workers: workers.all, members: members.all, memberOf, setGrants, leading, ends, changes: { people, named, ways } }
 }

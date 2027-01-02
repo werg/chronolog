@@ -3,6 +3,10 @@
   "flags": "-C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=65536",
   "sources": [
     "rust/core/Cargo.toml",
+    "rust/core/grants/Cargo.toml",
+    "rust/core/grants/src/lib.rs",
+    "rust/core/places/Cargo.toml",
+    "rust/core/places/src/lib.rs",
     "rust/core/rights/Cargo.toml",
     "rust/core/rights/src/gained.rs",
     "rust/core/rights/src/index.rs",
@@ -10,8 +14,9 @@
     "rust/core/rights/src/may.rs",
     "rust/core/rights/src/rows.rs",
     "rust/core/rights/src/state.rs",
+    "rust/core/rights/src/voters.rs",
     "rust/core/rights/src/wasm.rs"
   ],
-  "sourceSha256": "ff6c6edb4457b34893f3dab47b8cf7e71653afa1bad6114efb9a637203f8a3ec",
-  "wasmSha256": "3c30d2a7ab867293cac36714ed35b89386587b786a0d9f9b7c2a72164b9d011d"
+  "sourceSha256": "8367297d0b33f3f202ac8ba9679282345ec216b67cb320a69dba6cd7fa604d2e",
+  "wasmSha256": "3a59a5fcd7b86b89456fcbe1525f2a332fab0b2900abe43e480590fb9cc6381a"
 }

@@ -13,3 +13,9 @@ places = ["dep:sha2"]
 
 [dependencies]
 sha2 = { version = "=0.10.9", default-features = false, optional = true }
+
+# Written as the translator to Lean can follow it (the proofs are about this source), which isn't always the shortest way
+[lints.clippy]
+manual_div_ceil = "allow"
+implicit_saturating_sub = "allow"
+len_zero = "allow"

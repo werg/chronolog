@@ -7,18 +7,15 @@ import type { DomainLogGenesis } from './log-session-types.js'
 import type { VotersThen } from './voting-periods.js'
 import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority, each where it counts; index registers by time. */
-import type { Ballot, LawStands, LogEntry, LogRules, Standing, WhoMay } from '@chronolog/kernel'
+import { FoldInterruptedError, type Ballot, type LawStands, type LogEntry, type LogRules, type Standing, type WhoMay } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { COMMAND_WORD, isLogWord, isWord, PROGRAM_WORD } from '@chronolog/protocol'
 import { isLawShown, shownId } from './laws.js'
-import { isSomebody, NOT_HELD, PAGE, targetKind, topicTarget } from '@chronolog/authority'
+import { agreesOf, isSomebody, NOT_HELD, PAGE, targetKind, topicTarget } from '@chronolog/authority'
 import { can as canOn, capsOf, holdsWithin, withinUntil, type AuthorityState } from './authority-rights.js'
 import { domainFactKey, factsNamedIn, signedInAs, trusting,
   AuthorityRegisters,
   applyAuthorityEntry,
-  approvedHere,
-  approverKey,
-  mayVoice,
   voterName,
   authorityPrincipals,
   interpreterRefusal,
@@ -49,6 +46,10 @@ import { domainFactKey, factsNamedIn, signedInAs, trusting,
 import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { signersOf } from './signed-root.js'
+import { placeOfDomain, targetOfName } from './authority-acts.js'
+import { rulesAsked } from './log-session-rules.js'
+import { decisionTopic } from './votes-binding.js'
+import { kindsOf } from './authority-values.js'
 import { laneOfPolicy, settlesTopics } from './domain-records.js'
 import { holdsFromMs, VOTING_PERIODS } from './periods.js'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -66,7 +67,7 @@ export interface AuthorityAt {
  */
 export function resourceTarget(logId: string, resource: string): string {
   if (resource === logId || resource === PAGE) return PAGE
-  return /^(?:keys|branch|topic):/u.test(resource) && targetKind(resource) !== null ? resource : `topic:${resource}`
+  return /^(?:keys|branch|topic):/u.test(resource) && targetKind(resource) !== null ? resource : targetOfName(resource)
 }
 
 /**
@@ -122,7 +123,7 @@ export function rightsChanged(before: AuthorityRegisters, next: AuthorityRegiste
   const listed = (was: ReadonlySet<string>, is: ReadonlySet<string>): boolean => [...keysChanged(was, is)].some(key => was.has(key) !== is.has(key))
   const until = (a: { readonly untilMs?: number }, b: { readonly untilMs?: number }): boolean => a.untilMs === b.untilMs
   return moved(before.grants, next.grants, until, grant => isNew(grant.subject)) || moved(before.groupMembers, next.groupMembers, until, m => isNew(m.member)) ||
-    listed(before.cuts, next.cuts) || moved(before.roleDefs, next.roleDefs, (a, b) => a.caps.join() === b.caps.join(), () => true) || moved(before.capabilities, next.capabilities, () => true) ||
+    moved(before.rules, next.rules, () => false) || moved(before.roleDefs, next.roleDefs, (a, b) => a.caps.join() === b.caps.join(), () => true) || moved(before.capabilities, next.capabilities, () => true) ||
     moved(before.circles, next.circles, () => false, () => true) || moved(before.revoked, next.revoked, () => true) || moved(before.removedPeople, next.removedPeople, () => true) || listed(before.banned, next.banned)
 }
 
@@ -524,7 +525,7 @@ export class LogAuthorityView {
     // A role names the anchor holders whose capabilities on the page include all of it (`signsAs`)
     const setOf = (regs: AuthorityRegisters, at: number): SignerSegment => {
       const out = new Set(keys)
-      for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, at)) out.add(p)
+      for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, PAGE, at)) out.add(p)
       return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy)
     }
     const start = this.#startRegisters(), segments: SignerSegment[] = [setOf(start, Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0)]
@@ -561,7 +562,7 @@ export class LogAuthorityView {
         else if (v.from === voters.at(-1)!.from) voters[voters.length - 1] = v
       }
       for (const signer of new Set(voters.flatMap(v => v.groups[0]!))) {
-        const open = stops.find(s => s.signer === signer && s.untilMs === undefined), may = !stopsVoting(genesis, regs, signer, atMs)
+        const open = stops.find(s => s.signer === signer && s.untilMs === undefined), may = !stopsVoting(genesis, regs, signer, PAGE, atMs)
         if (may && open !== undefined) open.untilMs = atMs + 1
         else if (!may && open === undefined) stops.push({ signer, fromMs: atMs + 1 })
       }
@@ -575,7 +576,7 @@ export class LogAuthorityView {
   presentVoters(policy: Pick<ResolvedSettlement, 'keys' | 'oneLiarIn'>, ms: number, asOfMs: number): Omit<VotersThen, 'policy'> {
     const regs = this.registersAt(asOfMs), genesis = authorityGenesisOf(this.#genesis), { groups, liars, seed } = votersFrom(regs, policy, ms)
     return { seed, groups: groups.map(signers => {
-      const stopped = signers.filter(key => stopsVoting(genesis, regs, key, asOfMs))
+      const stopped = signers.filter(key => stopsVoting(genesis, regs, key, PAGE, asOfMs))
       return { signers, liars, ...stopped.length === 0 ? {} : { stopped } }
     }) }
   }
@@ -688,14 +689,14 @@ export class LogAuthorityView {
         const standing = this.standing(entry, topic, domain, place)
         if (standing === null) return null
         if (standing.guest?.account != null) session.signedIn(entry)
-        const approved = regs.approval?.on.includes(topicTarget(topic)) === true ? approvedHere(regs, entry) : undefined, ballot = this.#ballot(entry.by, topic, domain, at)
+        const approved = this.#approved(entry, topic, at.state), ballot = this.#ballot(entry.by, topic, at)
         return { ...standing, ...(approved === undefined ? {} : { approved }), ...(ballot === undefined ? {} : { ballot }) }
       },
       standsAs: entry => this.#standsAs(entry, regs, dateMs),
       domainOf: name => this.domainOf(name, placeMs ?? position),
       reserved: (name, binds = false) => { const own = regs.settings.get(name); return regs.bindingOf(name) !== undefined || (!binds && own !== undefined && own.by === undefined) },
       introduces: (author, account, topic) => introducing(genesis, regs, author, account, topic, domain, timeMs),
-      interpreter: name => (interpreterRefusal(regs, name, domain, timeMs + 1) === null ? registryAt(regs, name, timeMs + 1)?.ref ?? null : null),
+      interpreter: name => (interpreterRefusal(regs, name, domain, timeMs + 1) === null ? registryAt(regs, name, timeMs + 1, placeOfDomain(domain))?.ref ?? null : null),
       source: name => regs.domainSources.get(domainSourceKey(domain, name)) ?? null,
       signers: () => ({ log: hexToBytes(logId), signers: signersOf(logId, regs) }),
       lawShown: (program, law) => this.lawShown(program, law, place),
@@ -703,15 +704,38 @@ export class LogAuthorityView {
     }
   }
 
-  /** Which open vote on a proposal of this log `topic` is of (its second part names it), where the voices stand in `domain`, and who `author` is there. */
-  #ballot(author: PrincipalId, topic: string, domain: string, { registers, timeMs }: AuthorityAt): Ballot | undefined {
-    if (registers.quorum?.votes !== domain) return undefined
-    const vote = topic.split('/')[1], p = [...registers.proposals.values()].find(p => p.vote !== undefined && p.vote === vote)
-    if (p === undefined || p.passed !== undefined || timeMs > p.expiresAtMs) return undefined
-    return {
-      vote: p.vote!, kinds: [...new Set(p.assertions.map(a => a.relation))].sort(), openedMs: p.proposedAtMs, expiresMs: p.expiresAtMs, people: p.people!,
-      voter: mayVoice(authorityGenesisOf(this.#genesis), registers, p, author) ? voterName(this.#genesis.logId, approverKey(registers, author)) : null,
+  /** What counts voices: it is here as soon as a rule or a proposal needs it (`needsMore`). */
+  #decides(): NonNullable<AuthorityCheck['decides']> {
+    const decides = this.#check()?.decides
+    if (decides === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'DECIDES_NOT_LOADED' })
+    return decides
+  }
+
+  /** Whether whoever signed `entry` was asked about it by the page that the rules for `topic` name, in an approval window. Undefined where none asks for that. */
+  #approved(entry: LogEntry, topic: string, state: AuthorityState): boolean | undefined {
+    const { regs } = state
+    if (regs.rules.size === 0) return undefined
+    // A second key is asked for by a rule beside that of the window (`AskedFirst.need`)
+    const rules = rulesAsked(regs, 'bind', topic).filter(rule => agreesOf(rule).some(({ together }) => together === true)), asks = rules.map(({ id }) => id)
+    return !rules.some(rule => agreesOf(rule).some(({ from }) => from !== undefined)) ? undefined : entry.approved === true && this.#decides().metByEntry(state, asks, entry).length === asks.length
+  }
+
+  /** Which ballot of an open proposal of this log `topic` is of, where voices stand in a domain of their own (`<votes>/<vote>`), and who `author` is in it. */
+  #ballot(author: PrincipalId, topic: string, { registers, state, timeMs }: AuthorityAt): Ballot | undefined {
+    if (registers.proposals.size === 0 || !topic.includes('/')) return undefined
+    for (const p of registers.proposals.values()) for (const ballot of p.ballots) {
+      const { vote, rule, at, rolls } = ballot, row = registers.rules.get(rule)
+      if (vote === undefined || row === undefined) continue
+      const way = agreesOf(row).findIndex(({ votes }) => votes !== undefined && `${topic}/`.startsWith(`${decisionTopic(votes, vote)}/`)), people = rolls[way]
+      if (typeof people !== 'number') continue
+      if (ballot.passed !== undefined || timeMs > p.expiresAtMs) return undefined
+      const { openedAt, voterIn } = this.#decides(), voter = voterIn(state, p, ballot, way, author)
+      return {
+        vote, at, people, kinds: [...new Set(p.assertions.flatMap(kindsOf))].sort(), openedMs: openedAt(p, row), expiresMs: p.expiresAtMs,
+        voter: voter === null ? null : voterName(this.#genesis.logId, at, voter),
+      }
     }
+    return undefined
   }
 
   /** Whether `principalHex` writes anything now, in `domain` or on the whole page (`holdsWithin`). */

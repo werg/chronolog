@@ -12,6 +12,7 @@
     "tools/**/*.ts",
     "bench/**/*.ts",
     "examples/**/*.ts",
+    "specs/tla/*.ts",
     "vitest.config.ts",
     "vitest.bench.config.ts"
   ]

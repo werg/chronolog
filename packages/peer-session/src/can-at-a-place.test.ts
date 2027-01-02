@@ -3,6 +3,7 @@ import { ANYONE, PAGE, SIGNED_IN } from '@chronolog/authority'
 import type { EntryStatement } from '@chronolog/kernel'
 import { admitAs, type AuthorityAssertion } from './datalog-authority.js'
 import { createLogIdentity } from './log-session.js'
+import { onlyHere, ruleStatement } from './log-session-rules.js'
 import { circleOf, rightsFold } from './rights-fold.fixture.js'
 import { createSourceReducerHost } from './test-reducer-host.js'
 
@@ -56,7 +57,7 @@ describe('a right at a place', () => {
     say(owner, admitAs(cem.publicKeyHex, 'admin', undefined, [{ role: 'writer', target: 'topic:crm' }]))
     const asks = [can('write'), can('bind'), can('bind', { at: '/' }), can('bind', { at: 'notes' })]
     expect((await told(cem, 'crm', asks)).said).toEqual([true, true, true, true])
-    say(owner, [{ relation: 'target_policy', target: 'topic:crm', inherit: false }])
+    say(owner, [ruleStatement(onlyHere('crm'))])
     expect((await told(cem, 'crm', asks)).said).toEqual([true, false, true, true])
     expect((await told(owner, 'crm', asks)).said).toEqual([true, true, true, true])
   }, 60_000)

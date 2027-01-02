@@ -2,9 +2,10 @@ import type { LogDraft, LogDraftOptions, LogDraftsApi, LogDraftText } from './lo
 import { errorDetails, SessionError } from './operation-error.js'
 import { otherBuild } from './port-protocol.js'
 import { ROOT_TOPIC, setOwn, type StepName } from '@chronolog/canonical'
-import { PAGE, topicTarget } from '@chronolog/authority'
+import { PAGE } from '@chronolog/authority'
 import type { WhoMay } from '@chronolog/kernel'
 import { rightsBehind } from './asked-right.js'
+import { targetOf, targetOfName } from './authority-acts.js'
 import type { AuthorityAt } from './log-authority-view.js'
 import type { BlobReference } from './content.js'
 import type {
@@ -86,10 +87,10 @@ function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Re
   return out
 }
 
-/** What a client learns beforehand of `whoMay`: of `self` at each of `topics` and wherever a grant or a cut is, of the others on the page. */
+/** What a client learns beforehand of `whoMay`: of `self` at each of `topics` and wherever a grant or a rule is, of the others on the page. */
 function wireRights(self: string, { whoMay, at: { registers } }: { readonly whoMay: WhoMay; readonly at: AuthorityAt }, topics: readonly string[]): WireRights {
   const mine: Record<string, readonly string[]> = {}, page: Record<string, readonly string[]> = {}
-  for (const at of new Set([PAGE, ...topics.map(topicTarget), ...[...registers.grants.values()].map(({ target }) => target), ...registers.cuts])) setOwn(mine, at, whoMay.words(self, at))
+  for (const at of new Set([PAGE, ...topics.map(targetOfName), ...[...registers.grants.values()].map(({ target }) => target), ...[...registers.ruleAt.keys()].flatMap(place => targetOf(place) ?? [])])) setOwn(mine, at, whoMay.words(self, at))
   for (const who of registers.devices.keys()) {
     const words = whoMay.words(who, PAGE)
     if (words.length > 0) setOwn(page, who, words)

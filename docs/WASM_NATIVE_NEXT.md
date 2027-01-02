@@ -11,7 +11,6 @@ Status: a plan of 2026-12-27. It says what is to be built, in which order, and h
 | 2 | [Only our own proof system is left](#2-only-our-own-proof-system-is-left) | a review of the removal | neither Chronolog nor its applications name RISC Zero or SP1 as something that they accept |
 | 3 | [Proofs go on from a saved state](#3-proofs-go-on-from-a-saved-state) | nothing of the others | `print(1+1)` is proved from a Python that has already started, and `import numpy` as a job of several steps |
 | 4 | [Room for large libraries](#4-room-for-large-libraries) | nothing; numpy needs both 3 and 4 | a run with numpy's three largest modules has a folded proof |
-| 5 | [One Rust version of the passes](#5-one-rust-version-of-the-passes) | nothing; best after 3 | the runtime and the proofs use the same code for pausing, fuel and the schedule |
 
 ## Where we stand
 
@@ -198,44 +197,11 @@ table has the module's number, too, and needs room for as many bits.
 - [ ] Every size still has an error of at most 2^-100 for each step (`tests/limits.rs`).
 - [ ] A program of full size whose libraries share C++ exceptions has a proof. Until now only small test programs have one.
 
-## 5. One Rust version of the passes
-
-**Why:** the runtime prepares and schedules programs in TypeScript, and the proofs do the same again in Rust. Wherever the two differ, either a run has no proof, or a proof says something that the runtime wouldn't. With one version there is nothing to differ.
-
-| What it does | Runtime (TypeScript) | Proofs (Rust, `proofs/system/core/src`) |
-| --- | --- | --- |
-| Exceptions | `wasm-exception-lowering.ts` | `exceptions.rs`: **same bytes** for 181 libraries and 636 modules |
-| Atomic instructions, threads | `wasm-threads-lowering.ts` | `side_atomics.rs` |
-| Fuel | `wasm-instrumentation.ts` | `meter.rs` |
-| Pausing | `wasm-pausing.ts` | `stops.rs`: where a program can stop, and what its frames hold |
-| Whose turn it is | `process-schedule.ts` | `schedule.rs` |
-
-One part at a time, from the top to the bottom. For each:
-
-1. The Rust version gives the same bytes as the TypeScript one, or for the schedule the same decisions. Compared on all programs of the image and on random ones.
-2. The runtime calls the Rust version, compiled to WebAssembly.
-3. The TypeScript version is deleted in the same change.
-
-**Conditions**
-
-- **Not slower.** Preparing CPython takes about 3 s today. The passes also work on several threads and on a large program in parts, and that stays.
-- **Not larger for a page that doesn't need it.** The new WebAssembly is loaded only when a program has to be prepared.
-- **Nothing is prepared anew for no reason.** With the same bytes, the programs that devices have kept stay valid.
-- **The other work on pausing goes into the same code.** Before starting on fuel and pausing, ask the session that works on them what is open.
-
-Known differences today: six cases in which the reference refuses what the runtime allows, all in a library's constructor (a process that signals itself, or ends its own thread there). They are safe, since there is no proof. They are mended in the reference when its part comes up.
-
-**Done when**
-
-- [ ] The five TypeScript files are gone, or hold only what calls the Rust version.
-- [ ] The runtime's tests pass unchanged, and preparing CPython and Clang takes no longer than before.
-
 ## Order and way of working
 
 1. **Parts 1 and 2 first**, since they make usable what is built. Part 1 doesn't wait for part 2: it takes 0.11.0, and the next version comes with the next pin.
 2. **Then 3**, beginning with the form of the state. The measurements for part 4 can run beside it, since they only need a machine.
 3. **Then the rest of 4, and numpy** as the test of both.
-4. **Then 5.** Its first piece, exceptions, can come earlier wherever there is a gap.
 
 - **One thing at a time.** One agent works at once. Runs and landings are the coordinator's.
 - **Work lands on main when it is written**, and what the checks find is mended there. The exception is a known hole, by which a device would accept something false: that is closed first, with a test that failed before.

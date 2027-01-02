@@ -11,6 +11,7 @@ import {
   AuthorityRegisters,
   admitAs,
   applyAuthorityEntry,
+  approvedFirst,
   capable,
   createAuthorityEntry,
   createLogIdentity,
@@ -19,10 +20,10 @@ import {
   inviteAccountDigest,
   inviteIdOf,
   MAX_PROPOSALS_PER_ACCOUNT,
+  onlyHere,
   proposalIdOf,
-  quorumApproverAccounts,
-  quorumApproves,
   replayAuthority,
+  ruleStatement,
   signInviteRedeem,
   pageRoleOf,
   signJoinAttestation,
@@ -31,6 +32,8 @@ import {
   type GenesisGrant,
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
+import { quorumRule, speaksAs, wholeCheck } from '../../peer-session/src/authority-page.fixture.js'
+import { approverKey, authorityStateOf } from '../../peer-session/src/datalog-authority.js'
 
 const LOG = 'e'.repeat(64)
 /** What a device doesn't have yet that only signed in as somebody, until more than the host's word says it is theirs. */
@@ -60,7 +63,7 @@ const devices = Array.from({ length: 3 }, () => createLogIdentity())
  * requires approval); every other redemption is refused and changes nothing.
  */
 describe('account-bound invitations (Layer 3)', () => {
-  it('admit only the invited account, with the invite role, in either admission mode', async () => {
+  it('admit only the invited account, with the invite role, whether or not who comes in waits for approval', async () => {
     await fc.assert(fc.asyncProperty(
       fc.constantFrom(...ACCOUNTS),
       fc.constantFrom(...ROLES),
@@ -73,11 +76,11 @@ describe('account-bound invitations (Layer 3)', () => {
         const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
           t += 1
           const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
-          const res = applyAuthorityEntry(genesis, regs, fact.said, t)
+          const res = applyAuthorityEntry(genesis, regs, fact.said, t, wholeCheck)
           if (res.ok) regs = res.registers
           return res.ok
         }
-        if (approval) expect(submit(owner, [{ relation: 'admission_mode', mode: 'approval' }])).toBe(true)
+        if (approval) expect(submit(owner, [ruleStatement(approvedFirst('unnamed'))])).toBe(true)
         expect(submit(owner, [{ relation: 'invite', publicKeyHex: inviteKey.publicKeyHex, role, maxUses: 10, expiresAtMs: 1e12, accountDigest: inviteAccountDigest(LOG, bound) }])).toBe(true)
         const inviteId = inviteIdOf(inviteKey.publicKeyHex)
         // The log never names the account
@@ -116,23 +119,23 @@ describe('account-bound invitations (Layer 3)', () => {
 
 /**
  * Layer 3: a key group's keys go to whoever reads its target (`keys:<group>`): every member while
- * it inherits from the page, whatever its role; below a cut, only the subjects granted on the group
- * (a member's key, or its account) and the page's governors.
+ * what the page gives counts there, whatever its role; under a rule by which only what is given there
+ * counts, only the subjects granted on the group (a member's key, or its account) and the page's governors.
  */
 describe('key groups follow their target (Layer 3)', () => {
-  it('admits by the page role while inheriting, and by a grant on the group below a cut', async () => {
+  it('admits by the page role, and under a rule of the group\'s own by a grant on it', async () => {
     const G = 'a'.repeat(64)
     await fc.assert(fc.asyncProperty(
       fc.array(fc.record({ role: fc.constantFrom(...ROLES), direct: fc.constantFrom<'none' | 'key' | 'account'>('none', 'key', 'account') }), { minLength: 3, maxLength: 3 }),
       fc.boolean(),
-      async (members, cut) => {
+      async (members, own) => {
         const genesis = genesisWith([])
         let regs = AuthorityRegisters.initial(genesis)
         let t = 1_000
         const submit = (assertions: AuthorityAssertion[]) => {
           t += 1
           const fact = createAuthorityEntry({ logId: LOG, author: owner, authorTimeMs: t, assertions })
-          const res = applyAuthorityEntry(genesis, regs, fact.said, t)
+          const res = applyAuthorityEntry(genesis, regs, fact.said, t, wholeCheck)
           if (res.ok) regs = res.registers
           return res.ok
         }
@@ -143,9 +146,9 @@ describe('key groups follow their target (Layer 3)', () => {
             ...(direct !== 'none' ? [{ relation: 'grant' as const, subject, role: 'reader', target: `keys:${G}` }] : []),
           ])).toBe(true)
         })
-        if (cut) expect(submit([{ relation: 'target_policy', target: `keys:${G}`, inherit: false }])).toBe(true)
-        members.forEach(({ direct }, i) => expect(groupAdmits(genesis, regs, G, devices[i]!.id), `${i} ${direct}`).toBe(!cut || direct !== 'none'))
-        // The owner governs: it reads below the cut; a stranger reads nothing
+        if (own) expect(submit([ruleStatement(onlyHere(`keys ${G}`))])).toBe(true)
+        members.forEach(({ direct }, i) => expect(groupAdmits(genesis, regs, G, devices[i]!.id), `${i} ${direct}`).toBe(!own || direct !== 'none'))
+        // The owner governs: it reads under the rule too; a stranger reads nothing
         expect(groupAdmits(genesis, regs, G, owner.id)).toBe(true)
         expect(groupAdmits(genesis, regs, G, issuer.publicKeyHex)).toBe(false)
       },
@@ -154,32 +157,31 @@ describe('key groups follow their target (Layer 3)', () => {
 })
 
 /**
- * Layer 3: while a log requires approval, `approval_scope` decides whom it holds back. Under
- * `every` no attested join gets in on its attestation, named account or not: each becomes a join
- * request. Under `unnamed` (the default) an account the log names (the owner's, one granted on the
+ * Layer 3: where a rule about `enter` asks somebody who lets people in, its ways say whom it holds
+ * back (`approvedFirst`). With `every` no attested join gets in on its attestation, named account or
+ * not: each becomes a join request. With `unnamed`, whose way `named` lets others through, an account the log names (the owner's, one granted on the
  * page) joins on its attestation, and an unnamed one (which reads only as `@signed-in`) waits.
  */
-describe('approval scope (Layer 3)', () => {
+describe('whom a rule about coming in holds back (Layer 3)', () => {
   it('under every, no attestation alone admits; under unnamed, exactly named accounts are admitted', async () => {
     await fc.assert(fc.asyncProperty(
       fc.constantFrom<'unnamed' | 'every'>('unnamed', 'every'),
       fc.array(fc.record({ device: fc.nat({ max: devices.length - 1 }), account: fc.constantFrom('acct:owner', 'mail:ada', 'mail:eve') }), { minLength: 1, maxLength: 4 }),
-      async (scope, attempts) => {
+      async (which, attempts) => {
         const genesis = genesisWith([{ subject: '@signed-in', role: 'reader', target: 'page' }])
         let regs = AuthorityRegisters.initial(genesis)
         let t = 1_000
         const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
           t += 1
           const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
-          const res = applyAuthorityEntry(genesis, regs, fact.said, t)
+          const res = applyAuthorityEntry(genesis, regs, fact.said, t, wholeCheck)
           if (res.ok) regs = res.registers
           return res.ok
         }
         // ada's account is named (a grant); eve's is not
         expect(submit(owner, [{ relation: 'grant', subject: 'acct:mail:ada', role: 'writer', target: 'page' }])).toBe(true)
-        expect(submit(owner, [{ relation: 'admission_mode', mode: 'approval' }])).toBe(true)
-        if (scope === 'every') expect(submit(owner, [{ relation: 'approval_scope', scope }])).toBe(true)
-        expect(regs.approvalScope).toBe(scope)
+        expect(submit(owner, [ruleStatement(approvedFirst(which))])).toBe(true)
+        expect([...regs.rules.values()].map(rule => rule.ways.includes('named'))).toEqual([which === 'unnamed'])
         const named = new Set(['acct:owner', 'mail:ada'])
         for (const { device: i, account } of attempts) {
           const device = devices[i]!
@@ -190,7 +192,7 @@ describe('approval scope (Layer 3)', () => {
             signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: device.publicKeyHex, accountId: account, issuedAtMs: issued, expiresAtMs: issued + 60_000 }),
           }])).toBe(true)
           const admitted = regs.settledJoins.has(device.id)
-          expect(admitted, `${scope} ${account}`).toBe(scope === 'unnamed' && named.has(account))
+          expect(admitted, `${which} ${account}`).toBe(which === 'unnamed' && named.has(account))
           if (!admitted) expect(regs.joinRequests.get(device.id)?.accountId).toBe(account)
         }
       },
@@ -234,7 +236,7 @@ describe('open pages and organization group grants (Layer 3)', () => {
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         t += 1
         const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
-        const res = applyAuthorityEntry(genesis, regs, fact.said, t)
+        const res = applyAuthorityEntry(genesis, regs, fact.said, t, wholeCheck)
         if (res.ok) regs = res.registers
         return res.ok
       }
@@ -309,17 +311,18 @@ describe('open pages and organization group grants (Layer 3)', () => {
 })
 
 /**
- * Layer 3: quorum governance. Under random proposals, endorsements (by members and removed devices)
+ * Layer 3: a rule that several have to agree before anybody governs. Under random proposals, endorsements (by members and removed devices)
  * and approvers leaving, a proposal applies exactly at the fact where the distinct accounts among its
  * endorsers that are still members reach the threshold (several devices of one account count once);
  * a departure that would leave fewer approver accounts than the threshold is refused; the registers'
  * approver view agrees with the authority rules (`can admit`); and a replay reaches the same registers.
- * The approvers are whoever holds `admit` (`holders:admit`). Adversarial admissions by one
+ * The approvers are whoever holds `admit` (`has:admit`). Adversarial admissions by one
  * administrator (spare keys it controls, bound to its own account, a fresh one or none, with any
- * role) never mint an approver: granting admin, or a further device of an approver, is refused (`AUTHORITY_QUORUM_REQUIRED`), and the
- * spares' proposals and endorsements are refused.
+ * role) never mint an approver where more than one has to agree: granting admin, or a further device of an approver, is refused
+ * (`AUTHORITY_RULE_ASKS`). The spares' endorsements are refused. They may propose, as anybody who was let in, and have no voice
+ * in it: two such proposals of one of them stay open.
  */
-describe('quorum governance (Layer 3)', () => {
+describe('governing by agreement (Layer 3)', () => {
   // Four admin devices over three accounts (x holds two), and the owner's account
   const ACCOUNT_OF = ['acct:x', 'acct:x', 'acct:y', 'acct:z'] as const
   // Keys an administrator generates and tries to admit as approvers (actors 5 and 6)
@@ -352,7 +355,7 @@ describe('quorum governance (Layer 3)', () => {
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         t += 1
         const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
-        const res = applyAuthorityEntry(genesis, regs, fact.said, t)
+        const res = applyAuthorityEntry(genesis, regs, fact.said, t, wholeCheck)
         if (res.ok) {
           regs = res.registers
           history.push({ entry: fact.said, timeMs: t })
@@ -361,12 +364,12 @@ describe('quorum governance (Layer 3)', () => {
       }
       const admins = [...devices, issuer]
       expect(submit(owner, admins.flatMap((d, i) => admitAs(d.id, 'admin', ACCOUNT_OF[i]))).ok).toBe(true)
-      expect(submit(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], need: threshold, approvers: 'holders:admit' } }]).ok).toBe(true)
+      expect(submit(owner, [ruleStatement(quorumRule(threshold, { of: ['has:admit'] }))]).ok).toBe(true)
 
       // The model: who is in, and each proposal's endorsers and fate (only actors 0-4 ever approve)
       const actors = [owner, ...admins, ...spares]
       const accountOf = (i: number) => (i === 0 ? 'acct:owner' : ACCOUNT_OF[i - 1]!)
-      const member = new Set([0, 1, 2, 3, 4])
+      const member = new Set([0, 1, 2, 3, 4]), guests = new Set<number>()
       const proposals: { id: string; branch: string; endorsers: Set<number>; account: string; state: 'pending' | 'applied' | 'dropped' }[] = []
       const accounts = (who: Iterable<number>) => new Set([...who].filter(i => member.has(i)).map(accountOf)).size
       let route: string | undefined
@@ -376,29 +379,33 @@ describe('quorum governance (Layer 3)', () => {
           const nonce = n.toString(16).padStart(32, '0')
           const assertions: AuthorityAssertion[] = [{ relation: 'route', key: 'default', branch: `p${n}` }]
           const ok = submit(actors[s.device]!, [{ relation: 'propose', nonce, expiresAtMs: 1e9, assertions }]).ok
-          expect(ok).toBe(member.has(s.device) && s.device <= 4)
+          const guest = guests.has(s.device)
+          expect(ok).toBe(member.has(s.device) || guest)
           if (!ok) continue
-          const p = { id: proposalIdOf(LOG, nonce, assertions), branch: `p${n}`, endorsers: new Set([s.device]), account: accountOf(s.device), state: 'pending' as 'pending' | 'applied' | 'dropped' }
+          const p = { id: proposalIdOf(LOG, nonce, assertions), branch: `p${n}`, endorsers: new Set<number>(guest ? [] : [s.device]), account: guest ? approverKey(regs, actors[s.device]!.id) : accountOf(s.device), state: 'pending' as 'pending' | 'applied' | 'dropped' }
           proposals.push(p)
           if (accounts(p.endorsers) >= threshold) { p.state = 'applied'; route = p.branch }
           const mine = proposals.filter(q => q.state === 'pending' && q.account === p.account)
-          for (const q of mine.slice(0, Math.max(0, mine.length - MAX_PROPOSALS_PER_ACCOUNT))) q.state = 'dropped'
+          for (const q of mine.slice(0, Math.max(0, mine.length - (guest ? 2 : MAX_PROPOSALS_PER_ACCOUNT)))) q.state = 'dropped'
         } else if (s.kind === 'endorse') {
           const p = proposals[s.proposal]
           if (p === undefined) continue
           const ok = submit(actors[s.device]!, [{ relation: 'voice', proposalId: p.id, says: 'yes' }]).ok
-          expect(ok).toBe(p.state === 'pending' && member.has(s.device) && s.device <= 4)
+          expect(ok).toBe(p.state === 'pending' && member.has(s.device))
           if (!ok) continue
           p.endorsers.add(s.device)
           if (accounts(p.endorsers) >= threshold) { p.state = 'applied'; route = p.branch }
         } else if (s.kind === 'admit') {
           const spare = spares[s.spare]!
-          const res = submit(actors[s.by]!, admitAs(spare.publicKeyHex, s.role, s.account !== 'none' ? s.account : undefined))
           // Day to day unless it makes an approver: by the role, or by an account that is one already
           const gated = s.role === 'admin' || s.account === 'acct:x'
+          // Where one is enough, they make another by their own word (below)
+          if (gated && threshold === 1) continue
+          const res = submit(actors[s.by]!, admitAs(spare.publicKeyHex, s.role, s.account !== 'none' ? s.account : undefined))
           expect(res.ok).toBe(member.has(s.by) && !gated)
-          if (member.has(s.by) && gated) expect(res).toMatchObject({ code: 'AUTHORITY_QUORUM_REQUIRED' })
-          expect(quorumApproves(genesis, regs, spare.id)).toBe(false)
+          if (res.ok) guests.add(5 + s.spare)
+          if (member.has(s.by) && gated) expect(res).toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
+          expect(speaksAs(authorityStateOf(genesis, regs), spare.id)).toBe(null)
         } else {
           const i = s.device + 1
           if (!member.has(i)) continue
@@ -416,20 +423,36 @@ describe('quorum governance (Layer 3)', () => {
 
       // The approver view agrees with the evaluator (`admit`, for a member), and with the model
       for (const [i, d] of actors.entries()) {
-        expect(quorumApproves(genesis, regs, d.id), `actor ${i}`).toBe(capable(genesis, regs, d.id, 'admit', 'page', t))
-        expect(quorumApproves(genesis, regs, d.id)).toBe(member.has(i))
+        expect(speaksAs(authorityStateOf(genesis, regs), d.id) !== null, `actor ${i}`).toBe(capable(genesis, regs, d.id, 'admit', 'page', t))
+        expect(speaksAs(authorityStateOf(genesis, regs), d.id) !== null).toBe(member.has(i))
       }
-      expect(quorumApproverAccounts(genesis, regs).size).toBe(accounts(member))
-      const replayed = replayAuthority(genesis, history)
+      expect(new Set(actors.flatMap(d => speaksAs(authorityStateOf(genesis, regs), d.id) ?? [])).size).toBe(accounts(member))
+      const replayed = replayAuthority(genesis, history, wholeCheck)
       expect(replayed.rejected).toBe(0)
       expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(regs.toRecord()))
     }), { numRuns: 25 })
   }, 300_000)
+
+  it('makes an approver by the word of one where one is enough, and not where two are', () => {
+    for (const threshold of [1, 2]) {
+      const genesis = genesisWith([]), [admin] = devices as [LogPrincipalIdentity], spare = spares[0]!
+      let regs = AuthorityRegisters.initial(genesis), t = 1_000
+      const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
+        t += 1
+        const res = applyAuthorityEntry(genesis, regs, createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions }).said, t, wholeCheck)
+        if (res.ok) regs = res.registers
+        return res.ok ? 'ok' : res.code
+      }
+      expect(submit(owner, [...admitAs(admin.id, 'admin', 'acct:x'), ruleStatement(quorumRule(threshold, { of: ['has:admit'] }))])).toBe('ok')
+      expect(submit(admin, admitAs(spare.publicKeyHex, 'admin', 'acct:fresh'))).toBe(threshold === 1 ? 'ok' : 'AUTHORITY_RULE_ASKS')
+      expect(speaksAs(authorityStateOf(genesis, regs), spare.id)).toBe(threshold === 1 ? 'acct:acct:fresh' : null)
+    }
+  })
 })
 
 /**
  * Layer 3: a grant names a device by its principal id (`pid:<64 hex>`, `deviceSubjectOf`): a grant on
- * a cut key group to listed devices' ids gives exactly those people its keys, whatever their page
+ * a key group where only what is given there counts to listed devices' ids gives exactly those people its keys, whatever their page
  * role: a device with an account stands for it, so its other devices have them too; the whole
  * 3,904-hex key is never a subject (the fact is refused and changes nothing); and the subject grammar takes `pid:<entry>` as a device exactly when the entry is 64
  * lowercase hex.
@@ -449,14 +472,14 @@ describe('grants name device keys by principal id (Layer 3)', () => {
           t += 1
           let fact
           try { fact = createAuthorityEntry({ logId: LOG, author: owner, authorTimeMs: t, assertions }) } catch { return false }
-          const res = applyAuthorityEntry(genesis, regs, fact.said, t)
+          const res = applyAuthorityEntry(genesis, regs, fact.said, t, wholeCheck)
           if (res.ok) regs = res.registers
           return res.ok
         }
         members.forEach(({ role, account }, i) => {
           expect(submit(admitAs(devices[i]!.id, role, account))).toBe(true)
         })
-        expect(submit([{ relation: 'target_policy', target: `keys:${G}`, inherit: false }])).toBe(true)
+        expect(submit([ruleStatement(onlyHere(`keys ${G}`))])).toBe(true)
         if (whole !== undefined) {
           const before = regs
           expect(submit([{ relation: 'grant', subject: `pid:${devices[whole]!.publicKeyHex}`, role: 'reader', target: `keys:${G}` }])).toBe(false)

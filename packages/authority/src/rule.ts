@@ -2,10 +2,11 @@
  * How something must be done at a place: the `rule` row (docs/POWERS.md §2.3, §5). This is its form and nothing of its meaning: which rules an act
  * is asked for says the rights module (`rights.ts`), and whether enough agree says `deciding.ts`.
  */
-import { bytesToHex, concatBytes, isBindName, isTopicName, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, isTopicName, sha256Sync, utf8 } from '@chronolog/canonical'
 import { isLogWord, PROGRAM_WORD } from '@chronolog/protocol'
 import { MAX_VOTE_MS, type DecidingRule, type Part } from './deciding.js'
-import { subjectKind, targetKind } from './model.js'
+import { subjectKind } from './model.js'
+import { isPlace, type Place } from './place.js'
 
 /** The id of a row, as hex: of what made it (`rowIdOf`) and its place in that. */
 export type RowId = string
@@ -19,26 +20,10 @@ export function rowIdOf(source: string, index: number): RowId {
   return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/row/v1\0'), utf8(source), at)))
 }
 
-/** `/`, a topic, all that begins right below one (`games/*`), or a key group or branch, alone or of a topic (`keys default`, `crm keys default`). */
-export type Place = string
-/** The place that a target (`topic:crm`, `page`) is. */
-export const placeOfTarget = (target: string): Place => {
-  const at = target.indexOf(':')
-  return at < 0 ? '/' : target.startsWith('topic:') ? target.slice(at + 1) : `${target.slice(0, at)} ${target.slice(at + 1)}`
-}
-export function isPlace(v: unknown): v is Place {
-  if (typeof v !== 'string') return false
-  if (v === '/') return true
-  const parts = v.split(' ')
-  if (parts.length === 1) return isTopicName(v) ? isBindName(v) : v === '*'
-  const [name, kind] = [parts.pop()!, parts.pop()!]
-  return parts.length <= 1 && (kind === 'keys' || kind === 'branch') && targetKind(`${kind}:${name}`) === kind && (parts.length === 0 || (isTopicName(parts[0]!) && !parts[0]!.includes('*')))
-}
-
 /** What changes how a log or a place is set up, and isn't a word. Of `registry` and `words` one name can be meant alone: `registry:<name>`. */
 export const ACTS = Object.freeze([
   'settings.order', 'settings.readers', 'settings.limits', 'settings.allows',
-  'registry', 'words', 'release', 'route', 'retention', 'laws', 'sources', 'guardians', 'issuers', 'hosts', 'signers', 'renew',
+  'registry', 'words', 'rebind', 'release', 'withdraw', 'route', 'retention', 'laws', 'sources', 'guardians', 'issuers', 'hosts', 'signers', 'renew',
 ] as const)
 export type Act = (typeof ACTS)[number]
 /** Coming in by oneself: what `named` and an approval of newcomers hold back. */
@@ -170,7 +155,7 @@ export function ruleProblem(v: unknown): string | null {
   const { at, may, to, ways, fixed } = v
   if (!isPlace(at)) return '`at` is `/`, a topic, `<topic>/*`, `keys <group>` or `branch <name>`'
   if (!isSet(may, isHeld, MAX_HELD)) return `\`may\` names 1 to ${MAX_HELD} words and acts, in ascending order`
-  if (to !== undefined && to !== 'org:*' && to !== '@invite' && !isWho(to)) return '`to` is somebody, a group, `org:*` or `@invite`'
+  if (to !== undefined && to !== 'org:*' && to !== '@invite' && !(isWho(to) && !to.startsWith('has:') && to !== SIGNERS)) return '`to` is somebody, a group, `org:*` or `@invite`'
   if (fixed !== undefined && fixed !== true) return '`fixed` is true or left out'
   if (!Array.isArray(ways) || ways.length > MAX_WAYS) return `\`ways\` are ${MAX_WAYS} at most`
   const plain = new Set<string>()

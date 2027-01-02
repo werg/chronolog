@@ -380,7 +380,8 @@ jobs:
             'evidence/standalone/derivations/*.tgz' \
             'evidence/pack/chronolog-pack-*.tgz' \
             'evidence/standalone/ui/*.tgz' \
-            'evidence/standalone/he/*.tgz'; do
+            'evidence/standalone/he/*.tgz' \
+            'evidence/standalone/relay/*.tgz'; do
             matches=($pattern)
             test "${#matches[@]}" -eq 1
             publish_archive "${matches[0]}"
@@ -545,7 +546,8 @@ jobs:
             'artifacts/standalone/derivations/*.tgz' \
             'artifacts/pack/chronolog-pack-*.tgz' \
             'artifacts/standalone/ui/*.tgz' \
-            'artifacts/standalone/he/*.tgz'; do
+            'artifacts/standalone/he/*.tgz' \
+            'artifacts/standalone/relay/*.tgz'; do
             matches=($pattern)
             test "${#matches[@]}" -eq 1
             archive="${matches[0]}"

@@ -42,7 +42,7 @@ export interface ApprovedEntry extends Omit<ApprovalAsk, 'draft'> {
   readonly more?: true
 }
 
-/** A second key of the same person, for a log that takes two (`ApprovalRule.need`). */
+/** A second key of the same person, for a log that takes two (`AskedFirst.need`). */
 export interface AlsoSigns {
   readonly publicKey: Uint8Array
   /** The origin of the window that has it, where one does. */

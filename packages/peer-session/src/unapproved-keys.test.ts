@@ -42,8 +42,7 @@ async function page(options: { readonly private?: boolean; readonly grants?: { s
     return app
   }
   const a = await open(owner)
-  await a.setAdmissionMode('approval')
-  await a.setApprovalScope('every')
+  await a.approveNewcomers('every')
   await a.admitMember({ principalHex: reader.id, role: 'reader', wrapKeyHex: Buffer.from(reader.wrapPublicKey).toString('hex') })
   await a.write('book', 'sign', 0)
   await a.sync()

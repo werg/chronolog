@@ -112,7 +112,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     putCertificates: host => host.putCertificates(logId, domain, [{} as never]),
     takeOffers: host => host.takeOffers(logId, req('take_offers', { domain, listener: who.id })),
     submitEntries: host => host.submitEntries(logId, { domain, items: [note] }),
-    submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'admission_mode', mode: 'attested' }]) }, { domain, ...note }] }),
+    submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'default_role', role: 'reader' }]) }, { domain, ...note }] }),
     compareCopies: host => host.compareCopies(logId, { [domain]: { v: 1, ranges: [] } }, reader()),
     entriesNamed: host => host.entriesNamed(logId, domain, ['a'.repeat(64)], reader()),
     genesisOf: host => host.genesisOf(logId, { reader: req('read', null) }),
@@ -154,7 +154,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     expect((await gone.join(p.attest(removed, 'acct:mallory'), seatSecretsIn(new MemoryBytesStore(), p.logId, removed))).genesis?.logId).toBe(p.logId)
     await p.a.sync()
     await p.a.removeDevice(removed.id)
-    await p.a.setAdmissionMode('approval')
+    await p.a.approveNewcomers('unnamed')
     const late = createLogIdentity()
     await p.a.admitMember({ principalHex: late.id, role: 'reader', accountId: 'acct:late-comer' })
     const waits = await new LogEntrance({ host: p.host, logId: p.logId, identity: waiting }).join(p.attest(waiting, 'acct:wendy'), seatSecretsIn(new MemoryBytesStore(), p.logId, waiting))
@@ -356,8 +356,8 @@ describe('a private page is joined first and read then, with everybody else gone
   it('by a recovery code where somebody has to approve: it waits, lets itself in, and reads', async () => {
     const p = await page()
     await p.a.enrollKeyring(code(p, 7), { scope: 'recovery', role: 'owner' })
-    await p.a.setAdmissionMode('approval')
-    await p.a.setApprovalScope('every')
+    await p.a.approveNewcomers('unnamed')
+    await p.a.approveNewcomers('every')
     await p.a.close()
     const device = createLogIdentity(), store = new MemoryBytesStore()
     // As an app that knows the genesis already does it

@@ -22,7 +22,7 @@ Rights go down the tree already. A setting that is missing is that of the neares
 One write is atomic, and a program reads another topic's state, within one domain only. Domains share nothing but the rules, so they are folded, signed, sent and stored apart, as now.
 
 **The rules** are the root's own state: rights, reducers, settings, who signs. They have an order of their own, under the name `authority`, of [any kind](#who-orders-the-rules), and all domains go by them. The root's reducer is part of Chronolog. It is run when a rule changes and never
-for another command. A log may put a guard before it, so that a program of its own decides which changes of the rules it takes. A program can refuse everything, so whoever has the last word there today (the quorum in force, and its `fallback`)
+for another command. A log may put a guard before it, so that a program of its own decides which changes of the rules it takes. A program can refuse everything, so whoever has the last word there today (the rule about `govern` at `/`, and its `fallback`)
 takes that guard away without asking it.
 
 ## Names

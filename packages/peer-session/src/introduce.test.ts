@@ -1,3 +1,4 @@
+import { PAGE } from '@chronolog/authority'
 import { utf8 } from '@chronolog/canonical'
 import { SET_REDUCER } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -166,7 +167,7 @@ describe('a writer gives a new topic a reducer of its own', () => {
     await sync()
     // Bound, or named by the settings that the log started with
     for (const topic of ['lobby', 'drive', 'money']) expect(await a.set(topic, 1)).toBe(`REDUCER_IS_THE_LOGS:${topic}`)
-    for (const topic of ['mail', 'post', 'account/1', 'decision/1']) expect([topic, await a.set(topic, 1)]).toEqual([topic, `REDUCER_UNAUTHORIZED:${topic}`])
+    for (const topic of ['mail', 'post', 'account/1']) expect([topic, await a.set(topic, 1)]).toEqual([topic, `REDUCER_UNAUTHORIZED:${topic}`])
     expect(await a.set('account/*', 1)).toBe('REDUCER_MALFORMED:account/*')
     expect(await a.set('money/coins', 1)).toBe('REDUCER_UNAUTHORIZED:money/coins')
     // A family whose binding leaves its names free
@@ -312,7 +313,7 @@ it('who signs is the same as worked out for every fact, with topics introduced b
   const rules = authorityGenesisOf(genesis)
   for (let i = 1; i <= facts.length; i++) {
     const at = t + 10 * i, regs = view.registersAt(at)
-    const signs = [...authorityPrincipals(regs)].filter(key => signsAs(rules, regs, key, policy.roles, at)).sort()
+    const signs = [...authorityPrincipals(regs)].filter(key => signsAs(rules, regs, key, policy.roles, PAGE, at)).sort()
     expect([i, segments.findLast(s => s.from <= at + 1)!.signers]).toEqual([i, signs])
   }
   expect(segments.map(s => s.signers.length)).toEqual([1, 2, 1, 2, 1])

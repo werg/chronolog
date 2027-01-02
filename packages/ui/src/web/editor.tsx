@@ -4,7 +4,7 @@ import { json } from '@codemirror/lang-json'
 import { javascript } from '@codemirror/lang-javascript'
 import { markdown } from '@codemirror/lang-markdown'
 import { EditorState } from '@codemirror/state'
-import { Box, FormLabel } from '@mui/material'
+import { Box, FormLabel, useMediaQuery } from '@mui/material'
 import { basicSetup, EditorView } from 'codemirror'
 import { useEffect, useId, useRef, type ReactNode } from 'react'
 
@@ -12,14 +12,14 @@ const LANGUAGES = { text: null, markdown: () => markdown(), javascript: () => ja
 export interface EditorProps { label?: ReactNode; value: string; language?: 'text' | 'markdown' | 'javascript' | 'typescript' | 'json'; disabled?: boolean; onChange?: (event: unknown, value: string) => void }
 /** A longer text or a program, with colours and numbered lines. */
 export function Editor({ label, value, language = 'text', disabled = false, onChange, ...rest }: EditorProps) {
-  const id = useId(), box = useRef<HTMLDivElement>(null), view = useRef<EditorView | null>(null), now = useRef({ value, onChange })
+  const id = useId(), box = useRef<HTMLDivElement>(null), view = useRef<EditorView | null>(null), now = useRef({ value, onChange }), dark = useMediaQuery('(prefers-color-scheme: dark)', { noSsr: true })
   now.current = { value, onChange }
   useEffect(() => {
     const colours = LANGUAGES[language]
-    const made = view.current = new EditorView({ parent: box.current!, state: EditorState.create({ doc: now.current.value, extensions: [basicSetup, ...(colours ? [colours()] : []), EditorView.lineWrapping, EditorState.readOnly.of(disabled), EditorView.editable.of(!disabled),
+    const made = view.current = new EditorView({ parent: box.current!, state: EditorState.create({ doc: now.current.value, extensions: [basicSetup, ...(colours ? [colours()] : []), EditorView.lineWrapping, EditorView.darkTheme.of(dark), EditorState.readOnly.of(disabled), EditorView.editable.of(!disabled),
       EditorView.contentAttributes.of({ 'aria-labelledby': id }), EditorView.updateListener.of(u => { if (u.docChanged && !u.transactions.some(t => t.isUserEvent('told'))) now.current.onChange?.(null, u.state.doc.toString()) })] }) })
     return () => { made.destroy(); view.current = null }
-  }, [language, disabled, id])
+  }, [language, disabled, id, dark])
   useEffect(() => {
     const at = view.current, is = at?.state.doc.toString()
     if (!at || is === undefined || is === value) return

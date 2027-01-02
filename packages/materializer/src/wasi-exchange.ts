@@ -82,6 +82,10 @@ export class AskedOtherwiseError extends Error {
 
 /** The whole answer to one request of a one-shot run, as its inputs have it (`answers`). */
 export interface GivenAnswer { readonly digest: string; readonly method: string; readonly url: string; readonly parts: readonly AnswerPart[] }
+/** Whether the program can be given `head` as the first line of an answer. */
+const isLine = (head: JsonValue): boolean => {
+  try { return canonicalJson(head, LINE_LIMITS).length > 0 } catch { return false }
+}
 /** The answers that a run's inputs give, or null where they are none. */
 export function readAnswers(value: JsonValue | undefined): readonly GivenAnswer[] | null {
   const isText = (text: unknown): text is string => typeof text === 'string'
@@ -94,7 +98,7 @@ export function readAnswers(value: JsonValue | undefined): readonly GivenAnswer[
       const head = object(part.head)
       return only('head') && i === 0 && !last && head !== null && Number.isSafeInteger(head.status) &&
         (head.status as number) >= 100 && (head.status as number) <= 599 && isText(head.url) && Array.isArray(head.headers) &&
-        head.headers.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(isText))
+        head.headers.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(isText)) && isLine(head)
     }
     if (part.end !== undefined) return only('end') && last && i > 0 && part.end === true
     if (part.error !== undefined) return only('error', 'detail') && last && isText(part.error) && part.error.length > 0 && (part.detail === undefined || (isText(part.detail) && part.detail.length <= 1024))

@@ -1,4 +1,4 @@
-(* Standing tasks (docs/PRIVATE_COMPUTE_PHASE2-4.md §4.1, packages/standing/src/task-box.ts).
+(* Standing tasks (docs/PRIVATE_COMPUTE_PHASE2-4.md §4.1, packages/derivations/src/standing/task-box.ts).
    An owner draws one key for a task and wraps it to the ML-KEM-768 key of each seat: the executor and
    its standbys. From it follow the key of the work and one key for each slot. A slot's output is sealed
    under the slot's key, and its leaf is salted with it. In a dispute over slot n the owner or a seat

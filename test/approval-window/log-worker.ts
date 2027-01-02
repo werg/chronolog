@@ -26,14 +26,15 @@ const calls = {
     const files = [{ 'index.html': 'one', 'a.js': 'a' }, { 'index.html': 'two', 'b.js': 'b' }]
     await app.publishRelease(await release(files[0]!))
     await app.admitMember({ principalHex: laptop.id, role: 'owner' })
-    await app.setApproval({ origin, on: ['branch:main', 'topic:notes'] })
+    await app.askFirst(['branch main', 'notes'], { origin })
     serveLogApplication(app, self as unknown as Parameters<typeof serveLogApplication>[1])
     return { release: await release(files[1]!), program: { topic: 'notes', module: modules[1]!, exportName: 'default' }, laptop: laptop.id, files: Object.fromEntries(files.flatMap(f => Object.values(f)).map(body => [bytesToHex(sha256Sync(utf8(body))), body])) }
   },
   /** What a device reads that comes only now, from the service. */
   later: async () => {
     const app = await open(createLogIdentity())
-    try { return { release: app.releases()['main']?.treeRoot, route: app.routes()['default'], need: app.approval()?.need, signs: laptop.id in app.whoSigns().devices } } finally { await app.close() }
+    // One rule asks for the passkey, and where it takes two keys another beside it for the second
+    try { return { release: app.releases()['main']?.treeRoot, route: app.routes()['default'], need: app.rules('branch main').filter(({ at }) => at === 'branch main').length, signs: laptop.id in app.whoSigns().devices } } finally { await app.close() }
   },
 }
 self.addEventListener('message', ({ data }: MessageEvent<{ readonly test?: keyof typeof calls; readonly of?: never }>) => {

@@ -1,18 +1,19 @@
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { admitAs, createAuthorityEntry, deviceSubjectOf, quorumApproves, type AuthorityAssertion } from './datalog-authority.js'
+import { quorumRule, speaksAs } from './authority-page.fixture.js'
+import { admitAs, createAuthorityEntry, deviceSubjectOf, proposalIdOf, type AuthorityAssertion } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogEntrance } from './log-entrance.js'
-import { LogApplicationSession, isQuorumRequired } from './log-application.js'
-import { authorityGenesisOf } from './log-session-genesis.js'
+import { asksRules, LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, deriveLogPrincipal, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { handIn } from './entries.fixture.js'
 
 const [ADA, BEN, CEM] = ['acct:ada', 'acct:ben', 'acct:cem']
 const GROUP = 'grp:approvers'
-type Approvers = 'none' | 'holders:govern' | typeof GROUP
+type Approvers = 'none' | 'has:govern' | typeof GROUP
 
 /**
  * A page that holds every join for approval (not `ordinary`: a sign-in lets a device in;
@@ -26,7 +27,6 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
     finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, grants: [],
     trustedIssuers: options.keysOnly === true ? [] : [host.identity.publicKeyHex],
   })
-  const rules = authorityGenesisOf(genesis)
   const open = async (identity: LogPrincipalIdentity) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
@@ -50,10 +50,10 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
   if (options.ben === true) expect((await b.enrollKeyring(benCode, { scope: 'recovery', role: 'owner', hostHeld: false })).accountId).toBe(BEN)
   expect((await c.enrollKeyring(cemCode, { scope: 'recovery', role: 'helper', hostHeld: false })).accountId).toBe(CEM)
   await a.sync()
-  if (options.ordinary !== true && options.keysOnly !== true) await must([{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }])
+  if (options.ordinary !== true && options.keysOnly !== true) await must([ruleStatement(approvedFirst('every'))])
   const people = [ADA, ...(options.ben === true ? [BEN] : []), ...(options.cem === true ? [CEM] : [])]
   if (options.approvers === GROUP) await must(people.map(p => ({ relation: 'group_member', group: GROUP, member: `acct:${p}` })))
-  if (options.approvers !== 'none') await must([{ relation: 'quorum', quorum: { gated: ['govern'], need: people.length, approvers: options.approvers } }])
+  if (options.approvers !== 'none') await must([ruleStatement(quorumRule(people.length, { of: [options.approvers] }))])
   await b.sync(); await c.sync()
   const attest = (d: LogPrincipalIdentity, accountId: string) => host.issueJoinAttestation(genesis.logId, { deviceHex: d.publicKeyHex, accountId, issuedAtMs: Date.now() })
   /** A new device that signed in as `accountId` and waits. */
@@ -64,7 +64,7 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
     expect(app.isMember()).toBe(false)
     return app
   }
-  const approves = (app: LogApplicationSession, hex: string = app.publicKeyHex) => quorumApproves(rules, app.session.authority!.latest().registers, hex)
+  const approves = (app: LogApplicationSession, hex: string = app.publicKeyHex) => speaksAs(app.session.authority!.latest().state, hex) !== null
   const close = async (...apps: LogApplicationSession[]) => { for (const s of [a, b, c, ...apps]) await s.close() }
   return { host, genesis, open, enter, ada, ben, cem, a, b, c, adaCode, benCode, cemCode, attest, waiting, approves, close, must }
 }
@@ -113,7 +113,7 @@ describe('a person who lost every device comes back with a recovery code, on a p
     expect(p.b.approvalByProposal(n.id)).toMatchObject({ missing: 1 })
     await p.c.sync()
     expect(p.c.approvalByProposal(n.id)).toBe(null)
-    expect((await p.b.endorse(proposal)).applied).toBe(true)
+    expect((await p.b.voice(proposal, 'yes')).applied).toBe(true)
     await n.sync()
     expect([n.isMember(), p.approves(n)]).toEqual([true, true])
     // Its own old device goes with no proposal
@@ -122,7 +122,7 @@ describe('a person who lost every device comes back with a recovery code, on a p
     const { proposalId, applied } = await n.propose([change])
     expect(applied).toBe(false)
     await p.b.sync()
-    expect((await p.b.endorse(proposalId)).applied).toBe(true)
+    expect((await p.b.voice(proposalId, 'yes')).applied).toBe(true)
     await p.close(n)
   }, 180_000)
 
@@ -131,7 +131,7 @@ describe('a person who lost every device comes back with a recovery code, on a p
     const n = await p.waiting(CEM)
     // The host and the other approver alone do not make it Cem's
     await p.a.sync()
-    expect(await codeOf(p.a.approveJoin(n.id))).toBe('AUTHORITY_QUORUM_REQUIRED')
+    expect(await codeOf(p.a.approveJoin(n.id))).toBe('AUTHORITY_RULE_ASKS')
     expect(p.a.approvalByProposal(n.id)).toMatchObject({ accountId: CEM, missing: 2 })
     const { applied } = await p.a.propose([{ relation: 'approve_join', principalHex: n.id }])
     expect(applied).toBe(false)
@@ -152,21 +152,29 @@ describe('a recovery code belongs to one person', () => {
     const approve: AuthorityAssertion = { relation: 'approve_join', principalHex: n.id }
     const as = async (id: LogPrincipalIdentity, a: AuthorityAssertion) => { const r = await n.session.submitAuthorityAs(id, [a]); return r.ok ? 'ok' : r.code }
     const propose = (a: AuthorityAssertion, nonce: string): AuthorityAssertion => ({ relation: 'propose', nonce: nonce.repeat(16), expiresAtMs: Date.now() + 1e7, assertions: [a] })
-    expect(await as(p.adaCode, approve)).toBe('AUTHORITY_QUORUM_REQUIRED')
-    expect(await as(p.adaCode, propose(approve, 'a1'))).toBe('AUTHORITY_UNAUTHORIZED')
+    expect(await as(p.adaCode, approve)).toBe('AUTHORITY_RULE_ASKS')
+    // It may ask, as whoever was let in, and that is no voice
+    const asks = async (a: AuthorityAssertion, nonce: string) => {
+      const said = await as(p.adaCode, propose(a, nonce))
+      await n.sync()
+      return [said, n.session.authority!.latest().registers.proposals.get(proposalIdOf(p.genesis.logId, nonce.repeat(16), [a]))?.voices]
+    }
+    expect(await asks(approve, 'a1')).toEqual(['ok', {}])
     const { proposalId } = await p.a.propose([approve])
     await n.sync()
     expect(await as(p.adaCode, { relation: 'voice', proposalId, says: 'yes' })).toBe('AUTHORITY_UNAUTHORIZED')
     // For anything but its person's own device it votes for nobody
-    expect(await as(p.adaCode, propose(change, 'a2'))).toBe('AUTHORITY_UNAUTHORIZED')
+    expect(await asks(change, 'a2')).toEqual(['ok', {}])
     const mine = await p.waiting(ADA)
-    expect(await as(p.adaCode, { relation: 'propose', nonce: 'a3'.repeat(16), expiresAtMs: Date.now() + 1e7, assertions: [{ relation: 'approve_join', principalHex: mine.id, role: 'owner' }] })).toBe('AUTHORITY_UNAUTHORIZED')
     // Ada and Ada's code are one of the two
     await p.a.sync()
     const own = await p.a.propose([{ relation: 'approve_join', principalHex: mine.id }])
     await mine.sync()
     expect(await mine.approveJoinWith(p.adaCode)).toEqual({ applied: false })
     expect(mine.approvalByProposal()).toMatchObject({ proposalId: own.proposalId, endorsements: 1, missing: 1 })
+    // Nor is it a voice for that device with more than it asked for
+    await n.sync()
+    expect(await asks({ relation: 'approve_join', principalHex: mine.id, role: 'owner' }, 'a3')).toEqual(['ok', {}])
     await p.close(n, mine)
   }, 180_000)
 
@@ -185,7 +193,7 @@ describe('a recovery code belongs to one person', () => {
     expect(await codeOf(b.enrollKeyring(code, { scope: 'recovery', role: 'owner', hostHeld: false }))).toBe('AUTHORITY_UNCONFIRMED')
     const a = await open(ada)
     await a.sync()
-    await a.setApprovalScope('every'); await a.setAdmissionMode('approval')
+    await a.rule(approvedFirst('every'))
     const laptop = createLogIdentity()
     const n = await open(laptop)
     await n.join({ accountId: ADA, attestation: attest(laptop) })
@@ -193,16 +201,16 @@ describe('a recovery code belongs to one person', () => {
     expect(n.isMember()).toBe(false)
     // Ada makes it hers from a device the page approved
     await a.enrollKeyring(code, { scope: 'recovery', role: 'owner', hostHeld: false })
-    await a.setQuorum({ gated: ['govern'], need: 1, approvers: 'holders:govern' })
+    await a.rule(quorumRule(1))
     expect(a.keyrings().map(k => k.keyringOwner?.accountId)).toEqual([ADA])
     expect(await n.approveJoinWith(code)).toEqual({ applied: true })
     expect([n.isMember(), n.can('govern')]).toEqual([true, true])
     for (const s of [a, b, n]) await s.close()
   }, 180_000)
 
-  it('a quorum of two is refused to one person and their code', async () => {
+  it('a rule that takes two is refused to one person and their code', async () => {
     const p = await page({ approvers: 'none' })
-    const refused = await p.a.setQuorum({ gated: ['govern'], need: 2, approvers: 'holders:govern' }).catch((e: Error) => e)
+    const refused = await p.a.rule(quorumRule(2)).catch((e: Error) => e)
     expect(refused).toMatchObject({ code: 'AUTHORITY_QUORUM_LOCKOUT', message: expect.stringContaining('a person counts once') })
     await p.close()
   }, 180_000)
@@ -250,10 +258,10 @@ describe('taking a recovery code back', () => {
   }, 180_000)
 
   it('its person does at once, also while two have to agree on governing; the other owner alone does not', async () => {
-    const p = await page({ approvers: 'holders:govern', ben: true })
+    const p = await page({ approvers: 'has:govern', ben: true })
     await p.a.sync()
     const ofAda: AuthorityAssertion = { relation: 'revoke_keyring', principalHex: p.adaCode.id, keeps: [] }
-    expect(await p.b.session.submitAuthority([ofAda])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    expect(await p.b.session.submitAuthority([ofAda])).toMatchObject({ ok: false, code: 'AUTHORITY_RULE_ASKS' })
     expect(p.a.keyrings({ accountId: ADA })).toHaveLength(1)
     await p.a.revokeKeyring(p.adaCode.publicKeyHex)
     await p.b.sync()
@@ -262,16 +270,16 @@ describe('taking a recovery code back', () => {
     const { proposalId, applied } = await p.a.propose([change])
     expect(applied).toBe(false)
     await p.b.sync()
-    expect((await p.b.endorse(proposalId)).applied).toBe(true)
+    expect((await p.b.voice(proposalId, 'yes')).applied).toBe(true)
     await p.close()
   }, 180_000)
 
   it('goes by its own word while two have to agree; a new one that owns takes both', async () => {
-    const p = await page({ approvers: 'holders:govern', ben: true, ordinary: true })
+    const p = await page({ approvers: 'has:govern', ben: true, ordinary: true })
     const code = await p.open(p.adaCode), next = createLogIdentity()
     await p.a.sync()
     // Neither the code nor Ada's device gives a new key what governs without the other owner
-    for (const app of [code, p.a]) expect(await codeOf(app.enrollKeyring(next, { scope: 'recovery', role: 'owner', hostHeld: false }))).toBe('AUTHORITY_QUORUM_REQUIRED')
+    for (const app of [code, p.a]) expect(await codeOf(app.enrollKeyring(next, { scope: 'recovery', role: 'owner', hostHeld: false }))).toBe('AUTHORITY_RULE_ASKS')
     expect(await codeOf(p.a.enrollKeyring(next, { scope: 'recovery', role: 'admin', hostHeld: false }))).toBe('done')
     await code.sync()
     await code.revokeKeyring(p.adaCode.publicKeyHex)
@@ -357,7 +365,7 @@ describe('a keyring that manages the page for its person, whose secret no host h
     const p = await page(options)
     const home = createLogIdentity(), role = 'owner'
     const enrolled = await p.a.enrollKeyring(home, { scope: 'home', role, hostHeld: false }).catch((e: unknown) => e)
-    if (isQuorumRequired(enrolled)) expect((await p.a.propose(enrolled.assertions)).applied).toBe(true)
+    if (asksRules(enrolled)) expect((await p.a.propose(enrolled.assertions)).applied).toBe(true)
     const h = await p.open(home)
     expect(h.can('govern')).toBe(true)
     /** A device of Ada's that Home lets in by its key. */
@@ -435,7 +443,7 @@ describe('a keyring that manages the page for its person, whose secret no host h
       await n.removeDevice(p.ada.publicKeyHex)
       // Home comes back on the phone's word; the old device does not
       const again = await n.enrollKeyring(p.home, { scope: 'home', role: 'owner', hostHeld: false }).catch((e: unknown) => e)
-      if (isQuorumRequired(again)) expect((await n.propose(again.assertions)).applied).toBe(true)
+      if (asksRules(again)) expect((await n.propose(again.assertions)).applied).toBe(true)
       await p.a.sync()
       expect([await p.has(n, p.home.id), p.a.isMember()]).toEqual([true, false])
       expect(await codeOf(p.a.enrollKeyring(createLogIdentity(), { scope: 'recovery' }))).not.toBe('done')
@@ -463,7 +471,7 @@ describe('a keyring that manages the page for its person, whose secret no host h
     const phone = createLogIdentity(), n = await p.open(phone)
     await n.join({ accountId: ADA, attestation: p.attest(phone, ADA) })
     const mode = async (app: LogApplicationSession, on: boolean) => {
-      const res = await app.session.submitAuthority(on ? [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }] : [{ relation: 'admission_mode', mode: 'attested' }])
+      const res = await app.session.submitAuthority(on ? [ruleStatement(approvedFirst('every'))] : app.rules('/').filter(rule => rule.may.includes('enter')).map(({ id }) => ({ relation: 'end', id })))
       expect(res).toMatchObject({ ok: true })
     }
     await p.a.sync()
@@ -596,11 +604,12 @@ describe('a keyring that manages the page for its person, whose secret no host h
 })
 
 describe('helpers', () => {
-  it('bring an approver back on a page with a quorum named as a group', async () => {
+  it('bring an approver back on a page where the approvers are named as a group', async () => {
     const p = await page({ approvers: GROUP })
     const helpers = [createLogIdentity(), createLogIdentity()]
-    const set = await p.a.setGuardians({ guardians: helpers.map((h, i) => ({ publicKeyHex: h.id, wrapPublicKey: h.wrapPublicKey, label: `helper ${i}` })), threshold: 2, delayMs: 0 })
-    expect(set?.applied).toBe(true)
+    // One approver is enough there, so Ada's own word does it at once
+    const asked = await p.a.setGuardians({ guardians: helpers.map((h, i) => ({ publicKeyHex: h.id, wrapPublicKey: h.wrapPublicKey, label: `helper ${i}` })), threshold: 2, delayMs: 0 })
+    expect([asked, p.a.guardians !== null]).toEqual([null, true])
     const laptop = createLogIdentity()
     const n = await p.open(laptop)
     const { code } = await n.requestRecovery({ attestation: p.attest(laptop, ADA) })

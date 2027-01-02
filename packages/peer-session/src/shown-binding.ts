@@ -2,8 +2,9 @@
  * What a log runs, shown to somebody outside of it (docs/SHOWN.md §8): which program is bound to a topic, by the signatures of the log's own signers, and since when
  * nobody changed it. The check needs the proof and the log's id. It takes the word of no service and of no device.
  */
-import { bytesToHex, equalBytes, type Path, templateOf } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, type EntryPart, keysBeside, readShown, shownPart, type WholeKey } from '@chronolog/kernel'
+import { placeOfName, wayTo } from '@chronolog/authority'
+import { bytesToHex, equalBytes, type Path } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor, type EntryPart, type GivenRow, keysBeside, readShown, shownPart, type WholeKey } from '@chronolog/kernel'
 import { readWord, ShownError, ShownKeyMissing, takeShown } from '@chronolog/state-tree/shown'
 import { registerRowPath } from './authority-index.js'
 import { AUTHORITY_DOMAIN, type AuthorityRegisters } from './datalog-authority.js'
@@ -22,7 +23,7 @@ export interface ShownBinding {
   readonly shown: ShownWithKeys
 }
 
-/** What a binding was at one time. Later than `throughMs` the proof says nothing, unless `sealed`. */
+/** What a binding was at one time. Later than `throughMs` the proof says nothing. */
 export interface BoundThen {
   readonly program: BoundProgram
   readonly programHash: string
@@ -31,7 +32,10 @@ export interface BoundThen {
   readonly revision: number
   /** Since when it runs this program, by the date of the entry that bound it. */
   readonly sinceMs: number
-  /** Whether it is shown that nobody can change it any more. False: it isn't shown, and may be so all the same. */
+  /**
+   * Whether a rule without ways holds back `bind` on the way to the topic, so that nobody changes the binding while it stands. At `/` it stands for good. Below that
+   * whoever governs above its place can lift it.
+   */
   readonly sealed: boolean
   /** The time of the log up to which its signers signed this. */
   readonly throughMs: number
@@ -49,7 +53,7 @@ export interface ExpectedBinding {
   readonly unchangedSinceMs?: number
   /** The proof must reach this time. */
   readonly throughMs?: number
-  /** Nobody may be able to change it any more. */
+  /** A rule has to seal it. */
   readonly sealed?: true
 }
 
@@ -58,20 +62,84 @@ export class BindingRefused extends Error {
   constructor(readonly code: BindingRefusal, reason: string) { super(`${code}: ${reason}`); this.name = 'BindingRefused' }
 }
 
-const register = (kind: 'm' | 's', field: string, key: string): Path => ['registers', registerRowPath({ kind, field, key })]
+type Field = 'bindings' | 'ruleAt' | 'rules'
+const register = (field: Field, key: string): Path => ['registers', registerRowPath({ kind: 'm', field, key })]
 const FIELDS = ['programHash', 'domain', 'revision', 'sinceMs'] as const
-const sealsOf = (topic: string, domain: string): readonly string[] => [topic, templateOf(topic, domain)].flatMap(name => (name === undefined ? [] : [`bind:${name}`]))
 
-/** The rows of `topic`'s binding and the bytes of its program. Null: nothing is bound to that name. */
-export function bindingRows(registers: Pick<AuthorityRegisters, 'bindings' | 'seals'>, topic: string): { readonly rows: readonly ShowRow[]; readonly program: Uint8Array } | null {
+/** What stands in a register's row, or at a path inside it. */
+type Look = (field: 'ruleAt' | 'rules', key: string, ...inside: readonly (string | number)[]) => Pick<GivenRow, 'found' | 'value'>
+const count = ({ found, value }: ReturnType<Look>): number => {
+  if (found !== 'list') throw new BindingRefused('BINDING_FORMAT', 'a rule has lists')
+  return value as number
+}
+const text = ({ found, value }: ReturnType<Look>): string => {
+  if (found !== 'value' || typeof value !== 'string') throw new BindingRefused('BINDING_FORMAT', 'a rule has names')
+  return value
+}
+
+/** Whether a rule lets nobody put another program there: it has no ways, holds back `rebind`, `bind` or every word (`*`), and not just giving them to somebody (`to`). */
+function seals(look: Look, id: string): boolean {
+  if (count(look('rules', id, 'ways')) > 0 || look('rules', id, 'to').found !== false) return false
+  // The words are in ascending order, so none after this one needs to be shown
+  for (let n = 0; ; n++) {
+    const word = look('rules', id, 'may', n)
+    if (word.found === false) return false
+    const name = text(word)
+    if (name === '*' || name === 'bind' || name === 'rebind') return true
+    if (name > 'rebind') return false
+  }
+}
+/**
+ * Whether a rule seals the binding of `topic`. It looks at every place on the way and at each rule that is named there, always in the same order: so who shows
+ * a binding and who checks it mean the same rows, and no rule can be kept quiet. `rust/core/bound-code` has the same for programs.
+ */
+function isSealed(look: Look, topic: string): boolean {
+  let sealed = false
+  for (const place of wayTo(placeOfName(topic))) {
+    const named = look('ruleAt', place)
+    if (named.found === false) continue
+    for (let n = 0, all = count(named); n < all; n++) if (seals(look, text(look('ruleAt', place, n)))) sealed = true
+  }
+  return sealed
+}
+
+/** The rows of `topic`'s binding and of the rules on the way to it, and the bytes of its program. Null: nothing is bound to that name. */
+export function bindingRows(registers: Pick<AuthorityRegisters, 'bindings' | 'rules' | 'ruleAt'>, topic: string): { readonly rows: readonly ShowRow[]; readonly program: Uint8Array } | null {
   for (const [key, bound] of registers.bindings) {
     const at = bound.topics.indexOf(topic)
     if (at < 0) continue
-    const row = register('m', 'bindings', key), seal = sealsOf(topic, bound.domain).find(s => registers.seals.has(s))
-    const paths = [[...row, 'topics', at], ...FIELDS.map(field => [...row, field]), ...(seal === undefined ? [] : [register('s', 'seals', seal)])]
+    const row = register('bindings', key), paths: Path[] = [[...row, 'topics', at], ...FIELDS.map(field => [...row, field])]
+    isSealed((field, name, ...inside) => {
+      paths.push([...register(field, name), ...inside])
+      let value: unknown = registers[field].get(name)
+      for (const step of inside) value = (value as Readonly<Record<string | number, unknown>> | undefined)?.[step]
+      return value === undefined ? { found: false, value: null } : Array.isArray(value) ? { found: 'list', value: value.length } : { found: 'value', value }
+    }, topic)
     return { rows: paths.map(path => ({ path, taker: null })), program: programBytes(bound) }
   }
   return null
+}
+
+/** What rows say of the binding of `topic`, whoever signed them. Throws unless they are those of `bindingRows`, all of them and no others. */
+export function readBinding(rows: readonly GivenRow[], topic: string): Pick<BoundThen, 'programHash' | 'domain' | 'revision' | 'sinceMs' | 'sealed'> {
+  const [named, ...rest] = rows, [top, row, list, at, ...more] = named?.path ?? []
+  if (named?.found !== 'value' || named.value !== topic || top !== 'registers' || list !== 'topics' || typeof at !== 'number' || more.length > 0 || typeof row !== 'string' || !row.startsWith('m/bindings/')) {
+    throw new BindingRefused('BINDING_TOPIC', 'the binding does not name this topic')
+  }
+  let read = 0
+  const next = (path: Path): GivenRow => {
+    const shown = rest[read++]
+    if (shown === undefined || !equalBytes(encodeKernelCbor(shown.path), encodeKernelCbor(path))) throw new BindingRefused('BINDING_FORMAT', `${path.slice(1).join(' ')} is not shown`)
+    return shown
+  }
+  const [programHash, domain, revision, sinceMs] = FIELDS.map(field => {
+    const { found, value } = next(['registers', row, field])
+    if (found !== 'value') throw new BindingRefused('BINDING_FORMAT', `${field} is not shown`)
+    return value
+  }) as [string, string, number, number]
+  const sealed = isSealed((field, key, ...inside) => next([...register(field, key), ...inside]), topic)
+  if (read < rest.length) throw new BindingRefused('BINDING_FORMAT', 'more is shown than the binding and the rules on the way to it')
+  return { programHash, domain, revision, sinceMs, sealed }
 }
 
 /** A binding's proof as bytes, for a file, a request or another program. */
@@ -105,20 +173,13 @@ export function checkBinding(said: ShownBinding, expect: ExpectedBinding): Bound
       throw error
     }
   })()
-  const [named, ...rest] = given.rows, [, row, list, at] = named?.path ?? []
-  if (named?.found !== 'value' || named.value !== expect.topic || list !== 'topics' || typeof at !== 'number' || typeof row !== 'string' || !row.startsWith('m/bindings/')) return refuse('BINDING_TOPIC', 'the binding does not name this topic')
-  const same = (path: Path, other: Path) => equalBytes(encodeKernelCbor(path), encodeKernelCbor(other))
-  const [programHash, domain, revision, sinceMs] = FIELDS.map((field, i) => {
-    const shown = rest[i]
-    return shown?.found === 'value' && same(shown.path, ['registers', row, field]) ? shown.value : refuse('BINDING_FORMAT', `${field} is not shown`)
-  }) as [string, string, number, number]
-  const seal = rest[FIELDS.length], sealed = seal !== undefined && seal.found === 'value' && seal.value === true && sealsOf(expect.topic, domain).some(s => same(seal.path, register('s', 'seals', s)))
+  const { programHash, domain, revision, sinceMs, sealed } = readBinding(given.rows, expect.topic)
   const program = (() => { try { return readProgram(said.program) } catch { return null } })()
   if (program === null || !equalBytes(programBytes(program), said.program) || bindingProgramHash(program) !== programHash) return refuse('BINDING_PROGRAM', 'these are not the bytes of the program that is bound')
   if ((expect.module ?? program.module) !== program.module || (expect.programHash ?? programHash) !== programHash) refuse('BINDING_PROGRAM', `another program is bound: ${program.module}`)
   if (expect.unchangedSinceMs !== undefined && sinceMs > expect.unchangedSinceMs) refuse('BINDING_CHANGED', `it runs this program only since ${sinceMs}`)
   const { throughMs, weight } = given.by!
   if (expect.throughMs !== undefined && throughMs < expect.throughMs) refuse('BINDING_OLD', `it was signed for the time up to ${throughMs}`)
-  if (expect.sealed === true && !sealed) refuse('BINDING_OPEN', 'it is not shown that nobody can change it')
+  if (expect.sealed === true && !sealed) refuse('BINDING_OPEN', 'no rule seals it')
   return { program, programHash, domain, revision, sinceMs, sealed, throughMs, weight }
 }

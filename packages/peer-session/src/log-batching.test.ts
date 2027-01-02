@@ -69,7 +69,7 @@ describe('service batching', () => {
     // Regression (886c145c, a notary-era fix): an offline queue went out as one batch whose facts
     // tied on time, and the tie broke by fact id, so a write and a later delete could fold as
     // delete-then-write. Facts now fold by author time, and a session dates each write after its
-    // last one (log-session.ts #authorNow), so one millisecond still keeps the written order.
+    // last one (log-session-times.ts authorNow), so one millisecond still keeps the written order.
     const ms = 100_000
     const now = () => ms
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })

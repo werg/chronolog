@@ -2,40 +2,25 @@
  * The values that the authority's statements are made of: what is allowed as one, and the one form it is written in. The table of
  * statements (`authority-relations.ts`) and the rules (`datalog-authority.ts`) both go by these.
  */
-import { REGISTRY_NAME } from './program-registry.js'
-import { areSignerChanges, capabilityProblem, isUnboundedSubject, PAGE, readRules, subjectKind, targetKind } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
-import type { AuthorityAssertion, BranchPolicy, HistoryRetention, QuorumConfig } from './datalog-authority.js'
+import { areSignerChanges } from '@chronolog/authority'
+import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
+import type { AuthorityAssertion, BranchPolicy, HistoryRetention, SignersRule } from './datalog-authority.js'
 import { MAX_WINDOW_MS, type GuestLimits } from '@chronolog/kernel'
 
 /** The most topics one binding names. */
 export const MAX_BIND_TOPICS = 64
 
-/**
- * The parts of a topic's settings that can be sealed, take other voices and wait (`QuorumConfig.kinds`), by name. How old the rules can be belongs to who
- * orders, and whether times are shown to who reads.
- */
+/** The parts of a topic's settings, each an act that a rule can hold back. How old the rules can be belongs to who orders, and whether times are shown to who reads. */
 export const SETTING_NAMES = ['settings.order', 'settings.readers', 'settings.limits', 'settings.allows'] as const
 export type SettingName = typeof SETTING_NAMES[number]
-export const isSetting = (name: string): name is SettingName => (SETTING_NAMES as readonly string[]).includes(name)
-const PART_OF: Readonly<Record<string, SettingName>> = { order: 'settings.order', rulesMs: 'settings.order', readers: 'settings.readers', authorTime: 'settings.readers', limits: 'settings.limits', allows: 'settings.allows' }
+/** Which part a field of a `settings` statement says. */
+export const PART_OF: Readonly<Record<string, SettingName>> = { order: 'settings.order', rulesMs: 'settings.order', readers: 'settings.readers', authorTime: 'settings.readers', limits: 'settings.limits', allows: 'settings.allows' }
 /** What kinds of change a statement of the rules makes: its relation, or each part of the settings that it names. A topic with nothing of its own to say begins to have an order. */
 export function kindsOf(a: { readonly relation: string }): readonly string[] {
   if (a.relation !== 'settings') return [a.relation]
   const parts = new Set(Object.entries(a).flatMap(([name, value]) => (value !== undefined && Object.hasOwn(PART_OF, name) ? [PART_OF[name]!] : [])))
   return parts.size === 0 ? ['settings.order'] : [...parts].sort()
 }
-
-const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', ...SETTING_NAMES])
-/** Whether `action` on `resource` is a seal a log may state. */
-export function validSeal(action: string, resource: string): boolean {
-  if (action.startsWith('registry:')) return REGISTRY_NAME.test(action.slice('registry:'.length)) && resource === AUTHORITY_DOMAIN
-  if (action === 'role') return ROLE_NAME_RE.test(resource)
-  if (action === 'grants') return targetKind(resource) !== null
-  if (action === 'govern') return resource === PAGE
-  return SEALABLE.has(action)
-}
-const ROLE_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/u
 
 /** Largest binding `config`, in canonical JSON bytes. */
 const MAX_BIND_CONFIG_BYTES = 64 * 1024
@@ -102,7 +87,7 @@ export function validDisplayName(name: string): boolean {
 /** Assertions a device makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
   'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms', 'circle',
-  'propose', 'voice', 'carry_out', 'outcome',
+  'propose', 'voice', 'carry_out',
   'recovery_request', 'recovery_number', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh', 'seated', 'stands', 'present', 'signers_ask', 'signers_say',
   'law_commit', 'law_show', 'law_convict',
 ])
@@ -111,49 +96,10 @@ export function isProposable(a: AuthorityAssertion): boolean {
   return !NOT_PROPOSABLE.has(a.relation) && !(a.relation === 'rebind' && a.release !== undefined)
 }
 
-/** Whoever redeems an invitation, and every organization: words of `QuorumConfig.gated` alone, to which nothing is granted. */
-export const INVITED = '@invite', EVERY_ORG = 'org:*'
-/** Whether a word of `gated` names people, and no capability. */
-export const isGatedSubject = (word: string): boolean => word === INVITED || word === EVERY_ORG || isUnboundedSubject(word)
-export const gatedCaps = (quorum: QuorumConfig): readonly string[] => quorum.gated.filter(word => !isGatedSubject(word))
-/** The capabilities a proposal has when it passes: the gated ones, and with a notice those that the log's rules take, which then nothing else changes. */
-export const decidedCaps = (quorum: QuorumConfig): readonly string[] => (quorum.noticeMs === undefined ? gatedCaps(quorum) : [...new Set([...gatedCaps(quorum), 'bind', 'govern'])])
-
-/** Somebody by name: an account, or a key without one. */
-const isPerson = (subject: string): boolean => ['account', 'device'].includes(subjectKind(subject) ?? '')
-
-/** A quorum in canonical form (lists sorted and distinct), or null when malformed. */
-export function parseQuorum(raw: unknown): QuorumConfig | null {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const { gated: words = ['govern'], approvers: by, noticeMs, votes, fallback: names, signers, renewOwnKeyrings: renews, ...rule } = raw as Record<string, unknown>
-  const approvers = typeof by === 'string' ? by : sortedStrings(by, x => subjectKind(x) !== null && !isUnboundedSubject(x))
-  if (approvers === null || approvers.length === 0) return null
-  if (typeof approvers === 'string' && approvers !== 'signers' && (approvers.startsWith('holders:') ? capabilityProblem(approvers.slice(8)) !== null : subjectKind(approvers) === null)) return null
-  // The signers have a number of their own, and where voices stand elsewhere the program there has its rules
-  const rules = approvers === 'signers' || votes !== undefined ? {} : readRules(rule)
-  if (rules === null || (Object.keys(rules).length === 0 && Object.keys(rule).length > 0)) return null
-  const gated = sortedStrings(words, x => isGatedSubject(x) || (x.length <= 64 && capabilityProblem(x) === null))
-  if (gated === null || gated.length === 0) return null
-  if (noticeMs !== undefined && (!isInt(noticeMs) || noticeMs < 60_000 || noticeMs > MAX_NOTICE_MS)) return null
-  const fallback = names === undefined ? undefined : sortedStrings(names, isPerson)
-  if (fallback === null || fallback?.length === 0) return null
-  // Whoever signs for the domain of the voices could say any outcome: so there is time to count again, and somebody else who can decide
-  if (votes !== undefined && (typeof votes !== 'string' || votes.length === 0 || votes.length > 128 || approvers === 'signers' || noticeMs === undefined || fallback === undefined)) return null
-  const steps = signers === undefined ? undefined : readSignerRule(signers)
-  if (steps === null || (steps !== undefined && approvers === 'signers')) return null
-  // Where changes wait, none of them is one person's to make at once
-  if (renews !== undefined && (renews !== true || noticeMs !== undefined)) return null
-  return {
-    gated, approvers, ...rules, ...(noticeMs !== undefined ? { noticeMs: noticeMs } : {}), ...(votes !== undefined ? { votes: votes } : {}),
-    ...(fallback !== undefined ? { fallback } : {}), ...(steps !== undefined ? { signers: steps } : {}), ...(renews === true ? { renewOwnKeyrings: renews } : {}),
-  }
-}
-/** The longest notice of a change. */
-const MAX_NOTICE_MS = 90 * 86_400_000
-
-function readSignerRule(v: unknown): QuorumConfig['signers'] | null {
+/** How signers may make their steps (`signers_rule`), or null: it is none. */
+export function readSignersRule(v: unknown): SignersRule | null {
   if (v === null || typeof v !== 'object' || Object.keys(v).sort().join() !== 'by,need,waitMs') return null
-  const { by, need, waitMs } = v as NonNullable<QuorumConfig['signers']>
+  const { by, need, waitMs } = v as SignersRule
   return areSignerChanges([{ by, waitMs }, { need }]) ? { by: [...by], need, waitMs } : null
 }
 
@@ -177,7 +123,7 @@ const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSaf
 const KEYRING_SCOPE_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/u
 export const isKeyringScope = (v: unknown): v is string => typeof v === 'string' && KEYRING_SCOPE_RE.test(v)
 
-/** Entries one list of a branch policy or quorum holds at most. */
+/** Entries one list of a branch policy holds at most. */
 const MAX_POLICY_ENTRIES = 64
 const sortedStrings = (v: unknown, valid: (x: string) => boolean = () => true, maxLength = 256): string[] | null =>
   Array.isArray(v) && v.length <= MAX_POLICY_ENTRIES && v.every(x => typeof x === 'string' && x.length > 0 && x.length <= maxLength && valid(x))

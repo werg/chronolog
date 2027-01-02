@@ -9,11 +9,11 @@ import { checksOf, entryRow, signerKeys, votesDomain, votesRecord, votesStanding
 import type { DomainDecisions } from './log-anchors.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { checkedEntry } from './log-entries.js'
-import { keysBeside } from './log-keys.js'
+import { type KeyOf, keysBeside, type LogKeys, type WholeKey } from './log-keys.js'
+import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { DomainLogGenesis, DomainRecord, StoredLogEntry } from './log-session-types.js'
-import type { LogSession } from './log-session.js'
 
 /** How long after the signers' statements did not decide the authority's history they are read again. */
 const AUTHORITY_UNDECIDED_RETRY_MS = 5_000
@@ -33,7 +33,13 @@ export interface AloneSession {
 }
 
 export interface AuthorityHistoryAccess {
-  readonly session: LogSession
+  readonly logId: string
+  readonly host: LogServiceApi | null
+  readonly keyOf: KeyOf
+  /** The keys of this log's people, by their ids. */
+  readonly keys: Pick<LogKeys, 'add'>
+  /** The whole keys of whoever signed these entries. */
+  signersKeys(entries: readonly Uint8Array[]): readonly WholeKey[]
   /** When the votes last did not decide the authority (wall clock): they are not read again at once. */
   readonly seen: { undecidedAtMs: number }
   readonly bases: ReadonlyMap<string, LogCheckpointBase>
@@ -46,7 +52,7 @@ export interface AuthorityHistoryAccess {
   rights(): DomainRecord
   online(): boolean
   closing(): boolean
-  pull(from: { readonly entries: string; readonly votes: string }): ReturnType<NonNullable<LogSession['host']>['pullAfter']>
+  pull(from: { readonly entries: string; readonly votes: string }): ReturnType<LogServiceApi['pullAfter']>
   prewarm(checks: readonly SignatureCheck[], priority: 'ingest'): Promise<void>
   readyFor(entries: readonly LogEntry[]): Promise<void>
   lacksHistory(domain: string): 'fold' | 'finality' | null
@@ -117,31 +123,30 @@ export async function loadHistory(own: AuthorityHistoryAccess): Promise<boolean>
  * decide it for whoever starts from the genesis, and so go to a host that lost the log along with the entries. Here it is judged without them.
  */
 async function readHistory(own: AuthorityHistoryAccess, base: LogCheckpointBase): Promise<AuthorityPast> {
-  const { session } = own
-  if (session.host === null || !own.online()) throw new Error('SESSION_NO_HOST')
+  if (own.host === null || !own.online()) throw new Error('SESSION_NO_HOST')
   const genesis = own.genesis, spec = own.rights(), records = votesRecord(spec), out: { row: StoredLogEntry; entry: LogEntry }[] = [], votes: StoredLogEntry[] = []
   let cursor = '', votesAfter = ''
   for (let pages = 0; ; pages++) {
     if (own.closing()) throw new Error('SESSION_CLOSED')
     const page = await own.pull({ entries: cursor, votes: votesAfter })
     const given = page.entries.flatMap(({ entry, at }) => entry !== undefined && at <= base.throughMs ? [entry] : [])
-    const keyOf = keysBeside(page.keys, session.keyOf)
-    await own.prewarm(checksOf(session.logId, spec, given, page.keys), 'ingest')
+    const keyOf = keysBeside(page.keys, own.keyOf)
+    await own.prewarm(checksOf(own.logId, spec, given, page.keys), 'ingest')
     for (const bytes of given) {
       const checked = checkedEntry(genesis, spec, bytes, keyOf)
       if (checked?.entry == null) continue
-      for (const [, key] of signerKeys([bytes], keyOf)) session.keys.add(key)
+      for (const [, key] of signerKeys([bytes], keyOf)) own.keys.add(key)
       out.push({ row: checked.row, entry: checked.entry })
     }
     // Those from after the base too: one of them may be what stands for those before it
     const cast = page.votes.flatMap(({ entry }) => {
       if (entry === undefined) return []
-      try { return [entryRow(session.logId, records, entry)] } catch (err) { throwHostFault(err); return [] }
+      try { return [entryRow(own.logId, records, entry)] } catch (err) { throwHostFault(err); return [] }
     })
-    await own.prewarm(checksOf(session.logId, records, cast.map(({ row }) => row.entry!), page.keys), 'ingest')
+    await own.prewarm(checksOf(own.logId, records, cast.map(({ row }) => row.entry!), page.keys), 'ingest')
     const standing = votesStanding(cast.map(({ outer }) => outer), keyOf)
     for (const { row, outer } of cast) if (row.at <= base.throughMs && standing.has(outer)) {
-      for (const [, key] of signerKeys([row.entry!], keyOf)) session.keys.add(key)
+      for (const [, key] of signerKeys([row.entry!], keyOf)) own.keys.add(key)
       votes.push(row)
     }
     if (!page.more) return { entries: out, votes }
@@ -159,18 +164,18 @@ async function readHistory(own: AuthorityHistoryAccess, base: LogCheckpointBase)
  * reach the cut, or one names an entry it does not give.
  */
 async function decided<T>(own: AuthorityHistoryAccess, base: LogCheckpointBase, reads: (view: LogAuthorityView, said: DomainDecisions) => T): Promise<T | null> {
-  const { session, seen } = own
+  const { seen } = own
   if (Date.now() - seen.undecidedAtMs < AUTHORITY_UNDECIDED_RETRY_MS) return null
   perfCount('session.checkpoint.authority.decided')
   const alone = own.alone()
   try {
     // What is here, of votes too, and what the host has beyond that
     for (const domain of [AUTHORITY_DOMAIN, votesDomain(AUTHORITY_DOMAIN)]) {
-      const entries = own.entries.items(domain).flatMap(({ id }) => { const entry = own.entries.row(domain, id)?.entry; return entry === undefined ? [] : [{ entry }] }), options = { keys: session.signersKeys(entries.map(e => e.entry)) }
+      const entries = own.entries.items(domain).flatMap(({ id }) => { const entry = own.entries.row(domain, id)?.entry; return entry === undefined ? [] : [{ entry }] }), options = { keys: own.signersKeys(entries.map(e => e.entry)) }
       if (domain === AUTHORITY_DOMAIN) await alone.take(entries, options)
       else await alone.takeVotes(entries, options)
     }
-    if (session.host !== null && own.online()) await alone.pull().catch((error: unknown) => { throwHostFault(error) })
+    if (own.host !== null && own.online()) await alone.pull().catch((error: unknown) => { throwHostFault(error) })
     const said = alone.decided()
     if (said === null || (said.finalThroughMs ?? Number.NEGATIVE_INFINITY) < base.throughMs) {
       seen.undecidedAtMs = Date.now()

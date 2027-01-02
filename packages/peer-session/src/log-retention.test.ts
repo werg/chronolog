@@ -182,7 +182,7 @@ describe('history retention', () => {
       if (setting === 'all') await owned.setHistoryRetention({ keep: 'all' })
       else {
         await owned.setHistoryRetention({ keep: 'auto', minEntries: 1_000, minAgeMs: DAY })
-        await owned.setApprovalScope('every')
+        await owned.approveNewcomers('every')
       }
       await writeMany(owned, 1_050)
       clock.ms += 2 * DAY

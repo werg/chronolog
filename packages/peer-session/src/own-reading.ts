@@ -31,7 +31,14 @@ interface StateAsOf { readonly engine: DomainFoldEngine; readonly count: number;
 
 /** What the own reading takes of a session, of the one that shows the state as of the one that reads. */
 export interface OwnReadingAccess {
-  readonly session: LogSession
+  logId(): string
+  host(): LogServiceApi | null
+  peerDomains(): readonly { readonly domain: string }[]
+  /** Take no entries of `domain` from peers. */
+  holdForCheckpoint(domain: string): void
+  readonly setGroupKey: LogSession['setGroupKey']
+  flush(): Promise<void>
+  close(): Promise<void>
   readonly setAside: Map<string, number>
   readonly basesSeen: WeakSet<object>
   unchecked(): readonly Unchecked[]
@@ -92,16 +99,16 @@ async function leaveHistory(s: OwnReadingAccess): Promise<void> {
 
 /** Read a piece of what the states stand for that aren't checked yet, and say of each whose entries are all read whether it is right. Whether there is more to read. */
 export async function readOn(main: OwnReadingAccess): Promise<boolean> {
-  const states = main.unchecked().filter(({ domain }) => domain !== AUTHORITY_DOMAIN), { bytes, store, groupKeys, checkpointBases } = main.own(), { session } = main
+  const states = main.unchecked().filter(({ domain }) => domain !== AUTHORITY_DOMAIN), { bytes, store, groupKeys, checkpointBases } = main.own()
   if (states.length === 0 || main.own().closing) return false
   const short = roomShort(main), piece: Piece = { until: new Map(states.map(({ domain, base }) => [domain, base.throughMs])), pages: PAGES }
-  const alone = main.open(whenQuiet(main, session.host!), bytes === null ? undefined : ownReading(bytes, session.logId), piece), drop = (domain: string) => { main.setAside.delete(domain); return store?.inTurn((at, logId) => dropOwnReading(at, logId, domain)) }
+  const alone = main.open(whenQuiet(main, main.host()!), bytes === null ? undefined : ownReading(bytes, main.logId()), piece), drop = (domain: string) => { main.setAside.delete(domain); return store?.inTurn((at, logId) => dropOwnReading(at, logId, domain)) }
   try {
     await store?.flush()
     await alone.start()
     if (await short) { piece.pages = 1; await leaveHistory(alone) }
-    for (const { domain } of session.peerDomains()) if (domain !== AUTHORITY_DOMAIN && !piece.until.has(domain)) alone.session.holdForCheckpoint(domain, true)
-    for (const [group, epochs] of groupKeys) for (const key of epochs.values()) alone.session.setGroupKey(group, key)
+    for (const { domain } of main.peerDomains()) if (domain !== AUTHORITY_DOMAIN && !piece.until.has(domain)) alone.holdForCheckpoint(domain)
+    for (const [group, epochs] of groupKeys) for (const key of epochs.values()) alone.setGroupKey(group, key)
     await alone.pull()
     for (const { domain, base } of states) {
       await alone.pull(domain)
@@ -113,13 +120,13 @@ export async function readOn(main: OwnReadingAccess): Promise<boolean> {
       // What decides it is not all here yet: it goes on when the app is opened again
       if (read === 'later') continue
       if (read === null) { await drop(domain); continue }
-      await alone.session.flush()
+      await alone.flush()
       await main.locked(domain, () => standOn(main, domain, base, read))
     }
     return false
   } finally {
     main.closed()
-    await alone.session.close()
+    await alone.close()
   }
 }
 

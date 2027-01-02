@@ -1,6 +1,6 @@
 /**
  * Protocol constants with no dependencies, shared verbatim by host code and the standard
- * programs that run on the log (`std/programs/*`, bundled by `tools/compile-std-programs.mjs`).
+ * programs that run on the log (`std/programs/*`, bundled by `tools/compile-std-programs.ts`).
  * Import nothing here: every reducer that names one of these bundles this file as is.
  */
 
@@ -30,7 +30,8 @@ export function placeOf(at: string | undefined, here: string | undefined): strin
   if (at === undefined) return here === undefined ? null : `topic:${here}`
   if (at === '/') return 'page'
   if (at === '') return null
-  return /^(?:topic|branch|keys):./u.test(at) ? at : `topic:${at}`
+  // A name with more than one `*` stands for many topics and is judged at its first (docs/POWERS.md §2)
+  return /^(?:topic|branch|keys):./u.test(at) ? at : `topic:${at.replace(/(?<=\/\*)\/.*$/u, '')}`
 }
 
 /**

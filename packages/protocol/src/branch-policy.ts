@@ -1,7 +1,7 @@
 /**
  * Branch read, route and write policy of `$publications` and `chronolog/source`: the one
  * implementation. The `chronolog/publications` and `chronolog/source` programs bundle this file
- * (`tools/compile-std-programs.mjs`); a blind host imports it to answer hot asset reads without
+ * (`tools/compile-std-programs.ts`); a blind host imports it to answer hot asset reads without
  * QuickJS. Both decide through the same `BranchAdmission` view, so they cannot drift: a host builds
  * it from the admitted records it knows (`branchAdmissionFromMembers`), a reducer from `ctx.can`
  * (`branchAdmissionOf`).

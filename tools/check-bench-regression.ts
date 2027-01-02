@@ -254,7 +254,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   const group = 'd'.repeat(64)
   const key = generateEpochKey()
   // Keys go out on the authority as the admin folds it, provisional admissions included
-  // (log-application.ts #recipients): delivery never waits for finality. The log uses the
+  // (`LogGroupKeys.recipients`, log-application-group-keys.ts): delivery never waits for finality. The log uses the
   // service's debounced notary with its default window, as a hosted page does
   const genesis = await createLog(service, {
     creator: owner, finality: notaryPolicy(service.info().voterId),

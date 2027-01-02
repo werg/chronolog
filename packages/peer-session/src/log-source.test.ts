@@ -1,6 +1,7 @@
 import { seedStandardModules } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { agreesOf } from '@chronolog/authority'
 import { approvedBy } from './approved-by.js'
 import { LogApplicationSession } from './log-application.js'
 import type { Approver } from './log-approver.js'
@@ -225,20 +226,15 @@ it('a guarded main takes only what was approved, for the revision it was approve
     expect(await write({ action: 'push', ref: main, commits: [first.item], newSha: first.sha })).toMatchObject({ outcome: 'accepted' })
     expect(await write({ action: 'push', ref: review, commits: [next.item], newSha: next.sha })).toMatchObject({ outcome: 'accepted' })
 
-    const rule = { origin, on: ['topic:source'] }
-    // Only the owner sets it, since it says which page may ask before all else: nobody whom they gave all rights, but who signs nothing for them
-    const other = createLogIdentity()
-    await app.admitMember({ principalHex: other.id, role: 'owner' })
-    const others = await LogApplicationSession.open({ genesis, identity: other, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    await others.sync()
-    await expect(others.setApproval({ origin: 'https://other.example', on: rule.on })).rejects.toMatchObject({ code: 'AUTHORITY_UNAUTHORIZED' })
-    await others.close()
-    expect(app.approval()).toBeNull()
-    await app.setApproval(rule)
-    expect(app.approval()).toEqual(rule)
+    const asksFirst = () => app.rules('source').some(rule => rule.at === 'source' && agreesOf(rule).some(({ from }) => from === origin))
+    expect(asksFirst()).toBe(false)
+    await app.askFirst('source', { origin })
+    expect(asksFirst()).toBe(true)
     // It let the passkey in, and says nothing twice
     expect(app.members().find(m => m.principalHex === passkey.id)?.keyringScope).toBe('approval')
-    await app.setApproval(rule)
+    const rules = app.rules().map(({ id }) => id).sort()
+    await app.askFirst('source', { origin })
+    expect(app.rules().map(({ id }) => id).sort()).toEqual(rules)
 
     const merge = async () => ({ action: 'push', ref: main, newSha: next.sha, expectedOldSha: first.sha, expectedRevision: await revision(), cas: true })
     for (const input of [await merge(), { action: 'push', ref: main, newSha: next.sha, force: true }, { action: 'deleteRef', ref: main }, { action: 'setDefaultBranch', branch: 'review' }]) {
@@ -265,14 +261,14 @@ it('a guarded main takes only what was approved, for the revision it was approve
 
     // A device can't put another program under it, end the rule, or undo what it doesn't like
     const another = { topic: 'source', module: imports['chronolog/publications']!, exportName: 'signedReleases', imports }
-    await expect(app.rebindTopic(another)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
-    await expect(app.setApproval(null)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
-    await expect(app.setApproval({ origin: 'https://other.example', on: rule.on })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
-    await expect(app.setApproval(null, { approved: approvedBy(owner, origin) })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
-    await expect(app.setApproval(null, { approved: approvedBy(passkey, 'https://other.example') })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
-    expect(app.approval()).toEqual(rule)
-    await app.setApproval(null, { approved: approvedBy(passkey, origin) })
-    expect(app.approval()).toBeNull()
+    await expect(app.rebindTopic(another)).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
+    await expect(app.askFirst('source', null)).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
+    await expect(app.askFirst('source', { origin: 'https://other.example' })).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
+    await expect(app.askFirst('source', null, { approved: approvedBy(owner, origin) })).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
+    await expect(app.askFirst('source', null, { approved: approvedBy(passkey, 'https://other.example') })).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
+    expect(asksFirst()).toBe(true)
+    await app.askFirst('source', null, { approved: approvedBy(passkey, origin) })
+    expect(app.rules()).toEqual([])
     expect(await write({ action: 'push', ref: main, newSha: first.sha, force: true })).toMatchObject({ outcome: 'accepted' })
   } finally { await app.close(); await setup.close() }
 }, 60_000)

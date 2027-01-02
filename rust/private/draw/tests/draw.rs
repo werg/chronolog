@@ -1,5 +1,9 @@
 //! The laws of `drawn` and `next_seat` on made-up pools, each against a slow and obvious reckoning, and the tables of the two documents against `risk`.
-use chronolog_draw::{groups, drawn, in_order, key_of, next_seat, of_one_provider, ordered, part, place, risk, risk_of_run, Key, Stand, ONE, PEOPLE};
+// Tables of chances, walked by their places
+#![allow(clippy::type_complexity, clippy::needless_range_loop)]
+
+use chronolog_draw::{adds, drawn, groups, in_order, key_of, next_seat, of_one_provider, ordered, part, parts, place, risk, risk_of, Key, Part, Stand, ONE, PEOPLE};
+use std::collections::{BTreeMap, HashMap};
 
 struct Dice(u64);
 impl Dice {
@@ -103,23 +107,26 @@ fn a_pool_out_of_order_draws_nobody() {
     assert_eq!([0, 1, 2, 3, 4, 5, 14].map(of_one_provider), [0, 0, 0, 1, 1, 2, 6]);
 }
 
-/// Every order of six people counts once. So many groups can read as `risk` says.
+/// Calls `each` with every order of them.
+fn orders(left: Vec<usize>, so_far: Vec<usize>, each: &mut impl FnMut(&[usize])) {
+    if left.is_empty() { return each(&so_far) }
+    for i in 0..left.len() {
+        let (mut l, mut s) = (left.clone(), so_far.clone());
+        s.push(l.remove(i));
+        orders(l, s, each);
+    }
+}
+
+/// Every order of six people counts once. So many groups can read as `risk` says, where all have a provider of their own.
 #[test]
 fn groups_are_as_bad_as_the_risk_says() {
-    fn orders(left: Vec<usize>, so_far: Vec<usize>, each: &mut impl FnMut(&[usize])) {
-        if left.is_empty() { return each(&so_far) }
-        for i in 0..left.len() {
-            let (mut l, mut s) = (left.clone(), so_far.clone());
-            s.push(l.remove(i));
-            orders(l, s, each);
-        }
-    }
     for bad in 0..=6 {
         for (n, k) in [(3, 3), (4, 3), (5, 3), (5, 4), (5, 5)] {
             let (mut read, mut all) = (0u128, 0u128);
             orders((1..=6).collect(), vec![], &mut |order| {
                 let pool: Vec<_> = order.iter().enumerate().map(|(i, &who)| Stand { place: small(i), name: small(who), provider: small(who) }).collect();
                 let d = drawn(&pool, n, k).unwrap();
+                assert_eq!(parts(&pool, &d.sits, k, 0), [Part { people: 6, seats: n }]);
                 all += 1;
                 if d.sits.iter().filter(|s| s.name.low <= bad as u128).count() >= k { read += 1 }
             });
@@ -129,17 +136,91 @@ fn groups_are_as_bad_as_the_risk_says() {
     }
 }
 
-/// What `risk` doesn't count, as the head of the crate says: all honest people are at one provider, so its limit hands the other seats to the liars.
+/// All honest people are at one provider, so its limit hands the other seats to the liars. `risk` doesn't know that, and `risk_of` does.
 #[test]
 fn the_limit_can_favour_liars() {
-    let mut read = 0;
     for round in 0..200 {
         let all = (1..=300).map(|n| Stand { place: place(&seed(round), "steady", &n.to_string()), name: small(n), provider: small(if n <= 30 { n } else { 0 }) });
-        let d = drawn(&in_order(all.collect()), 31, 14).unwrap();
-        if d.sits.iter().filter(|s| s.name.low <= 30).count() >= 14 { read += 1 }
+        let pool = in_order(all.collect());
+        let sits = drawn(&pool, 31, 14).unwrap().sits;
+        assert!(sits.iter().filter(|s| s.name.low <= 30).count() >= 14);
+        let of = parts(&pool, &sits, 14, 0);
+        assert_eq!(of, [Part { people: 270, seats: 6 }, Part { people: 30, seats: 25 }]);
+        assert_eq!(risk_of(&of, 14, 30), ONE);
     }
-    assert_eq!(read, 200);
     assert!(risk(31, 14, 300, 30) < ONE / 1_000_000);
+}
+
+/// Every order of seven people at a few providers, and every set of them as the bad ones. Of the orders that look alike, which is all that is known before sealing,
+/// no more may end in a group that reads than `risk_of` says: for each group of the hour, and also when any one seat passes on.
+#[test]
+fn no_pool_is_worse_than_the_figure() {
+    let mut above_risk = 0;
+    for providers in [[1, 1, 1, 1, 2, 3, 4], [1, 1, 1, 2, 2, 3, 3], [1, 1, 1, 1, 2, 2, 2], [1, 1, 1, 2, 2, 2, 3]] {
+        for (n, k) in [(2, 3), (3, 3), (4, 3), (4, 5), (5, 5)] {
+            // For what is seen of an order, and the group: how many orders, and for each set of bad ones how many read, without and with a seat that passed on
+            let mut seen: HashMap<(Vec<u128>, usize), ([Vec<Part>; 2], u128, [Vec<u128>; 2])> = HashMap::new();
+            orders((0..7).collect(), vec![], &mut |order| {
+                let pool: Vec<_> = order.iter().enumerate().map(|(i, &who)| Stand { place: small(i), name: small(who), provider: small(providers[who]) }).collect();
+                let looks: Vec<u128> = pool.iter().map(|s| if pool.iter().filter(|o| o.provider == s.provider).count() > of_one_provider(k) { s.provider.low } else { 0 }).collect();
+                let hour = groups(pool.clone(), n, k, 2);
+                for (g, sits) in hour.groups.iter().enumerate() {
+                    let of = seen.entry((looks.clone(), g)).or_insert_with(|| ([parts(&pool, sits, k, 0), parts(&pool, sits, k, 1)], 0, [vec![0; 128], vec![0; 128]]));
+                    assert_eq!(of.0[0], parts(&pool, sits, k, 0));
+                    of.1 += 1;
+                    let set = |who: &[Stand]| who.iter().fold(0usize, |t, s| t | 1 << s.name.low);
+                    let held = set(sits);
+                    // Who held a seat at any time, for each seat that somebody may give up
+                    let later: Vec<usize> = (0..n).map(|i| {
+                        let mut left = sits.clone();
+                        let gone = left.remove(i).name;
+                        held | next_seat(&hour.rest, &left, &[gone], k).map_or(0, |at| set(&hour.rest[at..=at]))
+                    }).collect();
+                    for bad in 0..128usize {
+                        let reads = |held: usize| (held & bad).count_ones() as usize >= k;
+                        if reads(held) { of.2[0][bad] += 1 }
+                        if reads(held) || later.iter().any(|h| reads(*h)) { of.2[1][bad] += 1 }
+                    }
+                }
+            });
+            for (of, all, read) in seen.values() {
+                for i in 0..2 {
+                    let says: Vec<u128> = (0..=7).map(|bad| risk_of(&of[i], k, bad)).collect();
+                    for bad in 0..128usize {
+                        let many = bad.count_ones() as usize;
+                        assert!(read[i][bad] * ONE <= says[many] * all, "{providers:?} {n} {k} {:?} {bad:b}", of[i]);
+                        if i == 0 && read[i][bad] * ONE > risk(n, k, 7, many) * all { above_risk += 1 }
+                    }
+                }
+            }
+        }
+    }
+    assert!(above_risk > 100, "the limit made no difference: {above_risk}");
+}
+
+#[test]
+fn the_parts_are_the_larger_providers_and_everybody_else() {
+    let mut dice = Dice(13);
+    let mut several = 0;
+    for round in 0..300 {
+        let (people, providers, replaced) = (20 + dice.next(100), 5 + dice.next(20), dice.next(4));
+        let pool = in_order(pool(&mut dice, round, people, providers));
+        let Some(d) = drawn(&pool, 7, 5) else { continue };
+        let mut at: BTreeMap<u128, (usize, usize)> = BTreeMap::new();
+        for s in &pool { at.entry(s.provider.low).or_default().0 += 1 }
+        for s in &d.sits { at.get_mut(&s.provider.low).unwrap().1 += 1 }
+        let (large, small): (Vec<_>, Vec<_>) = at.into_values().partition(|(people, _)| *people > 2);
+        let more = |(people, seats): (usize, usize)| Part { people, seats: people.min(seats + replaced) };
+        let mut want: Vec<Part> = large.into_iter().map(more).filter(|p| p.seats > 0).collect();
+        let mut says = parts(&pool, &d.sits, 5, replaced);
+        assert_eq!(says.pop(), Some(more(small.iter().fold((0, 0), |t, p| (t.0 + p.0, t.1 + p.1)))));
+        several += usize::from(says.len() > 1);
+        let key = |p: &Part| (p.people, p.seats);
+        want.sort_by_key(key);
+        says.sort_by_key(key);
+        assert_eq!(says, want);
+    }
+    assert!(several > 100, "{several}");
 }
 
 fn ways(n: u128, k: u128) -> u128 { if k > n { 0 } else { (0..k).fold(1, |w, i| w * (n - i) / (i + 1)) } }
@@ -161,14 +242,40 @@ fn risk_is_the_share_of_groups_rounded_up() {
 }
 
 #[test]
-fn redos_and_new_seats_add_to_it() {
-    let once = risk(31, 14, 1_000, 50);
-    assert_eq!(risk_of_run(31, 14, 1_000, 50, 0, 0), once);
-    assert_eq!(risk_of_run(31, 14, 1_000, 50, 2, 0), 3 * once);
-    assert_eq!(risk_of_run(31, 14, 1_000, 50, 2, 7), 3 * risk(38, 14, 1_000, 50));
-    assert!(risk(38, 14, 1_000, 50) > once);
-    assert_eq!(risk_of_run(31, 14, 1_000, 500, u32::MAX, 0), ONE);
-    assert_eq!(risk_of_run(31, 14, 1_000, 50, 0, usize::MAX), ONE);
+fn the_figure_of_one_part_is_the_risk() {
+    for (n, k, people) in [(31, 14, 1_000), (5, 3, 9), (21, 11, 50_000)] {
+        for bad in [0, 1, 5, 9] { assert_eq!(risk_of(&[Part { people, seats: n }], k, people / 10 * bad), risk(n, k, people, people / 10 * bad)) }
+        // More bad ones than people are all of them
+        assert_eq!(risk_of(&[Part { people, seats: n }], k, usize::MAX), ONE);
+    }
+    // What can't be reckoned is one
+    let p = |people, seats| Part { people, seats };
+    for of in [vec![], vec![p(4, 5)], vec![p(9, 2), p(4, 5)], vec![p(4, 5), p(9, 2)], vec![p(9, 2), p(PEOPLE + 1, 2)], vec![p(9, 2), p(9_999, 1_025)], vec![p(9, 1); 1_025]] {
+        assert_eq!(risk_of(&of, 3, 1), ONE);
+    }
+    assert_eq!(risk_of(&[p(9, 2), p(9, 2)], 1_025, 1), ONE);
+}
+
+/// Two parts with two seats each, and all four are needed: against every spread of the bad ones, also where they are reckoned with in heaps.
+#[test]
+fn the_figure_is_the_highest_over_all_spreads() {
+    let worst = |bad: u128| (0..=bad.min(90)).map(|x| ways(x, 2) * ways((bad - x).min(80), 2)).max().unwrap();
+    let all = ways(90, 2) * ways(80, 2);
+    for bad in 0..=170u128 {
+        let says = risk_of(&[Part { people: 90, seats: 2 }, Part { people: 80, seats: 2 }], 4, bad as usize);
+        let heap = bad / 64 + 1;
+        let most = if heap == 1 { bad } else { bad + 2 * heap };
+        assert!(says * all >= worst(bad) * ONE && says * all <= worst(most.min(170)) * ONE + 4 * all, "{bad}");
+    }
+}
+
+#[test]
+fn tries_add_up() {
+    let (once, next) = (risk(31, 14, 1_000, 50), risk(31, 14, 900, 50));
+    assert_eq!(adds(0, once), once);
+    assert_eq!(adds(once, next), once + next);
+    for (a, b) in [(ONE, 0), (0, ONE), (ONE - 1, 1), (u128::MAX, u128::MAX), (ONE / 2, ONE / 2 + 1)] { assert_eq!(adds(a, b), ONE) }
+    assert_eq!(adds(ONE - 2, 1), ONE - 1);
     assert_eq!([part(1_000, 5), part(1_001, 5), part(1, 1), part(0, 20), part(u32::MAX, 100)], [50, 51, 1, 0, u32::MAX as u64]);
 }
 
@@ -215,6 +322,22 @@ fn the_risk_of_6_2() {
         for (i, percent) in [(2, 5), (3, 10), (4, 20)] {
             let bad = part(enrolled, percent) as usize;
             is(&row[i], chance(risk(31, 14, bad + (enrolled as usize - bad) * up / 100, bad)))
+        }
+    }
+}
+/// §6.2's second table: 1,000 enrolled, 90% of the honest awake, and a share of all who are awake at one provider, which has the 6 seats that it may have.
+#[test]
+fn the_large_providers_of_6_2() {
+    let table: Vec<_> = rows("PRIVATE_COMPUTE_PHASE2-4.md", "### 6.2").into_iter().filter(|r| r[0].ends_with("% at one")).collect();
+    assert_eq!(table.len(), 4);
+    for row in table {
+        let share: usize = row[0].trim_end_matches("% at one").parse().unwrap();
+        for (i, percent) in [(1, 5), (2, 10), (3, 20)] {
+            let bad = part(1_000, percent) as usize;
+            let awake = bad + (1_000 - bad) * 90 / 100;
+            let there = awake * share / 100;
+            let of = if share == 0 { vec![Part { people: awake, seats: 31 }] } else { vec![Part { people: there, seats: 6 }, Part { people: awake - there, seats: 25 }] };
+            is(&row[i], chance(risk_of(&of, 14, bad)));
         }
     }
 }

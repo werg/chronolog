@@ -8,7 +8,8 @@
     hour n k many PEOPLE  GROUPS names-of-each  LEFT names       people come in any order
     seat k SITS GONE names PEOPLE  name                          0: nobody
     risk n k awake bad  chance                                   in parts of 2^95
-    run  n k awake bad redos replaced  chance
+    parts k replaced PEOPLE SITS  PARTS                      PEOPLE are who was there, and SITS a group of them. A part is two numbers: its people and its seats
+    figure k bad PARTS  chance
 -/
 
 structure Person where
@@ -48,12 +49,37 @@ def reading (n k awake bad : Nat) : Nat :=
 
 def one : Nat := 2 ^ 95
 
-/-- `said` is the chance for `tries` groups of `n`, not too small, and at most rounded up once for each person drawn. -/
-def right (n k awake bad tries said : Nat) : Bool :=
+/-- `said` is the chance for a group of `n`, not too small, and at most rounded up once for each person drawn. -/
+def right (n k awake bad said : Nat) : Bool :=
   if n > awake || bad > awake then said == one else
   let all := choose awake n
-  let least := tries * reading n k awake bad * one
-  said ≤ one && min least (one * all) ≤ said * all && said * all ≤ least + tries * n * all
+  let least := reading n k awake bad * one
+  said ≤ one && least ≤ said * all && said * all ≤ least + n * all
+
+/-- "Each provider with more people there than it may have seats is a part of its own, and everybody else is one part." "Each part counts `replaced` seats more", and no
+more than it has people. A part without seats says nothing, but everybody else is always named. -/
+def partsOf (k replaced : Nat) (people sits : List Person) : List (Nat × Nat) :=
+  let larger := (people.map (·.provider)).eraseDups.filter fun p => (k - 1) / 2 < (people.filter (·.provider == p)).length
+  let part (is : Person → Bool) := ((people.filter is).length, min (people.filter is).length ((sits.filter is).length + replaced))
+  (larger.map fun p => part (·.provider == p)).filter (·.2 != 0) ++ [part fun s => !larger.contains s.provider]
+
+/-- One part more, in a table of how many ways there are at most to draw `need` bad ones with `b` of them about: `x` of those are in this part. -/
+def oneMore (k bad : Nat) (before : Array (Array Nat)) (part : Nat × Nat) : Array (Array Nat) :=
+  (Array.range (bad + 1)).map fun b => (Array.range (k + 1)).map fun need =>
+    (List.range (min b part.1 + 1)).foldl (fun most x => max most ((List.range (part.2 + 1)).foldl
+      (fun sum i => sum + choose x i * choose (part.1 - x) (part.2 - i) * before[b - x]![need - i]!) 0)) 0
+def worst (k bad : Nat) (parts : List (Nat × Nat)) : Nat :=
+  let start := (Array.range (bad + 1)).map fun _ => (Array.range (k + 1)).map fun need => if need == 0 then 1 else 0
+  (parts.foldl (oneMore k bad) start)[bad]![k]!
+
+/-- `said` isn't too small for the worst spread of the bad ones. From 64 on "they are reckoned with in heaps", and each part's heaps are rounded up. -/
+def rightOf (k bad : Nat) (parts : List (Nat × Nat)) (said : Nat) : Bool :=
+  if parts.any (fun p => p.1 < p.2) then said == one else
+  let all := (parts.map fun p => choose p.1 p.2).foldl (· * ·) 1
+  let heap := bad / 64 + 1
+  let most := if heap == 1 then bad else bad + parts.length * heap
+  let seats := (parts.map (·.2)).foldl (· + ·) 0
+  said ≤ one && worst k bad parts * one ≤ said * all && said * all ≤ worst k most parts * one + seats * all
 
 abbrev Read := StateT (List Nat) (Except String)
 def number : Read Nat := do
@@ -68,6 +94,10 @@ def person : Read Person := do
   let name ← number
   let provider ← number
   pure ⟨high * 2 ^ 128 + low, name, provider⟩
+def share : Read (Nat × Nat) := do
+  let people ← number
+  let seats ← number
+  pure (people, seats)
 
 /-- Whether the answer in a line is ours too. -/
 def same (word : String) : Read Bool := do
@@ -91,15 +121,19 @@ def same (word : String) : Read Bool := do
     let k ← number
     let awake ← number
     let bad ← number
-    pure (right n k awake bad 1 (← number))
-  | "run" =>
-    let n ← number
+    pure (right n k awake bad (← number))
+  | "parts" =>
     let k ← number
-    let awake ← number
-    let bad ← number
-    let redos ← number
     let replaced ← number
-    pure (right (n + replaced) k awake bad (redos + 1) (← number))
+    let people ← listed person
+    let sits ← listed person
+    let parts ← listed share
+    pure ((partsOf k replaced people sits).isPerm parts)
+  | "figure" =>
+    let k ← number
+    let bad ← number
+    let parts ← listed share
+    pure (rightOf k bad parts (← number))
   | _ => throw "no such case"
 
 def check (line : String) : Except String Bool := do
@@ -123,7 +157,7 @@ def main (args : List String) : IO UInt32 := do
     | .ok true => seen := (line.splitOn " ").headD "" :: seen
     | .ok false => IO.eprintln s!"another answer: {line}"; return 1
     | .error why => IO.eprintln s!"{why}: {line}"; return 1
-  for word in ["hour", "seat", "risk", "run"] do
+  for word in ["hour", "seat", "risk", "parts", "figure"] do
     let n := (seen.filter (· == word)).length
     if n < 100 then
       IO.eprintln s!"only {n} cases of {word}"

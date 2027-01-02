@@ -12,7 +12,7 @@ export type BlobAsked = [hash: string, options?: Parameters<NonNullable<LogServi
 
 export interface ProcessPrefetchAccess {
   readonly host: LogServiceApi | null
-  /** `host.fetchBlob`, for what may be asked for by name (`LogSession.#blobOf`). */
+  /** `host.fetchBlob`, for what may be asked for by name (`SessionContent.blobOf`). */
   blob(host: LogServiceApi, ...asked: BlobAsked): Promise<Response | null>
   readonly closed: boolean
   readonly sandbox: ReducerSandbox | undefined

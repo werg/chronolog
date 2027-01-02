@@ -1,6 +1,6 @@
 {
   "name": "chronolog",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -78,6 +78,7 @@
     "@eslint/js": "^10.0.1",
     "@playwright/test": "1.65.0",
     "@types/node": "^24.0.0",
+    "axe-core": "^4.14.1",
     "binaryen": "123.0.0",
     "chronolog-db": "workspace:*",
     "esbuild": "0.28.2",

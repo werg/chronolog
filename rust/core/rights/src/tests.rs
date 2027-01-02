@@ -1,6 +1,6 @@
 //! The detours by which somebody could get what nobody may give them, each with the nearest change that is allowed.
-use crate::{gained::*, index, may::Counting, rows::*, state::*};
-use std::collections::BTreeMap;
+use crate::{gained::*, index, may::{Counting, Given}, rows::*, state::*, voters::{Poll, Seen}};
+use std::{cell::Cell, collections::BTreeMap};
 
 #[derive(Default, Clone)]
 struct Map(BTreeMap<Vec<u8>, Vec<u8>>);
@@ -9,7 +9,7 @@ impl State for Map {
         self.0.get(key).cloned()
     }
     fn list(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
-        self.0.keys().filter(|k| k.starts_with(prefix)).cloned().collect()
+        self.0.range(prefix.to_vec()..).map(|(k, _)| k).take_while(|k| k.starts_with(prefix)).cloned().collect()
     }
 }
 impl Map {
@@ -26,12 +26,32 @@ impl Map {
             if n == 0 { self.0.remove(&k) } else { self.0.insert(k, n.to_le_bytes().to_vec()) };
         }
     }
-    fn change(&self, by: u8, facts: Vec<Fact>, edits: Edits) -> Result<(), Why> {
-        gained(self, &Change { author: [by; 32], at: NOW, along: vec![], facts, edits }).map_err(|r| r.why)
+    /// The rules that have to agree yet, each by the number of its id.
+    fn change(&self, by: u8, facts: Vec<Fact>, edits: Edits) -> Result<Vec<u8>, Why> {
+        said(gained(self, &Change { facts, ..asked(by, &[], edits) }))
+    }
+    /// The same where these rules are met.
+    fn agreed(&self, by: u8, met: &[u8], edits: Edits) -> Result<Vec<u8>, Why> {
+        said(gained(self, &asked(by, met, edits)))
+    }
+    fn may(&self, who: Who, w: Word, at: &str, met: &[u8], from: Option<&str>) -> (i64, Vec<u8>) {
+        let side = Side::new(self, None);
+        let met: Vec<Id> = met.iter().map(|n| [*n; 32]).collect();
+        let (until, asks) = side.may(&side.reach(&who), w, at.as_bytes(), &Given { met: &met, from: from.map(str::as_bytes), proposed: false }, NOW);
+        (until, asks.iter().map(|id| id[0]).collect())
     }
     fn until(&self, who: Who, w: Word, at: &str) -> i64 {
         let s = Side::new(self, None);
         s.until(&s.reach(&who), w, at.as_bytes(), &Counting::Aside)
+    }
+}
+fn asked(by: u8, met: &[u8], edits: Edits) -> Change {
+    Change { author: [by; 32], at: NOW, along: vec![], facts: vec![], edits, met: met.iter().map(|n| [*n; 32]).collect(), from: None, proposed: false }
+}
+fn said(v: Verdict) -> Result<Vec<u8>, Why> {
+    match v.refused {
+        Some(no) => Err(no.why),
+        None => Ok(v.asks.iter().map(|id| id[0]).collect()),
     }
 }
 const NOW: i64 = 1000;
@@ -68,14 +88,29 @@ fn acts(n: u8) -> Row {
 fn to(rows: Vec<(Who, Row)>) -> Edits {
     rows.into_iter().map(|(w, r)| (w.key(), Some(r.write()))).collect()
 }
-fn rule(place: &str, rules: Vec<Rule>) -> Edits {
+fn rule(place: &str, mut rules: Vec<Rule>) -> Edits {
+    rules.sort_by_key(|r| r.id);
     Edits::from([([&[CONDITION], place.as_bytes()].concat(), (!rules.is_empty()).then(|| write_rules(&rules)))])
 }
-fn plain(words: u32, ways: Vec<Way>) -> Rule {
-    Rule { kind: PLAIN, words, apps: true, ways }
+/// A rule with this number, about some words of the runtime and all of apps.
+fn plain(n: u8, words: u32, ways: Vec<Way>) -> Rule {
+    Rule { id: [n; 32], words, apps: Apps::All, to: 0, fixed: false, ways }
 }
-fn cut() -> Rule {
-    plain(ALL & !1, vec![Way::Here, Way::Governs])
+/// The same about these words alone.
+fn only(n: u8, words: u32, ways: Vec<Way>) -> Rule {
+    Rule { apps: Apps::These(vec![]), ..plain(n, words, ways) }
+}
+fn cut(n: u8) -> Rule {
+    plain(n, ALL & !1, vec![Way::Here, Way::Above])
+}
+fn agree(set: u32, need: u16) -> Way {
+    of_these(need, vec![Whom::Set(set)], vec![])
+}
+fn holders(word: Word, need: u16) -> Way {
+    of_these(need, vec![Whom::Word(word)], vec![])
+}
+fn of_these(need: u16, counted: Vec<Whom>, guarded: Vec<Whom>) -> Way {
+    Way::Agree(Agree { need, counted, guarded, ..Agree::default() })
 }
 /// The owner; an admin, who lets in and writes; Ann, who writes; Ben, who only reads. The team may write.
 fn page() -> Map {
@@ -88,7 +123,7 @@ fn page() -> Map {
     ]));
     m
 }
-const OK: Result<(), Why> = Ok(());
+const OK: Result<Vec<u8>, Why> = Ok(Vec::new());
 
 #[test]
 fn only_who_lets_in_gives_and_only_what_they_have() {
@@ -128,7 +163,7 @@ fn an_end_moved_is_a_gain() {
 #[test]
 fn a_cut_is_lifted_by_who_has_what_it_kept_back() {
     let mut m = page();
-    m.put(rule("vault", vec![cut()]));
+    m.put(rule("vault", vec![cut(1)]));
     assert_eq!(m.until(key(ANN), WRITE, "vault"), NOT_HELD);
     assert_eq!(m.until(key(OWNER), WRITE, "vault/x"), NEVER);
     // Somebody who governs and may not write
@@ -169,14 +204,14 @@ fn several_changes_that_give_nothing_alone() {
 #[test]
 fn a_topic_that_begins_takes_no_cut_away() {
     let mut m = page();
-    m.put(rule("vault", vec![cut()]));
-    m.put(rule("vault/x", vec![Rule { kind: BEGINS, ..plain(ALL, vec![Way::Here, Way::Page]) }]));
+    let begins = |at| rule(at, vec![cut(2)]);
+    m.put(rule("vault", vec![cut(1)]));
+    m.put(begins("vault/x"));
     assert_eq!(m.until(key(ANN), WRITE, "vault/x"), NOT_HELD);
-    // Where two have to agree, nothing begins without them
-    m.put(rule("bank", vec![plain(1 << WRITE, vec![Way::Agree { set: VOTERS, need: 2, of: 0, wait: 0 }])]));
-    let begins = |at| rule(at, vec![Rule { kind: BEGINS, ..plain(ALL, vec![Way::Here, Way::Page]) }]);
-    assert_eq!(m.change(OWNER, vec![], begins("bank/x")), Err(Why::Rule));
-    assert_eq!(m.change(OWNER, vec![Fact::Agreed { place: b"bank".to_vec() }], begins("bank/x")), OK);
+    // Where two have to agree, no place begins to govern itself without them: what they hold back would be its own to say
+    m.put(rule("bank", vec![plain(7, 1 << WRITE, vec![agree(VOTERS, 2)])]));
+    assert_eq!(m.change(OWNER, vec![], begins("bank/x")), Ok(vec![7]));
+    assert_eq!(m.agreed(OWNER, &[7], begins("bank/x")), OK);
     assert_eq!(m.change(OWNER, vec![], begins("shop")), OK);
 }
 
@@ -192,9 +227,9 @@ fn a_topic_ends_with_the_word_of_all_who_vote_in_it() {
     assert_eq!(m.change(OWNER, vec![], topic("bank", Some(runs))), OK);
     m.put(topic("bank", Some(runs)));
     assert_eq!(m.change(OWNER, vec![], topic("bank", Some(Topic { own: true, ..runs }))), Err(Why::Rule));
-    m.put(rule("bank/vault", vec![plain(1 << WRITE, vec![Way::Agree { set: VOTERS, need: 2, of: 0, wait: 0 }])]));
-    assert_eq!(m.change(OWNER, vec![], topic("bank", None)), Err(Why::Rule));
-    assert_eq!(m.change(OWNER, vec![Fact::Agreed { place: b"bank/vault".to_vec() }], topic("bank", None)), OK);
+    m.put(rule("bank/vault", vec![plain(7, 1 << WRITE, vec![agree(VOTERS, 2)])]));
+    assert_eq!(m.change(OWNER, vec![], topic("bank", None)), Ok(vec![7]));
+    assert_eq!(m.agreed(OWNER, &[7], topic("bank", None)), OK);
 }
 
 #[test]
@@ -216,30 +251,27 @@ fn a_share_is_passed_on_once() {
 #[test]
 fn who_votes_is_the_voters_to_say() {
     let mut m = page();
-    m.put(rule("bank", vec![plain(1 << WRITE, vec![Way::Agree { set: VOTERS, need: 2, of: 0, wait: 0 }])]));
+    m.put(rule("bank", vec![plain(7, 1 << WRITE, vec![agree(VOTERS, 2)])]));
     m.put(to(vec![(person(ANN), has(&[(VOTERS, NEVER)], vec![gives(EDIT, "/", NEVER)])), (person(ADMIN), has(&[(VOTERS, NEVER)], vec![gives(LETS, "/", NEVER)]))]));
-    let agreed = || vec![Fact::Agreed { place: b"bank".to_vec() }];
     let into = to(vec![(person(BEN), has(&[(VOTERS, NEVER)], vec![gives(1, "/", NEVER)]))]);
-    assert_eq!(m.change(OWNER, vec![], into.clone()), Err(Why::Voice));
-    assert_eq!(m.change(OWNER, agreed(), into), OK);
+    assert_eq!(m.change(OWNER, vec![], into.clone()), Ok(vec![7]));
+    assert_eq!(m.agreed(OWNER, &[7], into.clone()), OK);
     let out = to(vec![(person(ANN), has(&[], vec![gives(EDIT, "/", NEVER)]))]);
-    assert_eq!(m.change(OWNER, vec![], out.clone()), Err(Why::Voice));
-    // Not even they themselves leave one where two are asked; of three one can go
-    assert_eq!(m.change(OWNER, agreed(), out.clone()), Err(Why::Few));
-    let mut three = m.clone();
-    three.put(to(vec![(person(BEN), has(&[(VOTERS, NEVER)], vec![gives(1, "/", NEVER)]))]));
-    assert_eq!(three.change(OWNER, agreed(), out), OK);
-    // The rule itself, too; and two who sign one entry have agreed
-    assert_eq!(m.change(OWNER, vec![], rule("bank", vec![])), Err(Why::Rule));
-    let along = Change { author: [ADMIN; 32], at: NOW, along: vec![[ANN; 32]], facts: vec![], edits: to(vec![(person(BEN), has(&[(VOTERS, NEVER)], vec![gives(1, "/", NEVER)]))]) };
-    assert_eq!(gained(&m, &along), Ok(()));
+    assert_eq!(m.change(OWNER, vec![], out.clone()), Ok(vec![7]));
+    assert_eq!(m.agreed(OWNER, &[7], out), OK);
+    // The rule itself, too
+    assert_eq!(m.change(OWNER, vec![], rule("bank", vec![])), Ok(vec![7]));
+    assert_eq!(m.agreed(OWNER, &[7], rule("bank", vec![])), OK);
+    // That two sign one entry says nothing here: whoever counts them says that the rule is met
+    let along = Change { along: vec![[ANN; 32]], ..asked(ADMIN, &[], into) };
+    assert_eq!(said(gained(&m, &along)), Ok(vec![7]));
 }
 
 #[test]
 fn the_kept_rows_say_who_reads() {
     let mut m = page();
     m.put(to(vec![(Who::Set(GUESTS), has(&[], vec![gives(1, "shop", NEVER)])), (person(5), has(&[(GUESTS, 2000)], vec![])), (key(5), acts(5))]));
-    m.put(rule("shop/till", vec![plain(ALL, vec![Way::Here, Way::Governs])]));
+    m.put(rule("shop/till", vec![plain(1, ALL, vec![Way::Here, Way::Above])]));
     let who = |m: &Map, at: &str| index::holders(&Side::new(m, None), READ, at.as_bytes(), NOW);
     assert_eq!(who(&m, "shop"), vec![(person(OWNER), NEVER), (person(ADMIN), NEVER), (person(ANN), NEVER), (person(BEN), NEVER), (person(5), 2000)]);
     assert_eq!(who(&m, "shop/till"), vec![(person(OWNER), NEVER)]);
@@ -253,17 +285,19 @@ fn nobody_is_shut_out_of_everything() {
     m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)]))]));
     assert_eq!(m.change(OWNER, vec![], ends), OK);
     // Two are asked where there is one
-    let two = |set| rule("bank", vec![plain(1 << WRITE, vec![Way::Agree { set, need: 2, of: 0, wait: 0 }])]);
+    let two = |at: &str, set| rule(at, vec![plain(7, 1 << GOVERN, vec![agree(set, 2)])]);
     m.put(to(vec![(person(ANN), has(&[(VOTERS, NEVER), (GUESTS, NEVER)], vec![gives(ALL, "/", NEVER)])), (person(BEN), has(&[(VOTERS, NEVER)], vec![gives(1, "/", NEVER)]))]));
-    assert_eq!(m.change(OWNER, vec![], two(GUESTS)), Err(Why::Few));
-    assert_eq!(m.change(OWNER, vec![], two(VOTERS)), OK);
+    assert_eq!(m.change(OWNER, vec![], two("/", GUESTS)), Err(Why::Few));
+    assert_eq!(m.change(OWNER, vec![], two("/", VOTERS)), OK);
+    // Anywhere else those above can name others
+    assert_eq!(m.change(OWNER, vec![], two("bank", GUESTS)), OK);
     // Where two could never agree before, nothing that somebody loses is held up by it
     let quiet = to(vec![(person(BEN), has(&[], vec![]))]);
     let mut never = page();
-    never.put(two(GUESTS));
+    never.put(two("/", GUESTS));
     assert_eq!(never.change(OWNER, vec![], quiet.clone()), OK);
     never.put(to(vec![(person(ANN), has(&[(GUESTS, NEVER)], vec![gives(EDIT, "/", NEVER)])), (person(BEN), has(&[(GUESTS, NEVER)], vec![gives(1, "/", NEVER)]))]));
-    assert_eq!(never.change(OWNER, vec![Fact::Agreed { place: b"bank".to_vec() }], quiet), Err(Why::Few));
+    assert_eq!(never.agreed(OWNER, &[7], quiet), Err(Why::Few));
 }
 
 /// An old key that somebody else may hold now doesn't shut out the person who came back.
@@ -284,24 +318,25 @@ fn who_came_back_stands_above_the_older_keys() {
 fn a_person_counts_once() {
     let mut m = page();
     m.put(to(vec![(key(30), Row { flags: KEYRING | JOINED, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(ALL, "/", NEVER)]) })]));
-    let two = |m: &Map| m.change(OWNER, vec![], rule("/", vec![plain(1 << GOVERN, vec![Way::Holders { word: GOVERN, need: 2, of: 0, wait: 1 }])]));
+    let two = |m: &Map| m.change(OWNER, vec![], rule("/", vec![plain(7, 1 << GOVERN, vec![holders(GOVERN, 2)])]));
     assert_eq!(two(&m), Err(Why::Few));
     m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)]))]));
     assert_eq!(two(&m), OK);
 }
 
-/// A keyring counts as its person, so its person takes it back though several have to agree. Nobody else does that alone.
+/// A keyring counts as its person, so its person takes it back though several have to agree. Nobody else takes away alone what it governs by.
 #[test]
 fn a_person_takes_back_their_own_keyring_under_a_quorum() {
     let ring = |words, flags| Row { flags, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(words, "/", NEVER)]) };
     // Two who govern have to agree: on governing itself, or on something that the keyring hasn't got
-    for (gated, words, another) in [(GOVERN, ALL, Why::Theirs), (MODERATE, 1 << READ | 1 << GOVERN, Why::Voice)] {
+    for (gated, words) in [(GOVERN, ALL), (MODERATE, 1 << READ | 1 << GOVERN)] {
         let mut m = page();
         m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)])), (key(30), ring(words, KEYRING | JOINED))]));
-        m.put(rule("/", vec![plain(1 << gated, vec![Way::Holders { word: GOVERN, need: 2, of: 0, wait: 0 }])]));
+        m.put(rule("/", vec![plain(7, 1 << gated, vec![holders(GOVERN, 2)])]));
         let gone = || to(vec![(key(30), ring(words, KEYRING | JOINED | GONE))]);
         assert_eq!(m.change(OWNER, vec![], gone()), OK);
-        assert_eq!(m.change(ANN, vec![], gone()), Err(another));
+        // (the owner counts without it, so it takes their vote only where it governs)
+        assert_eq!(m.change(ANN, vec![], gone()), if gated == GOVERN { Ok(vec![7]) } else { OK });
         // Nor a key of the owner's that nobody has confirmed yet
         m.put(to(vec![(key(31), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) })]));
         assert_ne!(m.change(31, vec![], gone()), OK);
@@ -314,10 +349,10 @@ fn a_keyring_goes_by_its_own_word_and_a_new_one_that_governs_takes_the_quorum() 
     let ring = |words, flags| Row { flags, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(words, "/", NEVER)]) };
     let mut m = page();
     m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)])), (key(30), ring(ALL, KEYRING | JOINED))]));
-    m.put(rule("/", vec![plain(1 << GOVERN, vec![Way::Holders { word: GOVERN, need: 2, of: 0, wait: 0 }])]));
+    m.put(rule("/", vec![plain(7, 1 << GOVERN, vec![holders(GOVERN, 2)])]));
     let new = |words| to(vec![(key(31), ring(words, KEYRING | JOINED))]);
     for by in [30, OWNER] {
-        assert_eq!(m.change(by, vec![], new(ALL)), Err(Why::Gives));
+        assert_eq!(m.change(by, vec![], new(ALL)), Ok(vec![7]));
         assert_eq!(m.change(by, vec![], new(LETS)), OK);
     }
     assert_eq!(m.change(30, vec![], to(vec![(key(30), ring(ALL, KEYRING | JOINED | GONE))])), OK);
@@ -329,19 +364,19 @@ fn a_rule_about_every_organization_finds_it_inside_other_sets() {
     let (org, inner) = (40, 41);
     let mut m = page();
     m.put(to(vec![(Who::Set(org), Row { flags: ORG, ..has(&[(inner, NEVER)], vec![]) }), (Who::Set(inner), has(&[], vec![]))]));
-    m.put(rule("set 00000004", vec![plain(1 << ADMIT, vec![Way::Holders { word: ADMIT, need: 2, of: 0, wait: 1 }])]));
+    m.put(rule("/", vec![Rule { to: ORGS, ..plain(7, 1 << ADMIT, vec![holders(ADMIT, 2)]) }]));
     let reads = |set: u32| to(vec![(Who::Set(set), has(&[], vec![gives(1, "/", NEVER)]))]);
-    assert_eq!(m.change(ADMIN, vec![], reads(inner)), Err(Why::Voice));
+    assert_eq!(m.change(ADMIN, vec![], reads(inner)), Ok(vec![7]));
     assert_eq!(m.change(ADMIN, vec![], reads(GUESTS)), OK);
     m.put(reads(GUESTS));
-    assert_eq!(m.change(ADMIN, vec![], to(vec![(Who::Set(inner), has(&[(GUESTS, NEVER)], vec![]))])), Err(Why::Voice));
+    assert_eq!(m.change(ADMIN, vec![], to(vec![(Who::Set(inner), has(&[(GUESTS, NEVER)], vec![]))])), Ok(vec![7]));
 }
 
 /// An owner's new device writes below a cut before anybody confirmed it, and still governs nothing.
 #[test]
 fn a_key_to_be_confirmed_is_on_its_persons_side_of_a_cut() {
     let mut m = page();
-    m.put(rule("vault", vec![cut()]));
+    m.put(rule("vault", vec![cut(1)]));
     m.put(to(vec![(key(30), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) }), (key(31), acts(ANN))]));
     assert_eq!(m.until(key(30), WRITE, "vault/x"), NEVER);
     assert_eq!(m.until(key(30), GOVERN, "vault/x"), NOT_HELD);
@@ -352,19 +387,20 @@ fn asks(k: u8, who: u8) -> Vec<Fact> {
     vec![Fact::Asked { key: [k; 32], person: [100 + who; 32] }]
 }
 fn comes_in(ways: Vec<Way>) -> Edits {
-    rule("/", vec![Rule { apps: false, ..plain(1 << ENTER, ways) }])
+    rule("/", vec![only(7, 1 << ENTER, ways)])
 }
 
 /// A key that says it is the owner's. Where each one is approved, letting it in says that this is so.
 #[test]
 fn who_approves_a_key_has_what_its_person_has() {
-    let admits = Way::Holders { word: ADMIT, need: 1, of: 0, wait: 0 };
+    let admits = holders(ADMIT, 2);
     let mut m = page();
     m.put(to(vec![(person(ADMIN), has(&[], vec![gives(ALL & !OWN | 1 << ADMIT, "/", NEVER)]))]));
-    m.put(comes_in(vec![admits]));
+    m.put(comes_in(vec![admits.clone()]));
     let new = to(vec![(key(30), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) })]);
     assert_eq!(m.change(ADMIN, asks(30, OWNER), new.clone()), Err(Why::Gives));
-    assert_eq!(m.change(OWNER, asks(30, OWNER), new.clone()), OK);
+    assert_eq!(m.change(OWNER, asks(30, OWNER), new.clone()), Ok(vec![7]));
+    assert_eq!(said(gained(&m, &Change { facts: asks(30, OWNER), ..asked(OWNER, &[7], new.clone()) })), OK);
     // Where a sign-in is enough the page has the service's word, and the key still governs nothing
     m.put(comes_in(vec![Way::Named, admits]));
     assert_eq!(m.change(ADMIN, asks(30, OWNER), new), OK);
@@ -388,16 +424,107 @@ fn an_end_takes_a_recovery_code_away_too() {
 #[test]
 fn what_all_get_who_sign_in_an_organization_gets() {
     let mut m = page();
-    m.put(rule("set 00000028", vec![plain(1 << ADMIT, vec![Way::Holders { word: ADMIT, need: 2, of: 0, wait: 1 }])]));
+    m.put(rule("/", vec![Rule { to: 40, ..plain(7, 1 << ADMIT, vec![holders(ADMIT, 2)]) }]));
     m.put(to(vec![(Who::Set(40), Row { flags: ORG, ..Row::default() })]));
     let reads = |set: u32| to(vec![(Who::Set(set), has(&[], vec![gives(1, "/", NEVER)]))]);
     for all in [SIGNED_IN, VISITORS, ANYONE] {
-        assert_eq!(m.change(ADMIN, vec![], reads(all)), Err(Why::Voice));
+        assert_eq!(m.change(ADMIN, vec![], reads(all)), Ok(vec![7]));
     }
     assert_eq!(m.change(ADMIN, vec![], reads(TEAM)), OK);
     // It has that already when everybody does
     m.put(reads(ANYONE));
     assert_eq!(m.change(ADMIN, vec![], to(vec![(Who::Set(40), Row { flags: ORG, ..has(&[], vec![gives(1, "/", NEVER)]) })])), OK);
+}
+
+/// What is given to all who sign in stands under the visitors where it is given for the page, and under them all anywhere else.
+#[test]
+fn a_rule_about_all_who_sign_in_holds_for_the_page_too() {
+    let mut m = page();
+    let held = |to: u32| rule("/", vec![Rule { to, ..plain(7, 1 << ADMIT, vec![holders(ADMIT, 2)]) }]);
+    let reads = |set: u32, at: &str| to(vec![(Who::Set(set), has(&[], vec![gives(1, at, NEVER)]))]);
+    m.put(held(SIGNED_IN));
+    for (set, at) in [(VISITORS, "/"), (SIGNED_IN, "/"), (SIGNED_IN, "shop"), (ANYONE, "/")] {
+        assert_eq!(m.change(ADMIN, vec![], reads(set, at)), Ok(vec![7]), "{set} {at}");
+    }
+    assert_eq!(m.change(ADMIN, vec![], reads(GUESTS, "/")), OK);
+    // Also where a rule goes that kept it from them
+    m.put(reads(VISITORS, "/"));
+    m.put(rule("shop", vec![only(3, 1 << READ, vec![Way::Here, Way::Above])]));
+    assert_eq!(m.change(OWNER, vec![], rule("shop", vec![])), Ok(vec![7]));
+}
+
+/// One `agree` may name people and words: they are one body, in which each person counts once.
+#[test]
+fn whoever_an_agree_names_is_counted_together() {
+    let body = || of_these(2, vec![Whom::Set(VOTERS), Whom::Word(GOVERN)], vec![]);
+    let quorum = || rule("/", vec![only(7, 1 << GOVERN, vec![body()])]);
+    let votes = |n: u8, may: u32| to(vec![(person(n), has(&[(VOTERS, NEVER)], vec![gives(may, "/", NEVER)]))]);
+    // The owner governs and Ann is named: two. An owner who is named too is one
+    let (mut two, mut one) = (page(), page());
+    two.put(votes(ANN, EDIT));
+    one.put(votes(OWNER, ALL));
+    assert_eq!([two.change(OWNER, vec![], quorum()), one.change(OWNER, vec![], quorum())], [OK, Err(Why::Few)]);
+    // So whoever is one of them already gets no voice by being another, and loses none
+    two.put(rule("/", vec![only(7, 1 << MODERATE, vec![body()])]));
+    assert_eq!(two.change(OWNER, vec![], votes(ANN, EDIT | 1 << GOVERN)), OK);
+    assert_eq!(two.change(OWNER, vec![], to(vec![(person(BEN), has(&[], vec![gives(1 | 1 << GOVERN, "/", NEVER)]))])), Ok(vec![7]));
+    two.put(votes(ANN, EDIT | 1 << GOVERN));
+    assert_eq!(two.change(OWNER, vec![], votes(ANN, EDIT)), OK);
+    assert_eq!(two.change(OWNER, vec![], to(vec![(person(ANN), has(&[], vec![gives(EDIT | 1 << GOVERN, "/", NEVER)]))])), OK);
+    assert_eq!(two.change(OWNER, vec![], to(vec![(person(ANN), has(&[], vec![gives(EDIT, "/", NEVER)]))])), Ok(vec![7]));
+}
+
+/// Who may stop what was agreed, or votes once the voters are gone, is the rule's to say like who votes now. Nobody counts for it.
+#[test]
+fn nobody_fills_a_group_that_a_rule_guards() {
+    let mut m = page();
+    let guards = |w: Word, need: u16| rule("/", vec![only(7, 1 << w, vec![of_these(need, vec![Whom::Word(GOVERN)], vec![Whom::Set(GUESTS), Whom::Word(COURIER)])])]);
+    m.put(guards(MODERATE, 2));
+    let into = |n: u8, set: u32| to(vec![(person(n), has(&[(set, NEVER)], vec![gives(1, "/", NEVER)]))]);
+    assert_eq!([m.change(ADMIN, vec![], into(BEN, GUESTS)), m.agreed(ADMIN, &[7], into(BEN, GUESTS))], [Ok(vec![7]), OK]);
+    assert_eq!(m.change(ADMIN, vec![], into(BEN, VOTERS)), OK);
+    // By a word, too, and by a group within the group
+    assert_eq!(m.change(OWNER, vec![], to(vec![(person(BEN), has(&[], vec![gives(1 | 1 << COURIER, "/", NEVER)]))])), Ok(vec![7]));
+    let mut within = m.clone();
+    within.put(to(vec![(Who::Set(TEAM), has(&[(GUESTS, NEVER)], vec![gives(EDIT, "/", NEVER)]))]));
+    assert_eq!(within.change(ADMIN, vec![], into(BEN, TEAM)), Ok(vec![7]));
+    // Out again, but for whoever leaves
+    m.put(into(BEN, GUESTS));
+    m.put(to(vec![(person(ADMIN), has(&[(GUESTS, NEVER)], vec![gives(LETS, "/", NEVER)]))]));
+    assert_eq!(m.change(ADMIN, vec![], to(vec![(person(BEN), has(&[], vec![gives(1, "/", NEVER)]))])), Ok(vec![7]));
+    assert_eq!(m.change(ADMIN, vec![], to(vec![(person(ADMIN), has(&[], vec![gives(LETS, "/", NEVER)]))])), OK);
+    // They are none of the two who have to be there
+    assert_eq!([m.change(OWNER, vec![], guards(GOVERN, 1)), m.change(OWNER, vec![], guards(GOVERN, 2))], [Ok(vec![7]), Err(Why::Few)]);
+}
+
+/// Whoever says whose a key is can be any person, and so have the voice of one. They can't be a key that isn't theirs.
+#[test]
+fn who_vouches_is_asked_for_where_people_count_and_not_where_keys_do() {
+    let counts = |counted: Vec<Whom>, guarded: Vec<Whom>| rule("/", vec![only(7, 1 << MODERATE, vec![of_these(1, counted, guarded)])]);
+    let named = |n: u8, set: u32| to(vec![(key(n), Row { flags: JOINED, ..has(&[(set, NEVER)], vec![]) })]);
+    let vouches = |m: &Map| m.change(OWNER, vec![], to(vec![(person(BEN), has(&[], vec![gives(1 | 1 << VOUCH, "/", NEVER)]))]));
+    let (voters, guests) = (|| vec![Whom::Set(VOTERS)], || vec![Whom::Set(GUESTS)]);
+    let mut keys = page();
+    keys.put([named(30, VOTERS), named(31, GUESTS), named(32, 40)].into_iter().flatten().collect());
+    keys.put(counts(voters(), guests()));
+    assert_eq!(vouches(&keys), OK);
+    // One person, a group or everybody among them, whether they count or are guarded
+    for set in [VOTERS, GUESTS] {
+        for (who, may) in [(person(ANN), vec![gives(EDIT, "/", NEVER)]), (Who::Set(TEAM), vec![gives(EDIT, "/", NEVER)]), (Who::Set(ANYONE), vec![])] {
+            let mut m = keys.clone();
+            m.put(to(vec![(who.clone(), has(&[(set, NEVER)], may))]));
+            assert_eq!(vouches(&m), Ok(vec![7]), "{who:?} in {set}");
+        }
+    }
+    // Or a word, all there are, or an organization, whose people a sign-in service names
+    keys.put(to(vec![(Who::Set(40), Row { flags: ORG, ..Row::default() })]));
+    for other in [Whom::Word(GOVERN), Whom::Set(ANYONE), Whom::Set(40)] {
+        for (counted, guarded) in [(vec![Whom::Set(VOTERS), other], guests()), (voters(), vec![Whom::Set(GUESTS), other])] {
+            let mut m = keys.clone();
+            m.put(counts(counted, guarded));
+            assert_eq!(vouches(&m), Ok(vec![7]), "{other:?}");
+        }
+    }
 }
 
 /// A job for somebody who is banned would work as soon as they are back.
@@ -419,21 +546,18 @@ fn nobody_who_is_out_gets_a_job() {
 fn a_topic_that_says_things_itself_is_begun_by_who_governs() {
     let mut m = page();
     m.put(to(vec![(person(ANN), has(&[], vec![gives(EDIT | 1 << INTRODUCE, "/", NEVER)]))]));
-    let begins = |sets: bool| {
-        let mut e = rule("game/8", vec![Rule { kind: BEGINS, ..plain(ALL, vec![Way::Here, Way::Page, Way::Beside]) }]);
-        e.insert([&[TOPIC], &b"game/8"[..]].concat(), Some(Topic { program: None, own: true, sets }.write()));
-        e
-    };
+    let begins = |sets: bool| Edits::from([([&[TOPIC], &b"game/8"[..]].concat(), Some(Topic { program: None, own: true, sets }.write()))]);
+    let governed = || begins(false).into_iter().chain(rule("game/8", vec![cut(1)])).collect();
     assert_eq!(m.change(ANN, vec![], begins(false)), OK);
-    assert_eq!(m.change(ANN, vec![], begins(true)), Err(Why::Door));
-    assert_eq!(m.change(OWNER, vec![], begins(true)), OK);
+    assert_eq!([m.change(ANN, vec![], begins(true)), m.change(ANN, vec![], governed())], [Err(Why::Door), Err(Why::Door)]);
+    assert_eq!([m.change(OWNER, vec![], begins(true)), m.change(OWNER, vec![], governed())], [OK, OK]);
 }
 
 /// Keys that are named as those who agree, and were never let in, can agree on nothing.
 #[test]
 fn only_who_is_here_can_agree() {
     let mut m = page();
-    let vote = rule("/", vec![plain(1 << GOVERN, vec![Way::Agree { set: VOTERS, need: 2, of: 0, wait: 1 }])]);
+    let vote = rule("/", vec![plain(7, 1 << GOVERN, vec![agree(VOTERS, 2)])]);
     let named = |flags: u16| to([30, 31].iter().map(|n| (key(*n), Row { flags, ..has(&[(VOTERS, NEVER)], vec![gives(1, "/", NEVER)]) })).collect());
     m.put(named(0));
     assert_eq!(m.change(OWNER, vec![], vote.clone()), Err(Why::Few));
@@ -448,7 +572,7 @@ fn an_owner_who_has_to_sign_in_first_governs() {
     m.put(to(vec![(person(50), has(&[], vec![gives(ALL, "/", NEVER)]))]));
     let leave = to(vec![(person(OWNER), Row::default())]);
     assert_eq!(m.change(OWNER, vec![], leave.clone()), OK);
-    m.put(comes_in(vec![Way::Holders { word: ADMIT, need: 1, of: 0, wait: 0 }]));
+    m.put(comes_in(vec![holders(ADMIT, 1)]));
     assert_eq!(m.change(OWNER, vec![], leave), Err(Why::Nobody));
 }
 
@@ -473,38 +597,38 @@ fn a_key_is_confirmed_without_a_vote() {
         (person(ANN), has(&[], vec![gives(ALL, "/", NEVER)])), (key(30), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(ANN) }),
         (person(OWNER), has(&[(VOTERS, NEVER)], vec![gives(ALL, "/", NEVER)])), (person(BEN), has(&[(VOTERS, NEVER)], vec![gives(1, "/", NEVER)])),
     ]));
-    m.put(rule("/", vec![plain(1 << GOVERN, vec![Way::Agree { set: VOTERS, need: 2, of: 0, wait: 1 }])]));
+    m.put(rule("/", vec![plain(7, 1 << GOVERN, vec![agree(VOTERS, 2)])]));
     let sure = to(vec![(key(30), acts(ANN))]);
     assert_eq!(m.change(OWNER, vec![], sure.clone()), OK);
     assert_eq!(m.change(ADMIN, vec![], sure), Err(Why::Gives));
-    assert_eq!(m.change(OWNER, vec![], to(vec![(person(ADMIN), has(&[], vec![gives(ALL, "/", NEVER)]))])), Err(Why::Gives));
+    assert_eq!(m.change(OWNER, vec![], to(vec![(person(ADMIN), has(&[], vec![gives(ALL, "/", NEVER)]))])), Ok(vec![7]));
 }
 
 /// With a seal on what is given nobody can take it back: whoever could seal alone would keep an owner, or a thief, in for good.
 #[test]
 fn who_seals_has_all_that_it_freezes() {
     let mut m = page();
-    let seal = rule("/", vec![plain(1 << ADMIT, vec![])]);
+    let seal = rule("/", vec![plain(1, 1 << ADMIT, vec![])]);
     m.put(to(vec![(person(ANN), has(&[], vec![gives(EDIT | 1 << SEAL, "/", NEVER)]))]));
     assert_eq!(m.change(ANN, vec![], seal.clone()), Err(Why::Takes));
     assert_eq!(m.change(OWNER, vec![], seal), OK);
 }
 
-/// `govern` beside `write` in one set takes both over a cut; from two places they stay above it.
+/// `govern` beside `write` in one power takes both over a cut; from two they stay above it.
 #[test]
 fn a_cut_is_passed_by_what_is_given_with_the_word_that_governs() {
     let mut m = page();
-    m.put(rule("vault", vec![cut()]));
+    m.put(rule("vault", vec![cut(1)]));
     m.put(to(vec![
         (person(ANN), has(&[(TEAM, NEVER)], vec![gives(1 << GOVERN, "/", NEVER)])), (person(BEN), has(&[(GUESTS, NEVER)], vec![])),
-        (Who::Set(GUESTS), has(&[], vec![gives(EDIT, "/", NEVER), gives(1 << GOVERN, "/", NOW + 50)])),
+        (Who::Set(GUESTS), has(&[], vec![gives(EDIT, "/", NEVER), gives(EDIT | 1 << GOVERN, "/", NOW + 50)])),
     ]));
     assert_eq!([m.until(person(ANN), WRITE, "vault/x"), m.until(person(BEN), WRITE, "vault/x")], [NOT_HELD, NOW + 50]);
     // So whoever makes the team govern gives it more than that one word
     m.put(to(vec![(person(ADMIN), has(&[], vec![gives(LETS, "/", NEVER), gives(1 << GOVERN, "/", NEVER)]))]));
-    let governs = to(vec![(Who::Set(TEAM), has(&[], vec![gives(EDIT, "/", NEVER), gives(1 << GOVERN, "/", NEVER)]))]);
-    assert_eq!(m.change(ADMIN, vec![], governs.clone()), Err(Why::Door));
-    assert_eq!(m.change(OWNER, vec![], governs), OK);
+    let governs = |together: u32| to(vec![(Who::Set(TEAM), has(&[], vec![gives(EDIT, "/", NEVER), gives(together | 1 << GOVERN, "/", NEVER)]))]);
+    assert_eq!([m.change(ADMIN, vec![], governs(0)), m.change(ADMIN, vec![], governs(EDIT))], [OK, Err(Why::Gives)]);
+    assert_eq!(m.change(OWNER, vec![], governs(EDIT)), OK);
 }
 
 /// Somebody who governs gets the same once more from an admin: when the owner takes it away, they would keep it by whom it was never to give.
@@ -540,35 +664,37 @@ fn what_is_lent_ends_with_what_its_person_has() {
     assert_eq!(m.change(ADMIN, vec![], to(vec![(person(90), more(ANN))])), Err(Why::Gives));
 }
 
-/// Who has to agree and can't read the page any more never sees what about.
+/// Whoever was let in has a voice where a rule names them, whatever they may read.
 #[test]
-fn who_can_not_read_can_not_agree() {
+fn who_can_not_read_can_agree() {
     let mut m = page();
     let (reads, only_writes) = (has(&[(VOTERS, NEVER)], vec![gives(EDIT, "/", NEVER)]), has(&[(VOTERS, NEVER)], vec![gives(1 << WRITE, "/", NEVER)]));
     m.put(to(vec![(person(ANN), reads.clone()), (person(BEN), reads)]));
-    m.put(rule("/", vec![plain(1 << MODERATE, vec![Way::Agree { set: VOTERS, need: 2, of: 0, wait: 0 }])]));
-    // It takes their vote, and with that it would be the last one
-    let change = to(vec![(person(ANN), only_writes)]);
-    assert_eq!(m.change(OWNER, vec![], change.clone()), Err(Why::Voice));
-    assert_eq!(m.change(OWNER, vec![Fact::Agreed { place: ROOT.to_vec() }], change), Err(Why::Few));
-    // It takes the vote to name somebody, also while they can't read: a group that reads would make them a voice later
+    m.put(rule("/", vec![plain(7, 1 << GOVERN, vec![agree(VOTERS, 2)])]));
+    // It takes no voice, and leaves as many as before
+    assert_eq!(m.change(OWNER, vec![], to(vec![(person(ANN), only_writes)])), OK);
+    // So naming somebody takes the vote, and letting them read later doesn't
     let dan = |may: u32| to(vec![(person(33), has(&[(VOTERS, NEVER)], if may == 0 { vec![] } else { vec![gives(may, "/", NEVER)] }))]);
-    assert_eq!(m.change(OWNER, vec![], dan(0)), Err(Why::Voice));
+    assert_eq!(m.change(OWNER, vec![], dan(0)), Ok(vec![7]));
     m.put(dan(0));
     assert_eq!(m.change(OWNER, vec![], dan(1)), OK);
 }
 
-/// Voters who read only by a group are silent when the group can't read any more.
+/// Where whoever has a word counts, a group that loses it takes the voices of all in it along.
 #[test]
 fn a_group_takes_the_voices_of_its_voters_along() {
     let mut m = page();
     let both = || has(&[(VOTERS, NEVER), (TEAM, NEVER)], vec![]);
     m.put(to(vec![(Who::Set(TEAM), has(&[], vec![gives(EDIT, "/", NEVER)])), (person(ANN), both()), (person(BEN), both())]));
-    m.put(rule("/", vec![plain(1 << MODERATE, vec![Way::Agree { set: VOTERS, need: 2, of: 0, wait: 0 }])]));
     let team = |may: Vec<Power>| to(vec![(Who::Set(TEAM), has(&[], may))]);
-    let agreed = || vec![Fact::Agreed { place: ROOT.to_vec() }];
-    assert_eq!([m.change(OWNER, vec![], team(vec![])), m.change(OWNER, vec![], team(vec![gives(EDIT, "/", NOW + 9)])), m.change(OWNER, vec![], team(vec![gives(1, "/", NEVER)]))], [Err(Why::Voice), Err(Why::Voice), OK]);
-    assert_eq!(m.change(OWNER, agreed(), team(vec![])), Err(Why::Few));
+    for (way, asks) in [(holders(WRITE, 2), vec![7]), (agree(VOTERS, 2), vec![])] {
+        m.put(rule("/", vec![plain(7, 1 << MODERATE, vec![way])]));
+        for less in [vec![], vec![gives(EDIT, "/", NOW + 9)], vec![gives(1, "/", NEVER)]] {
+            assert_eq!(m.change(OWNER, vec![], team(less)), Ok(asks.clone()));
+        }
+        // Reading is no voice
+        assert_eq!(m.change(OWNER, vec![], team(vec![gives(1 << WRITE, "/", NEVER)])), OK);
+    }
 }
 
 /// Who lets people in at a topic gives a whole team something there, though who is in the team is not theirs to say.
@@ -613,8 +739,8 @@ fn a_voice_does_not_change_hands_without_the_voters() {
     let mut m = page();
     let reads = has(&[(VOTERS, NEVER)], vec![gives(EDIT, "/", NEVER)]);
     m.put(to(vec![(person(ANN), reads.clone()), (person(BEN), reads)]));
-    m.put(rule("/", vec![plain(1 << MODERATE, vec![Way::Agree { set: VOTERS, need: 1, of: 0, wait: 1 }])]));
-    assert_eq!(m.change(OWNER, vec![], to(vec![(key(BEN), acts(ANN))])), Err(Why::Voice));
+    m.put(rule("/", vec![plain(7, 1 << MODERATE, vec![agree(VOTERS, 1)])]));
+    assert_eq!(m.change(OWNER, vec![], to(vec![(key(BEN), acts(ANN))])), Ok(vec![7]));
     // Whoever votes may leave
     assert_eq!(m.change(ANN, vec![], to(vec![(person(ANN), Row { flags: GONE, ..Row::default() })])), OK);
 }
@@ -624,13 +750,13 @@ fn a_voice_does_not_change_hands_without_the_voters() {
 fn who_lets_in_shuts_the_door() {
     let mut m = page();
     m.put(to(vec![(person(ANN), has(&[], vec![gives(1 << GOVERN, "/", NEVER)]))]));
-    let shuts = || vec![plain(1 << ENTER, vec![Way::Named])];
+    let shuts = || vec![only(8, 1 << ENTER, vec![Way::Named])];
     assert_eq!([m.change(ANN, vec![], rule("/", shuts())), m.change(ADMIN, vec![], rule("/", shuts()))], [Err(Why::Door), OK]);
     m.put(to(vec![(person(BEN), has(&[(VOTERS, NEVER)], vec![gives(1, "/", NEVER)])), (person(ADMIN), has(&[(VOTERS, NEVER)], vec![gives(LETS, "/", NEVER)]))]));
-    let vote = plain(1 << ADMIT, vec![Way::Agree { set: VOTERS, need: 2, of: 0, wait: 1 }]);
+    let vote = plain(7, 1 << ADMIT, vec![agree(VOTERS, 2)]);
     m.put(rule("/", vec![vote.clone()]));
     let both = rule("/", [vec![vote], shuts()].concat());
-    assert_eq!([m.change(ADMIN, vec![], both.clone()), m.change(ADMIN, vec![Fact::Agreed { place: ROOT.to_vec() }], both)], [Err(Why::Door), OK]);
+    assert_eq!([m.change(ADMIN, vec![], both.clone()), m.agreed(ADMIN, &[7], both)], [Ok(vec![7]), OK]);
 }
 
 /// The keyring goes by which a device came back, and the device stays: it counts as come in by whoever let the keyring in, and no later.
@@ -642,7 +768,7 @@ fn what_stays_when_a_keyring_goes_is_as_old_as_before() {
     m.put(to(vec![(key(40), ring(None)), (key(41), ring(Some(([40; 32], NOT_HELD)))), (key(42), device(([41; 32], 500)))]));
     let goes = |came| to(vec![(key(41), Row { flags: GONE, ..Row::default() }), (key(42), device(came))]);
     assert_eq!(m.change(OWNER, vec![], goes(([40; 32], 500))), OK);
-    assert_eq!([m.change(OWNER, vec![], goes(([40; 32], 900))), m.change(OWNER, vec![], goes(([44; 32], 500)))], [Err(Why::Theirs); 2]);
+    assert_eq!([m.change(OWNER, vec![], goes(([40; 32], 900))), m.change(OWNER, vec![], goes(([44; 32], 500)))], [Err(Why::Theirs), Err(Why::Theirs)]);
     // Whoever came back lets a new keyring in as what they came with
     assert_eq!(m.change(42, vec![], to(vec![(key(43), ring(Some(([41; 32], 500))))])), OK);
 }
@@ -662,11 +788,11 @@ fn a_key_gets_by_its_person_only_what_a_vote_gave() {
     let mut m = page();
     let voter = |w: u32| has(&[(VOTERS, NEVER)], vec![gives(w, "/", NEVER)]);
     m.put(to(vec![(person(OWNER), voter(ALL)), (person(ADMIN), voter(LETS)), (person(ANN), has(&[], vec![gives(EDIT | 1 << MODERATE, "/", NEVER)]))]));
-    m.put(rule("/", vec![plain(1 << MODERATE, vec![Way::Agree { set: VOTERS, need: 2, of: 0, wait: 1 }])]));
+    m.put(rule("/", vec![plain(7, 1 << MODERATE, vec![agree(VOTERS, 2)])]));
     let hers = to(vec![(key(30), acts(ANN))]);
-    assert_eq!([m.change(OWNER, vec![], hers.clone()), m.change(OWNER, vec![Fact::Agreed { place: ROOT.to_vec() }], hers)], [Err(Why::Gives), OK]);
-    // A voter may stop to be one
-    assert_eq!(m.change(ADMIN, vec![], to(vec![(person(ADMIN), has(&[], vec![gives(LETS, "/", NEVER)]))])), Err(Why::Few));
+    assert_eq!([m.change(OWNER, vec![], hers.clone()), m.agreed(OWNER, &[7], hers)], [Ok(vec![7]), OK]);
+    // A voter may stop to be one, and asks nobody
+    assert_eq!(m.change(ADMIN, vec![], to(vec![(person(ADMIN), has(&[], vec![gives(LETS, "/", NEVER)]))])), OK);
 }
 
 /// A cut keeps nothing back from whoever governs: to lift it takes only what others have above, and for as long as they have it.
@@ -674,7 +800,7 @@ fn a_key_gets_by_its_person_only_what_a_vote_gave() {
 fn lifting_a_cut_takes_what_it_kept_back() {
     let mut m = page();
     let (team, heads) = (Who::Set(TEAM), Who::Set(40));
-    m.put(rule("vault", vec![cut()]));
+    m.put(rule("vault", vec![cut(1)]));
     m.put(to(vec![(heads.clone(), has(&[], vec![gives(1 | 1 << GOVERN, "/", NEVER)])), (person(ANN), has(&[(40, NOW + 50)], vec![]))]));
     // (the owner passes the cut by what they were given themselves)
     m.put(to([ADMIN, BEN].iter().map(|n| (person(*n), has(&[], vec![]))).collect()));
@@ -695,7 +821,7 @@ fn lifting_a_cut_takes_what_it_kept_back() {
 #[test]
 fn a_set_gives_nothing_that_is_over() {
     let mut m = page();
-    m.put(rule("vault", vec![cut()]));
+    m.put(rule("vault", vec![cut(1)]));
     let into = |m: &Map| m.change(ADMIN, vec![], to(vec![(person(BEN), has(&[(40, NEVER)], vec![gives(1, "/", NEVER)]))]));
     let set = |until: i64| to(vec![(Who::Set(40), has(&[], vec![gives(1, "/", NEVER), gives(EDIT, "vault", until)]))]);
     m.put(set(NOW - 1));
@@ -714,11 +840,41 @@ fn nobody_makes_the_founders_key_another_ones() {
     assert_eq!(m.change(ANN, vec![], to(vec![(key(ADMIN), acts(ANN))])), OK);
 }
 
+/// What a grant at a place takes a vote for, the end of a rule there takes it for too, if somebody gets it by that.
+#[test]
+fn a_rule_that_ends_gives_nothing_without_the_vote_for_it() {
+    let mut m = page();
+    m.put([rule("/", vec![only(1, 1 << MODERATE, vec![holders(GOVERN, 2)])]), rule("b", vec![cut(2)])].into_iter().flatten().collect());
+    let lift = || rule("b", vec![]);
+    // Nobody but the owner moderates, and the owner passed the cut
+    assert_eq!(m.change(OWNER, vec![], lift()), OK);
+    let moderates = |at: &str| to(vec![(person(BEN), has(&[], vec![gives(1, "/", NEVER), gives(1 << MODERATE, at, NEVER)]))]);
+    assert_eq!(m.change(OWNER, vec![], moderates("b")), Ok(vec![1]));
+    m.put(moderates("/"));
+    for instead in [vec![], vec![only(2, 1 << WRITE, vec![Way::Here, Way::Above])]] {
+        assert_eq!(m.change(OWNER, vec![], rule("b", instead.clone())), Ok(vec![1]));
+        assert_eq!(m.agreed(OWNER, &[1], rule("b", instead)), OK);
+    }
+    // The page ends its own rule by that rule's vote
+    assert_eq!([m.change(OWNER, vec![], rule("/", vec![])), m.agreed(OWNER, &[1], rule("/", vec![]))], [Ok(vec![1]), OK]);
+    // A rule that kept nothing of it back ends without that vote
+    m.put(rule("b", vec![only(2, 1 << WRITE, vec![Way::Here, Way::Above])]));
+    assert_eq!(m.change(OWNER, vec![], lift()), OK);
+}
+/// What a place that governs itself decides is its own to give, so its vote is enough to end its rule.
+#[test]
+fn a_place_ends_its_own_rule_by_its_own_vote() {
+    let mut m = tenant();
+    m.put(rule("/", vec![only(1, 1 << MODERATE, vec![holders(GOVERN, 2)])]));
+    m.put(dan(1 << MODERATE, "/"));
+    assert_eq!([m.change(ANN, vec![], rule("g", vec![])), m.agreed(ANN, &[20], rule("g", vec![]))], [Ok(vec![20]), OK]);
+}
+
 /// Of two cuts the upper one still holds when the lower one goes.
 #[test]
 fn a_cut_below_another_keeps_nothing_back() {
     let mut m = page();
-    m.put([rule("a", vec![cut()]), rule("a/b", vec![cut()])].into_iter().flatten().collect());
+    m.put([rule("a", vec![cut(1)]), rule("a/b", vec![cut(2)])].into_iter().flatten().collect());
     m.put(to(vec![(person(ADMIN), has(&[], vec![])), (person(BEN), has(&[], vec![gives(EDIT, "/", NEVER)])), (person(ANN), has(&[], vec![gives(1 | 1 << GOVERN, "/", NEVER)]))]));
     let lift = |m: &Map, at: &str| m.change(ANN, vec![], rule(at, vec![]));
     assert_eq!([lift(&m, "a/b"), lift(&m, "a")], [OK, Err(Why::Gives)]);
@@ -730,27 +886,27 @@ fn a_cut_below_another_keeps_nothing_back() {
 #[test]
 fn an_empty_set_has_no_voice() {
     let mut m = page();
-    m.put(rule("/", vec![plain(1 << MODERATE, vec![Way::Holders { word: ADMIT, need: 1, of: 0, wait: 1 }])]));
+    m.put(rule("/", vec![plain(7, 1 << MODERATE, vec![holders(ADMIT, 2)])]));
     let admins = |flags: u16| to(vec![(Who::Set(41), Row { flags, ..has(&[], vec![gives(LETS | 1, "/", NEVER)]) })]);
     let into = to(vec![(person(33), has(&[(41, NEVER)], vec![]))]);
-    assert_eq!([m.change(OWNER, vec![], admins(0)), m.change(OWNER, vec![], admins(INVITATION))], [OK, Err(Why::Voice)]);
-    assert_eq!(m.change(OWNER, vec![], admins(0).into_iter().chain(into.clone()).collect()), Err(Why::Voice));
+    assert_eq!([m.change(OWNER, vec![], admins(0)), m.change(OWNER, vec![], admins(INVITATION))], [OK, Ok(vec![7])]);
+    assert_eq!(m.change(OWNER, vec![], admins(0).into_iter().chain(into.clone()).collect()), Ok(vec![7]));
     // One who governs takes an invitation back that nobody has taken. Whoever came by it is among those who are asked
     let mut invited = m.clone();
     invited.put(admins(INVITATION));
     let back = Edits::from([(Who::Set(41).key(), None)]);
     assert_eq!(invited.change(OWNER, vec![], back.clone()), OK);
     invited.put(into.clone());
-    assert_eq!(invited.change(OWNER, vec![], back), Err(Why::Voice));
+    assert_eq!(invited.change(OWNER, vec![], back), Ok(vec![7]));
     m.put(admins(0));
-    assert_eq!(m.change(OWNER, vec![], into), Err(Why::Voice));
+    assert_eq!(m.change(OWNER, vec![], into), Ok(vec![7]));
 }
 
 /// Removing somebody from the page is one act: it takes letting people in there, and having all that they lose, also behind a cut.
 #[test]
 fn who_is_removed_loses_what_they_had_in_the_vault() {
     let mut m = page();
-    m.put(rule("vault", vec![cut()]));
+    m.put(rule("vault", vec![cut(1)]));
     m.put(to(vec![(person(ANN), has(&[], vec![gives(1 << WRITE, "vault", NEVER)])), (person(ADMIN), has(&[], vec![gives(LETS | EDIT, "/", NEVER)]))]));
     let out = || to(vec![(person(ANN), Row { flags: GONE, ..Row::default() })]);
     assert_eq!(m.change(ADMIN, vec![], out()), Err(Why::Takes));
@@ -793,13 +949,13 @@ fn whoever_is_about_to_come_in_is_judged_as_if_they_were_there() {
     assert!(!is(vec![(TEAM, NOW - 1)], vec![]) && !is(vec![(SIGNED_IN, NEVER)], vec![]) && !is(vec![], vec![gives(1 << WRITE, "/", NEVER)]));
 }
 
-/// Two govern and both have to agree. `kind`: whether each may put a keyring of theirs in the place of another alone.
-fn two_of_two(kind: u8) -> (Map, Vec<Rule>) {
+/// Two govern and both have to agree. `locked`: also to put a keyring in the place of another.
+fn two_of_two(locked: bool) -> Map {
     let mut m = page();
-    let rules = vec![Rule { kind, ..plain(1 << GOVERN, vec![Way::Holders { word: GOVERN, need: 2, of: 0, wait: 0 }]) }];
+    let both = || vec![holders(GOVERN, 2)];
     m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)])), (key(30), ring_of(OWNER, &owns()))]));
-    m.put(rule("/", rules.clone()));
-    (m, rules)
+    m.put(rule("/", [plain(7, 1 << GOVERN, both())].into_iter().chain(locked.then(|| only(8, 1 << RENEW, both()))).collect()));
+    m
 }
 fn owns() -> Row {
     has(&[(TEAM, 5000)], vec![gives(ALL, "/", NEVER)])
@@ -812,10 +968,10 @@ fn renews(old: u8, was: &Row, new: u8, is: &Row) -> Edits {
     to(vec![(key(old), Row { flags: was.flags | GONE, ..was.clone() }), (key(new), is.clone())])
 }
 
-/// A person puts a keyring of theirs in the place of another alone where the page's rule says so: a confirmed device of theirs does, or the old one.
+/// A person puts a keyring of theirs in the place of another alone, unless a rule holds that back: a confirmed device of theirs does, or the old one.
 #[test]
-fn a_person_renews_their_keyring_alone_where_the_rule_says_so() {
-    let (m, _) = two_of_two(RENEWS);
+fn a_person_renews_their_keyring_alone_where_no_rule_holds_it_back() {
+    let m = two_of_two(false);
     let old = ring_of(OWNER, &owns());
     for by in [OWNER, 30] {
         assert_eq!(m.change(by, vec![], renews(30, &old, 31, &old)), OK);
@@ -825,21 +981,26 @@ fn a_person_renews_their_keyring_alone_where_the_rule_says_so() {
     assert_eq!(m.change(OWNER, vec![], renews(30, &old, 31, &less)), OK);
     let kept = Row { flags: old.flags | KEPT, ..old.clone() };
     assert_eq!(m.change(OWNER, vec![], renews(30, &old, 31, &kept)), OK);
-    // Off, it takes the other one, as before
-    let (off, _) = two_of_two(PLAIN);
+    // Locked, it takes the other one too. That is asked of the rule about renewing, and of nothing that the keyring has
+    let locked = two_of_two(true);
     for by in [OWNER, 30] {
-        assert_eq!(off.change(by, vec![], renews(30, &old, 31, &old)), Err(Why::Gives));
+        assert_eq!(locked.change(by, vec![], renews(30, &old, 31, &old)), Ok(vec![8]));
+        assert_eq!(locked.agreed(by, &[8], renews(30, &old, 31, &old)), OK);
     }
+    // Where nobody can, the new one is judged like any other
+    let mut shut = two_of_two(false);
+    shut.put(rule("/", vec![plain(7, 1 << GOVERN, vec![holders(GOVERN, 2)]), only(8, 1 << RENEW, vec![])]));
+    assert_eq!(shut.change(OWNER, vec![], renews(30, &old, 31, &old)), Ok(vec![7]));
 }
 
 /// The nearest changes to a renewal, each refused alone.
 #[test]
 fn what_is_no_renewal_takes_the_quorum() {
-    let (mut m, _) = two_of_two(RENEWS);
+    let mut m = two_of_two(false);
     let old = ring_of(OWNER, &owns());
     let is = |m: &Map, new: Row| m.change(OWNER, vec![], renews(30, &old, 31, &new));
     // More than the old one: a word, for longer, a set it wasn't in (another scope is another set), at another place
-    assert_eq!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5000)], vec![gives(ALL, "/", NEVER), gives(1 << MODERATE | 1 << VOUCH, "/", NEVER)]))), Err(Why::Gives));
+    assert_eq!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5000)], vec![gives(ALL, "/", NEVER), gives(1 << MODERATE | 1 << VOUCH, "/", NEVER)]))), Ok(vec![7]));
     assert_ne!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5001)], old.may.clone()))), OK);
     assert_ne!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5000), (VOTERS, NEVER)], old.may.clone()))), OK);
     // A keyring that acts for its person besides, or that made the page
@@ -850,10 +1011,10 @@ fn what_is_no_renewal_takes_the_quorum() {
     assert_ne!(is(&m, ring_of(ANN, &owns())), OK);
     assert_ne!(is(&m, Row { whose: None, ..old.clone() }), OK);
     // An addition: the old one stays; or one goes and two come
-    assert_eq!(m.change(OWNER, vec![], to(vec![(key(31), old.clone())])), Err(Why::Gives));
+    assert_eq!(m.change(OWNER, vec![], to(vec![(key(31), old.clone())])), Ok(vec![7]));
     let mut two = renews(30, &old, 31, &old);
     two.extend(to(vec![(key(32), old.clone())]));
-    assert_eq!(m.change(OWNER, vec![], two), Err(Why::Gives));
+    assert_eq!(m.change(OWNER, vec![], two), Ok(vec![7]));
     // The old one stays, changed: that is an addition too
     let mut narrowed = to(vec![(key(30), ring_of(OWNER, &has(&[], vec![gives(ALL, "/", NEVER)]))), (key(31), old.clone())]);
     assert_ne!(m.change(OWNER, vec![], narrowed.clone()), OK);
@@ -888,14 +1049,14 @@ fn only_its_person_renews_a_keyring() {
     let old = ring_of(ANN, &has(&[], vec![gives(LETS, "/", NEVER)]));
     // Ben lets in and governs until 5000, and the quorum is about something that nobody here does with it
     m.put(to(vec![(person(BEN), has(&[], vec![gives(LETS | 1 << GOVERN, "/", 5000)])), (person(ANN), has(&[], vec![gives(LETS, "/", NEVER)])), (key(30), old.clone())]));
-    m.put(rule("/", vec![Rule { kind: RENEWS, ..plain(1 << MODERATE, vec![Way::Holders { word: GOVERN, need: 1, of: 0, wait: 0 }]) }]));
+    m.put(rule("/", vec![plain(7, 1 << MODERATE, vec![holders(GOVERN, 1)])]));
     assert_eq!(m.change(BEN, vec![], to(vec![(key(30), Row { flags: old.flags | GONE, ..old.clone() })])), OK);
     assert_eq!(m.change(BEN, vec![], renews(30, &old, 31, &old)), Err(Why::Gives));
     assert_eq!(m.change(ANN, vec![], renews(30, &old, 31, &old)), OK);
     // Not for longer than the old one had it
     let ends = ring_of(ANN, &has(&[], vec![gives(LETS, "/", 5000)]));
     m.put(to(vec![(key(30), ends.clone())]));
-    let (mut two, _) = two_of_two(RENEWS);
+    let mut two = two_of_two(false);
     two.put(to(vec![(key(30), ring_of(OWNER, &has(&[], vec![gives(ALL, "/", 5000)])))]));
     let was = ring_of(OWNER, &has(&[], vec![gives(ALL, "/", 5000)]));
     assert_ne!(two.change(OWNER, vec![], renews(30, &was, 31, &ring_of(OWNER, &has(&[], vec![gives(ALL, "/", 5001)])))), OK);
@@ -906,7 +1067,7 @@ fn only_its_person_renews_a_keyring() {
 #[test]
 fn an_unconfirmed_device_renews_nothing() {
     let mut m = page();
-    m.put(rule("/", vec![Rule { kind: RENEWS, ..plain(1 << MODERATE, vec![Way::Holders { word: GOVERN, need: 1, of: 0, wait: 0 }]) }]));
+    m.put(rule("/", vec![plain(7, 1 << MODERATE, vec![holders(GOVERN, 1)])]));
     let old = Row { flags: KEYRING | JOINED | UNCONFIRMED, ..ring_of(OWNER, &has(&[], vec![gives(LETS, "/", NEVER)])) };
     m.put(to(vec![(key(30), old.clone()), (key(40), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) })]));
     assert_eq!(m.change(40, vec![], to(vec![(key(30), Row { flags: old.flags | GONE, ..old.clone() })])), OK);
@@ -917,7 +1078,7 @@ fn an_unconfirmed_device_renews_nothing() {
 /// Whatever held the old keyring back holds the new one back, and it stands no higher.
 #[test]
 fn a_renewal_gets_out_of_nothing() {
-    let (mut m, _) = two_of_two(RENEWS);
+    let mut m = two_of_two(false);
     let kept = Row { flags: KEYRING | JOINED | KEPT, ..ring_of(OWNER, &owns()) };
     m.put(to(vec![(key(30), kept.clone())]));
     assert_ne!(m.change(OWNER, vec![], renews(30, &kept, 31, &ring_of(OWNER, &owns()))), OK);
@@ -928,34 +1089,560 @@ fn a_renewal_gets_out_of_nothing() {
     m.put(to(vec![(key(OWNER), Row { flags: ACTS | JOINED, came: Some(([9; 32], 400)), ..acts(OWNER) })]));
     let along = Row { came: Some(([9; 32], 400)), ..kept.clone() };
     assert_eq!(m.change(OWNER, vec![], renews(30, &kept, 31, &along)), OK);
-    // One that came back stands above the older devices as before: they don't renew it, and it does itself
+    // One that came back stands above the older devices as before: they don't renew it alone, and it does itself
     let came = Row { came: Some(([9; 32], 500)), ..kept.clone() };
     m.put(to(vec![(key(30), came.clone())]));
     // What goes with a keyring of theirs goes on doing so
     assert_ne!(m.change(30, vec![], renews(30, &came, 31, &kept)), OK);
-    assert_eq!(m.change(OWNER, vec![], renews(30, &came, 31, &came)), Err(Why::Theirs));
+    assert_eq!(m.change(OWNER, vec![], renews(30, &came, 31, &came)), Ok(vec![7]));
     assert_eq!(m.change(30, vec![], renews(30, &came, 31, &came)), OK);
 }
 
-/// The rule is the quorum's: nobody turns it on alone, also not together with the renewal; who counts stays as many.
+/// The lock is the quorum's: nobody puts it on or takes it off alone, also not together with the renewal; who counts stays as many.
 #[test]
 fn renewing_changes_who_counts_by_nobody() {
-    let (off, rules) = two_of_two(PLAIN);
-    let on = rule("/", vec![Rule { kind: RENEWS, ..rules[0].clone() }]);
-    assert_eq!(off.change(OWNER, vec![], on.clone()), Err(Why::Door));
-    assert_eq!(off.change(OWNER, vec![Fact::Agreed { place: b"/".to_vec() }], on.clone()), OK);
+    let (free, locked) = (two_of_two(false), two_of_two(true));
+    let quorum = || plain(7, 1 << GOVERN, vec![holders(GOVERN, 2)]);
+    let (on, off) = (rule("/", vec![quorum(), only(8, 1 << RENEW, vec![holders(GOVERN, 2)])]), rule("/", vec![quorum()]));
+    assert_eq!([free.change(OWNER, vec![], on.clone()), free.agreed(OWNER, &[7], on)], [Ok(vec![7]), OK]);
+    assert_eq!([locked.change(OWNER, vec![], off.clone()), locked.agreed(OWNER, &[7, 8], off.clone())], [Ok(vec![7, 8]), OK]);
     let old = ring_of(OWNER, &owns());
-    let mut both = on;
+    let mut both = off;
     both.extend(renews(30, &old, 31, &old));
-    assert_ne!(off.change(OWNER, vec![], both), OK);
-    // The keyring is all that its person has here: in its place one that doesn't govern would leave one of the two
-    let (mut m, _) = two_of_two(RENEWS);
+    assert_eq!(locked.change(OWNER, vec![], both), Ok(vec![7, 8]));
+    // What their keyring has is no voice of its person's: with one in its place that doesn't govern as many count as before
+    let mut m = two_of_two(false);
     m.put(to(vec![(person(OWNER), Row::default())]));
     let reads = ring_of(OWNER, &has(&[], vec![gives(1, "/", NEVER)]));
-    assert_eq!(m.change(30, vec![], renews(30, &old, 31, &reads)), Err(Why::Few));
+    assert_eq!(m.change(30, vec![], renews(30, &old, 31, &reads)), OK);
     assert_eq!(m.change(30, vec![], renews(30, &old, 31, &old)), OK);
-    // Nor does the new one agree beside the person's other keys: a person counts once
+    // The new one alone ends no rule that takes two
     m.put(renews(30, &old, 31, &old));
-    let along = Change { author: [31; 32], at: NOW, along: vec![[31; 32]], facts: vec![], edits: rule("/", vec![]) };
-    assert!(gained(&m, &along).is_err());
+    assert_eq!(said(gained(&m, &Change { along: vec![[31; 32]], ..asked(31, &[], rule("/", vec![])) })), Ok(vec![7]));
+}
+
+// Who counts (`voters.rs`)
+
+/// Who counts by the first way of this rule at a place, and for whom a key speaks there.
+fn voters(m: &Map, at: &str, rule: &Rule, author: Option<u8>) -> Vec<Who> {
+    asked_of(m, at, rule, |poll| poll.voters(author.map(|n| [n; 32]).as_ref()).into_iter().collect())
+}
+fn speaks(m: &Map, at: &str, rule: &Rule, n: u8, back: bool) -> Option<Who> {
+    asked_of(m, at, rule, |poll| poll.speaks(&[n; 32], back))
+}
+fn asked_of<T>(m: &Map, at: &str, rule: &Rule, ask: impl Fn(&Poll) -> T) -> T {
+    let side = Side::new(m, None);
+    let agree = rule.ways.iter().find_map(|w| match w { Way::Agree(a) => Some(a), _ => None }).expect("a way to agree");
+    ask(&Poll { side: &side, rule, agree, place: at.as_bytes(), now: NOW })
+}
+fn governs_by(agree: Agree) -> Rule {
+    only(7, 1 << GOVERN, vec![Way::Agree(agree)])
+}
+fn of_word(need: u16, word: Word) -> Agree {
+    Agree { need, counted: vec![Whom::Word(word)], ..Agree::default() }
+}
+fn of_set(need: u16, set: u32) -> Agree {
+    Agree { need, counted: vec![Whom::Set(set)], ..Agree::default() }
+}
+fn lent(n: u8, sets: &[(u32, i64)], may: Vec<Power>) -> Row {
+    Row { flags: LENT | JOINED, whose: Some([100 + n; 32]), ..has(sets, may) }
+}
+
+/// A word that is held back to whoever governs above is no voice by a `govern` that somebody has besides: one power has to give both.
+#[test]
+fn a_voice_comes_from_one_power() {
+    let mut m = page();
+    let bind = only(21, 1 << BIND, vec![Way::Above, holders(WRITE, 2)]);
+    m.put(rule("games", vec![only(20, 1 << WRITE, vec![Way::Above]), bind.clone()]));
+    assert_eq!(voters(&m, "games", &bind, None), vec![person(OWNER)]);
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(EDIT, "/", NEVER), gives(1 << GOVERN, "/", NEVER)]))]));
+    assert_eq!((voters(&m, "games", &bind, None), speaks(&m, "games", &bind, ANN, false)), (vec![person(OWNER)], None));
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(EDIT | 1 << GOVERN, "/", NEVER)]))]));
+    assert_eq!(voters(&m, "games", &bind, None), vec![person(OWNER), person(ANN)]);
+}
+
+/// Whoever uses the word that a rule asks for has met it. Two of them, one who isn't the author, or a code that a host has too, is another matter.
+#[test]
+fn whoever_uses_a_word_meets_the_rule_that_asks_for_it() {
+    let mut m = page();
+    m.put(rule("/", vec![only(7, 1 << MODERATE, vec![Way::Agree(of_word(1, GOVERN))])]));
+    let moderates = || to(vec![(person(BEN), has(&[], vec![gives(1 | 1 << MODERATE, "/", NEVER)]))]);
+    assert_eq!(m.change(OWNER, vec![], moderates()), OK);
+    assert_eq!(m.may(key(OWNER), MODERATE, "/", &[], None), (NEVER, vec![]));
+    // Proposed, it has a ballot like any other
+    assert_eq!(said(gained(&m, &Change { proposed: true, ..asked(OWNER, &[], moderates()) })), Ok(vec![7]));
+    assert_eq!(said(gained(&m, &Change { proposed: true, ..asked(OWNER, &[7], moderates()) })), OK);
+    for more in [
+        Agree { need: 2, ..of_word(1, GOVERN) }, Agree { says: NOT_AUTHOR, ..of_word(1, GOVERN) }, Agree { says: MORE, ..of_word(1, GOVERN) },
+        Agree { says: TOGETHER, ..of_word(1, GOVERN) }, Agree { keys: BY_PASSKEY, ..of_word(1, GOVERN) }, of_set(1, VOTERS),
+    ] {
+        let mut m = page();
+        m.put(rule("/", vec![only(7, 1 << MODERATE, vec![Way::Agree(more.clone())])]));
+        assert_eq!(m.change(OWNER, vec![], moderates()), Ok(vec![7]), "{more:?}");
+    }
+    // Nobody lends the meeting of a rule, and a keyring that a host has too doesn't do it either
+    for flags in [LENT | JOINED, KEYRING | JOINED | KEPT] {
+        m.put(to(vec![(key(30), Row { flags, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(ALL, "/", NEVER)]) })]));
+        assert_ne!(m.may(key(30), MODERATE, "/", &[], None).0, NEVER);
+    }
+}
+
+/// A rule at `/` that nobody could ever meet: by the kind of key that it takes, by what it is for, and by whom it leaves out.
+#[test]
+fn nobody_locks_the_page_by_what_a_rule_asks_besides() {
+    let mut m = page();
+    let writes = |m: &Map, a: Agree| m.change(OWNER, vec![], rule("/", vec![governs_by(a)]));
+    let by_passkey = || Agree { keys: BY_PASSKEY, ..of_word(1, GOVERN) };
+    assert_eq!([writes(&m, of_word(1, GOVERN)), writes(&m, by_passkey())], [OK, Err(Why::Few)]);
+    assert_eq!(writes(&m, Agree { says: NO_RULES | MORE, ..of_word(1, GOVERN) }), Err(Why::Few));
+    assert_eq!(writes(&m, Agree { says: NOT_AUTHOR, ..of_set(1, VOTERS) }), Err(Why::Few));
+    assert_eq!(writes(&m, Agree { least: 2, ..of_word(1, GOVERN) }), Err(Why::Few));
+    // Whoever isn't one of them may ask for it, so one is enough
+    assert_eq!(writes(&m, Agree { says: NOT_AUTHOR, ..of_word(1, GOVERN) }), OK);
+    // With a passkey it works, and who takes the last one away locks it
+    let passkey = |flags: u16| Row { flags: KEYRING | JOINED | PASSKEY | flags, whose: Some([100 + OWNER; 32]), ..Row::default() };
+    m.put(to(vec![(key(30), passkey(0))]));
+    assert_eq!(writes(&m, by_passkey()), OK);
+    m.put(rule("/", vec![governs_by(by_passkey())]));
+    let gone = || to(vec![(key(30), passkey(GONE))]);
+    assert_eq!(m.change(OWNER, vec![], gone()), Err(Why::Few));
+    m.put(to(vec![(key(31), passkey(0))]));
+    assert_eq!(m.change(OWNER, vec![], gone()), OK);
+    // One that a host has too says nothing
+    let mut kept = page();
+    kept.put(to(vec![(key(30), passkey(KEPT))]));
+    assert_eq!(writes(&kept, by_passkey()), Err(Why::Few));
+}
+
+/// One person and two agents are three heads where a rule counts them so, and one where it doesn't.
+#[test]
+fn agents_count_by_the_head_where_a_rule_says_so() {
+    let mut m = page();
+    m.put(to(vec![(key(30), lent(OWNER, &[], vec![])), (key(31), lent(OWNER, &[], vec![]))]));
+    let heads = |need: u16, says: u8| governs_by(Agree { says, ..of_word(need, GOVERN) });
+    let writes = |r: Rule| m.change(OWNER, vec![], rule("/", vec![r]));
+    assert_eq!([writes(heads(3, EACH_AGENT)), writes(heads(4, EACH_AGENT)), writes(heads(3, 0))], [OK, Err(Why::Few), Err(Why::Few)]);
+    assert_eq!(voters(&m, "/", &heads(3, EACH_AGENT), None), vec![person(OWNER), key(30), key(31)]);
+    assert_eq!(voters(&m, "/", &heads(3, EACH_AGENT | NOT_AUTHOR), Some(30)), vec![]);
+    assert_eq!([speaks(&m, "/", &heads(3, EACH_AGENT), 30, false), speaks(&m, "/", &heads(3, 0), 30, false)], [Some(key(30)), None]);
+}
+
+/// What works for somebody, and an agent that a host runs, is none of a crowd and has no voice by a word.
+#[test]
+fn an_agent_counts_where_it_is_named() {
+    let mut m = page();
+    m.put(to(vec![
+        (key(30), lent(ANN, &[(VOTERS, NEVER)], vec![gives(ALL, "/", NEVER)])), (key(31), acts(50)),
+        (person(50), Row { flags: HOSTED, ..has(&[], vec![gives(ALL, "/", NEVER)]) }),
+    ]));
+    for (set, all) in [(ANYONE, vec![person(OWNER), person(ADMIN), person(ANN), person(BEN)]), (VOTERS, vec![key(30)])] {
+        assert_eq!(voters(&m, "/", &governs_by(of_set(1, set)), None), all);
+    }
+    assert_eq!(voters(&m, "/", &governs_by(of_word(1, GOVERN)), None), vec![person(OWNER)]);
+    assert_eq!(speaks(&m, "/", &governs_by(of_word(1, GOVERN)), 31, false), None);
+    // It was lent the voice of its person with `govern`, and speaks for them where they count
+    assert_eq!(speaks(&m, "/", &governs_by(of_word(1, WRITE)), 30, false), Some(person(ANN)));
+    m.put(to(vec![(person(50), Row { flags: HOSTED, ..has(&[(VOTERS, NEVER)], vec![]) })]));
+    assert_eq!(voters(&m, "/", &governs_by(of_set(1, VOTERS)), None), vec![person(50), key(30)]);
+}
+
+/// A key that a rule names is that key: no other of its person's speaks in its place, and it goes with the vote that it has.
+#[test]
+fn a_rule_that_names_a_key_means_no_other() {
+    let mut m = page();
+    let named = |flags: u16| to(vec![(key(30), Row { flags: ACTS | JOINED | flags, sets: vec![(VOTERS, NEVER)], ..acts(ANN) })]);
+    let of_key = governs_by(of_set(1, VOTERS));
+    m.put(named(0));
+    m.put(rule("g", vec![of_key.clone()]));
+    assert_eq!(voters(&m, "g", &of_key, None), vec![person(ANN)]);
+    assert_eq!([30, ANN].map(|n| speaks(&m, "g", &of_key, n, false)), [Some(person(ANN)), None]);
+    assert_eq!([m.change(ADMIN, vec![], named(GONE)), m.change(ANN, vec![], named(GONE))], [Ok(vec![7]), OK]);
+}
+
+/// A keyring of a person brings them back. A passkey speaks for them, and a code where the rule takes one or names it.
+#[test]
+fn a_recovery_code_speaks_where_it_is_asked_for() {
+    let mut m = page();
+    let ring = |flags: u16, sets: &[(u32, i64)]| Row { flags: KEYRING | JOINED | flags, whose: Some([100 + OWNER; 32]), ..has(sets, vec![]) };
+    m.put(to(vec![(key(30), ring(0, &[])), (key(31), ring(PASSKEY, &[])), (key(32), ring(KEPT, &[])), (key(33), ring(0, &[(VOTERS, NEVER)]))]));
+    let (all, codes) = (governs_by(of_word(1, WRITE)), governs_by(Agree { keys: BY_CODE, ..of_word(1, WRITE) }));
+    let owner = Some(person(OWNER));
+    assert_eq!([30, 31, 32].map(|n| speaks(&m, "/", &all, n, false)), [None, owner.clone(), None]);
+    assert_eq!([30, 31, 32].map(|n| speaks(&m, "/", &all, n, true)), [owner.clone(), owner.clone(), owner.clone()]);
+    assert_eq!([30, 31, OWNER].map(|n| speaks(&m, "/", &codes, n, false)), [owner.clone(), None, None]);
+    assert_eq!([33, OWNER].map(|n| speaks(&m, "/", &governs_by(of_set(1, VOTERS)), n, false)), [owner, None]);
+}
+
+// Places that govern themselves. The names in brackets are the guards of specs/tla/PowersRules.tla.
+
+/// Ann and Ben govern `g` together: rule 20 takes both, or whoever governs above.
+fn tenant() -> Map {
+    let mut m = page();
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(EDIT, "/", NEVER), gives(ALL, "g", NEVER)])), (person(BEN), has(&[], vec![gives(1, "/", NEVER), gives(ALL, "g", NEVER)]))]));
+    m.put(rule("g", vec![both_of_g()]));
+    m
+}
+fn both_of_g() -> Rule {
+    plain(20, ALL, vec![holders(GOVERN, 2), Way::Above])
+}
+/// Two who govern `/` have to agree about all: rule 1.
+fn two_above() -> Rule {
+    plain(1, ALL, vec![holders(GOVERN, 2)])
+}
+fn dan(words: u32, place: &str) -> Edits {
+    to(vec![(person(33), has(&[], vec![gives(words, place, NEVER)]))])
+}
+
+/// (OwnPlace)
+#[test]
+fn what_a_place_decides_gives_nothing_outside_of_it() {
+    let m = tenant();
+    assert_eq!(m.may(key(ANN), GOVERN, "g", &[], None), (NOT_HELD, vec![20]));
+    for at in ["g", "g/x"] {
+        assert_eq!(m.may(key(ANN), GOVERN, at, &[20], None), (NEVER, vec![]));
+    }
+    for at in ["/", "h", "*"] {
+        assert_eq!(m.may(key(ANN), GOVERN, at, &[20], None), (NOT_HELD, vec![]), "{at}");
+    }
+    assert_eq!([m.change(ANN, vec![], dan(1 << WRITE, "g")), m.agreed(ANN, &[20], dan(1 << WRITE, "g"))], [Ok(vec![20]), OK]);
+    for at in ["/", "h"] {
+        assert_eq!(m.agreed(ANN, &[20], dan(1 << WRITE, at)), Err(Why::Door), "{at}");
+    }
+}
+
+/// Whoever brings a decision has what was decided, and nothing else by it: no word that their key lacks, and none that the rule doesn't name.
+#[test]
+fn a_decision_gives_its_words_and_no_others() {
+    let mut m = page();
+    m.put(rule("/", vec![plain(7, 1 << GOVERN, vec![holders(GOVERN, 1)])]));
+    m.put(to(vec![(key(30), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) }), (key(31), Row { flags: GONE, ..Row::default() })]));
+    for k in [30, 31] {
+        assert_eq!(m.may(key(k), GOVERN, "h", &[7], None), (NEVER, vec![]));
+        assert_eq!(m.may(key(k), ADMIT, "h", &[7], None), (NOT_HELD, vec![]));
+    }
+}
+
+/// (AboveStrict)
+#[test]
+fn who_governs_a_place_is_not_above_it() {
+    let mut m = tenant();
+    m.put(rule("g", vec![plain(20, ALL, vec![Way::Above])]));
+    assert_eq!(m.may(key(ANN), WRITE, "g", &[], None), (NOT_HELD, vec![]));
+    assert_eq!(m.may(key(OWNER), WRITE, "g", &[], None), (NEVER, vec![]));
+}
+
+/// (AskAbove) One who governs `/`, where that takes two, does nothing in `g` alone. Whose people are asked follows from where the asking begins, and is
+/// else for those who stand lowest.
+#[test]
+fn one_who_governs_above_goes_by_the_rules_above() {
+    let mut m = tenant();
+    assert_eq!(m.may(key(OWNER), GOVERN, "g", &[], None), (NEVER, vec![]));
+    m.put(rule("/", vec![two_above()]));
+    assert_eq!(m.may(key(OWNER), GOVERN, "g", &[], Some("/")), (NOT_HELD, vec![1]));
+    assert_eq!(m.may(key(OWNER), GOVERN, "g", &[], None), (NOT_HELD, vec![20]));
+    for met in [1, 20] {
+        assert_eq!(m.may(key(OWNER), GOVERN, "g", &[met], None), (NEVER, vec![]));
+    }
+}
+
+/// (StopsAtOwn)
+#[test]
+fn what_a_place_decides_asks_nobody_above() {
+    let mut m = tenant();
+    m.put(rule("/", vec![two_above()]));
+    assert_eq!(m.may(key(ANN), GOVERN, "g", &[20], None), (NEVER, vec![]));
+    assert_eq!(m.agreed(ANN, &[20], dan(1 << WRITE, "g")), OK);
+    // Without a rule of its own about `govern` the place is one of those above
+    m.put(rule("g", vec![plain(20, ALL & !(1 << GOVERN), vec![holders(GOVERN, 2), Way::Above])]));
+    assert_eq!(m.may(key(ANN), WRITE, "g", &[20], None), (NOT_HELD, vec![1]));
+}
+
+/// (RowsBefore) The entry by which a place begins to govern itself goes by the rules above.
+#[test]
+fn nobody_begins_a_place_of_their_own_to_get_out_of_a_quorum() {
+    let mut m = tenant();
+    m.put(rule("g", vec![]));
+    m.put(rule("/", vec![two_above()]));
+    assert_eq!([m.change(ANN, vec![], rule("g", vec![cut(20)])), m.agreed(ANN, &[1], rule("g", vec![cut(20)]))], [Ok(vec![1]), OK]);
+}
+
+/// (VoicesByRule)
+#[test]
+fn only_whom_the_rule_counts_has_a_voice() {
+    let mut m = tenant();
+    m.put(rule("g", vec![only(20, 1 << GOVERN, vec![holders(GOVERN, 2), Way::Above])]));
+    assert_eq!(m.change(ANN, vec![], dan(LETS, "g")), OK);
+    assert_eq!(m.change(ANN, vec![], dan(1 << GOVERN, "g")), Ok(vec![20]));
+    let side = Side::new(&m, None);
+    let voice = |n: u8| Seen::of(&side, &person(n)).counted(&side, &[Whom::Word(GOVERN)], b"g");
+    // Nor has whoever governs above a voice among them: they have a say of their own
+    assert_eq!([voice(ANN), voice(BEN), voice(OWNER)], [NEVER, NEVER, NOT_HELD]);
+}
+
+/// (FixedHolds)
+#[test]
+fn a_fixed_rule_is_ended_from_above_alone() {
+    let mut m = tenant();
+    assert_eq!(m.agreed(ANN, &[20], rule("g", vec![])), OK);
+    let fixed = || Rule { fixed: true, ..both_of_g() };
+    m.put(rule("g", vec![fixed()]));
+    for instead in [vec![], vec![both_of_g()], vec![Rule { ways: vec![Way::Here, Way::Above], ..fixed() }]] {
+        assert_eq!(m.agreed(ANN, &[20], rule("g", instead.clone())), Err(Why::Rule));
+        assert_eq!(m.change(OWNER, vec![], rule("g", instead)), OK);
+    }
+    // Another rule beside it takes nothing away
+    assert_eq!(m.agreed(ANN, &[20], rule("g", vec![fixed(), plain(21, 1 << WRITE, vec![Way::Here, Way::Above])])), OK);
+    // What `/` decides is above it, too
+    m.put(rule("/", vec![Rule { fixed: true, ..two_above() }]));
+    assert_eq!([m.change(OWNER, vec![], rule("g", vec![])), m.agreed(OWNER, &[1], rule("g", vec![]))], [Ok(vec![1]), OK]);
+    // Nobody stands above `/`
+    assert_eq!(m.agreed(OWNER, &[1, 20], rule("/", vec![])), Err(Why::Rule));
+}
+
+/// Somebody who may seal at `g`, and Ben, who governs there and not above.
+fn sealing() -> Map {
+    let mut m = page();
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(1 << SEAL | 1 << WRITE, "g", NEVER)])), (person(BEN), has(&[], vec![gives(1 << GOVERN | 1 << WRITE, "g", NEVER)]))]));
+    m
+}
+/// The first half: whoever has `seal` or `govern` at a place seals it, and nobody above has to do it for them.
+#[test]
+fn a_place_seals_itself() {
+    let m = sealing();
+    let seal = || rule("g", vec![plain(23, 1 << WRITE, vec![])]);
+    assert_eq!([m.change(ANN, vec![], seal()), m.change(BEN, vec![], seal()), m.change(ADMIN, vec![], seal())], [OK, OK, Err(Why::Door)]);
+    // A rule with ways that leaves out those above is theirs to write
+    let here = |at: &str| rule(at, vec![plain(24, 1 << WRITE, vec![Way::Here])]);
+    assert_eq!([m.change(BEN, vec![], here("g")), m.change(OWNER, vec![], here("g")), m.change(OWNER, vec![], here("/"))], [Err(Why::Above), OK, OK]);
+    assert_eq!(m.change(BEN, vec![], rule("g", vec![plain(24, 1 << WRITE, vec![Way::Here, Way::Above])])), OK);
+}
+/// The second half: a seal holds as if it said `fixed`. Somebody strictly above lifts it, or what is decided there, and at `/` nobody.
+#[test]
+fn a_seal_is_lifted_from_above_alone() {
+    let mut m = sealing();
+    m.put(rule("g", vec![plain(23, 1 << WRITE, vec![])]));
+    assert_eq!(m.may(key(OWNER), WRITE, "g", &[], None), (NOT_HELD, vec![]));
+    for less in [vec![], vec![plain(23, 1 << WRITE, vec![Way::Here, Way::Above])]] {
+        assert_eq!([m.change(ANN, vec![], rule("g", less.clone())), m.change(BEN, vec![], rule("g", less.clone()))], [Err(Why::Rule), Err(Why::Rule)]);
+        assert_eq!(m.change(OWNER, vec![], rule("g", less)), OK);
+    }
+    m.put(rule("/", vec![plain(1, 1 << GOVERN, vec![holders(GOVERN, 2)]), plain(2, 1 << MODERATE, vec![])]));
+    assert_eq!([m.change(OWNER, vec![], rule("g", vec![])), m.agreed(OWNER, &[1], rule("g", vec![]))], [Ok(vec![1]), OK]);
+    assert_eq!(m.agreed(OWNER, &[1, 2], rule("/", vec![plain(1, 1 << GOVERN, vec![holders(GOVERN, 2)])])), Err(Why::Rule));
+}
+#[test]
+fn a_seal_above_holds_in_a_place_that_governs_itself() {
+    let mut m = tenant();
+    m.put(rule("/", vec![plain(2, 1 << WRITE, vec![])]));
+    assert_eq!(m.may(key(ANN), WRITE, "g", &[20], None), (NOT_HELD, vec![]));
+    assert_eq!(m.may(key(ANN), MODERATE, "g", &[20], None), (NEVER, vec![]));
+}
+
+/// (NoLockVeto) Whoever is removed from the page is removed, though a place is left with one of the two that it asks.
+#[test]
+fn no_place_holds_up_a_removal() {
+    let m = tenant();
+    assert_eq!(m.change(OWNER, vec![], to(vec![(person(BEN), Row { flags: GONE, ..Row::default() })])), OK);
+}
+
+/// (RootKeeps) At `/` it is refused, unless the same entry asks for fewer.
+#[test]
+fn the_page_keeps_enough_who_decide_who_governs_it() {
+    let mut m = page();
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(ALL, "/", NEVER)]))]));
+    m.put(rule("/", vec![two_above()]));
+    let gone = || to(vec![(person(ANN), Row { flags: GONE, ..Row::default() })]);
+    assert_eq!([m.change(OWNER, vec![], gone()), m.agreed(OWNER, &[1], gone())], [Err(Why::Few), Err(Why::Few)]);
+    let fewer = rule("/", vec![plain(2, ALL, vec![holders(GOVERN, 1)])]);
+    assert_eq!(m.agreed(OWNER, &[1], gone().into_iter().chain(fewer).collect()), OK);
+}
+
+/// All that is asked is said at once: from `/` down, and by id. What is met already isn't asked again.
+#[test]
+fn what_is_asked_comes_in_one_order() {
+    let mut m = page();
+    m.put(rule("/", vec![only(9, 1 << ADMIT, vec![holders(GOVERN, 2)]), only(3, 1 << MODERATE, vec![holders(GOVERN, 2)])]));
+    m.put(rule("g", vec![only(1, 1 << WRITE, vec![holders(WRITE, 2)])]));
+    let gift = || dan(1 << MODERATE | 1 << WRITE, "g");
+    assert_eq!(m.change(OWNER, vec![], gift()), Ok(vec![3, 9, 1]));
+    assert_eq!(m.agreed(OWNER, &[3], gift()), Ok(vec![9, 1]));
+    assert_eq!(m.agreed(OWNER, &[1, 9, 3], gift()), OK);
+    // No agreement helps whoever lacks a word that no rule gives, and then nobody is asked
+    assert_eq!(m.change(ADMIN, vec![], dan(1 << BIND, "g")), Err(Why::Gives));
+}
+
+/// An act goes by the rules about its word and about its own name, and by a power that gives either.
+#[test]
+fn an_act_has_rules_of_its_own() {
+    let mut m = page();
+    let act = 40;
+    let may = |m: &Map, n: u8| {
+        let side = Side::new(m, None);
+        side.may_act(&side.reach(&key(n)), GOVERN, &[act], b"g", &Given { met: &[], from: None, proposed: false }, NOW)
+    };
+    m.put(to(vec![(person(BEN), has(&[], vec![Power { app: act, ..gives(0, "/", NEVER) }]))]));
+    assert_eq!([may(&m, OWNER), may(&m, BEN), may(&m, ADMIN)], [(NEVER, vec![]), (NEVER, vec![]), (NOT_HELD, vec![])]);
+    assert_eq!(m.may(key(BEN), GOVERN, "g", &[], None), (NOT_HELD, vec![]));
+    m.put(rule("/", vec![Rule { apps: Apps::These(vec![act]), ..plain(5, 0, vec![holders(GOVERN, 2)]) }]));
+    assert_eq!([may(&m, OWNER), m_id(m.may(key(OWNER), GOVERN, "g", &[], None))], [(NOT_HELD, vec![[5; 32]]), (NEVER, vec![])]);
+}
+fn m_id((until, asks): (i64, Vec<u8>)) -> (i64, Vec<Id>) {
+    (until, asks.iter().map(|n| [*n; 32]).collect())
+}
+
+#[test]
+fn so_many_rules_stand_at_one_place() {
+    let m = page();
+    let many = |n: usize| rule("g", (1..=n as u8).map(|i| plain(i, 1 << MODERATE, vec![Way::Here, Way::Above])).collect());
+    assert_eq!([m.change(OWNER, vec![], many(MAX_RULES)), m.change(OWNER, vec![], many(MAX_RULES + 1))], [OK, Err(Why::Rule)]);
+}
+
+/// The bytes that `authority-rows.ts` writes.
+#[test]
+fn a_rule_has_one_form() {
+    let some = Way::Agree(Agree {
+        need: 2, of: 3, least: 1, least_of: 4, keys: BY_CODE | BY_PASSKEY, says: NOT_AUTHOR | OF_VOICES,
+        counted: vec![Whom::Set(18), Whom::Word(GOVERN)], guarded: vec![Whom::Word(WRITE)],
+    });
+    let ways = vec![Way::Here, some, Way::Above, Way::Named];
+    let one = Rule { id: [7; 32], words: 1 << GOVERN, apps: Apps::These(vec![40]), to: 5, fixed: true, ways };
+    let all = Rule { id: [8; 32], ..plain(8, 1 << ENTER, vec![]) };
+    let mut bytes = vec![2];
+    bytes.extend([7; 32]);
+    bytes.extend([1, 64, 0, 0, 0, 5, 0, 0, 0, 1, 40, 0, 0, 0, 4, 0]);
+    bytes.extend([2, 2, 0, 3, 0, 1, 0, 4, 0, 5, 34, 2, 0, 18, 0, 0, 0, 1, 6, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 4]);
+    bytes.extend([8; 32]);
+    bytes.extend([2, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(write_rules(&[one.clone(), all.clone()]), bytes);
+    assert_eq!(read_rules(&bytes), Some(vec![one.clone(), all.clone()]));
+    // Out of order, twice, cut short, with something behind it, or with a way that isn't known
+    assert_eq!([read_rules(&write_rules(&[all, one.clone()])), read_rules(&write_rules(&[one.clone(), one])), read_rules(&bytes[..bytes.len() - 1])], [None, None, None]);
+    assert_eq!(read_rules(&[&bytes[..], &[0]].concat()), None);
+    let mut unknown = write_rules(&[plain(1, 1, vec![Way::Named])]);
+    for kind in [3, 5] {
+        *unknown.last_mut().unwrap() = kind;
+        assert_eq!(read_rules(&unknown), None);
+    }
+    // Nor for somebody of a kind that isn't known: here the last one is no set and no word
+    let mut nobody = write_rules(&[plain(1, 1, vec![of_these(1, vec![], vec![Whom::Word(WRITE)])])]);
+    let kind = nobody.len() - 5;
+    nobody[kind] = 2;
+    assert_eq!(read_rules(&nobody), None);
+}
+
+// The indexes against a look at every place
+
+/// Numbers that are the same each time (xorshift).
+struct Dice(u64);
+impl Dice {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 20) % n
+    }
+    fn one<T: Clone>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len() as u64) as usize].clone()
+    }
+}
+const PLACES: [&str; 3] = ["/", "g", "g/h"];
+fn some_power(d: &mut Dice) -> Power {
+    let words = d.one(&[ALL, LETS, EDIT, 1 << GOVERN, 1 << GOVERN | 1 << WRITE, 1 << ADMIT | 1 << GOVERN, 1 << WRITE]);
+    gives(words, d.one(&PLACES), d.one(&[NEVER, NEVER, NOW + 5]))
+}
+fn some_row(d: &mut Dice) -> Row {
+    let sets: Vec<(u32, i64)> = if d.below(3) == 0 { vec![(TEAM, NEVER)] } else { vec![] };
+    has(&sets, (0..d.below(3)).map(|_| some_power(d)).collect())
+}
+fn some_rules(d: &mut Dice, at: usize) -> Edits {
+    let all = (0..d.below(3)).map(|i| {
+        let ways = [vec![Way::Here], vec![Way::Above], vec![Way::Here, Way::Above], vec![holders(GOVERN, 1)], vec![holders(WRITE, 2), Way::Above], vec![agree(TEAM, 1)], vec![agree(TEAM, 1), Way::Here], vec![of_these(2, vec![Whom::Set(TEAM), Whom::Word(WRITE)], vec![Whom::Word(GOVERN)]), Way::Above], vec![]];
+        let ways = d.one(&ways).into_iter().filter(|w| at > 0 || *w != Way::Above).collect();
+        Rule { fixed: d.below(5) == 0, ..only(1 + 3 * at as u8 + i as u8, d.one(&[ALL, 1 << GOVERN, 1 << WRITE, 1 << ADMIT, 1 << GOVERN | 1 << WRITE]), ways) }
+    });
+    let all = all.collect();
+    rule(PLACES[at], all)
+}
+fn some_change(d: &mut Dice) -> Edits {
+    let mut edits = Edits::new();
+    for _ in 0..1 + d.below(2) {
+        edits.extend(match d.below(4) {
+            0 => to(vec![(Who::Set(TEAM), Row { sets: vec![], ..some_row(d) })]),
+            1 => {
+                let at = d.below(3) as usize;
+                some_rules(d, at)
+            }
+            _ => to(vec![(person(d.one(&[OWNER, ANN, BEN])), some_row(d))]),
+        })
+    }
+    edits
+}
+
+/// What is known beforehand finds what a walk over all places finds. And whoever gets all that they were told to ask for may do it.
+#[test]
+fn the_short_way_finds_what_the_long_one_does() {
+    let mut d = Dice(0x9e37_79b9_7f4a_7c15);
+    let (mut allowed, mut asked_for, mut refused) = (0, 0, 0);
+    for round in 0..20_000 {
+        let mut m = Map::default();
+        m.put(to([OWNER, ANN, BEN].iter().map(|n| (key(*n), acts(*n))).collect()));
+        m.put(to(vec![(person(OWNER), some_row(&mut d)), (person(ANN), some_row(&mut d)), (person(BEN), some_row(&mut d)), (Who::Set(TEAM), Row { sets: vec![], ..some_row(&mut d) })]));
+        for at in 0..PLACES.len() {
+            m.put(some_rules(&mut d, at))
+        }
+        let met: Vec<u8> = (1..=9).filter(|_| d.below(4) == 0).collect();
+        let c = asked(d.one(&[OWNER, ANN, BEN]), &met, some_change(&mut d));
+        let (short, long) = (gained(&m, &c), walked(&m, &c));
+        // (which of several faults is found first may differ)
+        assert_eq!((short.refused.is_some(), &short.asks), (long.refused.is_some(), &long.asks), "round {round}: {short:?}, and {long:?}");
+        if short.refused.is_some() {
+            refused += 1;
+            continue;
+        }
+        if short.asks.is_empty() {
+            allowed += 1;
+            continue;
+        }
+        asked_for += 1;
+        let all = Change { met: c.met.iter().chain(&short.asks).copied().collect(), edits: c.edits.clone(), ..asked(0, &[], Edits::new()) };
+        let then = gained(&m, &Change { author: c.author, ..all });
+        assert_eq!(then, Verdict { refused: None, asks: vec![] }, "round {round}, after {:?}", short.asks);
+    }
+    assert!(allowed > 100 && asked_for > 100 && refused > 100, "{allowed}, {asked_for}, {refused}");
+}
+
+/// How much is read: each row, and each key that is listed.
+struct Counted<'a>(&'a Map, Cell<usize>);
+impl State for Counted<'_> {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.1.set(self.1.get() + 1);
+        self.0.get(key)
+    }
+    fn list(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
+        let all = self.0.list(prefix);
+        self.1.set(self.1.get() + 1 + all.len());
+        all
+    }
+}
+/// However many places govern themselves, somebody who is given something high up, or comes in, costs the same.
+#[test]
+fn places_that_govern_themselves_cost_a_grant_and_a_join_nothing() {
+    let reads = |n: u32| {
+        let mut m = page();
+        for i in 0..n {
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            m.put(rule(&format!("t{i}"), vec![Rule { id, ..plain(0, ALL, vec![holders(GOVERN, 1), Way::Above]) }]));
+        }
+        let changes = [dan(ALL, "/"), dan(EDIT, "/"), to(vec![(person(BEN), has(&[(TEAM, NEVER)], vec![gives(1, "/", NEVER)]))]), to(vec![(key(40), acts(OWNER))])];
+        let cost = |judge: fn(&dyn State, &Change) -> Verdict, edits: &Edits| {
+            let state = Counted(&m, Cell::new(0));
+            assert_eq!(said(judge(&state, &asked(OWNER, &[], edits.clone()))), OK);
+            state.1.get()
+        };
+        (changes.iter().map(|e| cost(gained, e)).collect::<Vec<_>>(), cost(walked, &changes[0]))
+    };
+    let ((few, _), (many, walk)) = (reads(10), reads(10_000));
+    assert_eq!(few, many);
+    assert!(walk > 10_000);
 }

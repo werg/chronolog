@@ -1,6 +1,6 @@
 //! `GR(2^k, 45)`, in which the engine's check of products draws its numbers: `GR(2^k, 5)[Y] / (Y^9 + Y^4 + 1)`. That polynomial is irreducible modulo 2, and stays so
 //! over the field of 32 elements because 5 and 9 have no common factor. An element of the small ring is one here whose other eight parts are 0.
-use crate::ring::{add, mul as times, sub, zero, Elem};
+use crate::ring::{add, mul as times, one, same, sub, zero, Elem};
 use crate::word::Word;
 
 #[derive(Clone, Copy)]
@@ -40,4 +40,26 @@ pub fn mul<W: Word + Copy>(a: &Big<W>, b: &Big<W>) -> Big<W> {
         d[k - 9] = sub(&d[k - 9], &d[k]);
     }
     Big { parts: core::array::from_fn(|i| d[i]) }
+}
+
+/// So that what is written over `Word` holds for this ring too. In it 2 to the power of 128 is 0, as in `W`.
+impl<W: Word + Copy> Word for Big<W> {
+    fn zero() -> Big<W> {
+        Big { parts: [zero(); 9] }
+    }
+    fn one() -> Big<W> {
+        embed(&one())
+    }
+    fn plus(&self, other: &Big<W>) -> Big<W> {
+        plus(self, other)
+    }
+    fn minus(&self, other: &Big<W>) -> Big<W> {
+        minus(self, other)
+    }
+    fn times(&self, other: &Big<W>) -> Big<W> {
+        mul(self, other)
+    }
+    fn same(&self, other: &Big<W>) -> bool {
+        self.parts.iter().zip(&other.parts).all(|(a, b)| same(a, b))
+    }
 }

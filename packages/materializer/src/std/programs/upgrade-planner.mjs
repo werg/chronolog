@@ -61,7 +61,8 @@ export function planUpgrade(input) {
   const activeSeqs = q.activeSeqs && typeof q.activeSeqs === 'object' ? q.activeSeqs : {};
   const installedVersions = q.installedVersions && typeof q.installedVersions === 'object' ? q.installedVersions : {};
   const installedHashes = q.installedHashes && typeof q.installedHashes === 'object' ? q.installedHashes : {};
-  const seals = new Set(Array.isArray(q.seals) ? q.seals : []);
+  // The releases whose topic or branch is under a seal, at its own place or above it. Whoever asks knows the rules of the log
+  const sealed = new Set(Array.isArray(q.sealed) ? q.sealed : []);
   const detached = new Set(Array.isArray(q.detachedTargets) ? q.detachedTargets : []);
   const schemas = q.schemaVersions && typeof q.schemaVersions === 'object' ? q.schemaVersions : {};
   const interpreterRef = typeof q.interpreterRef === 'string' ? q.interpreterRef : null;
@@ -207,7 +208,7 @@ export function planUpgrade(input) {
     if (typeof entry.seq === 'number' && entry.seq <= curSeq) continue;
 
     const target = key.startsWith('std/') ? 'topic:' + key.slice(4) : key.startsWith('template/') ? 'branch:' + key.slice(9) : key;
-    if (seals.has('bind:' + key.slice(4)) && key.startsWith('std/') || seals.has('track:page') || seals.has('bind:' + key) || seals.has(key)) {
+    if (sealed.has(key)) {
       held.push({ key, version: entry.version, seq: entry.seq, reason: 'TRACK_BLOCKED_BY_SEAL' });
       continue;
     }

@@ -35,7 +35,7 @@ export interface PendingSheet { readonly id: string; readonly sentence: Sentence
  * `kind`: the owner asks for it in another way than the app does. `unread`: that couldn't be read there, or it stood there and isn't sent.
  */
 export type Refusal = { readonly reason: 'barred' | 'changed' | 'used' | 'kind' } | { readonly reason: 'unread'; readonly unread: readonly string[] }
-export type Decision = { readonly go: 'send'; readonly command: Data; readonly sign: Sign } | { readonly go: 'sheet'; readonly sheet: PendingSheet } | { readonly go: 'no'; readonly why: Refusal }
+export type Decision = { readonly go: 'send'; readonly command: Data; readonly sign: Sign; /** The words that were read, as the owner has them. */ readonly sentence: Sentence } | { readonly go: 'sheet'; readonly sheet: PendingSheet } | { readonly go: 'no'; readonly why: Refusal }
 
 /** Which press of somebody's hand it was, in which tab and where. Presses are counted up. */
 export interface Press { readonly tab: string; readonly press: number; readonly at: string }
@@ -136,6 +136,11 @@ export class CommandGuard {
     })
   }
 
+  /** What the log said no with, in the language of whoever reads it: if the owner's `why` has just that for this command in one of the owner's languages. Null if it hasn't, and then the log's own words stand. */
+  inWords(known: Reading, command: Data, said: string): Reason | null {
+    return this.langs.some(lang => this.why({ ...known, lang }, command)?.text === said) ? this.why(known, command) : null
+  }
+
   /** What keeps the command here: what wasn't read of its sentence, or is there beside it. */
   #unread(sentence: Sentence, seen: Read | null): readonly string[] {
     const { call, into, out, roots } = this.lean
@@ -196,7 +201,7 @@ export class CommandGuard {
     })
     if (is && verdict !== 'deny') {
       this.#use(by, asked)
-      return verdict === 'sheet' ? { go: 'sheet', sheet: this.#ask(by.tab, command, is) } : { go: 'send', command, sign: this.#sign(now, command) }
+      return verdict === 'sheet' ? { go: 'sheet', sheet: this.#ask(by.tab, command, is) } : { go: 'send', command, sign: this.#sign(now, command), sentence: is }
     }
     if (!fresh) return no({ reason: 'used' })
     if (!is) return no({ reason: was ? 'changed' : 'barred' })
@@ -232,7 +237,7 @@ export class CommandGuard {
     })
     if (is && verdict === 'permit') {
       this.#use(by, 'sheet'); this.#sheets.delete(id)
-      return { go: 'send', command: it.command, sign: this.#sign(now, it.command) }
+      return { go: 'send', command: it.command, sign: this.#sign(now, it.command), sentence: is }
     }
     if (!fresh) return no({ reason: 'used' })
     if (is && sameData(is, it.sentence)) return no({ reason: 'unread', unread })

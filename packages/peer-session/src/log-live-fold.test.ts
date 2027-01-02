@@ -10,7 +10,7 @@ import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-
 import { LogService } from './log-service-runtime.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
 
-// The live (provisional) fold goes on from itself (log-session.ts `#appendLive`, `#resumeLive`): a
+// The live (provisional) fold goes on from itself (log-session-live-folds.ts `appendLive`, `resumeLive`): a
 // fact after its tip folds onto it, whether this device authored it or it arrived; a fact inside it
 // folds again from the nearest engine kept before it. Every way of reaching a fold reaches the same
 // one: written incrementally, refolded from the start, and restored on reopen.

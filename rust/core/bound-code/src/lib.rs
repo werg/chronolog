@@ -10,6 +10,8 @@ extern crate alloc;
 #[allow(dead_code)]
 mod cas;
 mod module;
+#[cfg(test)]
+mod tests;
 
 use alloc::{format, string::String, vec::Vec};
 use cas::hex;
@@ -17,6 +19,7 @@ use chronolog_shown::{
     value::{self, Item},
     Found, Row,
 };
+use chronolog_tree::Kind;
 use sha2::{Digest, Sha256};
 
 pub const ASK: &str = "chronolog/bound-code-ask/v1";
@@ -32,6 +35,7 @@ pub enum Refused {
     Proof,
     /// The log is none of those it is said to be among.
     Log,
+    /// The rows are not those of this topic's binding and of every rule on the way to it.
     Topic,
     /// The bytes are not those of the program that is bound.
     Program,
@@ -122,9 +126,9 @@ fn json_list(items: impl Iterator<Item = String>) -> String {
 }
 
 /// `encodeURIComponent`, by which the authority names its rows.
-fn segment(text: &str) -> String {
+fn segment(text: &[u8]) -> String {
     let mut out = String::new();
-    for b in text.bytes() {
+    for &b in text {
         if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
             out.push(b as char);
         } else {
@@ -135,40 +139,94 @@ fn segment(text: &str) -> String {
 }
 
 /// The value that stands at a row, if it is one that stands by itself.
-fn plain(row: &Row) -> Option<Item<'_>> {
-    match &row.found {
+fn plain(found: &Found) -> Option<Item<'_>> {
+    match found {
         Found::Value(v) => value::read(v),
         _ => None,
     }
 }
 
+enum Step<'s> {
+    Name(&'s str),
+    Number(u64),
+}
+/// The rows, read one after the other. Each has to be the one that is asked for next, or there is no answer: so nothing is left out and nothing unasked comes along.
+struct Shown<'r>(core::slice::Iter<'r, Row>);
+impl<'r> Shown<'r> {
+    /// What stands in the register `row`, at the path `inside` it.
+    fn next(&mut self, row: &str, inside: &[Step]) -> Option<&'r Found> {
+        let shown = self.0.next()?;
+        let path = value::read(&shown.path)?;
+        let [registers, of, steps @ ..] = path.list()? else { return None };
+        let same = |(item, step): (&Item, &Step)| match step {
+            Step::Name(name) => item.text() == Some(*name),
+            Step::Number(n) => item.count() == Some(*n),
+        };
+        (text(registers)? == "registers" && text(of)? == row && steps.len() == inside.len() && steps.iter().zip(inside).all(same)).then_some(&shown.found)
+    }
+    fn text(&mut self, row: &str, inside: &[Step]) -> Option<&'r str> {
+        text(&plain(self.next(row, inside)?)?)
+    }
+    /// How many a list has, or none if nothing stands there.
+    fn list(&mut self, row: &str, inside: &[Step]) -> Option<Option<u64>> {
+        match self.next(row, inside)? {
+            Found::Nothing => Some(None),
+            Found::Container(Kind::List, n) => Some(Some(*n)),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the rule at `row` lets nobody put another program there: it has no ways, holds back `rebind`, `bind` or every word (`*`), and not just giving them to somebody (`to`).
+fn seals(shown: &mut Shown, row: &str) -> Option<bool> {
+    if shown.list(row, &[Step::Name("ways")])?? > 0 || *shown.next(row, &[Step::Name("to")])? != Found::Nothing {
+        return Some(false);
+    }
+    // The words are in ascending order, so none after this one needs to be shown
+    for n in 0.. {
+        let word = match shown.next(row, &[Step::Name("may"), Step::Number(n)])? {
+            Found::Nothing => return Some(false),
+            found => text(&plain(found)?)?,
+        };
+        if matches!(word, "*" | "bind" | "rebind") {
+            return Some(true);
+        }
+        if word > "rebind" {
+            return Some(false);
+        }
+    }
+    None
+}
+/// Whether a rule seals the binding of `topic` (docs/SHOWN.md §8). The rows have to be those of every place on the way and of all rules that are named there.
+fn sealed(shown: &mut Shown, topic: &str) -> Option<bool> {
+    let mut any = false;
+    for place in chronolog_places::way(chronolog_places::of_name(topic.as_bytes())) {
+        let at = format!("m/ruleAt/{}", segment(&place));
+        for n in 0..shown.list(&at, &[])?.unwrap_or(0) {
+            let id = shown.text(&at, &[Step::Number(n)])?;
+            any |= seals(shown, &format!("m/rules/{}", segment(id.as_bytes())))?;
+        }
+    }
+    Some(any)
+}
+
 /// What the rows say of the binding of `topic`: the hash of its program, since when, and whether it is sealed.
 fn binding<'r>(rows: &'r [Row], topic: &str) -> Option<(&'r str, u64, bool)> {
-    let [named, hash, domain, revision, since, seal @ ..] = rows else { return None };
+    let (named, rest) = rows.split_first()?;
     let path = value::read(&named.path)?;
     let [registers, row, topics, at] = path.items()?;
     let row = text(row)?;
-    if text(registers)? != "registers" || !row.starts_with("m/bindings/") || text(topics)? != "topics" || at.count().is_none() || text(&plain(named)?)? != topic {
+    if text(registers)? != "registers" || !row.starts_with("m/bindings/") || text(topics)? != "topics" || at.count().is_none() || text(&plain(&named.found)?)? != topic {
         return None;
     }
-    for (shown, field) in [(hash, "programHash"), (domain, "domain"), (revision, "revision"), (since, "sinceMs")] {
-        let path = value::read(&shown.path)?;
-        let [registers, of, name] = path.items()?;
-        if text(registers)? != "registers" || text(of)? != row || text(name)? != field {
-            return None;
-        }
+    let mut shown = Shown(rest.iter());
+    let hash = shown.text(row, &[Step::Name("programHash")])?;
+    for field in ["domain", "revision"] {
+        shown.next(row, &[Step::Name(field)])?;
     }
-    let sealed = match seal {
-        [] => false,
-        [seal] => {
-            let path = value::read(&seal.path)?;
-            let [registers, of] = path.items()?;
-            text(registers)? == "registers" && text(of)? == format!("s/seals/{}", segment(&format!("bind:{topic}"))) && plain(seal)?.bool()?
-        }
-        _ => return None,
-    };
-    let Found::Value(raw) = &hash.found else { return None };
-    Some((text(&value::read(raw)?)?, plain(since)?.count()?, sealed))
+    let since = plain(shown.next(row, &[Step::Name("sinceMs")])?)?.count()?;
+    let sealed = sealed(&mut shown, topic)?;
+    shown.0.next().is_none().then_some((hash, since, sealed))
 }
 
 /// The answer to `ask`, as JSON, or why there is none.

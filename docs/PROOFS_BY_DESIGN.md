@@ -34,11 +34,11 @@ that shape **before** anybody asks. This page says which shape, for which exchan
 | **May this key do X?** Namlu, a shop or another log asks | Not offered; every asker would need the whole roster | One path to the seat and two opened slots, 0.8 KB for 100,000 members (c), the audience row, and the key's own signature | Not hidden. Shows key, seat number and the one cohort asked about, as a number; no other cohort, no date but its end |
 | **Is this somebody who may do X?** No name | Not offered. By signature in a proof: 76 s (m) | One hidden proof, once; then a pass | 22 steps for 100,000 members, padded to 32; one size of proof up to 134 million members (c), a small group costs as much as a big one. Leaks: the order of magnitude, which point, the time, the network address |
 | **Member for at least 30 days**, or **right holds until T** | Not offered | The same path, one comparison more | The same proof, no further step |
-| **Role in Home or a team's roster**, for a page | View of all grants (up to 100,000), cuts, import | One path under a point of Home, brought by whoever uses the right. A removal is pushed: the new point and the audience's row; then two slots again for those of its people whose seats lost it (§5.3) | Possible, 0.09 to 0.17 s. A page normally wants the name |
+| **Role in Home or a team's roster**, for a page | View of all grants (up to 100,000), rules, import | One path under a point of Home, brought by whoever uses the right. A removal is pushed: the new point and the audience's row; then two slots again for those of its people whose seats lost it (§5.3) | Possible, 0.09 to 0.17 s. A page normally wants the name |
 | **One vote a person** | Votes with names, or a program that trusts its members | Hidden proof with a mark for this question. Later votes in one season: a pass | 0.09 s, above 2,048 people 0.17 s. Votes of one season can be linked with each other, not with a person |
 | **Poll result, count, any value** | Page observation; 7.5 KB and 10 to 16 ms a fact (m) | One path to the value | Not needed |
 | **Namlu's word about a person** (key belongs to account, active, person or agent) | `namlu-key+jwt`, ES256, an hour; other tokens 5 minutes | The same `seats` in a log ordered by Namlu | 0.17 s. The mark for a site is the person's id there: the same each time, and different for each site. Namlu does not learn which site |
-| **Release and its signers** | Release observation: view, cut, quorum | A point signed by the quorum, one path to the record of the release | Not needed |
+| **Release and its signers** | Release observation: view, cut, signers | A point signed by the quorum, one path to the record of the release | Not needed |
 
 ### 2.2 Messages, money, totals
 
@@ -151,7 +151,7 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
 { caps: [cap], target, anyone?: until, cohorts: { "number": until }, bits: { "number": bit }, lost: ms, left: bytes }
 ```
 
-- The kernel works out `cohorts` with its own `can`: climbing, cuts, nested groups and the ends of grants are all in here. The asker drops cohorts whose end has passed. No reader climbs.
+- The kernel works out `cohorts` with its own `can`: climbing, rules, nested groups and the ends of grants are all in here. The asker drops cohorts whose end has passed. No reader climbs.
 - *Several capabilities in one audience:* a cohort stands in the row only if it gives all of them. Somebody who has one through a group and the other through a grant is not in it, by name neither.
 - `until` is a whole number of minutes, as in the slots, and `4294967295` where there is no end. So the earlier of two ends is the smaller number. `anyone` is left out where it does not hold for everybody.
 - **Two maps, not a list of triples** (`a1d0`): a question by name opens `cohorts[n]` for the one cohort and `lost`, however many cohorts there are. A number stands as a text key, `"7"`; in the tree `7` and `"7"` are two keys.
@@ -165,7 +165,7 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
 - Something nobody declared cannot be asked (`AUDIENCE_UNKNOWN`). That is the moment when people choose what outsiders may learn.
 
 **Two rules of the authority change with it** (decided by main, 2026-12-23), because a cohort has to be enough by itself:
-1. A grant above a cut counts below it only if the **same** group or role also gives `govern`. Today the two may come from different grants.
+1. Where a rule keeps a place apart (`here`, `above`), a grant from above counts there only if the **same** group or role also gives `govern`. Today the two may come from different grants.
 2. Organization groups from a join attestation belong to the account. Today they belong to the one device that brought them.
 
 | Cost when nobody proves | |
@@ -762,7 +762,7 @@ The host takes entries of several domains together, checks each as if it came al
 One form for all pages, agreed with `a11b`, who builds it. Until now a page folds everything from the beginning or trusts one signature. The owners' devices sign the state in their votes anyway (§4.2). So:
 
 1. **First the chain of those who may sign roots.** Each change of them is signed by enough of those before, from the beginning; on a sealed page from the first entry of `rights`, with the real keys. So no state names its own judges. It is short: only changes of voters, not of all rights. End dates stand in it as dates. An owner brought back by helpers is a step of its own, checked against the helpers, and the page says so once.
-2. **Then the newest root that enough have signed:** as many as the page asks for its important decisions (`quorum`; one if none is set).
+2. **Then the newest root that enough have signed:** as many as the page asks for its important decisions (the rule about `govern` at `/`; one if there is none).
 3. **The box for the new device names the newest vote its maker knows, and its F;** an invitation link too. It is a lower limit. A root with enough signatures at that F or later is fine, whether or not the named vote still exists. If everything the device gets is older, **the page opens all the same,** says that there may be something newer and keeps asking. A sealed page then does not write until it is there or the person has compared the code with the device that let them in: under an old key, somebody who was taken out could read along.
 4. **Before a version runs,** the device checks the entry that released it, with its signature and right.
 5. **The rest in the background.** Until that is through, the page says that it is still checking, and does nothing that cannot be taken back: no payment, no new key for somebody else, no new version. If it does not fit, it stops writing and says so.
@@ -924,7 +924,7 @@ It stops nobody. The time always stands beside the list of members. **The page c
 - **How a helper learns that somebody waits.** Whoever agrees to help keeps it in their own Home: the page, the key they have for it, whose page it is. The person who asks calls the helpers anyway, for the six digits, and sends a link that opens the request in the helper's Home. On an ordinary page the helper's Home also asks by itself, in the background after it has opened, so nobody waits for it. **On a sealed page it does not:** asking regularly would show the host which address helps where. The page tells nobody who is not listed.
 - **No sign-in from the host counts inside:** an attestation would tell it the real key. An owner confirms by the code that a device belongs to an account.
 
-**What goes from today's paranoid mode:** the switch (`tendril page paranoid on|off`), `admission_mode: approval` as its sign, and the refusals that turn single features off one by one. What does their work: the page is sealed from the start, and whoever isn't listed gets nothing. The account's default for new pages stays, and picks this form when a page is made.
+**What goes from today's paranoid mode:** the switch (`tendril page paranoid on|off`), the `enter` rule by which every one waits as its sign, and the refusals that turn single features off one by one. What does their work: the page is sealed from the start, and whoever isn't listed gets nothing. The account's default for new pages stays, and picks this form when a page is made.
 
 **Order of work:** seats and reading by standing (`a1d0`) come first in `datalog-authority.ts`. Then the signed format with several signatures, the genesis in parts, and this.
 

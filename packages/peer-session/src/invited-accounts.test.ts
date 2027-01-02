@@ -28,6 +28,8 @@ import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { written } from './entries.fixture.js'
 import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
+import { wholeCheck } from './authority-page.fixture.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 
 const LOG = 'c'.repeat(64)
 const EVERYBODY_WRITES: GenesisGrant[] = [{ subject: SIGNED_IN, role: 'writer', target: PAGE }]
@@ -47,7 +49,7 @@ function page(grants: GenesisGrant[] = EVERYBODY_WRITES) {
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]): string => {
     now += 1
     const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: now, assertions })
-    const res = applyAuthorityEntry(genesis, regs, fact.said, now)
+    const res = applyAuthorityEntry(genesis, regs, fact.said, now, wholeCheck)
     if (!res.ok) return res.code
     regs = res.registers
     history.push({ entry: fact.said, timeMs: now })
@@ -70,7 +72,7 @@ function page(grants: GenesisGrant[] = EVERYBODY_WRITES) {
   const caps = (device: LogPrincipalIdentity, target: string = PAGE, at = regs.timeMs) => capsOf(authorityStateOf(genesis, regs), deviceSubjectOf(device.publicKeyHex), target, at)
   /** The folded facts give the same registers again, from the start and from a stored copy. */
   const agrees = () => {
-    const again = replayAuthority(genesis, history)
+    const again = replayAuthority(genesis, history, wholeCheck)
     expect(again.rejected).toBe(0)
     const bytes = encodeKernelCbor(regs.toRecord())
     expect(encodeKernelCbor(again.registers.toRecord())).toEqual(bytes)
@@ -84,7 +86,7 @@ describe('an accepted invitation is the account\'s', () => {
   for (const role of ['reader', 'writer', 'admin']) for (const approval of [false, true]) {
     it(`${role}${approval ? ', on a page that approves who comes in' : ''}: the next device comes in by itself, with exactly that role`, () => {
       const p = page(), [phone, laptop] = two()
-      if (approval) expect(p.submit(p.owner, [{ relation: 'admission_mode', mode: 'approval' }])).toBe('ok')
+      if (approval) expect(p.submit(p.owner, [ruleStatement(approvedFirst('unnamed'))])).toBe('ok')
       const link = p.invite(role)
       expect(link.accept(phone, 'ann')).toBe('ok')
       if (approval) {
@@ -224,7 +226,7 @@ describe('somebody without an account', () => {
 
   it('waits as a key and signs in: the account waits, and is let in once', () => {
     const p = page(), [phone] = two(), link = p.invite('reader')
-    expect(p.submit(p.owner, [{ relation: 'admission_mode', mode: 'approval' }])).toBe('ok')
+    expect(p.submit(p.owner, [ruleStatement(approvedFirst('unnamed'))])).toBe('ok')
     expect(p.submit(phone, [link.redeem(phone)])).toBe('ok')
     expect(link.accept(phone, 'ann')).toBe('ok')
     expect(p.regs().invites.get(link.inviteId)).toMatchObject({ uses: 1, waiting: ['acct:ann'], redeemers: [] })
@@ -237,8 +239,7 @@ describe('somebody without an account', () => {
 describe('approval', () => {
   it('another device of a reader does not become what newcomers are by default, and an earlier request does not undo a change', () => {
     const p = page(), [phone, laptop] = two(), newcomer = createLogIdentity(), link = p.invite('writer')
-    expect(p.submit(p.owner, [{ relation: 'admission_mode', mode: 'approval' }])).toBe('ok')
-    expect(p.submit(p.owner, [{ relation: 'approval_scope', scope: 'every' }])).toBe('ok')
+    expect(p.submit(p.owner, [ruleStatement(approvedFirst('every'))])).toBe('ok')
     expect(p.submit(p.owner, [{ relation: 'default_role', role: 'writer' }])).toBe('ok')
     const letIn = (d: LogPrincipalIdentity) => p.submit(p.owner, [{ relation: 'approve_join', principalHex: d.id }])
     expect([link.accept(phone, 'ann'), link.accept(laptop, 'ann'), letIn(phone)]).toEqual(['ok', 'ok', 'ok'])

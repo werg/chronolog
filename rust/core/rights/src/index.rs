@@ -1,20 +1,29 @@
 //! What follows from the rows and is kept beside them, so that nobody has to look through all people: who is in a set, who was given something at a place,
 //! how many rows give a word there, which keys a person has, and where people are counted. Nobody writes these rows but `follow`.
 use crate::gained::Why;
-use crate::may::{governs, governs_page, within, Counting, Reach};
+use crate::may::{governs, Counting};
 use crate::rows::*;
 use crate::state::{Edits, Side, State};
+use crate::voters::{can_pass, moved, Seen};
 use alloc::{collections::BTreeSet, vec, vec::Vec};
+use chronolog_grants as grants;
 
 /// Who is in a set directly: `IN`, set (4), the member's key without its table.
 pub const IN: u8 = 5;
 /// Who was given something at a place: `GIVEN`, place, 0, the key as above.
 pub const GIVEN: u8 = 6;
-/// The keys of a person, those that work for them too: `KEYS`, person (32), key (32).
+/// The keys of a person, and all that works for them: `KEYS`, person (32), the key of its row without its table.
 pub const KEYS: u8 = 7;
 
-/// Who was given `govern` on the page, apart from all others who were given something there: no topic's name has a space.
-const GOVERNORS: &[u8] = b"/ govern";
+/// Who was given `govern` at a place, apart from all others who were given something there: `GIVEN`, place, ` govern`, 0, the key as above. (A key group may
+/// have that name too. Whoever looks there reads the rows, which say what was given where.)
+const GOVERNORS: &[u8] = b" govern";
+/// Where a voice is counted: `VOICES`, this, a set (4), and the place of a rule that counts who is in it.
+pub const IN_SET: u8 = 4;
+/// `VOICES`, this, a word (4), a place, 0, and the place of a rule that counts whoever was given the word at the first place. That is each place from the
+/// rule up to `/`, or the rule's alone if a rule there is about `govern`: then nobody further up has a voice in it. So whoever is given something high up
+/// finds the rules that this is a voice in, however many places below govern themselves.
+const BY_WORD: u8 = 5;
 
 fn key(table: u8, group: &[u8], zero: bool, name: &[u8]) -> Vec<u8> {
     let mut k = alloc::vec![table];
@@ -32,19 +41,48 @@ fn sides(who: &Who, row: &Row) -> BTreeSet<Vec<u8>> {
     let name = &who.key()[1..];
     let mut all: BTreeSet<Vec<u8>> = row.sets.iter().map(|(s, _)| key(IN, &s.to_le_bytes(), false, name)).collect();
     all.extend(row.may.iter().map(|p| key(GIVEN, &p.place, true, name)));
-    if row.may.iter().any(|p| p.place == ROOT && p.gives(GOVERN)) {
-        all.insert(key(GIVEN, GOVERNORS, true, name));
-    }
+    all.extend(row.may.iter().filter(|p| p.gives(GOVERN)).map(|p| key(GIVEN, &[&p.place[..], GOVERNORS].concat(), true, name)));
     // All organizations, and all invitations, for the rules about every one of them
     for (kind, set) in [(ORG, ORGS), (INVITATION, INVITED)] {
         if row.flags & kind != 0 {
             all.insert(key(IN, &set.to_le_bytes(), false, name));
         }
     }
-    if let (Who::Key(id), Some(person)) = (who, &row.whose) {
-        all.insert(key(KEYS, person, false, id));
+    if let Some(person) = &row.whose {
+        all.insert(key(KEYS, person, false, name));
     }
     all
+}
+/// Where to look for the rules of a place that count people or guard them.
+fn heard_at(place: &[u8], rules: &[Rule]) -> BTreeSet<Vec<u8>> {
+    let from = if rules.iter().any(|r| r.about(GOVERN)) { vec![place.to_vec()] } else { way(place) };
+    let mut all = BTreeSet::new();
+    for whom in rules.iter().flat_map(|r| &r.ways).flat_map(|w| w.voices()).flatten() {
+        match whom {
+            Whom::Set(set) => {
+                all.insert([&in_set(*set)[..], place].concat());
+            }
+            Whom::Word(word) => all.extend(from.iter().map(|p| [&by_word(*word, p)[..], place].concat())),
+        }
+    }
+    all
+}
+fn in_set(set: u32) -> Vec<u8> {
+    [&[VOICES, IN_SET][..], &set.to_le_bytes()].concat()
+}
+fn by_word(w: Word, place: &[u8]) -> Vec<u8> {
+    [&[VOICES, BY_WORD][..], &w.to_le_bytes(), place, &[0]].concat()
+}
+/// The places of rules that count who is in this set.
+pub fn counting_set(side: &Side, set: u32) -> Vec<Vec<u8>> {
+    listed(side, &in_set(set))
+}
+/// The places of rules that may count who was given this word there.
+pub fn counting_word(side: &Side, w: Word, place: &[u8]) -> Vec<Vec<u8>> {
+    listed(side, &by_word(w, place))
+}
+fn listed(side: &Side, group: &[u8]) -> Vec<Vec<u8>> {
+    side.list(group).iter().map(|k| k[group.len()..].to_vec()).collect()
 }
 
 /// The changes of the kept rows that go with these, and by how much each count of `HELD` moves.
@@ -65,10 +103,9 @@ pub fn follow(state: &dyn State, edits: &Edits) -> (Edits, Vec<(Vec<u8>, i64)>) 
                 }
             }
         } else if k[0] == CONDITION {
-            let counted = |s: &Side| s.rules(&k[1..]).iter().any(Rule::firm);
-            if counted(&before) != counted(&after) {
-                out.insert(key(VOICES, &k[1..], false, &[]), counted(&after).then(Vec::new));
-            }
+            let [a, b] = [&before, &after].map(|s| heard_at(&k[1..], &s.rules(&k[1..])));
+            out.extend(a.difference(&b).map(|k| (k.clone(), None)));
+            out.extend(b.difference(&a).map(|k| (k.clone(), Some(Vec::new()))));
         }
     }
     (out, counts.into_iter().filter(|c| c.1 != 0).collect())
@@ -106,10 +143,10 @@ fn somebody(name: &[u8]) -> Who {
     Who::read(&[&[WHO], name].concat()).expect("somebody")
 }
 /// Whoever was given this word at one of these places.
-fn given(side: &Side, w: Word, places: &[Vec<u8>], from: impl Fn(&[u8]) -> Vec<u8>) -> (Vec<u32>, Vec<Who>) {
+pub fn given(side: &Side, w: Word, places: &[Vec<u8>]) -> (Vec<u32>, Vec<Who>) {
     let (mut sets, mut some) = (Vec::new(), Vec::new());
     for place in places {
-        let group = from(place);
+        let group = if w == GOVERN { key(GIVEN, &[&place[..], GOVERNORS].concat(), true, &[]) } else { key(GIVEN, place, true, &[]) };
         for k in side.list(&group) {
             let who = somebody(&k[group.len()..]);
             if side.row(&who).may.iter().any(|p| p.place == *place && p.gives(w)) {
@@ -124,27 +161,16 @@ fn given(side: &Side, w: Word, places: &[Vec<u8>], from: impl Fn(&[u8]) -> Vec<u
     (sets, some)
 }
 
-/// What a cut at a place keeps back that was given above it, and until when: not what comes with `govern` on the page, which no cut stops. It
-/// looks at every row that was given something there, so only somebody who hasn't got a word themselves makes it ask.
-pub fn kept_back(side: &Side, place: &[u8], now: i64) -> Vec<(Word, i64)> {
-    let mut all: Vec<(Word, i64)> = Vec::new();
-    let between: Vec<Vec<u8>> = way(place).into_iter().filter(|p| p != place).collect();
-    for above in between.iter().cloned() {
-        let group = key(GIVEN, &above, true, &[]);
+/// What was given on the way to a place, and still holds: each power once, whoever has it. It looks at every row that was given something there, so only
+/// somebody who hasn't got a word themselves makes a change of rules ask.
+pub fn on_the_way(side: &Side, place: &[u8], now: i64) -> Vec<Power> {
+    let mut all: Vec<Power> = Vec::new();
+    for at in way(place) {
+        let group = key(GIVEN, &at, true, &[]);
         for k in side.list(&group) {
-            let who = somebody(&k[group.len()..]);
-            let row = side.row(&who);
-            for p in row.may.iter().filter(|p| p.place == above && p.until >= now) {
-                if (p.place == ROOT && p.gives(GOVERN)) || (matches!(who, Who::Set(_)) && row.may.iter().any(|o| governs_page(o) && o.until >= p.until)) {
-                    continue;
-                }
-                // (nor what another cut between the two stops anyway)
-                let stopped = |w: Word| between.iter().any(|q| depth(q) > depth(&above) && side.rules(q).iter().any(|r| r.kind != BEGINS && r.about(w) && r.ways.contains(&Way::Governs)));
-                for w in p.each().filter(|w| !stopped(*w)) {
-                    match all.iter_mut().find(|a| a.0 == w) {
-                        Some(a) => a.1 = a.1.max(p.until),
-                        None => all.push((w, p.until)),
-                    }
+            for p in side.row(&somebody(&k[group.len()..])).may.iter().filter(|p| p.place == at && p.until >= now && p.limit == Limit::None) {
+                if !all.contains(p) {
+                    all.push(p.clone())
                 }
             }
         }
@@ -162,6 +188,19 @@ pub fn empty(side: &Side, set: u32) -> bool {
     !any && !sets.iter().any(|n| matches!(*n, ANYONE | SIGNED_IN | VISITORS) || side.row(&Who::Set(*n)).flags & (ORG | INVITATION) != 0)
 }
 
+/// Whether these are nobody but keys that a set names one by one. Who says whose a key is makes nobody one of them. By a word or a person, a group, an
+/// organization or a set of everybody they can.
+pub fn keys_alone(side: &Side, whom: &[Whom]) -> bool {
+    whom.iter().all(|w| match w {
+        Whom::Word(_) => false,
+        Whom::Set(n) => {
+            let group = key(IN, &n.to_le_bytes(), false, &[]);
+            let names = side.list(&group);
+            *n > INVITED && side.row(&Who::Set(*n)).flags & ORG == 0 && !names.is_empty() && names.iter().all(|k| matches!(somebody(&k[group.len()..]), Who::Key(_)))
+        }
+    })
+}
+
 /// Whether this is an invitation that nobody has taken.
 pub fn untaken(side: &Side, set: u32) -> bool {
     let mut any = false;
@@ -173,11 +212,11 @@ pub fn untaken(side: &Side, set: u32) -> bool {
 }
 
 /// Who may do something at a place, and until when: people, keys that act for nobody or work for somebody, and sets that nobody lists.
-/// Each key of a person is theirs (`keys_of`), as far as `may` says so.
+/// Each key of a person is theirs (`theirs`), as far as `may` says so.
 pub fn holders(side: &Side, w: Word, at: &[u8], now: i64) -> Vec<(Who, i64)> {
     let (asked, mut all) = (side.asked(w, at), Vec::new());
     let until = |who: &Who| side.under(&side.reach(who), w, at, &asked, &Counting::Aside);
-    let (sets, some) = given(side, w, &way(at), |place| key(GIVEN, place, true, &[]));
+    let (sets, some) = given(side, w, &way(at));
     let sets = go_through(side, sets, some, |who| {
         let until = until(&who);
         if until >= now {
@@ -193,127 +232,50 @@ pub fn holders(side: &Side, w: Word, at: &[u8], now: i64) -> Vec<(Who, i64)> {
     }
     all
 }
-pub fn keys_of(side: &Side, person: &[u8; 32]) -> Vec<[u8; 32]> {
+/// A person's keys and keyrings, and the keys and jobs that work for them.
+pub fn theirs(side: &Side, person: &[u8; 32]) -> Vec<Who> {
     let group = key(KEYS, person, false, &[]);
-    side.list(&group).iter().filter_map(|k| k[group.len()..].try_into().ok()).collect()
+    side.list(&group).iter().map(|k| somebody(&k[group.len()..])).collect()
 }
 /// Whether anybody governs the page for good, with a key that can.
 fn governed(side: &Side) -> bool {
-    let (sets, some) = given(side, GOVERN, &[ROOT.to_vec()], |_| key(GIVEN, GOVERNORS, true, &[]));
+    let (sets, some) = given(side, GOVERN, &[ROOT.to_vec()]);
     let mut found = false;
     let good = |who: &Who| governs(&side.reach(who)) == NEVER;
     go_through(side, sets, some, |who| {
         found = match &who {
             // Without a key here they can still come by signing in, where that is enough
-            Who::Person(p) => good(&who) && (signs_in(side) || keys_of(side, p).iter().any(|k| good(&Who::Key(*k)))),
+            Who::Person(p) => good(&who) && (signs_in(side) || theirs(side, p).iter().any(good)),
             who => good(who),
         };
         found
     });
     found
 }
-/// Whether there are as many as this asks for.
-fn enough(side: &Side, way: &Way, now: i64) -> bool {
-    let need = match way {
-        Way::Agree { need, of, .. } | Way::Holders { need, of, .. } => if *of > 0 { 1 } else { *need },
-        _ => return true,
-    };
-    let mut voters: BTreeSet<Who> = BTreeSet::new();
-    heard(side, way, now, |voter, _| {
-        voters.insert(voter);
-        voters.len() >= need as usize
-    });
-    voters.len() >= need as usize
-}
-/// Whether somebody else than `me` who is asked now can't read any more what there is to agree to, or not for as long.
-pub fn silenced(before: &Side, after: &Side, way: &Way, now: i64, me: Option<&Who>) -> bool {
-    let until = |side: &Side, who: &Who| side.until(&side.reach(who), READ, ROOT, &Counting::Aside);
-    let mut any = false;
-    heard(before, way, now, |voter, who| {
-        any = any || (Some(&voter) != me && until(after, who) < until(before, who));
-        any
-    });
-    any
-}
-/// Goes through all who are asked and can answer, with whom each speaks for, until `each` says that it is enough.
-fn heard(side: &Side, way: &Way, now: i64, mut found: impl FnMut(Who, &Who) -> bool) {
-    let (sets, some) = match way {
-        Way::Agree { set, .. } => (vec![*set], Vec::new()),
-        Way::Holders { word, .. } => given(side, *word, &[ROOT.to_vec()], |place| key(GIVEN, place, true, &[])),
-        _ => return,
-    };
-    // A person counts once, with all their keys and keyrings, and only as long as they have one
-    let mut each = |who: Who| {
-        if can_speak(side, &side.reach(&who), way, now) {
-            let voter = voter(side, &who);
-            let there = match &voter {
-                Who::Person(p) => who != voter || keys_of(side, p).iter().any(|k| here(side, k)),
-                Who::Key(k) => here(side, k),
-                _ => false,
-            };
-            return there && found(voter, &who);
-        }
-        false
-    };
-    let sets = go_through(side, sets, some, &mut each);
-    // Nobody lists everybody: where they all count, it is whoever has a row
-    if sets.iter().any(|s| matches!(*s, ANYONE | SIGNED_IN | VISITORS)) {
-        for k in side.list(&[WHO, 2]) {
-            if each(Who::read(&k).expect("a person")) {
-                break;
-            }
-        }
-    }
-}
-/// A key that was let in, and speaks for its person or itself.
-fn here(side: &Side, key: &[u8; 32]) -> bool {
-    side.row(&Who::Key(*key)).flags & (GONE | BANNED | LENT | JOINED) == JOINED
-}
 /// Whether a sign-in is enough to come in as somebody whom the page knows.
 pub fn signs_in(side: &Side) -> bool {
     !side.rules(ROOT).iter().any(|r| r.about(ENTER) && !r.ways.contains(&Way::Named))
 }
-/// Whose voice it is when this key or person speaks.
-pub fn voter(side: &Side, who: &Who) -> Who {
-    let row = side.row(who);
-    match (who, row.whose) {
-        (Who::Key(_), Some(p)) if row.flags & (ACTS | KEYRING) != 0 => Who::Person(p),
-        _ => who.clone(),
-    }
-}
-fn speaks(side: &Side, r: &Reach, way: &Way, now: i64) -> bool {
-    r.lent.is_none() && match way {
-        Way::Agree { set, .. } => within(r, *set) >= now,
-        Way::Holders { word, .. } => side.until(r, *word, ROOT, &Counting::Aside) >= now,
-        _ => false,
-    }
-}
-/// Whether they would be heard: whoever can't read the page never sees what there is to agree to.
-fn can_speak(side: &Side, r: &Reach, way: &Way, now: i64) -> bool {
-    speaks(side, r, way, now) && side.until(r, READ, ROOT, &Counting::Aside) >= now
-}
-
-/// Whether a change shuts everybody out: nobody governs the page for good any more, or so few are left where several have to agree that they never can.
-/// It is no question of the author's rights: nobody could take it back.
+/// Whether a change shuts everybody out: nobody governs the page for good any more, or nobody could ever meet the rule that says who governs it.
+/// It is no question of the author's rights: nobody could take it back. Anywhere else those above name others.
 pub fn shuts_out(state: &dyn State, edits: &Edits, now: i64) -> Option<(Why, Vec<u8>)> {
     let mut all = follow(state, edits).0;
     all.extend(edits.iter().map(|(k, v)| (k.clone(), v.clone())));
     let (before, after) = (Side::new(state, None), Side::new(state, Some(&all)));
-    let who: Vec<(Reach, Reach)> = edits.keys().filter_map(|k| Who::read(k)).map(|w| (before.reach(&w), after.reach(&w))).collect();
-    if who.iter().any(|(was, is)| governs(is) < governs(was)) && governed(&before) && !governed(&after) {
+    let who: Vec<Who> = edits.keys().filter_map(|k| Who::read(k)).collect();
+    if who.iter().any(|w| governs(&after.reach(w)) < governs(&before.reach(w))) && governed(&before) && !governed(&after) {
         return Some((Why::Nobody, ROOT.to_vec()));
     }
-    for k in after.list(&[VOICES]) {
-        let old = before.rules(&k[1..]);
-        for rule in after.rules(&k[1..]).iter().filter(|r| r.counts()) {
-            // (also when a set can't read any more: whoever is asked may read by it)
-            let reads = |side: &Side, r: &Reach| side.until(r, READ, ROOT, &Counting::Aside) >= now;
-            let fewer = |way: &Way| who.iter().any(|(was, is)| (can_speak(&before, was, way, now) && !can_speak(&after, is, way, now)) || (reads(&before, was) && !reads(&after, is)));
-            // (where they never could before, it shuts nobody out)
-            let new = !old.contains(rule);
-            if (new || rule.ways.iter().any(fewer)) && !rule.ways.iter().any(|way| enough(&after, way, now)) && (new || rule.ways.iter().any(|way| enough(&before, way, now))) {
-                return Some((Why::Few, k[1..].to_vec()));
-            }
+    let (old, rules) = (before.rules(ROOT), after.rules(ROOT));
+    let seen: Vec<(Seen, Seen)> = who.iter().map(|w| (Seen::of(&before, w), Seen::of(&after, w))).collect();
+    // With a key that was here goes what it could say, whoever counts
+    let keys = who.iter().any(|w| matches!(w, Who::Key(_)) && before.row(w).flags & JOINED != 0);
+    for rule in rules.iter().filter(|r| r.counts() && grants::must_keep_enough(depth(ROOT), r.about(GOVERN))) {
+        // (where nobody could before, it shuts nobody out)
+        let new = !old.contains(rule);
+        let other = old != rules || keys || seen.iter().any(|(was, is)| moved(rule, ROOT, now, [(&before, was), (&after, is)]));
+        if other && !can_pass(&after, ROOT, rule, now) && (new || can_pass(&before, ROOT, rule, now)) {
+            return Some((Why::Few, ROOT.to_vec()));
         }
     }
     None

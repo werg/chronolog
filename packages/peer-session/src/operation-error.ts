@@ -23,8 +23,8 @@ function lacksOf(said: unknown): Lacks | undefined {
   return isText(word) && isText(at) ? { word, at, ...(isText(who) ? { who } : {}), ...(isText(by) ? { by } : {}) } : undefined
 }
 
-/** Only scalar diagnostic fields and the missing right cross an owner port. No inputs, stack or nested causes. */
-export function errorDetails(error: unknown): { [key in Said]?: string } & { lacks?: Lacks } {
+/** Only scalar diagnostic fields, the missing right, and which rules ask somebody else (`RuleAsksError`) cross an owner port. No inputs, stack or nested causes. */
+export function errorDetails(error: unknown): { [key in Said]?: string } & { lacks?: Lacks; rules?: readonly string[]; together?: true } {
   const details: ReturnType<typeof errorDetails> = {}
   if (error !== null && typeof error === 'object') {
     for (const key of ['operationId', 'reason', 'outcome', 'phase'] as const) {
@@ -33,6 +33,9 @@ export function errorDetails(error: unknown): { [key in Said]?: string } & { lac
     }
     const lacks = lacksOf((error as Record<string, unknown>)['lacks'])
     if (lacks !== undefined) details.lacks = lacks
+    const { rules, together } = error as Record<string, unknown>
+    if (Array.isArray(rules) && rules.every(isText)) details.rules = rules
+    if (together === true) details.together = true
   }
   return details
 }

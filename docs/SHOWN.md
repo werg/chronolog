@@ -84,7 +84,7 @@ state of its log's authority is now, and the pages act on it at once. Its vote s
   isn't on the log by that state goes with the next root of enough signers, or by the word of a device that lets people in there. Somebody whom a
   stolen phone let in here by a root that its log never had stays until they are named, or somebody takes them off this page.
 - **The new device takes the place of the one it locked out.** By the same word it comes in here, once and for this one alone: with the audiences that the other had on this page, for no longer than that one
-  had them. It isn't among the signers by that, and a page that approves every device (`approvalScope: 'every'`) approves it first. `members()` names the device it replaced (`replaces`), so nobody takes it for somebody new. The other log's next root looks at it like at everybody else.
+  had them. It isn't among the signers by that, and a page that approves every device (`approvedFirst('every')`) approves it first. `members()` names the device it replaced (`replaces`), so nobody takes it for somebody new. The other log's next root looks at it like at everybody else.
 - **Whoever has nothing left but their sign-in** asks. In their own Home the days do it: after them a new device has the Home, and those that its person said are lost are out ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.15).
   A page doesn't go by that step, since a service that lies about a sign-in could make one up. So the new device asks there to be let in, with `join({ seatOf, … })`, and `standing()` says that it `waits`. `joinRequests()` names the
   devices it says are lost (`signIn.lost`), and one `approveJoin` lets it in with what they had there and puts them out. Whoever approves needs every right that they had, or as many people as the page wants for it. What
@@ -109,7 +109,7 @@ After that replace the passkey (`changeSigners([{ proofs }], { with: [anewKey, r
 **How long can somebody go on here whom the other log removed?** Where the service has both logs, or one device has both open: some seconds. Otherwise until the next time
 that one of these three brings a newer root, and **nothing says when that is.** Mostly it is soon, since everybody else who is in by that log has both. A page that can't
 rely on it sets `age` in the source's rule: whoever is in by the other log is then out so long after the last root that showed them in it. It is off by default; a page
-that approves every device (`approvalScope: 'every'`) gets it with 14 days (`setSource`, `setApprovalScope`). While both logs are in use nobody notices, for once half the
+that approves every device (`approvedFirst('every')`) gets it with 14 days (`setSource`, `approveNewcomers`). While both logs are in use nobody notices, for once half the
 time is gone whoever brings the news shows everybody again. Whoever was away for longer comes back with nobody else there: their own device has both logs, shows the page the
 newer root and then sends what they wrote meanwhile.
 
@@ -434,14 +434,14 @@ A log can show anybody which program is bound to one of its topics. They need th
 import { checkBinding, decodeShownBinding, encodeShownBinding } from '@chronolog/peer-session/shown'
 
 // Somebody in the log. Null while its signers have not signed the last change yet
-const proof = encodeShownBinding(await app.showBinding('ledger'))          // about 7 KB
+const proof = encodeShownBinding(await app.showBinding('ledger'))          // some KB
 
 // Anybody else. Throws `BindingRefused` with a `code`
 const bound = checkBinding(decodeShownBinding(proof), { log, topic: 'ledger', module, unchangedSinceMs, sealed: true })
 bound.program      // module, exportName, imports, builtins, config, interpreterRef
 ```
 
-It is rows of the log's authority (§5, §6): the binding's topic, `programHash`, domain, `revision` and `sinceMs`, with the seal if there is one. The bytes that `programHash` is of
+It is rows of the log's authority (§5, §6): the binding's topic, `programHash`, domain, `revision` and `sinceMs`, and the rules on the way to it. The bytes that `programHash` is of
 come beside them, so the check covers the imports, the configuration and the interpreter too and not the module alone. The initial state is not in it.
 
 | Asked for | Means |
@@ -449,10 +449,18 @@ come beside them, so the check covers the imports, the configuration and the int
 | `module`, `programHash` | this program and no other |
 | `unchangedSinceMs` | it ran nothing else since then. A binding that was changed and changed back is a newer one (`revision`, `sinceMs`) |
 | `throughMs` | the signers signed it for a time not before this one |
-| `sealed` | nobody can change it any more (`seal` of `bind`), so it also holds later than `throughMs` |
+| `sealed` | a rule without ways holds back `rebind`, `bind` or `*` there ([POWERS](POWERS.md) §2.3), so nobody changes it while that rule stands |
+
+Whether it is sealed follows from all rules on the way from `/` to the topic, and none can be kept quiet. For each place there is `m/ruleAt/<place>`: how many rules stand there and their
+ids, or that nothing does. The places are `/`, `*` (all topics), each topic above it and what begins below that (`money`, `money/*`), and the topic itself. A name with more than one `*`
+is asked about at its first (`totals/*` for `totals/*/*`), since no rule stands at any other. Of each rule that is named, `m/rules/<id>` shows how many `ways` it has. Of one without any it shows also that it has no `to`, since with one it only holds back
+giving the word, and its words up to `bind`. Rows that are missing, in another order or too many are refused (`BINDING_FORMAT`). `bound-code` ([HIDDEN_CODE](HIDDEN_CODE.md)) reads the same rows.
 
 - **What it doesn't say:** that the state in the log is what this program makes of the entries. The signers' word stands for that, as for every row, or a run that is done again
   ([PROVEN_LOGS.md](PROVEN_LOGS.md)). And what the program does: for that somebody has to look at its module.
-- A topic that a command made (`account/ann`) is bound by its template: ask for `account/*`.
-- A binding that isn't sealed can be changed right after `throughMs`. `sealed: false` in the answer means that no seal was shown.
+- A topic that a command made (`account/ann`) is bound by its template: ask for `account/*`. A rule at a single one of these topics holds
+  back another program for all of them, too, and isn't shown: then `sealed` is false although nobody can change it now.
+- **A seal at `/` is for good. One below it can be lifted** by whoever governs strictly above its place, right after `throughMs` too. `sealed` doesn't say which it is: that stands in the rows.
+- A binding that isn't sealed can be changed right after `throughMs`.
+- All of it has to fit into the 64 rows that a log shows when it introduces itself. That is enough for about 25 rules on the way to a topic.
 

@@ -5,11 +5,13 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogEntrance } from './log-entrance.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLogIdentity, LogSession } from './log-session.js'
 import { both, closeAll, grant, log, says, service, SLACK, until } from './seats-between-logs.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { SessionRoots } from './log-session-roots.js'
 
-afterEach(closeAll)
+afterEach(async () => { vi.restoreAllMocks(); await closeAll() })
 
 it('with nobody else there somebody comes in by their seat, and is out within seconds once they lost it, by the service alone', async () => {
   const { home, page, ann, ben, joins, writes } = await both()
@@ -41,7 +43,7 @@ it('the same between two services, by a device that has both logs open', async (
 
 it('a log signs the changes of its rights once others go by it, and several in short order with one vote', async () => {
   const base = service(), votes: number[] = [], owner = createLogIdentity(), one = await log(base, owner), app = one.owner
-  const count = vi.spyOn(app.session, 'voteRoot'), people = async (n: number) => { for (let i = 0; i < n; i++) await says(app, { relation: 'admit', principalHex: createLogIdentity().id }) }
+  const count = vi.spyOn(SessionRoots.prototype, 'voteRoot'), people = async (n: number) => { for (let i = 0; i < n; i++) await says(app, { relation: 'admit', principalHex: createLogIdentity().id }) }
   const rest = async () => { for (let i = 0; i < 12; i++) { await app.sync(); await new Promise(r => setTimeout(r, 250)) } votes.push(count.mock.calls.filter(([domain]) => domain === 'authority').length); count.mockClear() }
   await rest()
   await people(3)
@@ -72,7 +74,7 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
     clock.t += ms
     for (let i = 0; i < 4; i++) { clock.t += 1_500; await host.vote(); for (const app of there) await app.sync() }
   }
-  await says(page.owner, { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' })
+  await says(page.owner, ruleStatement(approvedFirst('every')))
   await page.owner.setSource('home', { logId: home.genesis.logId })
   expect(page.owner.sources()).toMatchObject([{ name: 'home', age: 14 * DAY, heardMs: null }])
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: page.genesis.logId, identity: owner, host, genesis: page.genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
@@ -120,7 +122,7 @@ it('the other log hears of a change within two seconds also where the voters hav
   const host = service(), ann = createLogIdentity(), { owner: home } = await log(host, createLogIdentity(), undefined, { finality: notaryPolicy(host.info().voterId) })
   await home.session.tellFollowed()
   await says(home, { relation: 'admit', principalHex: ann.id })
-  const voted = vi.spyOn(home.session, 'voteRoot'), took: number[] = []
+  const voted = vi.spyOn(SessionRoots.prototype, 'voteRoot'), took: number[] = []
   for (let i = 0; i < 6; i++) {
     voted.mockClear()
     const from = Date.now()

@@ -8,6 +8,7 @@ import type { Given, ShownCheck, ShownRows, SignInClaim } from '@chronolog/kerne
 import { ageOf, heardOf, logOf, type SeatedAssertion, type SeatShown, type SeenSeat, type ShownValues, type SourceRegister } from './authority-sources.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { groupMemberKey, type AuthorityRegisters, type AuthorityRejection, type GroupMemberRegister, type JoinRequest } from './datalog-authority.js'
+import { waitsToEnter } from './log-session-rules.js'
 
 interface EarlyRight {
   /** Whether it may put out somebody with this seat, who is here by these devices. */
@@ -209,8 +210,6 @@ interface SettledIn {
   readonly nowMs: number
   /** Who was given something by this entry. */
   readonly given: Set<string>
-  /** Whoever came in or went by what this entry shows. */
-  readonly bySource: Set<string>
   /** Whether the entry says something beside whose seats it shows. */
   readonly saysMore: boolean
   /** Whether its author reads this page, or is its host. */
@@ -232,7 +231,7 @@ interface SettledIn {
 
 /** Who is in through other logs, after what this entry shows of them (docs/SHOWN.md §1). */
 export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSources, shows: readonly SeatHere[]): Refusal | null {
-  const { regs, next, author, nowMs, given, bySource } = fold
+  const { regs, next, author, nowMs, given } = fold
   // Whoever reads the page tells it what is new there, and so does its host; everybody shows their own seat
   if (!fold.tells() && !regs.signers.by.includes(author) && !shows.some(s => s.deviceHex === author)) {
     return reject('AUTHORITY_UNAUTHORIZED', 'only who reads this page says what its sources say')
@@ -247,9 +246,9 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
   const put = (key: string, m: GroupMemberRegister): void => {
     const old = next.groupMembers.get(key)
     if ((m.untilMs ?? NEVER) < (old?.untilMs ?? 0)) fold.narrows()
-    if (old?.seen === undefined || m.seen!.atMs > old.seen.atMs || !sameSeat(m.seen!, old.seen)) { next.groupMembers.set(key, old?.replaces === undefined ? m : { ...m, replaces: old.replaces }); bySource.add(key); news = true }
+    if (old?.seen === undefined || m.seen!.atMs > old.seen.atMs || !sameSeat(m.seen!, old.seen)) { next.groupMembers.set(key, old?.replaces === undefined ? m : { ...m, replaces: old.replaces }); news = true }
   }
-  const drop = (key: string): void => { next.groupMembers.delete(key); bySource.add(key); news = true; fold.narrows() }
+  const drop = (key: string): void => { next.groupMembers.delete(key); news = true; fold.narrows() }
 
   /** What an early word leaves of somebody's right: never more than before. */
   const less = (key: string, m: GroupMemberRegister, seen: SeenSeat, untilMs: number): void => {
@@ -257,7 +256,6 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
     if (ends === (m.untilMs ?? NEVER) && sameSeat(seen, m.seen!)) return
     if (ends < (m.untilMs ?? NEVER)) fold.narrows()
     next.groupMembers.set(key, { group: m.group, member: m.member, ...endsAt(ends), seen, ...(m.replaces === undefined ? {} : { replaces: m.replaces }) })
-    bySource.add(key)
     news = true
   }
 
@@ -318,7 +316,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
         const theirs: GroupMemberRegister = { group, member: person, ...endsAt(Math.min(had[audience] ?? NEVER, untilMs)), seen: { ...seen, atMs: 0 }, replaces }
         if (!next.devices.has(device)) {
           // A page that approves every device approves this one too
-          if (next.admissionMode === 'approval' && next.approvalScope === 'every') {
+          if (waitsToEnter(next, true)) {
             const asked = [...waiting.get(device) ?? [], theirs]
             waiting.set(device, asked)
             fold.queue(device, { requestedAtMs: nowMs, seats: asked })
@@ -332,7 +330,6 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
         next.groupMembers.set(key, theirs)
         given.add(subject).add(person)
         now.add(key)
-        bySource.add(key)
         news = true
         continue
       }
@@ -346,7 +343,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
     if (!next.devices.has(device)) {
       // A right given to the source's audience names everybody in it. A device that is there on a sign-in's word counts as named only if its person is here already, as with an account
       const named = confirmed || [...next.groupMembers.values()].some(m => m.seen?.seat === seen.seat && fromOf(m.group)?.source === name)
-      if (next.admissionMode === 'approval' && (next.approvalScope === 'every' || !named)) {
+      if (waitsToEnter(next, named)) {
         const asked = waiting.get(device) ?? []
         if (asked.length === 0) news = !(next.joinRequests.get(device)?.seats ?? []).some(m => m.group === group && sameSeat(m.seen!, seen))
         asked.push({ group, member: subject, ...endsAt(untilMs), seen })

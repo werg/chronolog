@@ -3,6 +3,7 @@ import { PAGE } from '@chronolog/authority'
 import { afterEach, expect, it } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { LogEntrance } from './log-entrance.js'
+import { agree, ruleStatement } from './log-session-rules.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { both, closeAll, grant, says, service, until } from './seats-between-logs.fixture.js'
 
@@ -77,16 +78,16 @@ it('gives what the lost phone had by name there only by somebody who may give th
 
 it('where administrators are made by several, it takes them all', async () => {
   const { page, ann, phone, anew, a, b, n, way, stands } = await lost('admin')
-  await says(page.owner, { relation: 'quorum', quorum: { gated: ['admit'], need: 2, approvers: 'holders:admit' } })
+  await says(page.owner, ruleStatement({ at: '/', may: ['admit'], ways: [agree({ of: ['has:admit'], need: 2 })] }))
   await way(anew, n)
   await a.sync()
   expect(a.approvalByProposal(anew.id)).toMatchObject({ accountId: null, threshold: 2 })
-  expect(await codeOf(a.approveJoin(anew.id))).toBe('AUTHORITY_QUORUM_REQUIRED')
+  expect(await codeOf(a.approveJoin(anew.id))).toBe('AUTHORITY_RULE_ASKS')
   await b.sync()
   expect(stands('write', phone, anew, ann)).toEqual([true, false, true])
   const { proposalId } = await a.propose([{ relation: 'approve_join', principalHex: anew.id }])
   await page.owner.sync()
-  await page.owner.endorse(proposalId)
+  await page.owner.voice(proposalId, 'yes')
   await b.sync()
   expect([stands('write', phone, anew, ann), stands('admit', phone, anew)]).toEqual([[false, true, true], [false, true]])
 }, 120_000)

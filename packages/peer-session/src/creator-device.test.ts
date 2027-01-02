@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN, signHostRequest, type AuthorityAssertion } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 
@@ -37,7 +38,7 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
   }
   const phoneIdentity = createLogIdentity(), phone = await signIn(ADA, phoneIdentity), ben = await signIn(BEN)
   expect(await does(a, { relation: 'admit', principalHex: phoneIdentity.id, accountId: ADA }, { relation: 'admit', principalHex: ben.id, accountId: BEN })).toBe('done')
-  if (options.every === true) expect(await does(a, { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' })).toBe('done')
+  if (options.every === true) expect(await does(a, ruleStatement(approvedFirst('every')))).toBe('done')
   const module = `cas:sha256-${await a.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s } } }'), [], 'public')}`
   await a.bindTopic({ topic: 'book', module, initialState: null })
   for (const app of [a, phone, ben]) await app.sync()

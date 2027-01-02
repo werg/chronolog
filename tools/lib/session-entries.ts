@@ -139,7 +139,7 @@ const later = [
   {
     // A page's tab takes no part in the log by itself
     entries: ['browser'],
-    inputs: /^packages\/peer-session\/src\/(?:log-service-runtime|log-application)\.ts$/u,
+    inputs: /^packages\/peer-session\/src\/(?:log-service-runtime|log-application(?:-[a-z-]+)?)\.ts$/u,
   },
   {
     // `log-service` and `log-client` open the page's session: SQLite-CAS comes from its provider (`builtin-providers.ts`)
@@ -178,7 +178,7 @@ const later = [
   {
     // Who only reads a log's rules gets no session, and of the interpreter only its name
     entries: ['rules'],
-    inputs: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs(?!-interpreter-artifact\.ts$)|wasi))/u,
+    inputs: /^packages\/(?:peer-session\/src\/log-(?:session(?:-parts)?|application(?:-[a-z-]+)?|service-runtime)\.ts|materializer\/src\/(?:quickjs(?!-interpreter-artifact\.ts$)|wasi))/u,
   },
 ] as const
 
