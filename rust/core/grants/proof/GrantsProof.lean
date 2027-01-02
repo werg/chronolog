@@ -446,7 +446,8 @@ theorem any_of_four_ends_a_power (named above governs could_give : Bool) :
     may_end_power named above governs could_give = ok (named || above || governs || could_give) := by
   unfold may_end_power; cases named <;> cases above <;> cases governs <;> simp
 
-theorem what_a_person_was_given_never_rests (has_key : Bool) (place : U32) : rests has_key none place = ok false ∨ rests has_key none place = ok true := by
+/-- Where whoever answers for an agent isn't in, what the agent was given rests. -/
+theorem without_whoever_answers_it_rests (has_key : Bool) (place : U32) : rests has_key none place = ok true := by
   unfold rests; simp
 
 theorem what_an_agent_was_given_rests_without_its_person_or_a_key (has_key : Bool) (came place : U32) :
@@ -485,7 +486,7 @@ theorem what_an_agent_was_given_rests_without_its_person_or_a_key (has_key : Boo
 #print axioms at_least_is_safe
 #print axioms who_joined_further_down_is_not_among_those_here
 #print axioms any_of_four_ends_a_power
-#print axioms what_a_person_was_given_never_rests
+#print axioms without_whoever_answers_it_rests
 #print axioms what_an_agent_was_given_rests_without_its_person_or_a_key
 
 end GrantsProof
