@@ -267,6 +267,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     const barredMarks = new Set<string>()
     const verifyOpts = {
       nowMs: now,
+      expectedRp: RP,
       isKeyRevoked: ({ markHex, keyIdHex }: SignInKey) => revokedDevices.has(`${markHex}:${keyIdHex}`),
       isMarkBarred: (place: string, mark: string) => barredMarks.has(`${place}:${mark}`),
     }
@@ -558,7 +559,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       nowMs: now,
     })
     const opened = (await alice.home.openDelegatedFacet(dailyLaptop, facet.facetId, place, season))!
-    const ok1 = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: opened.bundle.credential, deviceFacetKey: opened.facetKeyPair }), { nowMs: now })
+    const ok1 = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: opened.bundle.credential, deviceFacetKey: opened.facetKeyPair }), { nowMs: now, expectedRp: RP })
     expect(ok1.ok).toBe(true)
 
     // 4. Normal s_changing rotation preserves mark M
@@ -608,7 +609,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     const forgedCheck = await verifySignInWithHome(
       ch3,
       signZkPseudonymSignIn({ challenge: ch3, credential: forgedCred, deviceFacetKey: vaultKey }),
-      { nowMs: now + 10_000 },
+      { nowMs: now + 10_000, expectedRp: RP },
     )
     expect(forgedCheck.ok).toBe(false)
 
@@ -627,7 +628,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     const freshCheck = await verifySignInWithHome(
       ch3,
       signZkPseudonymSignIn({ challenge: ch3, credential: credFresh, deviceFacetKey: vaultKey }),
-      { nowMs: now + 10_000 },
+      { nowMs: now + 10_000, expectedRp: RP },
     )
     expect(freshCheck.ok).toBe(true)
     expect(credFresh.markHex).not.toBe(sealed.credential.markHex)

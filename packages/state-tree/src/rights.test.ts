@@ -1,7 +1,7 @@
 import { encodeLeft, AUDIENCE, type AudienceRow, encodeUnnamed, NO_END, parseAudience, SEATS } from '@chronolog/authority/seats'
 import { describe, expect, it } from 'vitest'
 import vectors from '../vectors/seats-v1.json' with { type: 'json' }
-import { type Seated, seatHandleDigest, seatRecords, seatSubjectDigest, showRight, showSeat, Tree } from './index.js'
+import { type Seated, seatRecords, showRight, showSeat, Tree } from './index.js'
 import { checkRight, type ShownRight } from './rights.js'
 
 const id = (n: number): Uint8Array => new Uint8Array(32).fill(n)
@@ -72,10 +72,10 @@ describe('a right shown by name', () => {
   })
 
   it('commits subject and optional handle digests into the seat slot tree under one authority root', () => {
-    const aliceSubject = seatSubjectDigest('11111111-1111-4111-8111-111111111111')
-    const bobSubject = seatSubjectDigest('22222222-2222-4222-8222-222222222222')
-    const aliceHandle = seatHandleDigest('alice')
-    const bobHandle = seatHandleDigest('bob')
+    const aliceSubject = id(101)
+    const bobSubject = id(102)
+    const aliceHandle = id(103)
+    const bobHandle = id(104)
     const boundPeople: readonly Seated[] = [
       { fact: id(210), seat: 0, devices: [id(11)], cohorts: [[7, NO_END]], subject: aliceSubject, handle: aliceHandle },
       { fact: id(211), seat: 1, devices: [id(12)], cohorts: [[7, NO_END]], subject: bobSubject },

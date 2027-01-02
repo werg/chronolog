@@ -300,7 +300,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     const purpose = blake3Sync(utf8('extras-purpose'))
     const zkRuntime = await loadZkSeat()
     const vote = async (since: { secretBeforeMinute?: number; memberSinceMaxMinute?: number }) => {
-      const asked = { mode: 'changing' as const, scope, cohortsMask: 1n, validAtMinute: NOW_MIN, purpose, ...since }
+      const asked = { mode: 'changing' as const, scope, cohortsMask: 1n, forbiddenCohortsMask: 0n, validAtMinute: NOW_MIN, purpose, ...since }
       const seat = await proveSeat({ ...asked, seat: 0, unnamed: aliceUnnamed, listWitness, changingSecret: aliceChanging, lastingSecret: aliceLasting }, zkRuntime)
       const statement = encodeSeatStatement({ ...asked, depth: seat.depth, seatsRoot: seat.seatsRoot, mark: seat.mark })
       return app.submit({

@@ -10,6 +10,7 @@ import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, equalBytes, hexToBytes,
 import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, isSelfSource, isZkShownProof, keysBeside, onceMark, outboxPurposeContext, readHeadAndSeal, readShown, saltOnceMark, sealValues, shownGenesisValue, type EntryPart, type EarlyWord, type Given, type GivenZk, type HeldRoot, type KeyOf, type OnceMark, readVote, type SeatOpened, type ShownMay, type ShownPart, type ShownRows, type SourceOf, type WholeKey, type ZkShownProof } from '@chronolog/kernel'
 import { check, checkAll, type Answer } from './check.js'
 import { extractPrivatePathSalt } from './witness.js'
+import { decodeZkStatement } from './zk-statement.js'
 import { checkRoot, opened, PathError, removedBy, rootsList, walkSteps, yesOf, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
 // What a domain keeps of a source
@@ -485,40 +486,6 @@ function zkListPair(left: Uint8Array, right: Uint8Array): Uint8Array {
   block.set(right, 32)
   return blake3Keyed(zkTreeKey('list-inner'), block)
 }
-function decodeZkStmt(statement: Uint8Array): Omit<GivenZk, 'verifier' | 'anchorPath' | 'taken'> & { readonly isPrivate: boolean } {
-  if (statement.length !== 179) throw new ShownError('shown:form', 'invalid zk statement length')
-  const code = statement[0]!, depth = statement[1]!, priv = statement[2]!
-  const shape = code === 0 ? 'seat'
-    : code === 1 ? 'message'
-    : code === 2 ? 'total'
-    : code === 3 ? 'lasting'
-    : code === 4 ? 'map_message'
-    : code === 5 ? 'balance'
-    : null
-  const maxDepth = code === 0 || code === 3 ? 32 : code === 1 || code === 2 ? 48 : code === 4 ? 52 : 55
-  if (shape === null || depth < 1 || depth > maxDepth || (priv !== 0 && priv !== 1)) throw new ShownError('shown:form', 'invalid zk statement header')
-  if ((shape === 'map_message' || shape === 'balance') && priv !== 1) throw new ShownError('shown:form', 'padded map zk shape must be private')
-  const view = new DataView(statement.buffer, statement.byteOffset, statement.byteLength)
-  let least = 0n
-  for (let i = 11; i >= 0; i--) least = (least << 8n) | BigInt(statement[127 + i]!)
-  return {
-    shape,
-    depth,
-    isPrivate: priv === 1,
-    listRoot: statement.slice(3, 35),
-    mark: statement.slice(35, 67),
-    scope: statement.slice(67, 99),
-    cohortsMask: view.getBigUint64(99, true),
-    forbiddenCohortsMask: view.getBigUint64(107, true),
-    validAtMinute: view.getUint32(115, true),
-    secretBeforeMinute: view.getUint32(119, true),
-    memberSinceMaxMinute: view.getUint32(123, true),
-    least,
-    msgKind: view.getUint32(139, true),
-    to: view.getUint32(143, true),
-    purpose: statement.slice(147, 179),
-  }
-}
 
 /** Maximum lag (ms) allowed between a time-checked ZK statement's `validAtMinute` and an entry's timestamp `at`. */
 const MAX_ZK_VALID_AT_LAG_MS = 10 * 60_000
@@ -536,7 +503,13 @@ function readZkShown(
   if (shown.rows.length > 1) throw new ShownError('shown:form', 'zk shown carries at most one taker row')
   const taker = shown.rows[0]?.taker ?? null
   if (taker !== null && source === null) throw new ShownError('shown:source', 'only a row of a named log can be taken')
-  const { isPrivate, ...decoded } = decodeZkStmt(statement)
+  let decoded: Omit<GivenZk, 'verifier' | 'anchorPath' | 'taken'>
+  try {
+    const { isPrivate: _isPrivate, ...fields } = decodeZkStatement(statement)
+    decoded = fields
+  } catch (error) {
+    throw new ShownError('shown:form', error instanceof Error ? error.message : 'invalid zk statement')
+  }
   // Only what has a mark can be taken: without one nobody could tell that it was before
   if (taker !== null && (decoded.shape === 'total' || decoded.shape === 'balance' || decoded.mark.every(b => b === 0))) throw new ShownError('shown:form', 'a proof without a mark takes nothing')
   const isTimeCheckedShape = decoded.shape === 'seat' || decoded.shape === 'lasting' || decoded.shape === 'message' || decoded.shape === 'map_message'
@@ -582,7 +555,6 @@ function readZkShown(
       if (!equalBytes(anchor.digest, expected)) throw new ShownError('shown:proof', 'zk listRoot does not match signed root')
     }
   }
-  void isPrivate
 
   // 2. Verify STARK via the domain's pinned proof registry verifier.
   if (may.verifyZk === undefined) throw new ShownError('shown:kind', `zk verifier ${verifier} unavailable`)

@@ -18,7 +18,7 @@ Runs in Node.js, browsers, and edge workers (such as Cloudflare Workers) over on
 
 - `proveSeat(input, runtime?)` — generates a `ZkSeatProofBundle` proving seat membership, AND-required cohort eligibility, forbidden-cohort exclusion, validity minute window (enforced whenever any required cohort is timed), and unlinkable pseudonym `mark` for either `'changing'` or `'lasting'` mode.
 - `verifySeatProof(statementInput, proof, runtime?)` — verifies a Plonky3 BLAKE3 STARK proof against a checker-constructed `SeatStatementInput`.
-- `encodeSeatStatement(input)` — encodes the canonical 179-byte (`STATEMENT_BYTES`) public statement (`cohortsMask` must be non-zero and disjoint from `forbiddenCohortsMask`, which defaults to `0n`; `NOT_ASKED = 0xffff_ffff` for omitted optional minute bounds).
+- `encodeSeatStatement(input)` — encodes the canonical 179-byte (`STATEMENT_BYTES`) public statement (`cohortsMask` must be non-zero and disjoint from the required `forbiddenCohortsMask` — pass `0n` explicitly when no cohorts are forbidden; `NOT_ASKED = 0xffff_ffff` for omitted optional minute bounds).
 
 ### Witness, scope, purpose and UUIDv8 helpers
 
@@ -26,7 +26,7 @@ Runs in Node.js, browsers, and edge workers (such as Cloudflare Workers) over on
 - `seatsMerkleSummary(tree)` — extracts `{ root, depth, count }` directly from an authority `Tree`.
 - `facetScopeHash(rollLogId, place, facetSlot)` — canonical 32-byte scope hash for a ZK facet/pseudonym slot in a given place.
 - `facetPurposeHash(fields)` — canonical 32-byte purpose hash (`FacetPurposeFields`: `'bind_device' | 'revoke_device' | 'sign_in' | 'allowance'`) bound into the Fiat-Shamir transcript.
-- `govPurposeHash(fields)` — canonical 32-byte keyed BLAKE3 (`chronolog/gov-purpose/v1`) purpose hash (`GovPurposeFields`: `action` in `'vote_seal' | 'vote_cast' | 'vote_delegate' | 'endorse' | 'jury_join' | 'jury_vote' | 'veto_challenge'`, `govLogId`, `roundId`, `payloadHash`, optional `ballotSeq`), domain-separated from `facetPurposeHash`.
+- `govPurposeHash(fields)` — canonical 32-byte keyed BLAKE3 (`chronolog/gov-purpose/v1`) purpose hash (`GovPurposeFields`: `action` in `'vote_seal' | 'vote_cast' | 'vote_delegate' | 'endorse' | 'jury_join' | 'jury_vote' | 'veto_challenge'`, `govLogId`, `roundId`, 32-byte `Uint8Array` `payloadHash`, optional non-negative integer `ballotSeq`), domain-separated from `facetPurposeHash`.
 - `markToUuid(mark)` — derives a deterministic RFC 9562 UUIDv8 from a 32-byte pseudonym mark.
 - `MINUTE`, `NO_END` — time-unit and unbounded-expiry constants re-exported from `@chronolog/authority/seats`.
 

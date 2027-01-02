@@ -4,6 +4,7 @@
  */
 import { equalBytes, type Path, type Step } from '@chronolog/canonical'
 import { emptyAt, findPlace, hashPair, hashRecord, type ParsedMapPart, type ParsedPlace, parseWitness, placeOfStep } from './witness.js'
+export { decodeZkStatement, STATEMENT_BYTES, type DecodedZkStatement, type ZkShownShape } from './zk-statement.js'
 
 /**
  * Bare `seats` list Merkle proof extracted from a public `@chronolog/state-tree` witness (`tree.prove(['seats', seat])`).

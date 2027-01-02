@@ -8,12 +8,12 @@
  */
 import type * as NodeFiles from 'node:fs/promises'
 import { encodeUnnamed, MINUTE, NO_END, type UnnamedSeat } from '@chronolog/authority/seats'
-import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, compileWasm, concatBytes, encodeCanonicalCbor, hexToBytes, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, compileWasm, concatBytes, encodeCanonicalCbor, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { memberLasting, memberTag } from '@chronolog/crypto'
 import { extractPrivatePathSalt, scopeOf, Tree } from '@chronolog/state-tree'
-import { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, extractRecordListWitness, extractSeatsListWitness, seatsMerkleSummary, type MapMessageWitness, type MapPathWitness, type RecordListWitness, type SeatsListWitness } from '@chronolog/state-tree/witnesses'
+import { decodeZkStatement as decodeBaseZkStatement, extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, extractRecordListWitness, extractSeatsListWitness, seatsMerkleSummary, STATEMENT_BYTES, type DecodedZkStatement, type MapMessageWitness, type MapPathWitness, type RecordListWitness, type SeatsListWitness, type ZkShownShape } from '@chronolog/state-tree/witnesses'
 
-export const STATEMENT_BYTES = 179
+export { STATEMENT_BYTES, type DecodedZkStatement, type ZkShownShape }
 export const NOT_ASKED = 0xffff_ffff
 /** Fixed inner row-map depth for `Shape::MapMessage` (`rust/zk-seat/src/plan.rs::ROW_MAP_DEPTH`). */
 export const ROW_MAP_DEPTH = 4
@@ -21,26 +21,6 @@ export const ROW_MAP_DEPTH = 4
 export const ZK_SHOWN_WASM_SHA256 = '47585ae8f465ce87ec17ef2b9aa7c8b94d0f39a4a581209499a5c4f116a3d6ec'
 /** Pinned CAS ref for the `zk-shown` proof registry entry (`docs/CROSS_DOMAIN.md §4`). */
 export const ZK_SHOWN_VERIFIER_REF = `cas:sha256-${ZK_SHOWN_WASM_SHA256}`
-
-export type ZkShownShape = 'seat' | 'message' | 'total' | 'lasting' | 'map_message' | 'balance'
-
-export interface DecodedZkStatement {
-  readonly shape: ZkShownShape
-  readonly depth: number
-  readonly isPrivate: boolean
-  readonly listRoot: Uint8Array
-  readonly mark: Uint8Array
-  readonly scope: Uint8Array
-  readonly cohortsMask: bigint
-  readonly forbiddenCohortsMask: bigint
-  readonly validAtMinute: number
-  readonly secretBeforeMinute: number
-  readonly memberSinceMaxMinute: number
-  readonly least: bigint
-  readonly msgKind: number
-  readonly to: number
-  readonly purpose: Uint8Array
-}
 
 function u96le(value: bigint): Uint8Array {
   if (value < 0n || value >= (1n << 96n)) throw new Error('ZK_SHOWN: u96 value out of range')
@@ -53,48 +33,16 @@ function u96le(value: bigint): Uint8Array {
   return out
 }
 
-function readU96le(bytes: Uint8Array, offset: number): bigint {
-  let out = 0n
-  for (let i = 11; i >= 0; i--) out = (out << 8n) | BigInt(bytes[offset + i]!)
-  return out
-}
-
-/** Decode a 179-byte `zk-seat.wasm` statement buffer into structured fields. */
+/** Decode a 179-byte `zk-seat.wasm` statement buffer into structured fields and enforce circuit privacy flags. */
 export function decodeZkStatement(statement: Uint8Array): DecodedZkStatement {
-  if (statement.length !== STATEMENT_BYTES) throw new Error(`ZK_SHOWN: statement must be ${STATEMENT_BYTES} bytes`)
-  const shapeCode = statement[0]!
-  const shape: ZkShownShape | null = shapeCode === 0 ? 'seat'
-    : shapeCode === 1 ? 'message'
-    : shapeCode === 2 ? 'total'
-    : shapeCode === 3 ? 'lasting'
-    : shapeCode === 4 ? 'map_message'
-    : shapeCode === 5 ? 'balance'
-    : null
-  if (shape === null) throw new Error(`ZK_SHOWN: unknown shape code ${shapeCode}`)
-  const depth = statement[1]!
-  const priv = statement[2]!
-  const maxDepth = shape === 'seat' || shape === 'lasting' ? 32 : shape === 'message' || shape === 'total' ? 48 : shape === 'map_message' ? 52 : 55
-  if (depth < 1 || depth > maxDepth || (priv !== 0 && priv !== 1)) throw new Error('ZK_SHOWN: invalid header')
-  if ((shape === 'seat' || shape === 'lasting') && priv !== 0) throw new Error('ZK_SHOWN: seat statement must be public')
-  if ((shape === 'message' || shape === 'map_message' || shape === 'balance') && priv !== 1) throw new Error('ZK_SHOWN: private statement must set priv=1')
-  const view = new DataView(statement.buffer, statement.byteOffset, statement.byteLength)
-  return {
-    shape,
-    depth,
-    isPrivate: priv === 1,
-    listRoot: statement.slice(3, 35),
-    mark: statement.slice(35, 67),
-    scope: statement.slice(67, 99),
-    cohortsMask: view.getBigUint64(99, true),
-    forbiddenCohortsMask: view.getBigUint64(107, true),
-    validAtMinute: view.getUint32(115, true),
-    secretBeforeMinute: view.getUint32(119, true),
-    memberSinceMaxMinute: view.getUint32(123, true),
-    least: readU96le(statement, 127),
-    msgKind: view.getUint32(139, true),
-    to: view.getUint32(143, true),
-    purpose: statement.slice(147, 179),
+  const decoded = decodeBaseZkStatement(statement)
+  if ((decoded.shape === 'seat' || decoded.shape === 'lasting') && decoded.isPrivate) {
+    throw new Error('ZK_SHOWN: seat statement must be public')
   }
+  if (decoded.shape === 'message' && !decoded.isPrivate) {
+    throw new Error('ZK_SHOWN: private statement must set priv=1')
+  }
+  return decoded
 }
 
 const TAG_KEY = /* @__PURE__ */ blake3Key(blake3Sync(utf8('chronolog/state-tree/v1/tag')))
@@ -298,17 +246,15 @@ const GOV_PURPOSE_ACTIONS: ReadonlySet<string> = new Set<GovPurposeAction>([
   'veto_challenge',
 ])
 
-const HEX_32_RE = /^[0-9a-f]{64}$/u
-
 /** Fields bound into the Plonky3 Fiat-Shamir transcript for a governance action. */
 export interface GovPurposeFields {
   readonly action: GovPurposeAction
   readonly govLogId: string
   readonly roundId: string
-  /** Canonical 32-byte digest (as 64 lowercase hex characters or a 32-byte Uint8Array) of the payload being authorized. */
-  readonly payloadHash: string | Uint8Array
-  /** Optional non-negative integer sequence (e.g., ballot replacement sequence); omit or pass null when unused. */
-  readonly ballotSeq?: number | null
+  /** Canonical 32-byte digest of the payload being authorized. */
+  readonly payloadHash: Uint8Array
+  /** Optional non-negative integer sequence (e.g., ballot replacement sequence); omit when unused. */
+  readonly ballotSeq?: number
 }
 
 /**
@@ -325,20 +271,11 @@ export function govPurposeHash(fields: GovPurposeFields): Uint8Array {
   if (typeof fields.roundId !== 'string' || fields.roundId.length === 0) {
     throw new Error('ZK_SEAT: roundId must be a non-empty string')
   }
-  let payloadBytes: Uint8Array
-  if (fields.payloadHash instanceof Uint8Array) {
-    if (fields.payloadHash.length !== 32) {
-      throw new Error('ZK_SEAT: payloadHash must be 32 bytes')
-    }
-    payloadBytes = fields.payloadHash
-  } else if (typeof fields.payloadHash === 'string' && HEX_32_RE.test(fields.payloadHash)) {
-    payloadBytes = hexToBytes(fields.payloadHash)
-  } else {
-    throw new Error('ZK_SEAT: payloadHash must be 32 bytes or 64 lowercase hex characters')
+  if (!(fields.payloadHash instanceof Uint8Array) || fields.payloadHash.length !== 32) {
+    throw new Error('ZK_SEAT: payloadHash must be 32 bytes')
   }
-  const ballotSeq = fields.ballotSeq ?? null
-  if (ballotSeq !== null && (!Number.isSafeInteger(ballotSeq) || ballotSeq < 0)) {
-    throw new Error('ZK_SEAT: ballotSeq must be a non-negative safe integer or null')
+  if (fields.ballotSeq !== undefined && (!Number.isSafeInteger(fields.ballotSeq) || fields.ballotSeq < 0)) {
+    throw new Error('ZK_SEAT: ballotSeq must be a non-negative safe integer')
   }
   return blake3Keyed(
     GOV_PURPOSE_KEY,
@@ -346,8 +283,8 @@ export function govPurposeHash(fields: GovPurposeFields): Uint8Array {
       fields.action,
       fields.govLogId,
       fields.roundId,
-      payloadBytes,
-      ballotSeq !== null ? BigInt(ballotSeq) : null,
+      fields.payloadHash,
+      fields.ballotSeq !== undefined ? BigInt(fields.ballotSeq) : null,
     ]),
   )
 }
@@ -369,7 +306,7 @@ export interface SeatStatementInput {
   readonly mark: Uint8Array
   readonly scope: Uint8Array
   readonly cohortsMask: bigint
-  readonly forbiddenCohortsMask?: bigint
+  readonly forbiddenCohortsMask: bigint
   readonly validAtMinute: number
   readonly secretBeforeMinute?: number
   readonly memberSinceMaxMinute?: number
@@ -383,10 +320,9 @@ export function encodeSeatStatement(input: SeatStatementInput): Uint8Array {
   if (input.purpose.length !== 32) throw new Error('ZK_SEAT: purpose must be 32 bytes')
   if (!Number.isInteger(input.depth) || input.depth < 1 || input.depth > 32) throw new Error('ZK_SEAT: depth must be 1..32')
   const cohortsBytes = u64le(input.cohortsMask)
-  const forbidden = input.forbiddenCohortsMask ?? 0n
-  const forbiddenBytes = u64le(forbidden)
+  const forbiddenBytes = u64le(input.forbiddenCohortsMask)
   if (input.cohortsMask === 0n) throw new Error('ZK_SEAT: cohortsMask must be non-zero')
-  if ((input.cohortsMask & forbidden) !== 0n) throw new Error('ZK_SEAT: cohortsMask and forbiddenCohortsMask must not overlap')
+  if ((input.cohortsMask & input.forbiddenCohortsMask) !== 0n) throw new Error('ZK_SEAT: cohortsMask and forbiddenCohortsMask must not overlap')
   const kind = input.mode === 'lasting' ? 3 : 0
   return concatBytes(
     new Uint8Array([kind, input.depth, 0]),
@@ -414,7 +350,7 @@ export interface ProveSeatInput {
   readonly lastingSecret: Uint8Array
   readonly scope: Uint8Array
   readonly cohortsMask: bigint
-  readonly forbiddenCohortsMask?: bigint
+  readonly forbiddenCohortsMask: bigint
   readonly validAtMinute: number
   readonly secretBeforeMinute?: number
   readonly memberSinceMaxMinute?: number
@@ -619,7 +555,6 @@ export async function proveSeat(input: ProveSeatInput, runtime?: ZkSeatRuntime):
   const mark = memberTag(held, input.scope, input.seat)
   const unnamedBytes = input.unnamed instanceof Uint8Array ? input.unnamed : encodeUnnamed(input.unnamed)
   if (unnamedBytes.length !== 64) throw new Error('ZK_SEAT: unnamed seat record must be 64 bytes')
-  const forbiddenCohortsMask = input.forbiddenCohortsMask ?? 0n
   const secretBeforeMinute = input.secretBeforeMinute ?? NOT_ASKED
   const memberSinceMaxMinute = input.memberSinceMaxMinute ?? NOT_ASKED
 
@@ -630,7 +565,7 @@ export async function proveSeat(input: ProveSeatInput, runtime?: ZkSeatRuntime):
     mark,
     scope: input.scope,
     cohortsMask: input.cohortsMask,
-    forbiddenCohortsMask,
+    forbiddenCohortsMask: input.forbiddenCohortsMask,
     validAtMinute: input.validAtMinute,
     secretBeforeMinute,
     memberSinceMaxMinute,
@@ -654,7 +589,7 @@ export async function proveSeat(input: ProveSeatInput, runtime?: ZkSeatRuntime):
     mark,
     scope: input.scope,
     cohortsMask: input.cohortsMask,
-    forbiddenCohortsMask,
+    forbiddenCohortsMask: input.forbiddenCohortsMask,
     validAtMinute: input.validAtMinute,
     secretBeforeMinute,
     memberSinceMaxMinute,
@@ -669,7 +604,7 @@ export async function verifySeatProof(
   proof: Uint8Array,
   runtime?: ZkSeatRuntime,
 ): Promise<boolean> {
-  const forbidden = statementInput.forbiddenCohortsMask ?? 0n
+  const forbidden = statementInput.forbiddenCohortsMask
   if (statementInput.cohortsMask <= 0n || statementInput.cohortsMask > 0xffff_ffff_ffff_ffffn) return false
   if (forbidden < 0n || forbidden > 0xffff_ffff_ffff_ffffn) return false
   if ((statementInput.cohortsMask & forbidden) !== 0n) return false

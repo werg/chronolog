@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
+import { blake3Sync, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
 import { memberChanging, memberLasting } from '@chronolog/crypto'
-import { seatHandleDigest, seatSubjectDigest } from '@chronolog/state-tree'
 import {
   AUDIENCE_ADMITTED,
   AUDIENCE_CURRENT_MEMBER,
@@ -202,7 +201,7 @@ describe('Sign in with Home security regressions', () => {
       chain: [forgedIssuerLink],
       agentKey: agentDev.homeSigning,
     })
-    const forgedResult = await verifySignInWithHome(challenge, forgedSignIn, { nowMs: now })
+    const forgedResult = await verifySignInWithHome(challenge, forgedSignIn, { nowMs: now, expectedRp: RP })
     expect(forgedResult.ok).toBe(false)
     if (!forgedResult.ok) expect(forgedResult.reason).toBe('agent_delegation_invalid')
 
@@ -227,7 +226,7 @@ describe('Sign in with Home security regressions', () => {
       chain: [mismatchedAgentLink],
       agentKey: agentDev.homeSigning,
     })
-    const mismatchedResult = await verifySignInWithHome(challenge, mismatchedSignIn, { nowMs: now })
+    const mismatchedResult = await verifySignInWithHome(challenge, mismatchedSignIn, { nowMs: now, expectedRp: RP })
     expect(mismatchedResult.ok).toBe(false)
     if (!mismatchedResult.ok) expect(mismatchedResult.reason).toBe('agent_delegation_invalid')
 
@@ -303,7 +302,7 @@ describe('Sign in with Home security regressions', () => {
     const res1 = await verifySignInWithHome(
       challenge,
       signAgentFacetSignIn({ challenge, parent: parentNoActFor, chain: [link0], agentKey: agentDev.homeSigning }),
-      { nowMs: now },
+      { nowMs: now, expectedRp: RP },
     )
     expect(res1.ok).toBe(false)
     if (!res1.ok) expect(res1.reason).toBe('agent_delegation_not_permitted')
@@ -346,7 +345,7 @@ describe('Sign in with Home security regressions', () => {
     const res2 = await verifySignInWithHome(
       challenge,
       signAgentFacetSignIn({ challenge, parent: parentWithActFor, chain: [agentLinkNoActFor, helperLink], agentKey: helperDev.homeSigning }),
-      { nowMs: now },
+      { nowMs: now, expectedRp: RP },
     )
     expect(res2.ok).toBe(false)
     if (!res2.ok) expect(res2.reason).toBe('agent_delegation_not_permitted')
@@ -427,7 +426,7 @@ describe('Sign in with Home security regressions', () => {
       deviceKey: bobDev.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const res1 = await verifySignInWithHome(challenge, spoof1, { nowMs: now })
+    const res1 = await verifySignInWithHome(challenge, spoof1, { nowMs: now, expectedRp: RP })
     expect(res1.ok).toBe(false)
     if (!res1.ok) expect(res1.reason).toBe('named_account_binding_invalid')
 
@@ -441,7 +440,7 @@ describe('Sign in with Home security regressions', () => {
       deviceKey: bobDev.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const res2 = await verifySignInWithHome(challenge, spoof2, { nowMs: now })
+    const res2 = await verifySignInWithHome(challenge, spoof2, { nowMs: now, expectedRp: RP })
     expect(res2.ok).toBe(false)
     if (!res2.ok) expect(res2.reason).toBe('named_seat_proof_invalid')
 
@@ -459,7 +458,7 @@ describe('Sign in with Home security regressions', () => {
       deviceKey: bobDev.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const res3 = await verifySignInWithHome(challenge, spoof3, { nowMs: now })
+    const res3 = await verifySignInWithHome(challenge, spoof3, { nowMs: now, expectedRp: RP })
     expect(res3.ok).toBe(false)
     if (!res3.ok) expect(res3.reason).toBe('named_seat_proof_invalid')
 
@@ -473,7 +472,7 @@ describe('Sign in with Home security regressions', () => {
       deviceKey: bobDev.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const res4 = await verifySignInWithHome(challenge, spoof4, { nowMs: now })
+    const res4 = await verifySignInWithHome(challenge, spoof4, { nowMs: now, expectedRp: RP })
     expect(res4.ok).toBe(false)
     if (!res4.ok) expect(res4.reason).toBe('named_seat_proof_invalid')
 
@@ -487,12 +486,12 @@ describe('Sign in with Home security regressions', () => {
       deviceKey: aliceDev.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const mitmHandle = await verifySignInWithHome(challenge, { ...validAlice, handle: 'admin' }, { nowMs: now })
+    const mitmHandle = await verifySignInWithHome(challenge, { ...validAlice, handle: 'admin' }, { nowMs: now, expectedRp: RP })
     expect(mitmHandle.ok).toBe(false)
     if (!mitmHandle.ok) expect(mitmHandle.reason).toBe('invalid_device_signature')
 
     // Legitimate Alice succeeds and reports handleAttested=false (no handle committed on the Roll)
-    const validRes = await verifySignInWithHome(challenge, validAlice, { nowMs: now })
+    const validRes = await verifySignInWithHome(challenge, validAlice, { nowMs: now, expectedRp: RP })
     expect(validRes.ok).toBe(true)
     if (validRes.ok) {
       expect(validRes.identity.subjectId).toBe(alice.home.accountId)
@@ -551,7 +550,7 @@ describe('Sign in with Home security regressions', () => {
       deviceKey: carolDev.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const carolRes = await verifySignInWithHome(challenge, carolAssertion, { nowMs: now })
+    const carolRes = await verifySignInWithHome(challenge, carolAssertion, { nowMs: now, expectedRp: RP })
     expect(carolRes.ok).toBe(true)
     if (carolRes.ok) expect(carolRes.identity.handleAttested).toBe(true)
 
@@ -565,7 +564,7 @@ describe('Sign in with Home security regressions', () => {
       deviceKey: carolDev.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const carolSpoofRes = await verifySignInWithHome(challenge, carolSpoofHandle, { nowMs: now })
+    const carolSpoofRes = await verifySignInWithHome(challenge, carolSpoofHandle, { nowMs: now, expectedRp: RP })
     expect(carolSpoofRes.ok).toBe(false)
     if (!carolSpoofRes.ok) expect(carolSpoofRes.reason).toBe('named_seat_proof_invalid')
 
@@ -578,7 +577,7 @@ describe('Sign in with Home security regressions', () => {
       deviceKey: carolDev.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const carolBadSaltRes = await verifySignInWithHome(challenge, carolBadSalt, { nowMs: now })
+    const carolBadSaltRes = await verifySignInWithHome(challenge, carolBadSalt, { nowMs: now, expectedRp: RP })
     expect(carolBadSaltRes.ok).toBe(false)
     if (!carolBadSaltRes.ok) expect(carolBadSaltRes.reason).toBe('named_seat_proof_invalid')
 
@@ -665,7 +664,7 @@ describe('Sign in with Home security regressions', () => {
     const staleReplay = await verifySignInWithHome(
       chNow,
       signZkPseudonymSignIn({ challenge: chNow, credential: staleRollCred, deviceFacetKey: facetKey }),
-      { nowMs: now },
+      { nowMs: now, expectedRp: RP },
     )
     expect(staleReplay.ok).toBe(false)
     if (!staleReplay.ok) expect(staleReplay.reason).toBe('roll_point_stale')
@@ -688,7 +687,7 @@ describe('Sign in with Home security regressions', () => {
     const staleValidAtRes = await verifySignInWithHome(
       chNow,
       signZkPseudonymSignIn({ challenge: chNow, credential: staleValidAtCred, deviceFacetKey: facetKey }),
-      { nowMs: now },
+      { nowMs: now, expectedRp: RP },
     )
     expect(staleValidAtRes.ok).toBe(false)
     if (!staleValidAtRes.ok) expect(staleValidAtRes.reason).toBe('membership_proof_stale')
@@ -709,7 +708,7 @@ describe('Sign in with Home security regressions', () => {
     const unboundedRes = await verifySignInWithHome(
       chNow,
       signZkPseudonymSignIn({ challenge: chNow, credential: unboundedSeasonCred, deviceFacetKey: facetKey }),
-      { nowMs: now },
+      { nowMs: now, expectedRp: RP },
     )
     expect(unboundedRes.ok).toBe(false)
     if (!unboundedRes.ok) expect(unboundedRes.reason).toBe('season_duration_exceeded')
@@ -731,7 +730,7 @@ describe('Sign in with Home security regressions', () => {
       deviceKey: laptop.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const staleNamedRes = await verifySignInWithHome(chNow, staleNamedAssertion, { nowMs: now })
+    const staleNamedRes = await verifySignInWithHome(chNow, staleNamedAssertion, { nowMs: now, expectedRp: RP })
     expect(staleNamedRes.ok).toBe(false)
     if (!staleNamedRes.ok) expect(staleNamedRes.reason).toBe('roll_point_stale')
 
@@ -754,7 +753,7 @@ describe('Sign in with Home security regressions', () => {
       label: 'Agent', depth: 0, caps, issuedAtMs: now, expiresAtMs: now + HOUR,
     })
     const check = async (assertion: unknown): Promise<string> => {
-      const said = await verifySignInWithHome(challenge, assertion as Parameters<typeof verifySignInWithHome>[1], { nowMs: now })
+      const said = await verifySignInWithHome(challenge, assertion as Parameters<typeof verifySignInWithHome>[1], { nowMs: now, expectedRp: RP })
       return said.ok ? said.identity.actorKind : said.reason
     }
 
@@ -804,7 +803,7 @@ describe('Sign in with Home security regressions', () => {
       const named = { challenge, accountId: 'alice', handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop, caps: FULL_FACET_CAPS }
       const assertion = chain.length === 0 ? signNamedSignIn(named)
         : signAgentFacetSignIn({ challenge, parent: signNamedSignIn({ ...named, forAgentKeyIdHex: chain[0]!.agentKeyIdHex }), chain, agentKey })
-      const said = await verifySignInWithHome(challenge, assertion, { nowMs: now, isKeyRevoked })
+      const said = await verifySignInWithHome(challenge, assertion, { nowMs: now, expectedRp: RP, isKeyRevoked })
       return said.ok ? said.identity.actorKind : said.reason
     }
     const end = (issuerKey: MlDsaKeyPair, target: MlDsaKeyPair): void => {
@@ -908,6 +907,22 @@ describe('Sign in with Home security regressions', () => {
     const replayed = MembershipRoll.fromLog(roll.log)
     expect(replayed.latestPoint.authorityRootHex).toBe(roll.latestPoint.authorityRootHex)
     replayed.release()
+
+    // Persisted state requires exact declared Roll audiences (no legacy/migration fallback defaults)
+    const persisted = roll.exportState()
+    const { [AUDIENCE_VOTING_MEMBER]: _missingLost, ...incompleteLost } = persisted.audienceLost
+    expect(() => MembershipRoll.fromPersisted({ ...persisted, audienceLost: incompleteLost })).toThrow(/ROLL_STATE_INVALID/)
+    const { [AUDIENCE_VOTING_MEMBER]: _missingLeft, ...incompleteLeft } = persisted.audienceLeft
+    expect(() => MembershipRoll.fromPersisted({ ...persisted, audienceLeft: incompleteLeft })).toThrow(/ROLL_STATE_INVALID/)
+    expect(() => MembershipRoll.fromPersisted({
+      ...persisted,
+      audienceLost: { ...persisted.audienceLost, vip_admin: 0 },
+    })).toThrow(/ROLL_STATE_INVALID/)
+    expect(() => MembershipRoll.fromPersisted({
+      ...persisted,
+      audienceLeft: { ...persisted.audienceLeft, vip_admin: [] },
+    })).toThrow(/ROLL_STATE_INVALID/)
+
     roll.release()
   })
 
@@ -1082,7 +1097,7 @@ describe('Sign in with Home security regressions', () => {
     const badNamedHex = await verifySignInWithHome(
       ch,
       { ...namedAssertion, devicePublicKeyHex: 'not-hex!', signatureHex: 'abc' },
-      { nowMs: now },
+      { nowMs: now, expectedRp: RP },
     )
     expect(badNamedHex.ok).toBe(false)
     if (!badNamedHex.ok) expect(badNamedHex.reason).toBe('malformed_hex')
@@ -1372,7 +1387,7 @@ describe('Sign in with Home security regressions', () => {
     const boundRes = await verifySignInWithHome(
       chBound,
       signZkPseudonymSignIn({ challenge: chBound, credential: mockCred, deviceFacetKey: humanKey }),
-      { nowMs: now, runtime: spyRuntime },
+      { nowMs: now, expectedRp: RP, runtime: spyRuntime },
     )
     expect(boundRes.ok).toBe(true)
     if (boundRes.ok) {
@@ -1404,7 +1419,7 @@ describe('Sign in with Home security regressions', () => {
         secrets: human.secrets,
         validAtMs: now,
       })
-      expect((await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: humanCred, deviceFacetKey: humanKey }), { nowMs: now })).ok).toBe(true)
+      expect((await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: humanCred, deviceFacetKey: humanKey }), { nowMs: now, expectedRp: RP })).ok).toBe(true)
 
       // Attack A: agent seat via honest helper (circuit rejects COHORT_AGENT)
       const agentCred = await agentHome.home.mintZkFacetCredential({
@@ -1420,7 +1435,7 @@ describe('Sign in with Home security regressions', () => {
         secrets: agentHome.secrets,
         validAtMs: now,
       })
-      const agentRes = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: agentCred, deviceFacetKey: agentKey }), { nowMs: now })
+      const agentRes = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: agentCred, deviceFacetKey: agentKey }), { nowMs: now, expectedRp: RP })
       expect(agentRes).toEqual({ ok: false, reason: 'invalid_zk_proof' })
 
       // Attack B: adversarial prover explicitly proves with forbiddenCohortsMask = 0n (STARK holds for 0n, but verifier enforces COHORT_AGENT!)
@@ -1455,7 +1470,7 @@ describe('Sign in with Home security regressions', () => {
         pseudonymUuid: markToUuid(forgedNoForbid.mark),
         proofHex: bytesToHex(forgedNoForbid.proof),
       }
-      const forgedRes = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: forgedCred, deviceFacetKey: agentKey }), { nowMs: now })
+      const forgedRes = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: forgedCred, deviceFacetKey: agentKey }), { nowMs: now, expectedRp: RP })
       expect(forgedRes).toEqual({ ok: false, reason: 'invalid_zk_proof' })
 
       // Attack C: agent seat forging a device revocation proof (with forbiddenCohortsMask = 0n) is also rejected
@@ -1629,14 +1644,16 @@ describe('Sign in with Home security regressions', () => {
       identity: { rp: rpEvil },
     })
     expect(await verifySignInWithHome(chEvil, namedEvil, { nowMs: now, expectedRp: rpNamlu })).toEqual({ ok: false, reason: 'rp_mismatch' })
-    expect(await verifySignInWithHome(chNamlu, namedEvil, { nowMs: now })).toEqual({ ok: false, reason: 'rp_mismatch' })
-    expect(await verifySignInWithHome(chNamlu, { ...namedEvil, rp: rpNamlu }, { nowMs: now })).toEqual({
+    expect(await verifySignInWithHome(chEvil, namedEvil, { nowMs: now, expectedRp: 'http://evil.example' })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chEvil, namedEvil, { nowMs: now, expectedRp: '' })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chNamlu, namedEvil, { nowMs: now, expectedRp: rpNamlu })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chNamlu, { ...namedEvil, rp: rpNamlu }, { nowMs: now, expectedRp: rpNamlu })).toEqual({
       ok: false,
       reason: 'invalid_device_signature',
     })
     // Missing rp on wire is rejected as malformed
     const { rp: _dropRp, ...namedWithoutRp } = namedEvil
-    expect(await verifySignInWithHome(chEvil, namedWithoutRp as unknown as NamedSignInAssertion, { nowMs: now })).toEqual({
+    expect(await verifySignInWithHome(chEvil, namedWithoutRp as unknown as NamedSignInAssertion, { nowMs: now, expectedRp: rpEvil })).toEqual({
       ok: false,
       reason: 'malformed_assertion',
     })
@@ -1663,8 +1680,8 @@ describe('Sign in with Home security regressions', () => {
       ok: true,
       identity: { rp: rpEvil },
     })
-    expect(await verifySignInWithHome(chNamlu, zkEvil, { nowMs: now, runtime })).toEqual({ ok: false, reason: 'rp_mismatch' })
-    expect(await verifySignInWithHome(chNamlu, { ...zkEvil, rp: rpNamlu }, { nowMs: now, runtime })).toEqual({
+    expect(await verifySignInWithHome(chNamlu, zkEvil, { nowMs: now, expectedRp: rpNamlu, runtime })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chNamlu, { ...zkEvil, rp: rpNamlu }, { nowMs: now, expectedRp: rpNamlu, runtime })).toEqual({
       ok: false,
       reason: 'invalid_device_signature',
     })
@@ -1707,18 +1724,18 @@ describe('Sign in with Home security regressions', () => {
       ok: true,
       identity: { rp: rpEvil, actorKind: 'agent' },
     })
-    expect(await verifySignInWithHome(chNamlu, agentEvil, { nowMs: now })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chNamlu, agentEvil, { nowMs: now, expectedRp: rpNamlu })).toEqual({ ok: false, reason: 'rp_mismatch' })
     expect(await verifySignInWithHome(chNamlu, {
       ...agentEvil,
       rp: rpNamlu,
       parent: { ...parentEvil, rp: rpNamlu },
-    }, { nowMs: now })).toEqual({ ok: false, reason: 'parent_invalid_device_signature' })
+    }, { nowMs: now, expectedRp: rpNamlu })).toEqual({ ok: false, reason: 'parent_invalid_device_signature' })
     // Even with a valid parent signed for rpNamlu, leaf signature signed for rpEvil MUST fail!
     expect(await verifySignInWithHome(chNamlu, {
       ...agentEvil,
       rp: rpNamlu,
       parent: parentNamlu,
-    }, { nowMs: now })).toEqual({ ok: false, reason: 'invalid_agent_signature' })
+    }, { nowMs: now, expectedRp: rpNamlu })).toEqual({ ok: false, reason: 'invalid_agent_signature' })
 
     // 4. Forged challenge with URL place !== rp is refused by signer AND by verifier even with a hand-crafted valid signature!
     const forgedCh: HomeSignInChallenge = { ...chEvil, place: 'https://namlu.example' }
@@ -1748,8 +1765,8 @@ describe('Sign in with Home security regressions', () => {
       place: forgedCh.place,
       signatureHex: bytesToHex(signBytes(laptop.homeSigning, CHALLENGE_SIGN_DOMAIN, forgedPayload)),
     }
-    expect(await verifySignInWithHome(forgedCh, forgedNamed, { nowMs: now })).toEqual({ ok: false, reason: 'place_rp_mismatch' })
-    expect(await verifySignInWithHome({ ...chEvil, rp: 'http://evil.example' }, { ...namedEvil, rp: 'http://evil.example' }, { nowMs: now })).toEqual({
+    expect(await verifySignInWithHome(forgedCh, forgedNamed, { nowMs: now, expectedRp: rpEvil })).toEqual({ ok: false, reason: 'place_rp_mismatch' })
+    expect(await verifySignInWithHome({ ...chEvil, rp: 'http://evil.example' }, { ...namedEvil, rp: 'http://evil.example' }, { nowMs: now, expectedRp: 'http://evil.example' })).toEqual({
       ok: false,
       reason: 'invalid_rp',
     })
@@ -1803,8 +1820,8 @@ describe('Sign in with Home security regressions', () => {
     // Salted commitments are dictionary-resistant and domain-separated
     expect(bytesToHex(subjA)).not.toBe(bytesToHex(subjB))
     expect(bytesToHex(hdlA)).not.toBe(bytesToHex(hdlB))
-    expect(bytesToHex(subjA)).not.toBe(bytesToHex(seatSubjectDigest(accountId)))
-    expect(bytesToHex(hdlA)).not.toBe(bytesToHex(seatHandleDigest(handle)))
+    expect(bytesToHex(subjA)).not.toBe(bytesToHex(blake3Sync(utf8(accountId))))
+    expect(bytesToHex(hdlA)).not.toBe(bytesToHex(blake3Sync(utf8(handle))))
     expect(bytesToHex(rollSubjectCommitment('same', subjectSaltA))).not.toBe(bytesToHex(rollHandleCommitment('same', subjectSaltA)))
 
     rollA.admitMember({
@@ -1850,8 +1867,8 @@ describe('Sign in with Home security regressions', () => {
       homeLogId,
       bytesToHex(subjectSaltA),
       bytesToHex(handleSaltA),
-      bytesToHex(seatSubjectDigest(accountId)),
-      bytesToHex(seatHandleDigest(handle)),
+      bytesToHex(blake3Sync(utf8(accountId))),
+      bytesToHex(blake3Sync(utf8(handle))),
     ]
     for (const dump of dumps) {
       for (const secret of forbidden) {
@@ -1918,7 +1935,6 @@ describe('Sign in with Home security regressions', () => {
       atMs: t0,
     })
     const originalContinuous = aliceRec0.continuousSinceMin
-    const originalMemberSince = aliceRec0.memberSinceMin
 
     // 1. set_standing toggles COHORT_STANDING without disturbing tenure, secrets, or devices
     const scopeStanding = facetScopeHash(roll.rollLogId, 'gov:standing-check', 0)
@@ -1926,7 +1942,7 @@ describe('Sign in with Home security regressions', () => {
       action: 'jury_join',
       govLogId: 'gov-1',
       roundId: 'jury-1',
-      payloadHash: '11'.repeat(32),
+      payloadHash: new Uint8Array(32).fill(0x11),
     })
 
     // Before setStanding(0, true): Named and ZK proofs for AUDIENCE_STANDING fail
@@ -1964,7 +1980,6 @@ describe('Sign in with Home security regressions', () => {
     const withStanding = roll.setStanding(0, true, t0 + 40 * DAY)
     expect(withStanding.standing).toBe(true)
     expect(withStanding.continuousSinceMin).toBe(originalContinuous)
-    expect(withStanding.memberSinceMin).toBe(originalMemberSince)
     expect(withStanding.seatCommitmentHex).toBe(aliceRec0.seatCommitmentHex)
     expect(withStanding.devices).toEqual([devOld.homeSigning.keyIdHex])
     expect(roll.openNamedRight(0, devOld.homeSigning.keyIdHex, AUDIENCE_STANDING, {
@@ -2249,18 +2264,19 @@ describe('Sign in with Home security regressions', () => {
     expect(roll.openNamedRight(1, bobDev.homeSigning.keyIdHex, AUDIENCE_VOTING_MEMBER, { accountId: 'acct-bob', subjectSalt: bobSalt })).toBeNull()
 
     const scope = facetScopeHash(roll.rollLogId, 'gov:round-1', 0)
+    const payload = new Uint8Array(32).fill(0x22)
     const purpose = govPurposeHash({
       action: 'vote_cast',
       govLogId: 'gov-main',
       roundId: 'round-1',
-      payloadHash: '22'.repeat(32),
+      payloadHash: payload,
       ballotSeq: 1,
     })
     const wrongPurpose = govPurposeHash({
       action: 'vote_cast',
       govLogId: 'gov-main',
       roundId: 'round-1',
-      payloadHash: '22'.repeat(32),
+      payloadHash: payload,
       ballotSeq: 2,
     })
 
@@ -2364,7 +2380,7 @@ describe('Sign in with Home security regressions', () => {
       purpose,
     }, aliceExpired.proof)).toBe(false)
 
-    // 2. Paid agent FAILS COHORT_VOTING_MEMBER in-circuit even without forbiddenCohortsMask (bit 4 is never granted to agents)
+    // 2. Paid agent FAILS COHORT_VOTING_MEMBER in-circuit even with forbiddenCohortsMask = 0n (bit 4 is never granted to agents)
     const witBot = roll.openZkSeatWitness(2)
     const botVote = await proveSeat({
       mode: 'lasting',
@@ -2375,6 +2391,7 @@ describe('Sign in with Home security regressions', () => {
       lastingSecret: bot.secrets.lastingSecret,
       scope,
       cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: 0n,
       validAtMinute: day30Min,
       purpose,
     })
@@ -2385,6 +2402,7 @@ describe('Sign in with Home security regressions', () => {
       mark: botVote.mark,
       scope,
       cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: 0n,
       validAtMinute: day30Min,
       purpose,
     }, botVote.proof)).toBe(false)
@@ -2439,7 +2457,7 @@ describe('Sign in with Home security regressions', () => {
     const tLapsed = t0 + 115 * DAY + (GRACE_WINDOW_MIN + 1) * MINUTE
     const aliceReset = roll.renewMembership(0, tLapsed + 30 * DAY, tLapsed)
     expect(aliceReset.continuousSinceMin).toBe(Math.ceil(tLapsed / MINUTE))
-    expect(aliceReset.memberSinceMin).toBe(Math.ceil(t0 / MINUTE)) // initial admission preserved separately
+    expect(memberUnnamedSeat(aliceReset).memberSince).toBe(Math.ceil(tLapsed / MINUTE))
 
     // Alice tries to pass a 30-day continuous-tenure ZK vote proof right after lapse-and-repay -> REJECTED!
     const witAliceLapsed = roll.openZkSeatWitness(0)
@@ -2500,7 +2518,7 @@ describe('Sign in with Home security regressions', () => {
     const noTenureRes = await verifySignInWithHome(
       tenureChallenge,
       signZkPseudonymSignIn({ challenge: tenureChallenge, credential: credNoTenure, deviceFacetKey: voterKey }),
-      { nowMs: tLapsed, runtime: fakeRuntime },
+      { nowMs: tLapsed, expectedRp: RP, runtime: fakeRuntime },
     )
     expect(noTenureRes).toEqual({ ok: false, reason: 'tenure_requirement_not_met' })
 

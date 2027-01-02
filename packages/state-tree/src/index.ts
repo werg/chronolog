@@ -315,7 +315,7 @@ export const isTreeValue = (value: Uint8Array, depth: number): boolean => isSmal
 /** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
 export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }, states?: boolean): StateParts => new StateParts(host.load(), keys, states)
 
-export { deriveMapPlaceKey, encodeStepBytes, extractPrivatePathSalt, placeOfStep, seatHandleDigest, seatSubjectDigest } from './witness.js'
+export { deriveMapPlaceKey, encodeStepBytes, extractPrivatePathSalt, placeOfStep } from './witness.js'
 export { valuesIn } from './values-in.js'
 export type { PlaceKey } from './exports.js'
 export type { NewPart, PartLink, PartPlace, PartsTree, PlaceKind, StateParts, TreeWords, WholeAnswer, WordAnswer, WordEdits } from './parts.js'

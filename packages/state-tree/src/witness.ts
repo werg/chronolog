@@ -1,22 +1,8 @@
 /**
- * Reads what a state-tree witness opens: the places on a path and their blind salts, and the
- * domain-separated digests of a seat's `subject` and `handle` slots. Every session needs it; what
- * proofs in zero knowledge take from a witness is in `seats-witness.ts`.
+ * Reads what a state-tree witness opens: the places on a path and their blind salts. Every
+ * session needs it; what proofs in zero knowledge take from a witness is in `seats-witness.ts`.
  */
-import { blake3Key, blake3Keyed, blake3Sync, concatBytes, equalBytes, stepBytes, utf8, type Blake3Key, type Path, type Step } from '@chronolog/canonical'
-
-const SUBJECT_PREFIX = /* @__PURE__ */ utf8('chronolog/seat-subject/v1\0')
-const HANDLE_PREFIX = /* @__PURE__ */ utf8('chronolog/seat-handle/v1\0')
-
-/** Canonical 32-byte digest committed into a seat's `subject` slot (e.g. accountId). */
-export function seatSubjectDigest(subject: string): Uint8Array {
-  return blake3Sync(concatBytes(SUBJECT_PREFIX, utf8(subject)))
-}
-
-/** Canonical 32-byte digest committed into a seat's optional `handle` slot. */
-export function seatHandleDigest(handle: string): Uint8Array {
-  return blake3Sync(concatBytes(HANDLE_PREFIX, utf8(handle)))
-}
+import { blake3Key, blake3Keyed, blake3Sync, equalBytes, stepBytes, utf8, type Blake3Key, type Path, type Step } from '@chronolog/canonical'
 
 const keyCache = new Map<string, Blake3Key>()
 function treeKey(use: string): Blake3Key {

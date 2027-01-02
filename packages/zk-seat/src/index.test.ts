@@ -101,13 +101,14 @@ describe('zk-seat statement encoding and cohort semantics', () => {
     expect(encodeMapMessageStatement({ depth: 8, mapRoot: root, mark, context: scope, validAtMinute: 10, leastAmount: 5n, msgKind: 1, to: 2, purpose }).length).toBe(179)
     expect(encodeBalanceStatement({ depth: 8, mapRoot: root, leastBalance: 5n, purpose }).length).toBe(179)
 
-    expect(() => encodeSeatStatement({ mode: 'changing', depth: 1, seatsRoot: root, mark, scope, cohortsMask: -1n, validAtMinute: 1, purpose })).toThrow(/u64 value out of range/)
-    expect(() => encodeSeatStatement({ mode: 'changing', depth: 1, seatsRoot: root, mark, scope, cohortsMask: 1n << 64n, validAtMinute: 1, purpose })).toThrow(/u64 value out of range/)
+    expect(() => encodeSeatStatement({ mode: 'changing', depth: 1, seatsRoot: root, mark, scope, cohortsMask: -1n, forbiddenCohortsMask: 0n, validAtMinute: 1, purpose })).toThrow(/u64 value out of range/)
+    expect(() => encodeSeatStatement({ mode: 'changing', depth: 1, seatsRoot: root, mark, scope, cohortsMask: 1n << 64n, forbiddenCohortsMask: 0n, validAtMinute: 1, purpose })).toThrow(/u64 value out of range/)
+    expect(() => encodeSeatStatement({ mode: 'changing', depth: 1, seatsRoot: root, mark, scope, cohortsMask: 1n, forbiddenCohortsMask: -1n, validAtMinute: 1, purpose })).toThrow(/u64 value out of range/)
     expect(() => encodeSeatStatement({ mode: 'changing', depth: 1, seatsRoot: root, mark, scope, cohortsMask: 1n, forbiddenCohortsMask: 1n << 64n, validAtMinute: 1, purpose })).toThrow(/u64 value out of range/)
-    expect(() => encodeSeatStatement({ mode: 'changing', depth: 1, seatsRoot: root, mark, scope, cohortsMask: 0n, validAtMinute: 1, purpose })).toThrow(/cohortsMask must be non-zero/)
+    expect(() => encodeSeatStatement({ mode: 'changing', depth: 1, seatsRoot: root, mark, scope, cohortsMask: 0n, forbiddenCohortsMask: 0n, validAtMinute: 1, purpose })).toThrow(/cohortsMask must be non-zero/)
     expect(() => encodeSeatStatement({ mode: 'changing', depth: 1, seatsRoot: root, mark, scope, cohortsMask: 0b0101n, forbiddenCohortsMask: 0b0100n, validAtMinute: 1, purpose })).toThrow(/must not overlap/)
     for (const badDepth of [Number.NaN, 1.5, 0, -1]) {
-      expect(() => encodeSeatStatement({ mode: 'changing', depth: badDepth, seatsRoot: root, mark, scope, cohortsMask: 1n, validAtMinute: 1, purpose })).toThrow(/depth/)
+      expect(() => encodeSeatStatement({ mode: 'changing', depth: badDepth, seatsRoot: root, mark, scope, cohortsMask: 1n, forbiddenCohortsMask: 0n, validAtMinute: 1, purpose })).toThrow(/depth/)
       expect(() => encodeMessageStatement({ depth: badDepth, listRoot: root, mark, context: scope, validAtMinute: 1, leastAmount: 0n, msgKind: 1, to: 1, purpose })).toThrow(/depth/)
       expect(() => encodeTotalStatement({ depth: badDepth, isPrivate: true, listRoot: root, sinceMinute: 1, leastTotal: 1n, purpose })).toThrow(/depth/)
       expect(() => encodeMapMessageStatement({ depth: badDepth, mapRoot: root, mark, context: scope, validAtMinute: 1, leastAmount: 0n, msgKind: 1, to: 1, purpose })).toThrow(/depth/)
@@ -455,10 +456,11 @@ describe('zk-seat statement encoding and cohort semantics', () => {
 
       // 5. Both TS `verifySeatProof` (even on a mock always-true runtime) and WASM `Public::fits` reject cohortsMask === 0n and overlap
       const alwaysYesRuntime = { statementBytes: 179, proveRaw: () => new Uint8Array(1), checkRaw: () => true, memoryBytes: () => 0 }
-      expect(await verifySeatProof({ mode: 'lasting', depth: wAlice.depth, seatsRoot: wAlice.root, mark: okAlice.mark, scope, cohortsMask: 0n, validAtMinute: nowMin, purpose }, okAlice.proof, alwaysYesRuntime)).toBe(false)
+      expect(await verifySeatProof({ mode: 'lasting', depth: wAlice.depth, seatsRoot: wAlice.root, mark: okAlice.mark, scope, cohortsMask: 0n, forbiddenCohortsMask: 0n, validAtMinute: nowMin, purpose }, okAlice.proof, alwaysYesRuntime)).toBe(false)
       expect(await verifySeatProof({ mode: 'lasting', depth: wAlice.depth, seatsRoot: wAlice.root, mark: okAlice.mark, scope, cohortsMask: 0b0001n, forbiddenCohortsMask: 0b0001n, validAtMinute: nowMin, purpose }, okAlice.proof, alwaysYesRuntime)).toBe(false)
+      expect(await verifySeatProof({ mode: 'lasting', depth: wAlice.depth, seatsRoot: wAlice.root, mark: okAlice.mark, scope, cohortsMask: 0b0001n, forbiddenCohortsMask: -1n, validAtMinute: nowMin, purpose }, okAlice.proof, alwaysYesRuntime)).toBe(false)
 
-      const validAliceStmt = encodeSeatStatement({ mode: 'lasting', depth: wAlice.depth, seatsRoot: wAlice.root, mark: okAlice.mark, scope, cohortsMask: 0b0001n, validAtMinute: nowMin, purpose })
+      const validAliceStmt = encodeSeatStatement({ mode: 'lasting', depth: wAlice.depth, seatsRoot: wAlice.root, mark: okAlice.mark, scope, cohortsMask: 0b0001n, forbiddenCohortsMask: 0n, validAtMinute: nowMin, purpose })
       const validAliceSecret = concatBytes(aliceLasting, alice.unnamedBytes, u64le(0n), ...wAlice.beside, wAlice.namedHalf, aliceChanging)
       const rawZeroCohorts = validAliceStmt.slice()
       rawZeroCohorts.fill(0, 99, 107)
@@ -482,16 +484,15 @@ describe('govPurposeHash domain separation and validation', () => {
     action: 'vote_cast' as const,
     govLogId: 'gov-log-main',
     roundId: 'round-2027-01',
-    payloadHash: payloadHex,
+    payloadHash: payloadBytes,
     ballotSeq: 1,
   }
 
-  it('produces identical 32-byte digests for equivalent hex and Uint8Array payloadHash inputs', () => {
-    const fromHex = govPurposeHash(base)
-    const fromBytes = govPurposeHash({ ...base, payloadHash: payloadBytes })
-    expect(fromHex).toBeInstanceOf(Uint8Array)
-    expect(fromHex.length).toBe(32)
-    expect(bytesToHex(fromHex)).toBe(bytesToHex(fromBytes))
+  it('produces a deterministic 32-byte digest from 32-byte Uint8Array payloadHash', () => {
+    const digest = govPurposeHash(base)
+    expect(digest).toBeInstanceOf(Uint8Array)
+    expect(digest.length).toBe(32)
+    expect(bytesToHex(digest)).toBe(bytesToHex(govPurposeHash({ ...base, payloadHash: payloadBytes.slice() })))
   })
 
   it('separates every governance action, log, round, payload, ballotSeq, and facetPurposeHash', () => {
@@ -510,20 +511,18 @@ describe('govPurposeHash domain separation and validation', () => {
     const ref = bytesToHex(govPurposeHash(base))
     expect(bytesToHex(govPurposeHash({ ...base, govLogId: 'gov-log-other' }))).not.toBe(ref)
     expect(bytesToHex(govPurposeHash({ ...base, roundId: 'round-2027-02' }))).not.toBe(ref)
-    expect(bytesToHex(govPurposeHash({ ...base, payloadHash: 'cd'.repeat(32) }))).not.toBe(ref)
+    expect(bytesToHex(govPurposeHash({ ...base, payloadHash: new Uint8Array(32).fill(0xcd) }))).not.toBe(ref)
     expect(bytesToHex(govPurposeHash({ ...base, ballotSeq: 2 }))).not.toBe(ref)
 
-    // Sequence 0 must never collide with omitted / null ballotSeq
+    // Sequence 0 must never collide with omitted ballotSeq
     const seq0 = bytesToHex(govPurposeHash({ ...base, ballotSeq: 0 }))
-    const seqNull = bytesToHex(govPurposeHash({ ...base, ballotSeq: null }))
     const seqOmitted = bytesToHex(govPurposeHash({
       action: base.action,
       govLogId: base.govLogId,
       roundId: base.roundId,
       payloadHash: base.payloadHash,
     }))
-    expect(seqNull).toBe(seqOmitted)
-    expect(seq0).not.toBe(seqNull)
+    expect(seq0).not.toBe(seqOmitted)
 
     // Distinct from facetPurposeHash
     const facet = bytesToHex(facetPurposeHash({
@@ -538,14 +537,14 @@ describe('govPurposeHash domain separation and validation', () => {
     expect(facet).not.toBe(ref)
   })
 
-  it('rejects malformed actions, empty ids, bad payloadHash encodings, and invalid ballotSeq', () => {
+  it('rejects malformed actions, empty ids, non-32-byte or string payloadHash, and invalid or null ballotSeq', () => {
     expect(() => govPurposeHash({ ...base, action: 'unknown' as GovPurposeAction })).toThrow(/ZK_SEAT/)
     expect(() => govPurposeHash({ ...base, govLogId: '' })).toThrow(/ZK_SEAT/)
     expect(() => govPurposeHash({ ...base, roundId: '' })).toThrow(/ZK_SEAT/)
-    expect(() => govPurposeHash({ ...base, payloadHash: 'AB'.repeat(32) })).toThrow(/ZK_SEAT/)
-    expect(() => govPurposeHash({ ...base, payloadHash: 'ab'.repeat(31) })).toThrow(/ZK_SEAT/)
-    expect(() => govPurposeHash({ ...base, payloadHash: 'not-hex' })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, payloadHash: payloadHex as unknown as Uint8Array })).toThrow(/ZK_SEAT/)
     expect(() => govPurposeHash({ ...base, payloadHash: new Uint8Array(31) })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, payloadHash: new Uint8Array(33) })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, ballotSeq: null as unknown as number })).toThrow(/ZK_SEAT/)
     expect(() => govPurposeHash({ ...base, ballotSeq: -1 })).toThrow(/ZK_SEAT/)
     expect(() => govPurposeHash({ ...base, ballotSeq: 1.5 })).toThrow(/ZK_SEAT/)
     expect(() => govPurposeHash({ ...base, ballotSeq: Number.NaN })).toThrow(/ZK_SEAT/)

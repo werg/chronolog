@@ -241,7 +241,6 @@ export interface RollMemberRecord {
   readonly standing: boolean
   readonly isAgent: boolean
   readonly secretSinceMin: number
-  readonly memberSinceMin: number
   readonly continuousSinceMin: number
   readonly lastPaidEndMin: number
   readonly lastFactHex: string
@@ -414,6 +413,54 @@ export function verifyRollPoint(point: RollPoint, trustedSignerPublicKeyHex: str
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function restoreAudienceLost(lost: unknown): Record<string, number> {
+  if (!isPlainRecord(lost)) throw new Error('ROLL_STATE_INVALID: audienceLost must be an object')
+  const keys = Object.keys(lost)
+  if (keys.length !== AUDIENCES.length || keys.some(k => !Object.hasOwn(AUDIENCE_COHORTS, k))) {
+    throw new Error('ROLL_STATE_INVALID: audienceLost must contain exactly the declared Roll audiences')
+  }
+  const out: Record<string, number> = {}
+  for (const name of AUDIENCES) {
+    const value = lost[name]
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`ROLL_STATE_INVALID: invalid audienceLost value for ${name}`)
+    }
+    out[name] = value
+  }
+  return out
+}
+
+function restoreAudienceLeft(left: unknown): Record<string, Array<[number, number]>> {
+  if (!isPlainRecord(left)) throw new Error('ROLL_STATE_INVALID: audienceLeft must be an object')
+  const keys = Object.keys(left)
+  if (keys.length !== AUDIENCES.length || keys.some(k => !Object.hasOwn(AUDIENCE_COHORTS, k))) {
+    throw new Error('ROLL_STATE_INVALID: audienceLeft must contain exactly the declared Roll audiences')
+  }
+  const out: Record<string, Array<[number, number]>> = {}
+  for (const name of AUDIENCES) {
+    const entries = left[name]
+    if (!Array.isArray(entries)) {
+      throw new Error(`ROLL_STATE_INVALID: invalid audienceLeft entry for ${name}`)
+    }
+    out[name] = entries.map((pair: unknown): [number, number] => {
+      if (!Array.isArray(pair) || pair.length !== 2) {
+        throw new Error(`ROLL_STATE_INVALID: invalid audienceLeft pair for ${name}`)
+      }
+      const seat: unknown = pair[0]
+      const at: unknown = pair[1]
+      if (typeof seat !== 'number' || !Number.isSafeInteger(seat) || seat < 0 || typeof at !== 'number' || !Number.isSafeInteger(at) || at < 0) {
+        throw new Error(`ROLL_STATE_INVALID: invalid audienceLeft pair for ${name}`)
+      }
+      return [seat, at]
+    })
+  }
+  return out
+}
+
 function isVotingMember(member: RollMemberRecord): boolean {
   return !member.revoked && member.verifiedHuman && !member.isAgent && member.paidUntilMs !== null
 }
@@ -502,33 +549,11 @@ export class MembershipRoll {
     this.#epoch = state?.epoch ?? 0
     this.#placeMs = state?.placeMs ?? 0
     this.#audienceLost = state
-      ? {
-          [AUDIENCE_ADMITTED]: 0,
-          [AUDIENCE_CURRENT_MEMBER]: 0,
-          [AUDIENCE_STANDING]: 0,
-          [AUDIENCE_VOTING_MEMBER]: 0,
-          ...state.audienceLost,
-        }
-      : {
-          [AUDIENCE_ADMITTED]: 0,
-          [AUDIENCE_CURRENT_MEMBER]: 0,
-          [AUDIENCE_STANDING]: 0,
-          [AUDIENCE_VOTING_MEMBER]: 0,
-        }
+      ? restoreAudienceLost(state.audienceLost)
+      : Object.fromEntries(AUDIENCES.map(name => [name, 0]))
     this.#audienceLeft = state
-      ? {
-          [AUDIENCE_ADMITTED]: [],
-          [AUDIENCE_CURRENT_MEMBER]: [],
-          [AUDIENCE_STANDING]: [],
-          [AUDIENCE_VOTING_MEMBER]: [],
-          ...Object.fromEntries(Object.entries(state.audienceLeft).map(([k, v]) => [k, v.map(x => [x[0], x[1]] as [number, number])])),
-        }
-      : {
-          [AUDIENCE_ADMITTED]: [],
-          [AUDIENCE_CURRENT_MEMBER]: [],
-          [AUDIENCE_STANDING]: [],
-          [AUDIENCE_VOTING_MEMBER]: [],
-        }
+      ? restoreAudienceLeft(state.audienceLeft)
+      : Object.fromEntries(AUDIENCES.map(name => [name, [] as Array<[number, number]>]))
     this.#members = state ? state.members.map(m => ({ ...m, devices: [...m.devices] })) : []
     this.#weeklySnapshots = state ? [...state.weeklySnapshots] : []
     this.#log = state ? [...state.log] : []
@@ -806,15 +831,9 @@ export class MembershipRoll {
   } | null {
     const m = this.#requireSeat(seat)
     if (m.revoked || !this.#tree) return null
-    const cohort = audience === AUDIENCE_ADMITTED
-      ? COHORT_VERIFIED_HUMAN
-      : audience === AUDIENCE_CURRENT_MEMBER
-        ? COHORT_CURRENT_MEMBER
-        : audience === AUDIENCE_STANDING
-          ? COHORT_STANDING
-          : audience === AUDIENCE_VOTING_MEMBER
-            ? COHORT_VOTING_MEMBER
-            : -1
+    const cohort = Object.hasOwn(AUDIENCE_COHORTS, audience)
+      ? AUDIENCE_COHORTS[audience as keyof typeof AUDIENCE_COHORTS]
+      : -1
     if (cohort < 0) return null
     if (!HEX_32_RE.test(deviceKeyIdHex)) return null
     let expectedSubjectHex: string
@@ -982,7 +1001,6 @@ export class MembershipRoll {
           standing: action.standing,
           isAgent: action.isAgent,
           secretSinceMin: Math.max(1, atMin - 1),
-          memberSinceMin: atMin,
           continuousSinceMin: activePaid ? atMin : 0,
           lastPaidEndMin: action.paidUntilMs !== null ? endMinute(action.paidUntilMs) : 0,
           lastFactHex: bytesToHex(fact),
