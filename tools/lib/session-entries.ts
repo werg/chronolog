@@ -18,7 +18,7 @@ export const pureExternals: string[] = [
 
 /**
  * Names that a build may shorten, as it does `#private` ones: a class member that only the other parts of a session
- * (`log-session-*.ts`, `log-application-*.ts`) use ends in `_`. Nothing stored, sent or public is named so, and no such name is
+ * (`log-session-*.ts`, `log-application-*.ts`, `log-service-*.ts`) use ends in `_`. Nothing stored, sent or public is named so, and no such name is
  * in a string (`log-session-calls.test.ts`). The package's own build shortens them, so who bundles it has nothing to do; who
  * bundles the sources may leave them long.
  */
@@ -148,7 +148,7 @@ const later = [
   {
     // A page's tab takes no part in the log by itself
     entries: ['browser'],
-    inputs: /^packages\/peer-session\/src\/(?:log-service-runtime|log-application(?:-[a-z-]+)?)\.ts$/u,
+    inputs: /^packages\/peer-session\/src\/(?:log-service-(?!client\.|handler\.|requests\.)[a-z-]+|log-application(?:-[a-z-]+)?)\.ts$/u,
   },
   {
     // `log-service` and `log-client` open the page's session: SQLite-CAS comes from its provider (`builtin-providers.ts`)
@@ -160,7 +160,7 @@ const later = [
     // handler, host copies, R2 object store), main-thread UI views (`live-view`, `view-store`,
     // `tools`), or the embedded base64 `tree-wasm.ts` / `rights-wasm.ts` binaries.
     entries: ['log-client', 'worker'],
-    inputs: /^(?:packages\/peer-session\/src\/(?:log-service-runtime|log-service-handler|log-host-copies|object-bytes-store|live-view|view-store|application-binding|tools)\.ts|packages\/state-tree\/src\/tree-wasm\.ts|packages\/authority\/src\/rights-wasm\.ts)$/u,
+    inputs: /^(?:packages\/peer-session\/src\/(?:log-service-(?!client\.|requests\.)[a-z-]+|log-host-copies|object-bytes-store|live-view|view-store|application-binding|tools)\.ts|packages\/state-tree\/src\/tree-wasm\.ts|packages\/authority\/src\/rights-wasm\.ts)$/u,
   },
   {
     // `log-client` and `worker` stay free of live signals (`log-signals.ts`, `log-signal-frame.ts`),

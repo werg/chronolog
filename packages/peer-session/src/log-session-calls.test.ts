@@ -31,7 +31,7 @@ it('names that a build shortens are members of the parts of a session, and in no
   let members = 0
   for (const file of readdirSync(import.meta.dirname).filter(name => name.endsWith('.ts') && !name.endsWith('.test.ts'))) {
     const source = ts.createSourceFile(file, readFileSync(resolve(import.meta.dirname, file), 'utf8'), ts.ScriptTarget.Latest, true)
-    const ofSession = /^log-(?:session|application)(?:-[a-z-]+)?\.ts$/u.test(file)
+    const ofSession = /^log-(?:session|application|service)(?:-[a-z-]+)?\.ts$/u.test(file)
     const look = (node: ts.Node): void => {
       const { parent } = node
       if (ts.isStringLiteralLike(node) && SHORTENED_NAMES.test(node.text)) {
