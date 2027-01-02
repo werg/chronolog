@@ -135,6 +135,7 @@ jobs:
       - run: node tools/build-tree-wasm.ts && git diff --exit-code -- packages/state-tree
       - run: node tools/protocol-cargo.ts test --locked --manifest-path rust/file-view/Cargo.toml && node tools/build-file-view.ts --check
       - run: node tools/protocol-cargo.ts test --locked --manifest-path rust/kernel-parts/Cargo.toml && node tools/build-kernel-parts.ts --check
+      - run: node tools/build-engine-wasm.ts --check
       - run: node tools/build-mldsa-wasm.ts --check
       - run: npx tsx tools/compare-rust.ts signers 1000 && npx tsx tools/compare-rust.ts shown 600
       - run: pnpm test:protocols

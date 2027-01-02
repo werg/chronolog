@@ -299,14 +299,20 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       runs: 'packages/derivations/src/runs.ts',
       modes: 'packages/derivations/src/modes.ts',
       standing: 'packages/derivations/src/standing/index.ts',
+      split: 'packages/derivations/src/split/index.ts',
+      'split/worker': 'packages/derivations/src/split/worker.ts',
     },
-    portableEntries: ['index', 'clean-fork', 'runs', 'modes', 'standing'],
+    portableEntries: ['index', 'clean-fork', 'runs', 'modes', 'standing', 'split', 'split/worker'],
     assets: [
       { src: 'packages/derivations/wasm/runs.wasm', dest: 'wasm/runs.wasm' },
       { src: 'packages/derivations/wasm/runs.manifest.json', dest: 'wasm/runs.manifest.json' },
+      { src: 'packages/derivations/wasm/engine.wasm', dest: 'wasm/engine.wasm' },
+      { src: 'packages/derivations/wasm/engine.manifest.json', dest: 'wasm/engine.manifest.json' },
     ],
-    extraExports: { './runs.wasm': './wasm/runs.wasm' },
-    extraInputs: ['rust/private/Cargo.toml', 'rust/private/runs/Cargo.toml'],
+    extraExports: { './runs.wasm': './wasm/runs.wasm', './engine.wasm': './wasm/engine.wasm' },
+    extraInputs: ['rust/private/Cargo.toml', 'rust/private/Cargo.lock', 'rust/private/runs/Cargo.toml', 'rust/private/engine/Cargo.toml', 'rust/private/shares/Cargo.toml'],
+    // engine.wasm has SHA-256 from crates of others in it
+    extraNotices: root => cargoNotices(root, 'rust/private/engine/Cargo.toml', 'wasm32-unknown-unknown'),
     keywords: ['chronolog', 'derivations', 'attestations', 'clean-fork', 'sqlite'],
     async smokeTest(dir) {
       runNode(dir, `
@@ -323,6 +329,14 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
         assert.deepEqual(readRuns(runs), runs)
         useRunsModule(new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/runs.wasm')))))
         assert.deepEqual(readRuns(runs), runs)
+        import { Worker } from 'node:worker_threads'
+        import { splitEngine, workerEngine } from '@chronolog/derivations/split'
+        // One word of 64 bits, given back as it came
+        const circuit = Uint8Array.of(...Buffer.from('clgmix01'), 1, 64, 0, 1, 64, 1, 0)
+        const here = await splitEngine(new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/engine.wasm')))))
+        const worker = new Worker(new URL(import.meta.resolve('@chronolog/derivations/split/worker')))
+        assert.deepEqual(await workerEngine(worker).cost(circuit), await here.cost(circuit))
+        await worker.terminate()
       `)
     },
   },

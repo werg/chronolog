@@ -49,6 +49,9 @@
       "@chronolog/derivations/modes": [
         "./packages/derivations/src/modes.ts"
       ],
+      "@chronolog/derivations/split": [
+        "./packages/derivations/src/split/index.ts"
+      ],
       "@chronolog/derivations/standing": [
         "./packages/derivations/src/standing/index.ts"
       ],

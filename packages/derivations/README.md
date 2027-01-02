@@ -78,4 +78,19 @@ What §4 leaves open is settled so:
 
 The sealing is our own composition and awaits a review from outside. What is checked by machine is in `specs/crypto/standing_task.pv`. `due`, `changed`, `turn`, `mayAct` and the leaf's text are in Rust too (`rust/private/standing`), and there their laws are proved about that source. `src/standing/*.vectors.*` hold both to what `ref/vectors.py` makes from the document alone; after a change of a format write them anew with `python3 packages/derivations/ref/vectors.py --write`.
 
+## Computing on split data (`@chronolog/derivations/split`)
+
+Runs that three named seats do on shares of hidden inputs, so that none of them sees one: if at most one of the three lies, nobody learns an input, and the asker gets the right output or none. [Private computing, phases 2 to 4, §5](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE_PHASE2-4.md) is the specification.
+
+| | |
+|---|---|
+| `splitRequest`, `splitDraftId`, `splitRequestId` | what is asked, and the ids that follow from it |
+| `sealDealing`, `openDealing` | an owner's inputs, sealed for the three seats. Every attempt needs a dealing of its own |
+| `takeSplitSeat` | a seat: it runs the engine (`splitEngine`, or `workerEngine` with `./split/worker`), talks over the ways it is given (`linkWay`, `streamWay`, `SeatWays`), keeps on disk what a restart needs, and seals its output for the asker |
+| `openSplitOutput` | reads the three sealed outputs, or says which seats don't fit |
+
+The seat checks the circuit's hash and no more: that the dealings are the ones that count, and that the circuit is what the compiler makes of the work, is for the caller. It stops without saying why, and `gone` names whom it was waiting for, which is not blame. **Not here yet:** drawn groups, and outputs that go to the log or to another than the asker.
+
+**The protocol over our ring is our own composition and has had no review from outside.** Until it has, use it for your own data only.
+
 Zero native C/C++ builds. Runs in Node.js, browsers, and edge runtimes.

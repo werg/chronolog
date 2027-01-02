@@ -9,7 +9,10 @@
     "./runs": "./src/runs.ts",
     "./modes": "./src/modes.ts",
     "./runs.wasm": "./wasm/runs.wasm",
-    "./standing": "./src/standing/index.ts"
+    "./standing": "./src/standing/index.ts",
+    "./split": "./src/split/index.ts",
+    "./split/worker": "./src/split/worker.ts",
+    "./engine.wasm": "./wasm/engine.wasm"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

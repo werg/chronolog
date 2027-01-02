@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Runs on split data: `@chronolog/derivations/split` deals hidden inputs to three named seats, runs them and reads
+  what they give back. Its protocol has had no review from outside.
 - **Breaking: who counts for a rule is worked out in one place**, by the module that decides rights. A rule's row also
   says `keys`, `each`, `notAuthor`, `together`, `least` and `acts`. What only a person's keyring was given gives the
   person no voice. A rule that too few could ever meet is refused (`AUTHORITY_QUORUM_LOCKOUT`), also where that is
