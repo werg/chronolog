@@ -4,8 +4,11 @@
  * and what runs is made of what it took. It also changes the page under somebody's hand, as a broken library would, and then nothing may be sent.
  */
 import assert from 'node:assert/strict'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { inTab } from '../src/build.js'
+import type * as Keeping from '../src/kept.js'
 import { boardFiles, hearErrors, launch, serve } from './page.js'
 
 const [engine = 'chromium', shots] = process.argv.slice(2)
@@ -14,8 +17,10 @@ const browser = await launch(engine), page = await browser.newPage({ viewport: {
 if (shots) await mkdir(shots, { recursive: true })
 try {
   hearErrors(page, errors)
-  const address = await serve(page, files)
+  const address = await serve(page, { ...files, ...await inTab({ kept: fileURLToPath(new URL('../src/kept.ts', import.meta.url)) }, '.mjs') })
   page.setDefaultTimeout(8_000)
+  // A window without a screen isn't asked, and refuses by itself
+  if (engine === 'chromium') await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
   const step = async (what: string, run: () => Promise<unknown>) => { const t = Date.now(); await run(); console.log(`${engine}: ${what}, ${Date.now() - t} ms`) }
   const a = page.locator('#a'), b = page.locator('#b'), lane = (who: typeof a, name: string) => who.getByRole('group', { name, exact: true }), shot = (name: string) => (shots ? page.screenshot({ path: join(shots, `${engine}-board-${name}.png`) }) : null)
   const dialog = page.getByRole('dialog'), gone = () => dialog.waitFor({ state: 'detached' })
@@ -27,6 +32,25 @@ try {
   }
   // Both kernels look at the release here first
   await step('open', async () => { await page.goto(address); for (const who of [a, b]) await who.getByText('New card').waitFor({ timeout: 60_000 }) })
+  await step('what a device keeps stays in its order, with two pages at once, and for each profile by itself', async () => {
+    const use = async (again: boolean) => await page.evaluate(async again => {
+      const at = '/kept.mjs', { keptHere, keptInProfile } = await import(at) as typeof Keeping, ann = keptInProfile('ann'), all: unknown[] = []
+      for (const kept of [keptHere, ann]) {
+        if (!again) {
+          await kept.set('sent', 'no part of it'); const [first] = await Promise.all(['a', 'b', 'c'].map(x => kept.add('sent/1/', x))); await kept.add('sent/2/', 'other')
+          // In a Worker of its own, as another page has it
+          const text = `import(${JSON.stringify(new URL(at, location.href).href)}).then(async k => { const kept = ${kept === ann ? "k.keptInProfile('ann')" : 'k.keptHere'}; await Promise.all([1, 2, 3, 4].map(() => kept.add('sent/1/', 'w'))); postMessage(0) })`, worker = new Worker(URL.createObjectURL(new Blob([text], { type: 'text/javascript' })), { type: 'module' })
+          await Promise.all([new Promise(resolve => { worker.onmessage = resolve }), ...[1, 2, 3, 4].map(() => kept.add('sent/1/', 'p'))]); worker.terminate()
+          await kept.set(first!, 'A')
+        }
+        const is = (await kept.last('sent/1/', 99)).map(([, x]) => x)
+        all.push([is.length, is.filter(x => x === 'w').length, is.slice(-3), (await kept.last('sent/1/', 2)).length, (await kept.last('sent/2/', 9)).map(([, x]) => x), await kept.get('sent'), await kept.get('none')])
+      }
+      return [...all, (await keptInProfile('ben').last('sent/1/', 9)).length]
+    }, again)
+    const is = [11, 4, ['c', 'b', 'A'], 2, ['other'], 'no part of it', null]
+    assert.deepEqual(await use(false), [is, is, 0]); assert.deepEqual(await use(true), [is, is, 0])
+  })
   await step('what is proved here and what is left to trust', async () => {
     const fold = a.locator('.ui-proofs'), says = (text: RegExp) => fold.getByRole('listitem').filter({ hasText: text }).waitFor()
     await fold.getByText('What is proved here').click()
@@ -51,6 +75,21 @@ try {
     await lane(a, 'To do').locator('.ui-draggable', { hasText: 'Read the proofs' }).getByRole('button', { name: 'Move' }).focus(); await page.keyboard.press('Enter'); await page.waitForTimeout(100)
     for (let i = 0; i < 6 && !(await lane(a, 'Review').evaluate(el => el === document.activeElement)); i++) { await page.keyboard.press('Tab'); await page.waitForTimeout(60) }
     await page.keyboard.press('Enter'); await lane(b, 'Review').getByText('Read the proofs').waitFor()
+  })
+  const line = (who: typeof a, text: RegExp) => who.locator('.ui-sent-last').filter({ hasText: text }).waitFor(), fold = a.locator('.ui-sent')
+  await step('Ada has all that she sent, in its words, and the log says what became of it', async () => {
+    await line(a, /^Move card Final\. $/u); await line(b, /^Move card Final\. $/u)
+    await fold.getByText('What you sent from this device').click()
+    const all = fold.getByRole('listitem'); await all.nth(3).waitFor(); assert.equal(await all.count(), 4)
+    assert.deepEqual(await all.locator('strong').allInnerTexts(), ['Move card', 'New card', 'New card', 'New card'])
+    assert.deepEqual(await all.nth(1).locator('.ui-sent-words').evaluate(el => [el.getAttribute('lang'), ...[...el.querySelectorAll('strong, dt, dd, p')].map(x => x.textContent)]), ['en', 'New card', 'Title', 'Try it on a phone', 'Pressed: Add to To do'])
+    await all.nth(1).getByText('It was taken, and the log has made that final.').waitFor(); const id = await all.nth(1).locator('code').innerText(); assert.match(id, /^[0-9a-f]{64}$/u)
+    const [file] = await Promise.all([page.waitForEvent('download'), all.nth(1).getByRole('button', { name: 'Save receipt' }).click()]), text = await readFile(await file.path(), 'utf8')
+    assert(text.includes(`\nEntry: ${id}\n`) && /^What became of it, as of \S+: Final\./u.test(text) && text.includes('\n        Try it on a phone\n'), text)
+    await all.nth(1).getByRole('button', { name: 'Copy receipt' }).click(); await fold.getByText('Copied.').waitFor()
+    // Hers alone are there, and nothing that the app says gets in
+    assert.equal(await fold.getByText('Write the plan').count(), 1); await shot('sent')
+    await fold.getByText('What you sent from this device').click(); await all.first().waitFor({ state: 'detached' })
   })
   await shot('board')
   await step('Bea cannot remove what Ada wrote', async () => {
@@ -145,7 +184,7 @@ try {
     assert.equal(await dialog.count(), 1, 'Remove fired despite extra injected text')
     await page.evaluate(() => document.getElementById('spoof')?.remove())
     await page.waitForTimeout(250)
-    await rmBtn.click(); await gone(); await a.getByText('Try it on a phone').waitFor({ state: 'detached' })
+    await rmBtn.click(); await gone(); await a.getByText('Try it on a phone', { exact: true }).waitFor({ state: 'detached' }); await line(a, /^Remove Try it on a phone Final\. $/u)
   })
   await step('Ada runs the app that Bea offers, once her device has checked it', async () => {
     await a.getByText('The app of this page').click(); await b.getByText('The app of this page').click()

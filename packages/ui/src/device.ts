@@ -6,11 +6,13 @@ import type { AppModule, Node, Read } from './app.js'
 import { AppHost, type Apart, type Loaded } from './apart.js'
 import { isBound } from './bind.js'
 import { langFor, sameData, type Known, type PendingSheet, type Refusal, type Sign } from './guard.js'
+import { keptHere, type Kept } from './kept.js'
 import { appParts, type Part } from './proofs.js'
+import { SentHere, type SentPage, type Standing } from './sent.js'
 import type { Data } from './translate.js'
 import { GuardWorkerController, type Did, type GuardFrame, type GuardStepResult } from './workers.js'
 
-export type { Did, Known, Loaded, PendingSheet, Sign }
+export type { Did, Known, Loaded, PendingSheet, Sign, Standing }
 export const same = sameData
 
 /**
@@ -49,6 +51,8 @@ export interface Shown {
 }
 /** What a tab is asked for (`Ask`). It answers with `app.answer`. */
 export interface Asked { readonly askedOf: string; readonly id: string; readonly kind: string; readonly of: unknown }
+/** What a tab is told of what was sent from this device, once it has asked (`app.sent`), and each time that it changes. */
+export interface ToldOfSent extends SentPage { readonly sentOf: string }
 interface Tab {
   readonly host: AppHost
   readonly apart: Apart
@@ -60,7 +64,7 @@ interface Tab {
   top: readonly string[]
   trouble: string | null
 }
-const TABS = 32, SENT = 256, PICTURE = 8 * 2 ** 20
+const TABS = 32, SENT = 256, MOST_SHOWN = 1000, PICTURE = 8 * 2 ** 20
 /** What a tab says that its person reads. */
 const readsOf = (x: unknown): readonly string[] => (Array.isArray(x) ? x.filter(l => typeof l === 'string').slice(0, 32) : [])
 const stopped = (error: unknown): string => `This app stopped, and what you did last may not have been sent. Load the page again to go on. ${error instanceof Error ? error.message : String(error)}`
@@ -87,7 +91,13 @@ export interface World {
   concerns(topics: readonly string[]): boolean
   /** If something of it lies outside this page's log: `changed` is called when that is another. Gives how to end that. */
   readonly watch?: ((changed: () => void) => () => void) | undefined
+  /** `id`: what the entry is known by on this device (`operationId`). Gives why it was refused, or null if it was taken. */
   send(id: string, command: Data, sign: Sign, ask: Ask): Promise<string | null>
+  /**
+   * What becomes of what `send` wrote under this id, in the log that it went to: now, and each time that it changes, also after the page was opened anew. Null is told if there is no entry of it here.
+   * Gives how to end that, or null for what is no entry that can be followed. Without this nobody is told that anything of it is final.
+   */
+  follow?(id: string, command: Data, tell: (is: Standing | null) => void): (() => void) | null
   /** What is proved of the programs that its commands go to, such as a ledger's. Nothing: it says nothing of them. */
   proofs?(): Promise<readonly Part[]>
   close(): void
@@ -102,11 +112,36 @@ export type MakeWorld<C extends WorkerContext = WorkerContext> = (context: C, la
 /** A missing right, for whoever pressed. */
 const missing = ({ word, at }: Lacks): string => `This takes the right \u201c${word}\u201d ${at === 'page' ? 'on the whole page' : `at \u201c${at.replace(/^topic:/u, '')}\u201d`}, and that is missing here.`
 
+const CODES: Readonly<Record<string, string>> = { late: 'It came after those who sign for this log had closed its time', withdrawn: 'The log withdrew it' }
+/** Why a log didn't take something: in the words of the topic's rules if it was them, and otherwise in this page's. */
+const whyNot = (code: string, lacks?: Lacks, reason?: string): string => (lacks !== undefined ? missing(lacks) : code.startsWith(REFUSED) ? code.slice(REFUSED.length) : CODES[code] ?? (reason === undefined ? code : `${reason} (${code})`))
+
+/** What `World.follow` is for an entry in this log: `topic` is where it was written, and `id` the `operationId` that it was written under. All of it is what the log's session says. */
+export function followEntry(app: LogApplicationSession, topic: string, id: string, tell: (is: Standing | null) => void): () => void {
+  let over = new AbortController()
+  const run = (): void => {
+    over.abort()
+    const { signal } = over = new AbortController()
+    void (async () => {
+      if (await app.operations.get(id) === null && !signal.aborted) tell(null)
+      for await (const { opId, revisions, authorTimestampMs, materialized, finalized } of app.operations.subscribe({ operationId: id, signal })) {
+        const { policy, sequence } = app.finality(topic), ends = policy !== null || sequence !== undefined
+        const entry = { fact: opId, before: revisions.map(r => r.factId), dated: authorTimestampMs === null ? null : Number(authorTimestampMs) }
+        tell(materialized === null ? { ...entry, is: 'pending' } : materialized.rejectionCode === 'undetermined' ? { ...entry, is: 'undetermined' } : materialized.outcome === 'rejected' ? { ...entry, is: 'refused', final: finalized, ends, why: whyNot(materialized.rejectionCode ?? '', materialized.lacks, materialized.rejectionReason) }
+          : finalized ? { ...entry, is: 'final' } : { ...entry, is: 'taken', ends })
+      }
+    })().catch(() => {})
+  }
+  run()
+  // What is final isn't followed any more, and in one case a log goes back behind it
+  const deaf = app.onGivenUp(run)
+  return () => { deaf(); over.abort() }
+}
+
 /** For an app over a topic that has its rules (`Ui.Rules`, `bindRules`). */
 export const ofTopic = (topic: string): MakeWorld => ({ app }, later) => {
-  const why = (code: string, lacks?: Lacks): string => (lacks !== undefined ? missing(lacks) : code.startsWith(REFUSED) ? code.slice(REFUSED.length) : code)
-  const refused = async (id: string, code: string, lacks?: Lacks): Promise<string> => { await app.acknowledgeRefusal(id); return why(code, lacks) }
-  const deaf = app.onRefusal(({ operationId, code, lacks, withdrawn }) => { if (!withdrawn && mine.has(operationId)) refused(operationId, code, lacks).then(said => later(operationId, said)).catch(() => {}) }), mine = new Set<string>()
+  const refused = async (id: string, code: string, lacks?: Lacks, reason?: string): Promise<string> => { await app.acknowledgeRefusal(id); return whyNot(code, lacks, reason) }
+  const deaf = app.onRefusal(({ operationId, code, lacks, reason, withdrawn }) => { if (!withdrawn && mine.has(operationId)) refused(operationId, code, lacks, reason).then(said => later(operationId, said)).catch(() => {}) }), mine = new Set<string>()
   return {
     known: async () => isBound(app, topic) ? { state: await app.query<Data>(topic, null), me: app.members().find(m => m.principalHex === app.identity.id)?.accountId ?? app.identity.id } : null,
     concerns: topics => topics.includes(topic),
@@ -114,8 +149,9 @@ export const ofTopic = (topic: string): MakeWorld => ({ app }, later) => {
       mine.add(id)
       for (const old of [...mine].slice(0, -SENT)) mine.delete(old)
       const done = await (await app.submit({ updates: [{ topic, command: COMMAND, input: command }], operationId: id, approved: true })).materialized()
-      return done.outcome === 'rejected' ? await refused(id, done.rejectionCode ?? 'The log refused it', done.lacks) : null
+      return done.outcome === 'rejected' ? await refused(id, done.rejectionCode ?? 'The log refused it', done.lacks, done.rejectionReason) : null
     },
+    follow: (id, _, tell) => followEntry(app, topic, id, tell),
     close: deaf,
   }
 }
@@ -135,6 +171,10 @@ export function together<C extends WorkerContext>(ledger: MakeWorld<C>, topic: M
       async send(id, command, sign, ask) {
         const [to, it] = command as readonly [keyof typeof worlds, Data]
         return await worlds[to].send(id, it, sign, ask)
+      },
+      follow(id, command, tell) {
+        const [to, it] = command as readonly [keyof typeof worlds, Data]
+        return worlds[to].follow?.(id, it, tell) ?? null
       },
       proofs: async () => partsOf(all),
       close() { for (const w of all) w.close() },
@@ -181,6 +221,10 @@ export function several<C extends WorkerContext>(those: (context: C) => Promise<
         const { name, it } = command as { readonly name: string; readonly it: Data }, to = open.get(name)
         return to ? await to.world.send(id, it, sign, ask) : `${name} isn\u2019t there any more`
       },
+      follow(id, command, tell) {
+        const { name, it } = command as { readonly name: string; readonly it: Data }
+        return open.get(name)?.world.follow?.(id, it, tell) ?? null
+      },
       proofs: async () => partsOf([...open.values()].map(it => it.world)),
       close() { for (const name of [...open.keys()]) drop(name); watching.clear() },
     }
@@ -204,11 +248,11 @@ export interface Others { readonly others: Readonly<Record<string, { readonly ti
 /** `code`: the text of the same module, which a browser runs apart. `twin`: the same without shortcuts. */
 export const bundled = (lean: AppModule, code: string | null = null, twin: AppModule | null = null): Source => { const it: Loaded = { lean, code, twin }; return { get: async () => it } }
 
-/** All that a page's Worker needs: `export default provedApp(released(…), ofTopic(…))`. */
-export function provedApp<C extends WorkerContext>(source: Source, makeWorld: MakeWorld<C>) {
+/** All that a page's Worker needs: `export default provedApp(released(…), ofTopic(…))`. `kept`: where this device keeps what its person sent. */
+export function provedApp<C extends WorkerContext>(source: Source, makeWorld: MakeWorld<C>, { kept = keptHere }: { readonly kept?: Kept } = {}) {
   return async (context: C) => {
     const { app } = context
-    const tabs = new Map<string, Tab>(), waiting = new Map<string, readonly string[]>(), hear = new Set<(message: Shown | Asked) => void>(), asked = new Map<string, { readonly tab: string; readonly gives: (answer: unknown) => void; readonly refuses: (why: Error) => void }>()
+    const tabs = new Map<string, Tab>(), waiting = new Map<string, readonly string[]>(), hear = new Set<(message: Shown | Asked | ToldOfSent) => void>(), asked = new Map<string, { readonly tab: string; readonly gives: (answer: unknown) => void; readonly refuses: (why: Error) => void }>()
     let host: AppHost | null = null
 
     const emitFrame = (id: string, tab: Tab, frame: GuardFrame): void => {
@@ -273,9 +317,29 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       waiting.clear()
       if (tabs.size > 0) await refresh()
     }
+    /** Who shows what was sent from here, and how many of it. */
+    const readers = new Map<string, number>()
+    let telling = false, more = false
+    const tellSent = async (): Promise<void> => {
+      more = true
+      if (telling) return
+      telling = true
+      try {
+        while (more && !over) {
+          more = false
+          for (const [sentOf, most] of readers) {
+            const page = await here.page(most)
+            // It may show more by now, or nothing any more
+            if (readers.get(sentOf) !== most) more = true
+            else for (const tell of hear) tell({ sentOf, ...page })
+          }
+        }
+      } finally { telling = false }
+    }
     const sent = new Map<string, { readonly command: Data; readonly tab: Tab; readonly tabId: string }>()
     const heard: Heard = async (id, why) => {
       const it = sent.get(id)
+      if (!over) await here.answered(id, why, why === null || !it ? null : it.tab.controller.inWords(it.command, why))
       if (!it || over) return
       if (why !== null) sent.delete(id)
       it.tab.trouble = null
@@ -288,22 +352,24 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       asked.set(id, { tab, gives, refuses })
       for (const tell of hear) tell({ askedOf: tab, id, kind, of })
     })
-    const send = async (command: Data, sign: Sign, id: string, tab: Tab, count: number): Promise<void> => {
+    const send = async ({ command, sign, sentence }: Extract<GuardStepResult, { kind: 'send' }>, id: string, tab: Tab, count: number): Promise<void> => {
       const answer = () => { tab.answered = Math.max(tab.answered, count) }, operationId = toHex(crypto.getRandomValues(new Uint8Array(16)))
       sent.set(operationId, { command, tab, tabId: id })
       for (const old of [...sent.keys()].slice(0, -SENT)) sent.delete(old)
       tab.trouble = null
+      await here.add(operationId, command, sentence)
       let why: string | null
       try { why = await world.send(operationId, command, sign, askTab(id)) } catch (error) {
         answer()
         tab.trouble = `This device could not write that to the log. ${error instanceof Error ? error.message : String(error)}`
         emitFrame(id, tab, tab.controller.frame)
+        await here.answered(operationId, tab.trouble, null)
         return
       }
       answer()
       await heard(operationId, why)
     }
-    const world = await makeWorld(context, heard)
+    const world = await makeWorld(context, heard), here = new SentHere(app, kept, (id, command, tell) => world.follow?.(id, command, tell) ?? null, () => { tellSent().catch(() => {}) })
     const elsewhere = world.watch?.(() => { if (tabs.size > 0) refresh().catch(() => {}) })
     const stop = onMoved(app, topics => {
       if (waiting.size > 0 || (source.topic !== undefined && topics?.includes(source.topic))) look().catch(() => {})
@@ -322,7 +388,7 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       try { is = await step; if (is?.kind === 'refused') tab.trouble = said(is.why) } catch (error) { tab.trouble = stopped(error) }
       if (is?.kind !== 'send') tab.answered = Math.max(tab.answered, count)
       emitFrame(id, tab, is ? is.frame : tab.controller.frame)
-      if (is?.kind === 'send') void send(is.command, is.sign, id, tab, count)
+      if (is?.kind === 'send') void send(is, id, tab, count)
       return is !== null && is.kind !== 'refused'
     }
     /** Public content of the log, while an app has it on the screen. */
@@ -364,7 +430,14 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       },
       passkey: async (id: string): Promise<PasskeyHere | null> => { if (!waiting.has(id)) open(id); return world.passkey ? { creator: world.passkey.creator, has: world.passkey.has } : null },
       usePasskey: async (id: string, publicKey: Uint8Array): Promise<void> => { if (!waiting.has(id)) open(id); await world.passkey?.use(publicKey); await refresh() },
-      close: async (id: string): Promise<void> => { dropTab(id); waiting.delete(id) },
+      close: async (id: string): Promise<void> => { dropTab(id); waiting.delete(id); readers.delete(id) },
+      /** The last that was sent from this device, whether or not there is an app to show. From here on the tab hears of each change of it (`ToldOfSent`). */
+      sent: async (id: string, most: unknown): Promise<SentPage> => {
+        const many = Math.min(MOST_SHOWN, Math.max(1, Math.trunc(Number(most)) || 1))
+        readers.delete(id); readers.set(id, many)
+        for (const old of [...readers.keys()].slice(0, -TABS)) readers.delete(old)
+        return await here.page(many)
+      },
       /** What is proved of what runs here, and by what it is known (`proofs.ts`). */
       proofs: async (id: string): Promise<readonly Part[]> => {
         const { lean, twin, proofs } = open(id).host.loaded
@@ -387,10 +460,10 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       },
     }
     return {
-      methods: { 'app.open': methods.open, 'app.speak': methods.speak, 'app.did': methods.did, 'app.confirm': methods.confirm, 'app.cancel': methods.cancel, 'app.propose': methods.propose, 'app.answer': methods.answer, 'app.passkey': methods.passkey, 'app.usePasskey': methods.usePasskey, 'app.picture': picture, 'app.close': methods.close, 'app.proofs': methods.proofs, 'app.others': methods.others, 'app.choose': methods.choose, 'app.ask': methods.ask },
-      access: { 'app.open': 'read', 'app.speak': 'read', 'app.did': 'write', 'app.confirm': 'write', 'app.cancel': 'write', 'app.propose': 'write', 'app.answer': 'write', 'app.passkey': 'read', 'app.usePasskey': 'write', 'app.picture': 'read', 'app.close': 'read', 'app.proofs': 'read', 'app.others': 'read', 'app.choose': 'read', 'app.ask': 'read' } as const,
+      methods: { 'app.open': methods.open, 'app.speak': methods.speak, 'app.did': methods.did, 'app.confirm': methods.confirm, 'app.cancel': methods.cancel, 'app.propose': methods.propose, 'app.answer': methods.answer, 'app.passkey': methods.passkey, 'app.usePasskey': methods.usePasskey, 'app.picture': picture, 'app.sent': methods.sent, 'app.close': methods.close, 'app.proofs': methods.proofs, 'app.others': methods.others, 'app.choose': methods.choose, 'app.ask': methods.ask },
+      access: { 'app.open': 'read', 'app.speak': 'read', 'app.did': 'write', 'app.confirm': 'write', 'app.cancel': 'write', 'app.propose': 'write', 'app.answer': 'write', 'app.passkey': 'read', 'app.usePasskey': 'write', 'app.picture': 'read', 'app.sent': 'read', 'app.close': 'read', 'app.proofs': 'read', 'app.others': 'read', 'app.choose': 'read', 'app.ask': 'read' } as const,
       subscribe(tell: (shown: unknown) => void) { hear.add(tell); return () => { hear.delete(tell) } },
-      close() { over = true; stop(); elsewhere?.(); world.close(); for (const id of [...tabs.keys()]) dropTab(id) },
+      close() { over = true; stop(); elsewhere?.(); here.close(); world.close(); for (const id of [...tabs.keys()]) dropTab(id) },
     }
   }
 }

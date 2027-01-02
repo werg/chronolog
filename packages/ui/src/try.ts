@@ -11,7 +11,8 @@ import type { AppModule } from './app.js'
 import { bindRules } from './bind.js'
 import { bundled, ofTopic, provedApp, type MakeWorld, type WorkerContext } from './device.js'
 import { serveApp } from './serve.js'
-import { chosen, type Kept } from './local-verify.js'
+import { keptInMemory } from './kept.js'
+import { chosen } from './local-verify.js'
 import { bindReleases, offer, release, type Checkers } from './release.js'
 
 /** `other`: a release that the second person offers beside it. */
@@ -46,9 +47,11 @@ export async function tryApp({ lean, code, twin }: { readonly lean: AppModule; r
   if (given) { await bindReleases(apps[0]!, RELEASES, given, given.spec); await release(apps[0]!, RELEASES, '1'.repeat(32), given.release) }
   await apps[0]!.sync(); await apps[1]!.sync()
   if (given?.other) { await offer(apps[1]!, RELEASES, '2'.repeat(32), given.other, 'Another board'); await apps[1]!.sync(); await apps[0]!.sync() }
-  // Both people are in one browser here, so what each picked is kept apart
-  const keeps = (): Kept => { const all = new Map<string, string>(); return { get: async key => all.get(key) ?? null, set: async (key, value) => { if (value === null) all.delete(key); else all.set(key, value) } } }
-  const served = await Promise.all(apps.map((app, i) => provedApp(given ? chosen(RELEASES, module, { kept: keeps() }) : bundled(lean, code, twin), world)({ app, identity: people[i]! })))
+  // It is gone with the log itself
+  const served = await Promise.all(apps.map(async (app, i) => {
+    const kept = keptInMemory()
+    return await provedApp(given ? chosen(RELEASES, module, { kept }) : bundled(lean, code, twin), world, { kept })({ app, identity: people[i]! })
+  }))
   answer = ({ person, port }) => { serveApp(apps[person]!, port, served[person]!) }
   asked.splice(0).forEach(answer)
 }

@@ -112,14 +112,16 @@ div[role="none"][tabindex]:focus-visible, div[role="img"][aria-labelledby^="voic
 }
 @media (prefers-reduced-motion: reduce) { .ui-rx-switch-thumb { transition: none; } }
 }
-.ui-languages { display: block; } .ui-languages, .ui-other-apps, .ui-proofs { max-width: 420px; margin: 24px 16px; color: var(--ink); font: 400 14px/1.5 system-ui, sans-serif; }
-.ui-other-apps, .ui-proofs { overflow-wrap: anywhere; } .ui-other-apps input[type="file"] { max-width: 100%; }
-.ui-other-apps summary, .ui-proofs summary { cursor: pointer; }
+.ui-languages { display: block; } .ui-languages, .ui-other-apps, .ui-proofs, .ui-sent { max-width: 420px; margin: 24px 16px; color: var(--ink); font: 400 14px/1.5 system-ui, sans-serif; }
+.ui-other-apps, .ui-proofs, .ui-sent { overflow-wrap: anywhere; } .ui-other-apps input[type="file"] { max-width: 100%; }
+.ui-other-apps summary, .ui-proofs summary, .ui-sent summary { cursor: pointer; }
 /* A browser's own are hard to read in the dark in some */
-.ui-proofs button, .ui-other-apps button, .ui-newer-bar button { padding: 6px 10px; border: 1px solid var(--edge); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; }
+.ui-proofs button, .ui-other-apps button, .ui-sent button, .ui-newer-bar button { padding: 6px 10px; border: 1px solid var(--edge); border-radius: 6px; background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; }
 /* The name of a field stands over its edge, and shall not be left out when the field comes into sight */
 .ui [data-ui], .ui :is(input, textarea, button, [role="combobox"]) { scroll-margin: 16px; }
-.ui-other-apps ul { list-style: none; margin: 8px 0; padding: 0; }
+.ui-other-apps ul, .ui-sent ol { list-style: none; margin: 8px 0; padding: 0; }
+.ui-sent p { margin: 6px 0; } .ui-sent p:empty { margin: 0; } .ui-sent li { padding: 12px 0; border-top: 1px solid var(--line); } .ui-sent-words { max-height: 300px; overflow: auto; } .ui-sent-words:focus-visible { outline: 2px solid var(--accent); }
+.ui-sent dl { margin: 4px 0; } .ui-sent dt { color: var(--quiet); } .ui-sent dd { margin: 0 0 4px; white-space: pre-wrap; }
 
 /* What sends is as readable as it gets from the start */
 [data-sending] { transition: none !important; }

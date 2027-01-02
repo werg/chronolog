@@ -382,6 +382,15 @@ const SHEET = 'dialog.ui-guard-sheet[open]', EARLY = 'only just come up'
 /** What makes a button look new to the page the moment somebody presses it. */
 const shift = (el: Element) => { (el as HTMLElement).style.marginTop = '24px' }
 
+/** What somebody sent, in its fold: each says what became of it, and which one its buttons are for. */
+async function sentHere(page: Page, where: string, a: Locator): Promise<void> {
+  const fold = a.locator('.ui-sent'), copy = fold.getByRole('button', { name: 'Copy receipt' })
+  await push(page, fold.getByText('What you sent from this device')); await copy.first().waitFor()
+  const all = fold.getByRole('listitem'), title = await all.first().locator('strong').innerText()
+  await all.first().getByRole('button', { name: 'Save receipt', description: title }).waitFor({ timeout: 3000 }).catch(() => { note(where, 'a button for a receipt does not say for which') })
+  await push(page, copy.first()); await page.waitForTimeout(200)
+  if (!/Copied|lets nothing be copied/u.test(await fold.locator('p[role="status"]').last().innerText())) note(where, 'nobody hears whether a receipt was copied')
+}
 async function board(page: Page, step: Step): Promise<void> {
   const a = page.locator('#a'), b = page.locator('#b'), dialog = page.getByRole('dialog'), gone = () => dialog.waitFor({ state: 'detached' }), lane = (who: Locator, name: string) => who.getByRole('group', { name, exact: true })
   const add = a.getByRole('button', { name: 'New card' }), sends = dialog.getByRole('button', { name: 'Add to To do' }), card = (who: Locator, title: string) => who.getByRole('button', { name: title, exact: true })
@@ -404,7 +413,7 @@ async function board(page: Page, step: Step): Promise<void> {
     await push(page, sends); await gone(); await card(a, 'Moved').waitFor()
   })
   await step('by a screen reader', async where => {
-    await spoken(page, add); await dialog.waitFor(); await dialog.getByLabel('Title').fill('Said'); await spoken(page, sends); await gone(); await card(b, 'Said').waitFor()
+    await spoken(page, add); await dialog.waitFor(); await dialog.getByLabel('Title').fill('Said'); await spoken(page, sends); await gone(); await card(b, 'Said').waitFor(); await heard(page, where, 'New card Final.')
     if (await card(a, 'Said').count() !== 1) note(where, 'one press added the card more than once')
   })
   await step('drag and drop by keyboard', async where => {
@@ -435,7 +444,7 @@ async function board(page: Page, step: Step): Promise<void> {
     await push(page, a.getByRole('tab', { name: 'Numbers' })); await a.locator('svg .MuiBarChart-element').first().waitFor(); await look(page, `${where}, the numbers`)
   })
   await step('what lies below the app', async where => {
-    await push(page, a.getByText('What is proved here')); await a.getByText('Proved:').waitFor(); await push(page, a.getByText('The app of this page')); await a.getByRole('radio', { name: /own/u }).waitFor()
+    await sentHere(page, where, a); await push(page, a.getByText('What is proved here')); await a.getByText('Proved:').waitFor(); await push(page, a.getByText('The app of this page')); await a.getByRole('radio', { name: /own/u }).waitFor()
     await look(page, where); await walk(page, where, a)
   })
 }
@@ -452,6 +461,7 @@ async function plainBoard(page: Page, step: Step): Promise<void> {
     await look(page, where); await walk(page, where, a)
     await push(page, a.getByRole('group', { name: 'Move Write the plan to:' }).getByRole('button', { name: 'Doing' })); await a.locator('.ui-fb-box').filter({ hasText: /^Doing\s*Write the plan/u }).first().waitFor()
   })
+  await step('what was sent', async where => { await heard(page, where, 'Move card Final.'); await sentHere(page, where, a); await look(page, where); await walk(page, where, a) })
   await step('the table', async where => { await push(page, a.getByRole('button', { name: 'Table', exact: true })); await a.getByRole('row').nth(1).waitFor(); await look(page, where) })
 }
 
@@ -531,6 +541,7 @@ const others = (opens: readonly (readonly [name: string, role: 'menu' | 'dialog'
     await page.evaluate(() => { scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }) }); await page.waitForTimeout(100)
     await page.keyboard.press('Enter'); await heard(page, where, 'out of sight'); await push(page, sends); await told('Send it (2 sent)'); await page.setViewportSize(WIDE)
   })
+  await step('whatever became of what was sent', async where => { await sentHere(page, where, a); await look(page, where); await walk(page, where, a) })
   await step('by a screen reader, twice', async () => { for (const count of [3, 4]) { await spoken(page, button('Send it')); await told(`Send it (${count} sent)`) } })
   if (await button('A line to press').count() > 0) await step('a line of a list', async () => { await push(page, button('A line to press')); await told('a line (4 sent)') })
   for (const [role, name] of on) await step(`${name}, on and off`, async where => { await state(page, where, a.getByRole(role, { name, exact: true })) })

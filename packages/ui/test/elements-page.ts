@@ -8,6 +8,7 @@ import radix from '../lean/Ui/radix.json' with { type: 'json' }
 import type { HandlerKind, Inside, Node, PlaceKind, Sentence, Val } from '../src/app.js'
 import type { Did, PendingSheet, Shown } from '../src/device.js'
 import type { Kind } from '../src/elements.js'
+import type { Outcome, SentPage } from '../src/sent.js'
 import { show } from '../src/web/index.js'
 
 const kinds = { ...table.elements, ...radix.elements } as unknown as Readonly<Record<string, Kind>>
@@ -94,6 +95,16 @@ function radixes(m: Model): Tree[] {
   h('RxDialog', { open: m['open'] === 'dialog', says: { title: 'A dialog' }, on: shuts }, h('RxText', {}, LONG), h('RxTextField', { says: { label: 'A word', value: m['word'] ?? '' }, on: on('word') }), h('RxButton', { sends: 'Ask in here', sheet: SHEET }, 'Ask in here'), h('RxButton', { sends: null, why: WHY }, 'Pay here'), h('RxButton', { sends: 'Send from here' }))]
 }
 
+/** One of each that can become of something. */
+const ENTRY = { fact: 'f3a9c1d0'.repeat(8), before: [], dated: 0 }, OUTCOMES: readonly Outcome[] = [
+  { is: 'sending' }, { is: 'unknown' }, { is: 'not', why: 'Somebody isn\u2019t there any more' }, { is: 'elsewhere', why: null }, { is: 'elsewhere', why: 'All but one' }, { ...ENTRY, is: 'pending' }, { ...ENTRY, is: 'undetermined' }, { ...ENTRY, is: 'taken', ends: true }, { ...ENTRY, is: 'taken', ends: false },
+  { ...ENTRY, is: 'final' }, { ...ENTRY, is: 'refused', final: false, ends: true, why: WHY }, { ...ENTRY, is: 'refused', final: true, ends: true, why: WHY },
+]
+const SENT: SentPage = { turn: 1, log: 'log', by: 'key', more: true, lasting: false, entries: OUTCOMES.map((outcome, i) => {
+  const why = 'why' in outcome ? outcome.why : null
+  return { id: String(i), at: i * 1e9, outcome, why: why === null ? null : { text: why, lang: i % 2 === 0 ? 'en' : '' }, sentence: { ...sentence('form', `Number ${i}`, i === 0 ? [['What', `${LONG}. `.repeat(20)]] : SHEET), confirm: i % 2 === 0 ? 'Send' : null } }
+}) }
+
 const which = new URLSearchParams(location.search), view = which.get('of') === 'radix' ? radixes : materials
 let model: Model = {}, sheet: PendingSheet | null = null, sheetOf = '', drawn = 0, trouble: string | null = null, tab = '', tell: (message: unknown) => void = () => {}, was: readonly string[] = [], used = 0, sent = 0
 const now = () => flat([...view(model), h('Typography', {}, `Heard: ${model['heard'] ?? 'nothing yet'} (${sent} sent)`)])
@@ -126,7 +137,7 @@ await show(document.getElementById('a')!, { extensions: {
     if (name === 'app.did') did(args[1] as number, args[2] as Did)
     if (name === 'app.confirm') confirm(args[1] as number, args[3] as number, args[4] as Did['read'])
     if (name === 'app.cancel') { sheet = null; trouble = null; draw(0) }
-    return name === 'app.others' ? { others: {}, chosen: null } : name === 'app.proofs' ? [] : null
+    return name === 'app.others' ? { others: {}, chosen: null } : name === 'app.proofs' ? [] : name === 'app.sent' ? SENT : null
   },
   subscribe(hear) { tell = hear; return () => {} },
 } }, { fallback: which.get('fallback') === '1' })

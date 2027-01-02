@@ -15,7 +15,7 @@ import { createRoot } from 'react-dom/client'
 import table from '../../lean/Ui/elements.json' with { type: 'json' }
 import radixTable from '../../lean/Ui/radix.json' with { type: 'json' }
 import type { HandlerKind, Inside, Node, PlaceKind, Read, Reason, SentenceField, Val } from '../app.js'
-import type { Asked, Did, PendingSheet, Others, Shown } from '../device.js'
+import type { Asked, Did, PendingSheet, Others, Shown, ToldOfSent } from '../device.js'
 import type { Elements, Kind, Shape, Table } from '../elements.js'
 import { proofLines, screenPart, summarize, type Part } from '../proofs.js'
 import * as extra from './extra.js'
@@ -23,6 +23,7 @@ import { FallbackView } from './fallback.js'
 import { Pictures, PicturesOf } from './pictures.js'
 import { Approvals, ApprovalSheet } from './approve.js'
 import { broughtIntoSight, byHand, DwellTracker, press, readable, watchPresses } from './seen.js'
+import { Sent, SentList } from './sent.js'
 import { themeOfLibrary, themeVars, type UiTheme } from './theme.js'
 import { VarsOf } from './vars.js'
 
@@ -663,10 +664,12 @@ export async function show(element: Element, session: Session, options: ScreenOp
       confirm: (count, sheetId, press, read) => { session.extensions.call('app.confirm', [tab, count, sheetId, press, read]).catch((error: unknown) => console.error(error)) },
       cancel: sheetId => { session.extensions.call('app.cancel', [tab, sheetId]).catch((error: unknown) => console.error(error)) },
     }, { fallback }), root = createRoot(element), pictures = new Pictures(async hash => await session.extensions.call('app.picture', [tab, hash]) as Uint8Array | null)
+    const sent = new SentList(most => session.extensions.call('app.sent', [tab, most]))
     const approvals = new Approvals((name, args) => session.extensions.call(name, args), tab, approval)
     let last = Promise.resolve()
     const deaf = session.extensions.subscribe(message => {
       if ((message as Partial<Asked> | null)?.askedOf === tab) { approvals.asked(message as Asked); return }
+      if ((message as Partial<ToldOfSent> | null)?.sentOf === tab) { sent.take(message as ToldOfSent); return }
       const shown = message as Shown
       if ((message as Partial<Shown> | null)?.tab === tab) last = last.then(async () => {
         if (!screen.isFallback) {
@@ -691,9 +694,11 @@ export async function show(element: Element, session: Session, options: ScreenOp
     // What is sent is what stood there, so nothing may put other words in their place. Dialogs and menus lie beside the element
     element.ownerDocument.body.setAttribute('translate', 'no')
     root.render([createElement(Whole, { key: 'app', screen, theme, vars, pictures, container: element, again: reload }), createElement(ApprovalSheet, { key: 'approval', approvals, vars }),
-      createElement(Languages, { key: 'languages', screen, pick: lang => { session.extensions.call('app.speak', [tab, reads(lang)]).catch((error: unknown) => console.error(error)) } }), createElement(OtherApps, { key: 'others', call: (name, args) => session.extensions.call(name, args) }),
+      createElement(Sent, { key: 'sent', list: sent }), createElement(Languages, { key: 'languages', screen, pick: lang => { session.extensions.call('app.speak', [tab, reads(lang)]).catch((error: unknown) => console.error(error)) } }), createElement(OtherApps, { key: 'others', call: (name, args) => session.extensions.call(name, args) }),
       createElement(Proofs, { key: 'proofs', screen, call: async () => await session.extensions.call('app.proofs', [tab]) as readonly Part[] })])
     try {
+      // Before there is an app, which may not come
+      await sent.ask(1)
       await session.extensions.call('app.open', [tab, reads()])
       await approvals.passkey()
     } catch (error) {
