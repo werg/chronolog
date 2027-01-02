@@ -1,7 +1,7 @@
 # Private computing (docs/PRIVATE_COMPUTE_PHASE2-4.md §7). Each crate stands by itself, so that its proofs can be made from it alone
 [workspace]
 resolver = "2"
-members = ["runs", "standing", "shares", "draw", "engine", "tasks-program"]
+members = ["runs", "standing", "shares", "draw", "engine", "outcome", "tasks-program", "groups-program"]
 
 [profile.release]
 # As rust/core has it: a new device loads the modules before it shows anything

@@ -24,6 +24,7 @@ const obligations: Readonly<Record<string, number>> = {
   'link_key.pv': 3,
   'sealed_run.pv': 6,
   'split_dealing.pv': 4,
+  'outcome_tokens.pv': 2,
   'standing_task.pv': 6,
 }
 const models = (readdirSync(cryptoDir, { recursive: true }) as string[]).filter(name => /\.(pv|spthy)$/u.test(name)).sort()
@@ -95,6 +96,16 @@ const controls: Readonly<Record<string, readonly NegativeControl[]>> = {
       with: 'in(net, reader : kempk);',
       refuted: ['not attacker(secretInput)', 'not attacker(outputOf((program, secretInput)))', 'Weak secret secretInput'],
     },
+  ],
+  'outcome_tokens.pv': [
+    // No slot in the word
+    { replace: 'letfun inWord(slot : bit) = slot.', with: 'letfun inWord(slot : bit) = zero.', refuted: ['event(Counts(draft, now, j, v, w)) ==> event(RunFor(draft, j, now))'] },
+    // One index for all attempts
+    { replace: '= (slot, attempt).', with: '= sameIndex.', refuted: ['event(Counts(draft, now, j, v, w)) ==> event(Said(draft, j, v, w))'] },
+    // One owner's secrets for all
+    { replace: 'letfun whose(o : owner) = o.', with: 'letfun whose(o : owner) = ownerX.', refuted: ['event(Counts(draft, now, j, v, w)) ==> event(Said(draft, j, v, w))', 'event(Counts(draft, now, j, v, w)) ==> event(RunFor(draft, j, now))'] },
+    // A second seat
+    { replace: 'letfun otherSeat(s : bitstring, r : coins) = nothing.', with: 'letfun otherSeat(s : bitstring, r : coins) = share(seatTwo, s, r).', refuted: ['event(Counts(draft, now, j, v, w)) ==> event(Said(draft, j, v, w))', 'event(Counts(draft, now, j, v, w)) ==> event(RunFor(draft, j, now))'] },
   ],
   'standing_task.pv': [
     // One key for all slots: whoever is shown one slot has the outputs of all

@@ -1,0 +1,21 @@
+[package]
+name = "chronolog-groups-program"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "The program `groups`: private runs that are split among three named seats (docs/PRIVATE_COMPUTE_PHASE2-4.md §6.6)"
+
+# The module is built with `node tools/build-groups-program.ts`, which asks for a cdylib by itself
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+# The form of `runs`, and what a domain asks at least
+runs = { path = "../runs", features = ["form"] }
+# Heads of CBOR
+chronolog-tree = { path = "../../core/tree" }
+sha2 = { version = "=0.10.9", default-features = false }
+
+[dev-dependencies]
+chronolog_shares = { path = "../shares", features = ["dealing"] }
