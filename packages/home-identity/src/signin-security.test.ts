@@ -24,15 +24,17 @@ import {
   hashPowers,
   HomeIdentity,
   isValidRelyingOrigin,
+  isValidRollAnchor,
   linkPowerIdHex,
   markToUuid,
-  MembershipRoll,
   memberUnnamedSeat,
   MINUTE,
   NO_END,
+  openZkSeatWitnessFromPublicSeats,
   placeMatchesRelyingOrigin,
   proveSeat,
   rollHandleCommitment,
+  RollHeadTracker,
   rollSubjectCommitment,
   signAgentPowerLink,
   signAgentSignIn,
@@ -42,16 +44,15 @@ import {
   signZkPseudonymSignIn,
   standingParentIdHex,
   verifyAgentPowerLinkSignature,
+  verifyLogRollHead,
   verifyNamedRight,
   verifyPowerRevocation,
-  verifyRollLog,
-  verifyRollLogEntry,
-  verifyRollPoint,
   verifySeatProof,
   verifySignInWithHome,
   verifyZkDeviceRevocation,
   verifyZkFacetCredential,
   type HomeSignInChallenge,
+  type LogRollAnchor,
   type MlDsaKeyPair,
   type NamedSignInAssertion,
   type NamedStandingParent,
@@ -61,6 +62,7 @@ import {
   type SignedPowerRevocation,
   type StandingAgentChain,
 } from './index.js'
+import { TestRollLog } from './roll-test.fixture.js'
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
@@ -86,7 +88,7 @@ describe('Sign in with Home security regressions', () => {
   it('rejects forged agent power links with wrong issuer key or mismatched agent key', async () => {
     const now = Date.now()
     const place = 'space/sec-delegation'
-    const roll = MembershipRoll.create('roll-sec-delegation')
+    const roll = TestRollLog.create('roll-sec-delegation', { atMs: now })
     const aliceDev = createDeviceIdentity('AliceLaptop')
     const attackerDev = createDeviceIdentity('Attacker')
     const agentDev = createDeviceIdentity('ForgedAgent')
@@ -117,8 +119,7 @@ describe('Sign in with Home security regressions', () => {
       rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
     const parent: NamedStandingParent = {
@@ -191,7 +192,7 @@ describe('Sign in with Home security regressions', () => {
   it('enforces lends: 0 on root powers and intermediate agents via rights.wasm', async () => {
     const now = Date.now()
     const place = 'space/sec-lends'
-    const roll = MembershipRoll.create('roll-sec-lends')
+    const roll = TestRollLog.create('roll-sec-lends', { atMs: now })
     const aliceDev = createDeviceIdentity('AliceLaptop')
     const agentDev = createDeviceIdentity('Agent0')
     const helperDev = createDeviceIdentity('Helper1')
@@ -221,8 +222,7 @@ describe('Sign in with Home security regressions', () => {
       rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
     const parent: NamedStandingParent = {
@@ -290,7 +290,7 @@ describe('Sign in with Home security regressions', () => {
   it('prevents Named sign-in accountId impersonation and handle tampering', async () => {
     const now = Date.now()
     const place = 'space/sec-named'
-    const roll = MembershipRoll.create('roll-sec-named')
+    const roll = TestRollLog.create('roll-sec-named', { atMs: now })
     const aliceDev = createDeviceIdentity('Alice')
     const bobDev = createDeviceIdentity('Bob')
 
@@ -336,8 +336,7 @@ describe('Sign in with Home security regressions', () => {
       rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
 
@@ -355,7 +354,7 @@ describe('Sign in with Home security regressions', () => {
       challenge,
       accountId: alice.home.accountId,
       handle: 'alice',
-      rollPoint: bobOpened.point,
+      rollHead: bobOpened.head,
       seatProof: bobOpened.shown,
       deviceKey: bobDev.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -369,7 +368,7 @@ describe('Sign in with Home security regressions', () => {
       challenge,
       accountId: alice.home.accountId,
       handle: 'alice',
-      rollPoint: bobOpened.point,
+      rollHead: bobOpened.head,
       seatProof: { ...bobOpened.shown, accountId: alice.home.accountId },
       deviceKey: bobDev.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -383,7 +382,7 @@ describe('Sign in with Home security regressions', () => {
       challenge,
       accountId: alice.home.accountId,
       handle: 'alice',
-      rollPoint: bobOpened.point,
+      rollHead: bobOpened.head,
       seatProof: {
         ...bobOpened.shown,
         accountId: alice.home.accountId,
@@ -401,7 +400,7 @@ describe('Sign in with Home security regressions', () => {
       challenge,
       accountId: alice.home.accountId,
       handle: 'alice',
-      rollPoint: aliceOpened.point,
+      rollHead: aliceOpened.head,
       seatProof: aliceOpened.shown,
       deviceKey: bobDev.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -415,7 +414,7 @@ describe('Sign in with Home security regressions', () => {
       challenge,
       accountId: alice.home.accountId,
       handle: 'alice',
-      rollPoint: aliceOpened.point,
+      rollHead: aliceOpened.head,
       seatProof: aliceOpened.shown,
       deviceKey: aliceDev.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -479,7 +478,7 @@ describe('Sign in with Home security regressions', () => {
       challenge,
       accountId: carol.home.accountId,
       handle: 'carol',
-      rollPoint: carolOpened.point,
+      rollHead: carolOpened.head,
       seatProof: carolOpened.shown,
       deviceKey: carolDev.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -493,7 +492,7 @@ describe('Sign in with Home security regressions', () => {
       challenge,
       accountId: carol.home.accountId,
       handle: 'admin',
-      rollPoint: carolOpened.point,
+      rollHead: carolOpened.head,
       seatProof: { ...carolOpened.shown, handle: 'admin' },
       deviceKey: carolDev.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -506,7 +505,7 @@ describe('Sign in with Home security regressions', () => {
       challenge,
       accountId: carol.home.accountId,
       handle: 'carol',
-      rollPoint: carolOpened.point,
+      rollHead: carolOpened.head,
       seatProof: { ...carolOpened.shown, handleSaltHex: '00'.repeat(32) },
       deviceKey: carolDev.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -518,13 +517,13 @@ describe('Sign in with Home security regressions', () => {
     roll.release()
   })
 
-  it('rejects stale RollPoints, stale validAtMinute, and unbounded seasonEndMs on ZK credentials', async () => {
+  it('rejects stale Roll heads, stale validAtMinute, and unbounded seasonEndMs on ZK credentials', async () => {
     const oldTime = Date.now() - 60 * DAY
     const now = oldTime + 60 * DAY
     const place = 'space/sec-freshness'
     const season = '2026-W40'
 
-    const roll = MembershipRoll.create('roll-sec-freshness')
+    const roll = TestRollLog.create('roll-sec-freshness', { atMs: oldTime })
     const laptop = createDeviceIdentity('Laptop')
     const bobDev = createDeviceIdentity('Bob')
 
@@ -572,14 +571,14 @@ describe('Sign in with Home security regressions', () => {
     const facetKey = deriveFacetDeviceKey(laptop.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season })
 
     // 1. Credential minted 60 days ago with seasonEndMs still in the future relative to `now`
-    const oldWitness = roll.openZkSeatWitness(0)
+    const oldWitness = roll.openZkSeatWitness(0, { throughMs: oldTime })
     const staleRollCred = await alice.home.mintZkFacetCredential({
       facetId: facet.facetId,
       targetDevice: { deviceId: laptop.deviceId, facetKeyPair: facetKey },
       place,
       season,
       seasonEndMs: now + 10 * DAY, // still future at `now`, within 31d of `now`
-      rollPoint: oldWitness.point,
+      rollHead: oldWitness.head,
       unnamed: oldWitness.unnamed,
       listWitness: oldWitness.listWitness,
       secrets: alice.secrets,
@@ -590,8 +589,7 @@ describe('Sign in with Home security regressions', () => {
       rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
 
@@ -601,18 +599,17 @@ describe('Sign in with Home security regressions', () => {
       { nowMs: now, expectedRp: RP },
     )
     expect(staleReplay.ok).toBe(false)
-    if (!staleReplay.ok) expect(staleReplay.reason).toBe('roll_point_stale')
+    if (!staleReplay.ok) expect(staleReplay.reason).toBe('roll_head_stale')
 
-    // 2. Fresh RollPoint, but prover cheated by proving validAtMinute = 30 days ago!
-    roll.signPoint(now)
-    const freshWitness = roll.openZkSeatWitness(0)
+    // 2. Fresh Roll head, but prover cheated by proving validAtMinute = 30 days ago!
+    const freshWitness = roll.openZkSeatWitness(0, { throughMs: now })
     const staleValidAtCred = await alice.home.mintZkFacetCredential({
       facetId: facet.facetId,
       targetDevice: { deviceId: laptop.deviceId, facetKeyPair: facetKey },
       place,
       season,
       seasonEndMs: now + 10 * DAY,
-      rollPoint: freshWitness.point,
+      rollHead: freshWitness.head,
       unnamed: freshWitness.unnamed,
       listWitness: freshWitness.listWitness,
       secrets: alice.secrets,
@@ -633,7 +630,7 @@ describe('Sign in with Home security regressions', () => {
       place,
       season,
       seasonEndMs: now + 3650 * DAY,
-      rollPoint: freshWitness.point,
+      rollHead: freshWitness.head,
       unnamed: freshWitness.unnamed,
       listWitness: freshWitness.listWitness,
       secrets: alice.secrets,
@@ -647,26 +644,26 @@ describe('Sign in with Home security regressions', () => {
     expect(unboundedRes.ok).toBe(false)
     if (!unboundedRes.ok) expect(unboundedRes.reason).toBe('season_duration_exceeded')
 
-    // 4. Stale RollPoint on Named sign-in is also rejected
+    // 4. Stale Roll head on Named sign-in is also rejected
     const oldNamedOpened = {
-      point: oldWitness.point,
+      head: oldWitness.head,
       shown: roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
         accountId: alice.home.accountId,
         subjectSalt: aliceSalt,
-      })!.shown,
+      }, { throughMs: oldTime })!.shown,
     }
     const staleNamedAssertion = signNamedSignIn({
       challenge: chNow,
       accountId: alice.home.accountId,
       handle: alice.home.handle,
-      rollPoint: oldNamedOpened.point,
+      rollHead: oldNamedOpened.head,
       seatProof: oldNamedOpened.shown,
       deviceKey: laptop.homeSigning,
       powers: DEFAULT_FACET_POWERS,
     })
     const staleNamedRes = await verifySignInWithHome(chNow, staleNamedAssertion, { nowMs: now, expectedRp: RP })
     expect(staleNamedRes.ok).toBe(false)
-    if (!staleNamedRes.ok) expect(staleNamedRes.reason).toBe('roll_point_stale')
+    if (!staleNamedRes.ok) expect(staleNamedRes.reason).toBe('roll_head_stale')
 
     roll.release()
   }, 30_000)
@@ -674,14 +671,14 @@ describe('Sign in with Home security regressions', () => {
   it('refuses malformed assertions, NaN power fields, and nested/corrupted chains without throwing', async () => {
     const now = Date.now()
     const place = 'space/sec-unwrap'
-    const roll = MembershipRoll.create('roll-sec-unwrap')
+    const roll = TestRollLog.create('roll-sec-unwrap', { atMs: now })
     const aliceDev = createDeviceIdentity('Laptop'), agentDev = createDeviceIdentity('Agent')
     const alice = HomeIdentity.create({ homeLogId: 'home-alice', accountId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', rollLogId: roll.rollLogId, seat: 0, primaryDevice: aliceDev, atMs: now })
     const aliceSalt = salt(9)
     roll.admitMember({ subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt), deviceKeyIdHex: aliceDev.homeSigning.keyIdHex, changingDigest: alice.changingDigest, lastingDigest: alice.lastingDigest, paidUntilMs: now + 30 * DAY, atMs: now })
-    const challenge = createSignInChallenge({ rp: RP, place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+    const challenge = createSignInChallenge({ rp: RP, place, rollAnchor: roll.anchor(), nowMs: now })
     const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: alice.home.accountId, subjectSalt: aliceSalt })!
-    const namedAssertion = signNamedSignIn({ challenge, accountId: alice.home.accountId, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: aliceDev.homeSigning, powers: DEFAULT_FACET_POWERS })
+    const namedAssertion = signNamedSignIn({ challenge, accountId: alice.home.accountId, handle: null, rollHead: opened.head, seatProof: opened.shown, deviceKey: aliceDev.homeSigning, powers: DEFAULT_FACET_POWERS })
     const parent: NamedStandingParent = { kind: 'named', rollLogId: roll.rollLogId, accountId: alice.home.accountId, devicePublicKeyHex: bytesToHex(aliceDev.homeSigning.publicKey) }
     const link0 = signAgentPowerLink({
       issuerKey: aliceDev.homeSigning,
@@ -709,7 +706,7 @@ describe('Sign in with Home security regressions', () => {
       {},
       { ...namedAssertion, kind: 'other' },
       { ...namedAssertion, powers: null },
-      { ...namedAssertion, rollPoint: undefined },
+      { ...namedAssertion, rollHead: undefined },
       { ...signedIn, chain: null },
       { ...signedIn, chain: { version: 1, parent: { kind: 'unknown' }, links: [link0] } },
       { ...signedIn, chain: { version: 1, parent, links: [null] } },
@@ -733,7 +730,7 @@ describe('Sign in with Home security regressions', () => {
   it('ends an agent before its power expires via SignedPowerRevocation, and enforces maxAgentDelegationMs', async () => {
     const now = Date.now()
     const place = 'space/sec-agent-end'
-    const roll = MembershipRoll.create('roll-sec-agent-end')
+    const roll = TestRollLog.create('roll-sec-agent-end', { atMs: now })
     const [laptop, agent, helper, stranger] = ['Laptop', 'Agent', 'Helper', 'Stranger'].map(label => createDeviceIdentity(label).homeSigning) as [MlDsaKeyPair, MlDsaKeyPair, MlDsaKeyPair, MlDsaKeyPair]
     const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
     const aliceSalt = salt(10)
@@ -762,9 +759,9 @@ describe('Sign in with Home security regressions', () => {
       return kept.some(r => r.targetKind === query.targetKind && r.targetIdHex === query.targetIdHex && verifyPowerRevocation(r, { endedBy: query.endedBy }).ok)
     }
     const signIn = async (links: readonly SignedAgentPowerLink[], agentKey: MlDsaKeyPair, limits: { readonly maxAgentDelegationMs?: number | null } = {}): Promise<string> => {
-      const challenge = createSignInChallenge({ rp: RP, place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now, ...limits })
+      const challenge = createSignInChallenge({ rp: RP, place, rollAnchor: roll.anchor(), nowMs: now, ...limits })
       const assertion = links.length === 0
-        ? signNamedSignIn({ challenge, accountId: 'alice', handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop, powers: DEFAULT_FACET_POWERS })
+        ? signNamedSignIn({ challenge, accountId: 'alice', handle: null, rollHead: opened.head, seatProof: opened.shown, deviceKey: laptop, powers: DEFAULT_FACET_POWERS })
         : signAgentSignIn({ challenge, chain: { version: 1, parent, links }, agentKey })
       const said = await verifySignInWithHome(challenge, assertion, {
         nowMs: now,
@@ -828,17 +825,26 @@ describe('Sign in with Home security regressions', () => {
     roll.release()
   })
 
-  it('writes one seat at a time into the same tree as a Roll that is made anew', () => {
+  it('verifies LogRollHead, PublicSeatsBundle, and RollHeadTracker consistently across every Roll transition', () => {
     const now = Date.now()
-    const roll = MembershipRoll.create('roll-sec-steps', new Uint8Array(32).fill(5))
+    const roll = TestRollLog.create('roll-sec-steps', { atMs: now })
+    const tracker = new RollHeadTracker(roll.anchor())
     const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
     const key = (n: number): string => n.toString(16).padStart(2, '0').repeat(32)
-    const same = (): void => {
-      const { authorityRootHex, seatsRootHex, seatsDepth, seatsCount, epoch, placeMs } = roll.latestPoint
-      const anew = MembershipRoll.fromPersisted(roll.exportState())
-      expect(anew.latestPoint).toMatchObject({ authorityRootHex, seatsRootHex, seatsDepth, seatsCount, epoch, placeMs })
-      expect(anew.exportPublicSeatsBundle().seats).toEqual(roll.exportPublicSeatsBundle().seats)
-      anew.release()
+    const checkTransition = (): void => {
+      const head = roll.exportHead()
+      const verified = tracker.verifyHead(head)
+      expect(verified.ok).toBe(true)
+      if (verified.ok) {
+        expect(verified.head.seatsRootHex).toBe(roll.seatsRootHex)
+        expect(verified.head.seatsCount).toBe(roll.seatCount)
+        expect(verified.head.epoch).toBe(roll.epoch)
+        expect(verified.head.batchEpoch).toBe(roll.batchEpoch)
+      }
+      if (roll.seatCount > 0) {
+        const opened = openZkSeatWitnessFromPublicSeats(roll.exportPublicSeatsBundle(), 0, roll.anchor())
+        expect(bytesToHex(opened.listWitness.root)).toBe(roll.seatsRootHex)
+      }
     }
     for (let n = 0; n < 5; n++) {
       roll.admitMember({
@@ -851,7 +857,7 @@ describe('Sign in with Home security regressions', () => {
         standing: n === 3,
         atMs: now + n,
       })
-      same()
+      checkTransition()
     }
     const steps = [
       () => roll.renewMembership(1, now + 9 * DAY, now + 10),
@@ -859,9 +865,9 @@ describe('Sign in with Home security regressions', () => {
       () => roll.setStanding(1, true, now + 12),
       () => roll.setStanding(3, false, now + 13),
       () => roll.addDevice(0, key(20), now + 14),
-      () => roll.rotateChangingSecret(3, digest(60), undefined, now + 15),
-      () => roll.rotateLastingSecret(0, digest(61), digest(62), key(20), now + 16),
-      () => roll.revokeMember(4, now + 17),
+      () => roll.rotateChangingAndCommit(3, digest(60), undefined, now + 15),
+      () => roll.rotateLastingAndCommit(0, digest(61), digest(62), key(20), now + 16),
+      () => roll.revokeAndCommit(4, now + 17),
       () => roll.reinstateMember(4, {
         newChangingDigest: digest(70),
         newLastingDigest: digest(71),
@@ -872,34 +878,21 @@ describe('Sign in with Home security regressions', () => {
         atMs: now + 18,
       }),
     ]
-    for (const step of steps) { step(); same() }
-    // A point is of the Roll as it is, and dated with its last change
-    expect(roll.latestPoint.atMs).toBe(now + 18)
-    expect(roll.latestPoint).toBe(roll.latestPoint)
-    // Given back, it still says what it commits to, and goes on
-    const { authorityRootHex } = roll.latestPoint
-    roll.release()
-    expect(roll.latestPoint.authorityRootHex).toBe(authorityRootHex)
-    roll.addDevice(1, key(21), now + 19)
-    same()
-    const replayed = MembershipRoll.fromLog(roll.log)
-    expect(replayed.latestPoint.authorityRootHex).toBe(roll.latestPoint.authorityRootHex)
-    replayed.release()
+    for (const step of steps) { step(); checkTransition() }
 
-    // Persisted state requires exact declared Roll audiences (no legacy/migration fallback defaults)
-    const persisted = roll.exportState()
-    const { [AUDIENCE_VOTING_MEMBER]: _missingLost, ...incompleteLost } = persisted.audienceLost
-    expect(() => MembershipRoll.fromPersisted({ ...persisted, audienceLost: incompleteLost })).toThrow(/ROLL_STATE_INVALID/)
-    const { [AUDIENCE_VOTING_MEMBER]: _missingLeft, ...incompleteLeft } = persisted.audienceLeft
-    expect(() => MembershipRoll.fromPersisted({ ...persisted, audienceLeft: incompleteLeft })).toThrow(/ROLL_STATE_INVALID/)
-    expect(() => MembershipRoll.fromPersisted({
-      ...persisted,
-      audienceLost: { ...persisted.audienceLost, vip_admin: 0 },
-    })).toThrow(/ROLL_STATE_INVALID/)
-    expect(() => MembershipRoll.fromPersisted({
-      ...persisted,
-      audienceLeft: { ...persisted.audienceLeft, vip_admin: [] },
-    })).toThrow(/ROLL_STATE_INVALID/)
+    // Restoring tracker state preserves seen epochs and step lineage
+    const restored = RollHeadTracker.fromState(tracker.exportState())
+    expect(restored.latestEpoch).toBe(roll.epoch)
+    expect(restored.latestBatchEpoch).toBe(roll.batchEpoch)
+    expect(restored.verifyHead(roll.exportHead()).ok).toBe(true)
+
+    // Invalid LogRollAnchors are refused cleanly
+    expect(isValidRollAnchor(roll.anchor())).toBe(true)
+    expect(isValidRollAnchor({ rollLogId: '' })).toBe(false)
+    expect(isValidRollAnchor({ rollLogId: roll.rollLogId, need: [2, 2] })).toBe(false)
+    expect(isValidRollAnchor({ rollLogId: roll.rollLogId, who: [] })).toBe(false)
+    expect(isValidRollAnchor({ rollLogId: roll.rollLogId, who: ['aa'.repeat(32), 'aa'.repeat(32)] })).toBe(false)
+    expect(isValidRollAnchor({ rollLogId: roll.rollLogId, fromStep: { number: 0, hash: '11'.repeat(32) } })).toBe(false)
 
     roll.release()
   })
@@ -907,7 +900,7 @@ describe('Sign in with Home security regressions', () => {
   it('takes no minute for another, and lets no credential outlast its grant', async () => {
     const now = Date.now()
     const place = 'space/sec-minutes'
-    const roll = MembershipRoll.create('roll-sec-minutes')
+    const roll = TestRollLog.create('roll-sec-minutes', { atMs: now })
     const dev = createDeviceIdentity('Laptop')
     const alice = HomeIdentity.create({ homeLogId: 'home-alice', accountId: 'abababab-abab-4bab-8bab-abababababab', rollLogId: roll.rollLogId, seat: 0, primaryDevice: dev, atMs: now })
     roll.admitMember({ subjectCommitment: rollSubjectCommitment(alice.home.accountId, salt(11)), deviceKeyIdHex: dev.homeSigning.keyIdHex, changingDigest: alice.changingDigest, lastingDigest: alice.lastingDigest, paidUntilMs: now + 30 * DAY, atMs: now })
@@ -918,13 +911,13 @@ describe('Sign in with Home security regressions', () => {
     const credential = await alice.home.mintZkFacetCredential({
       facetId: 'anon',
       targetDevice: { deviceId: dev.deviceId, facetKeyPair: deriveFacetDeviceKey(dev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season: 's' }) },
-      place, season: 's', seasonEndMs: now + 20 * DAY, publicSeatsBundle: roll.exportPublicSeatsBundle(), trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      place, season: 's', seasonEndMs: now + 20 * DAY, publicSeatsBundle: roll.exportPublicSeatsBundle(), rollAnchor: roll.anchor(),
       secrets: alice.secrets, validAtMs: now, runtime,
     })
     expect(credential.seasonEndMs).toBe(now + DAY)
 
-    const expected = { rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, place, audience: AUDIENCE_CURRENT_MEMBER, maxPseudonymsPerHuman: 1, nowMs: now, runtime }
-    expect(await verifyZkFacetCredential(credential, expected)).toEqual({ ok: true })
+    const expected = { rollAnchor: roll.anchor(), place, audience: AUDIENCE_CURRENT_MEMBER, maxPseudonymsPerHuman: 1, nowMs: now, runtime }
+    expect(await verifyZkFacetCredential(credential, expected)).toMatchObject({ ok: true })
     // A statement holds 32 bits of a minute: this one would be checked as a minute long ago, when a lapsed member still was one
     for (const validAtMinute of [credential.validAtMinute + 2 ** 32, credential.validAtMinute + 60, credential.validAtMinute + 0.5]) {
       expect(await verifyZkFacetCredential({ ...credential, validAtMinute }, expected)).toEqual({ ok: false, reason: 'membership_proof_stale' })
@@ -932,10 +925,10 @@ describe('Sign in with Home security regressions', () => {
     roll.release()
   })
 
-  it('keeps a revoked seat empty until reinstated, and continues a roll log only with its own key', () => {
+  it('keeps a revoked seat empty until reinstated, and refuses heads from any other genesis log', () => {
     const now = Date.now()
-    const seed = new Uint8Array(32).fill(7)
-    const roll = MembershipRoll.create('roll-sec-revoked', seed)
+    const roll = TestRollLog.create('roll-sec-revoked', { atMs: now })
+    const rogue = TestRollLog.create('roll-sec-rogue', { atMs: now })
     const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
     roll.admitMember({ subjectCommitment: rollSubjectCommitment('a', digest(10)), deviceKeyIdHex: '11'.repeat(32), changingDigest: digest(1), lastingDigest: digest(2), paidUntilMs: now + DAY, atMs: now })
     // Reinstate is refused on an active seat
@@ -946,37 +939,25 @@ describe('Sign in with Home security regressions', () => {
       preserveContinuousTenure: true,
       atMs: now,
     })).toThrow(/ROLL_SEAT_NOT_REVOKED/)
-    roll.revokeMember(0, now)
-    const entries = roll.log.length
+    roll.revokeAndCommit(0, now)
     expect(() => roll.renewMembership(0, now + DAY, now)).toThrow(/ROLL_SEAT_REVOKED/)
     expect(() => roll.setStanding(0, true, now)).toThrow(/ROLL_SEAT_REVOKED/)
     expect(() => roll.addDevice(0, '22'.repeat(32), now)).toThrow(/ROLL_SEAT_REVOKED/)
-    expect(() => roll.rotateChangingSecret(0, digest(3), undefined, now)).toThrow(/ROLL_SEAT_REVOKED/)
-    expect(() => roll.rotateLastingSecret(0, digest(3), digest(4), undefined, now)).toThrow(/ROLL_SEAT_REVOKED/)
-    expect(roll.log).toHaveLength(entries)
-    // Nor does a log that says otherwise, though its signer wrote it
-    const state = roll.exportState()
-    const unheeding = MembershipRoll.fromPersisted({ ...state, members: state.members.map(m => ({ ...m, revoked: false })) })
-    unheeding.renewMembership(0, now + DAY, now)
-    expect(() => MembershipRoll.fromLog(unheeding.log)).toThrow(/ROLL_SEAT_REVOKED/)
-    unheeding.release()
+    expect(() => roll.queueRotation({ seat: 0, kind: 'changing', newChangingDigest: digest(3) })).toThrow(/ROLL_SEAT_REVOKED/)
+    expect(() => roll.queueRevoke(0)).toThrow(/ROLL_SEAT_REVOKED/)
 
-    const unheedingStanding = MembershipRoll.fromPersisted({ ...state, members: state.members.map(m => ({ ...m, revoked: false })) })
-    unheedingStanding.setStanding(0, true, now)
-    expect(() => MembershipRoll.fromLog(unheedingStanding.log)).toThrow(/ROLL_SEAT_REVOKED/)
-    unheedingStanding.release()
+    // A head signed by a different genesis log cannot pass verification under `roll.anchor()`
+    expect(verifyLogRollHead(rogue.exportHead(), roll.anchor())).toEqual({ ok: false, reason: 'roll_mismatch' })
+    expect(verifyLogRollHead(roll.exportHead(), roll.anchor()).ok).toBe(true)
 
-    expect(() => MembershipRoll.fromLog(roll.log, { signerSeed: digest(9) })).toThrow(/ROLL_LOG_SIGNER_MISMATCH/)
-    const continued = MembershipRoll.fromLog(roll.log, { signerSeed: seed })
-    expect(continued.latestPoint.seatsRootHex).toBe(roll.latestPoint.seatsRootHex)
-    continued.release()
+    rogue.release()
     roll.release()
   })
 
-  it('rejects unrecognized audiences, missing trusted signer keys, and malformed hex without throwing', async () => {
+  it('rejects unrecognized audiences, invalid Roll anchors, and malformed hex without throwing', async () => {
     const now = Date.now()
     const place = 'space/sec-hygiene'
-    const roll = MembershipRoll.create('roll-sec-hygiene')
+    const roll = TestRollLog.create('roll-sec-hygiene', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
 
     const alice = HomeIdentity.create({
@@ -1014,28 +995,28 @@ describe('Sign in with Home security regressions', () => {
     expect(() => audienceForbiddenCohortMask('')).toThrow(/ROLL_AUDIENCE_UNKNOWN/)
     expect(roll.openNamedRight(0, laptop.homeSigning.keyIdHex, 'vip_admin', { accountId: alice.home.accountId, subjectSalt: aliceSalt })).toBeNull()
 
-    // 2. verifyRollPoint / verifyNamedRight require a non-empty trustedSignerPublicKeyHex
+    // 2. verifyLogRollHead / verifyNamedRight require a valid LogRollAnchor
     const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: alice.home.accountId, subjectSalt: aliceSalt })!
-    expect(verifyRollPoint(opened.point, '')).toBe(false)
-    expect(verifyRollPoint(opened.point, undefined as unknown as string)).toBe(false)
+    expect(verifyLogRollHead(opened.head, { rollLogId: '' })).toEqual({ ok: false, reason: 'invalid_roll_anchor' })
+    expect(verifyLogRollHead(opened.head, undefined as unknown as LogRollAnchor)).toEqual({ ok: false, reason: 'invalid_roll_anchor' })
     expect(
       verifyNamedRight(
-        opened.point,
+        opened.head,
         { audience: AUDIENCE_CURRENT_MEMBER, deviceKeyIdHex: laptop.homeSigning.keyIdHex, atMs: now },
         opened.shown,
-        '',
+        { rollLogId: '' },
       ),
     ).toBeNull()
 
     // 3. Malformed hex inputs never throw uncaught exceptions
-    expect(verifyRollPoint({ ...opened.point, signatureHex: 'not-valid-hex!!' }, roll.signerPublicKeyHex)).toBe(false)
-    expect(verifyRollLogEntry({ ...roll.log[0]!, signatureHex: 'zz' }, roll.signerPublicKeyHex)).toBe(false)
+    expect(verifyLogRollHead({ ...opened.head, shownHex: 'not-valid-hex!!' }, roll.anchor())).toEqual({ ok: false, reason: 'malformed_roll_head' })
+    expect(verifyLogRollHead({ ...opened.head, seatsRootHex: 'zz' }, roll.anchor())).toEqual({ ok: false, reason: 'malformed_roll_head' })
     expect(
       verifyNamedRight(
-        opened.point,
+        opened.head,
         { audience: AUDIENCE_CURRENT_MEMBER, deviceKeyIdHex: 'odd-len-abc', atMs: now },
         { ...opened.shown, proofHex: 'not-hex!' },
-        roll.signerPublicKeyHex,
+        roll.anchor(),
       ),
     ).toBeNull()
 
@@ -1062,15 +1043,14 @@ describe('Sign in with Home security regressions', () => {
       rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
     const namedAssertion = signNamedSignIn({
       challenge: ch,
       accountId: alice.home.accountId,
       handle: alice.home.handle,
-      rollPoint: opened.point,
+      rollHead: opened.head,
       seatProof: opened.shown,
       deviceKey: laptop.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -1086,8 +1066,8 @@ describe('Sign in with Home security regressions', () => {
     const confinedPowers = [give(['*'], place)]
     const badZkAudience = await verifyZkFacetCredential(
       {
-        version: 1,
-        rollPoint: opened.point,
+        version: 2,
+        rollHead: opened.head,
         audience: 'vip_admin',
         place,
         facetSlot: 0,
@@ -1105,8 +1085,7 @@ describe('Sign in with Home security regressions', () => {
         proofHex: 'zz',
       },
       {
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         place,
         audience: 'vip_admin',
         maxPseudonymsPerHuman: 1,
@@ -1118,8 +1097,8 @@ describe('Sign in with Home security regressions', () => {
 
     const badZkHex = await verifyZkFacetCredential(
       {
-        version: 1,
-        rollPoint: opened.point,
+        version: 2,
+        rollHead: opened.head,
         audience: AUDIENCE_CURRENT_MEMBER,
         place,
         facetSlot: 0,
@@ -1137,8 +1116,7 @@ describe('Sign in with Home security regressions', () => {
         proofHex: 'zz-not-hex',
       },
       {
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         place,
         audience: AUDIENCE_CURRENT_MEMBER,
         maxPseudonymsPerHuman: 1,
@@ -1149,8 +1127,8 @@ describe('Sign in with Home security regressions', () => {
 
     const badRevocation = await verifyZkDeviceRevocation(
       {
-        version: 1,
-        rollPoint: opened.point,
+        version: 2,
+        rollHead: opened.head,
         audience: 'vip_admin',
         place,
         facetSlot: 0,
@@ -1163,8 +1141,7 @@ describe('Sign in with Home security regressions', () => {
         proofHex: 'zz',
       },
       {
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         place,
         audience: 'vip_admin',
       },
@@ -1174,8 +1151,8 @@ describe('Sign in with Home security regressions', () => {
 
     const badRevocationHex = await verifyZkDeviceRevocation(
       {
-        version: 1,
-        rollPoint: opened.point,
+        version: 2,
+        rollHead: opened.head,
         audience: AUDIENCE_CURRENT_MEMBER,
         place,
         facetSlot: 0,
@@ -1188,8 +1165,7 @@ describe('Sign in with Home security regressions', () => {
         proofHex: 'not-hex!',
       },
       {
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         place,
         audience: AUDIENCE_CURRENT_MEMBER,
       },
@@ -1200,12 +1176,12 @@ describe('Sign in with Home security regressions', () => {
     roll.release()
   })
 
-  it('forbids COHORT_AGENT in-circuit for human ZK sign-in/revocation and rejects validAtMinute backdated before RollPoint', async () => {
+  it('forbids COHORT_AGENT in-circuit for human ZK sign-in/revocation and rejects validAtMinute backdated before Roll head', async () => {
     const now = Date.now()
     const place = 'space/sec-agent-cohort'
     const season = '2026-W52'
     const seasonEndMs = now + 20 * DAY
-    const roll = MembershipRoll.create('roll-sec-agent-cohort')
+    const roll = TestRollLog.create('roll-sec-agent-cohort', { atMs: now })
     const humanDev = createDeviceIdentity('HumanLaptop')
     const agentSeatDev = createDeviceIdentity('AgentSeatLaptop')
 
@@ -1274,7 +1250,7 @@ describe('Sign in with Home security regressions', () => {
         season,
         seasonEndMs,
         audience,
-        rollPoint: humanWit.point,
+        rollHead: humanWit.head,
         unnamed: humanWit.unnamed,
         listWitness: humanWit.listWitness,
         secrets: human.secrets,
@@ -1282,14 +1258,13 @@ describe('Sign in with Home security regressions', () => {
         runtime: spyRuntime,
       })
       expect(await verifyZkFacetCredential(cred, {
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         place,
         audience,
         maxPseudonymsPerHuman: 1,
         nowMs: now,
         runtime: spyRuntime,
-      })).toEqual({ ok: true })
+      })).toMatchObject({ ok: true })
       const stmt = seenStatements.at(-1)!
       const view = new DataView(stmt.buffer, stmt.byteOffset, stmt.byteLength)
       expect(view.getBigUint64(99, true)).toBe(audienceCohortMask(audience))
@@ -1301,7 +1276,7 @@ describe('Sign in with Home security regressions', () => {
         seasonEndMs,
         audience,
         targetDeviceKeyIdHex: humanKey.keyIdHex,
-        rollPoint: humanWit.point,
+        rollHead: humanWit.head,
         unnamed: humanWit.unnamed,
         listWitness: humanWit.listWitness,
         rotatedSecrets: human.secrets,
@@ -1309,23 +1284,21 @@ describe('Sign in with Home security regressions', () => {
         runtime: spyRuntime,
       })
       expect(await verifyZkDeviceRevocation(rev, {
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         place,
         audience,
         nowMs: now,
         runtime: spyRuntime,
-      })).toEqual({ ok: true })
+      })).toMatchObject({ ok: true })
       const revStmt = seenStatements.at(-1)!
       const revView = new DataView(revStmt.buffer, revStmt.byteOffset, revStmt.byteLength)
       expect(revView.getBigUint64(99, true)).toBe(audienceCohortMask(audience))
       expect(revView.getBigUint64(107, true)).toBe(1n << BigInt(COHORT_AGENT))
 
-      // 2. Backdating validAtMinute before rollPoint.atMs - CLOCK_SKEW_MS (even within maxRollAgeMs = 7d) is refused!
+      // 2. Backdating validAtMinute before rollHead.throughMs - CLOCK_SKEW_MS (even within maxRollAgeMs = 7d) is refused!
       const backdatedMin = Math.floor((now - 2 * DAY) / 60_000)
       expect(await verifyZkFacetCredential({ ...cred, validAtMinute: backdatedMin }, {
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         place,
         audience,
         maxPseudonymsPerHuman: 1,
@@ -1333,8 +1306,7 @@ describe('Sign in with Home security regressions', () => {
         runtime: spyRuntime,
       })).toEqual({ ok: false, reason: 'membership_proof_stale' })
       expect(await verifyZkDeviceRevocation({ ...rev, validAtMinute: backdatedMin }, {
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         place,
         audience,
         nowMs: now,
@@ -1342,7 +1314,7 @@ describe('Sign in with Home security regressions', () => {
       })).toEqual({ ok: false, reason: 'membership_proof_stale' })
     }
 
-    // 2b. membershipValidUntilMs is bounded by the earlier of rollPoint.atMs and validAtMinute * MINUTE
+    // 2b. membershipValidUntilMs is bounded by the earlier of rollHead.throughMs and validAtMinute * MINUTE
     const slightlyEarlierMin = Math.floor((now - 3 * 60_000) / 60_000)
     const mockCred = await human.home.mintZkFacetCredential({
       facetId: 'anon',
@@ -1351,7 +1323,7 @@ describe('Sign in with Home security regressions', () => {
       season,
       seasonEndMs,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollPoint: humanWit.point,
+      rollHead: humanWit.head,
       unnamed: humanWit.unnamed,
       listWitness: humanWit.listWitness,
       secrets: human.secrets,
@@ -1362,8 +1334,7 @@ describe('Sign in with Home security regressions', () => {
       rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
     const boundRes = await verifySignInWithHome(
@@ -1382,8 +1353,7 @@ describe('Sign in with Home security regressions', () => {
         rp: RP,
         place,
         audience,
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         nowMs: now,
       })
 
@@ -1395,7 +1365,7 @@ describe('Sign in with Home security regressions', () => {
         season,
         seasonEndMs,
         audience,
-        rollPoint: humanWit.point,
+        rollHead: humanWit.head,
         unnamed: humanWit.unnamed,
         listWitness: humanWit.listWitness,
         secrets: human.secrets,
@@ -1411,7 +1381,7 @@ describe('Sign in with Home security regressions', () => {
         season,
         seasonEndMs,
         audience,
-        rollPoint: agentWit.point,
+        rollHead: agentWit.head,
         unnamed: agentWit.unnamed,
         listWitness: agentWit.listWitness,
         secrets: agentHome.secrets,
@@ -1481,8 +1451,8 @@ describe('Sign in with Home security regressions', () => {
         purpose: revPurpose,
       })
       const forgedRevCheck = await verifyZkDeviceRevocation({
-        version: 1,
-        rollPoint: agentWit.point,
+        version: 2,
+        rollHead: agentWit.head,
         audience,
         place,
         facetSlot: agentFacet.slot,
@@ -1494,8 +1464,7 @@ describe('Sign in with Home security regressions', () => {
         memberSinceMaxMinute: 0xffff_ffff,
         proofHex: bytesToHex(forgedRevBundle.proof),
       }, {
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         place,
         audience,
         nowMs: now,
@@ -1555,7 +1524,7 @@ describe('Sign in with Home security regressions', () => {
     expect(placeMatchesRelyingOrigin('http://namlu.example', rpNamlu)).toBe(false)
     expect(placeMatchesRelyingOrigin('https://[broken', rpNamlu)).toBe(false)
 
-    const roll = MembershipRoll.create('roll-sec-rp')
+    const roll = TestRollLog.create('roll-sec-rp', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const agentDev = createDeviceIdentity('Agent')
     const alice = HomeIdentity.create({
@@ -1582,15 +1551,13 @@ describe('Sign in with Home security regressions', () => {
     expect(() => createSignInChallenge({
       rp: 'http://evil.example',
       place,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })).toThrow(/HOME_RP_INVALID/)
     expect(() => createSignInChallenge({
       rp: rpEvil,
       place: 'https://namlu.example',
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })).toThrow(/HOME_PLACE_RP_MISMATCH/)
 
@@ -1599,8 +1566,7 @@ describe('Sign in with Home security regressions', () => {
       rp: rpNamlu,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
     // Same nonce, same place, different relying origin!
@@ -1616,7 +1582,7 @@ describe('Sign in with Home security regressions', () => {
       challenge: chEvil,
       accountId: alice.home.accountId,
       handle: null,
-      rollPoint: opened.point,
+      rollHead: opened.head,
       seatProof: opened.shown,
       deviceKey: laptop.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -1652,7 +1618,7 @@ describe('Sign in with Home security regressions', () => {
       season,
       seasonEndMs: now + 7 * DAY,
       publicSeatsBundle: roll.exportPublicSeatsBundle(),
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       secrets: alice.secrets,
       validAtMs: now,
       runtime,
@@ -1703,7 +1669,7 @@ describe('Sign in with Home security regressions', () => {
       challenge: forgedCh,
       accountId: alice.home.accountId,
       handle: null,
-      rollPoint: opened.point,
+      rollHead: opened.head,
       seatProof: opened.shown,
       deviceKey: laptop.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -1736,15 +1702,14 @@ describe('Sign in with Home security regressions', () => {
       rp: rpNamlu,
       place: 'https://namlu.example/login',
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
     const originAssertion = signNamedSignIn({
       challenge: originCh,
       accountId: alice.home.accountId,
       handle: null,
-      rollPoint: opened.point,
+      rollHead: opened.head,
       seatProof: opened.shown,
       deviceKey: laptop.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -1757,7 +1722,7 @@ describe('Sign in with Home security regressions', () => {
     roll.release()
   })
 
-  it('stores zero account id, handle, homeLogId, or unsalted digests in MembershipRoll entries, state, and bundles', () => {
+  it('stores zero account id, handle, homeLogId, or unsalted digests in Roll heads, member records, and bundles', () => {
     const now = Date.now()
     const accountId = '99999999-9999-4999-8999-999999999999'
     const handle = 'secret_alice_handle'
@@ -1769,8 +1734,8 @@ describe('Sign in with Home security regressions', () => {
     const laptop = createDeviceIdentity('Laptop')
     const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 
-    const rollA = MembershipRoll.create('roll-pii-a')
-    const rollB = MembershipRoll.create('roll-pii-b')
+    const rollA = TestRollLog.create('roll-pii-a', { atMs: now })
+    const rollB = TestRollLog.create('roll-pii-b', { atMs: now })
 
     const subjA = rollSubjectCommitment(accountId, subjectSaltA)
     const subjB = rollSubjectCommitment(accountId, subjectSaltB)
@@ -1815,10 +1780,11 @@ describe('Sign in with Home security regressions', () => {
       atMs: now + 1000,
     })).toThrow(/ROLL_MEMBER_EXISTS/)
 
-    // Scan serialized log, persisted state, and public bundle for ZERO PII and ZERO salts / unsalted digests
+    // Scan serialized head, member record, and public bundle for ZERO PII and ZERO salts / unsalted digests
+    const member0 = rollA.getMember(0)!
     const dumps = [
-      JSON.stringify(rollA.log),
-      JSON.stringify(rollA.exportState()),
+      JSON.stringify(rollA.exportHead()),
+      JSON.stringify(member0),
       JSON.stringify(rollA.exportPublicSeatsBundle()),
     ]
     const forbidden = [
@@ -1836,11 +1802,8 @@ describe('Sign in with Home security regressions', () => {
       }
     }
 
-    const member0 = rollA.getMember(0)!
-    const admitAction = rollA.log[0]!.action
     for (const key of ['accountId', 'handle', 'homeLogId']) {
       expect(key in member0).toBe(false)
-      expect(key in admitAction).toBe(false)
     }
 
     expect(rollA.findMemberBySubjectCommitment(bytesToHex(subjA))?.seat).toBe(0)
@@ -1848,9 +1811,9 @@ describe('Sign in with Home security regressions', () => {
     rollB.release()
   })
 
-  it('supports set_standing and same-seat reinstate with secret rotation, tenure rules, and deterministic replay', async () => {
+  it('supports set_standing and same-seat reinstate with secret rotation, tenure rules, and log-signed head verification', async () => {
     const t0 = Math.floor(Date.now() / MINUTE) * MINUTE - 60 * DAY
-    const roll = MembershipRoll.create('roll-sec-lifecycle')
+    const roll = TestRollLog.create('roll-sec-lifecycle', { atMs: t0 })
     const devOld = createDeviceIdentity('OldLaptop')
     const devNew = createDeviceIdentity('RecoveredLaptop')
     const agentDev = createDeviceIdentity('Bot')
@@ -1988,7 +1951,7 @@ describe('Sign in with Home security regressions', () => {
 
     // 2. Revoke seat 0 (e.g., account recovery), then reinstate ON THE EXACT SAME SEAT within grace window
     const tRevoke = t0 + 45 * DAY
-    roll.revokeMember(0, tRevoke)
+    roll.revokeAndCommit(0, tRevoke)
     expect(roll.getMember(0)?.revoked).toBe(true)
     expect(roll.seatCount).toBe(2)
 
@@ -2078,7 +2041,7 @@ describe('Sign in with Home security regressions', () => {
 
     // 3. Revoke again and reinstate with preserveContinuousTenure: false (unban) + rotated s_lasting
     const tRevoke2 = tReinstate1 + 2 * DAY
-    roll.revokeMember(0, tRevoke2)
+    roll.revokeAndCommit(0, tRevoke2)
     const tUnban = tRevoke2 + DAY // even 1 day later, preserveContinuousTenure=false resets tenure!
     const freshChanging2 = globalThis.crypto.getRandomValues(new Uint8Array(32))
     const freshLasting2 = globalThis.crypto.getRandomValues(new Uint8Array(32))
@@ -2125,7 +2088,7 @@ describe('Sign in with Home security regressions', () => {
 
     // 4. Revoke + reinstate with preserveContinuousTenure: true BEYOND grace window still resets tenure!
     const tRevoke3 = tUnban + 10 * DAY
-    roll.revokeMember(0, tRevoke3)
+    roll.revokeAndCommit(0, tRevoke3)
     const tLateRecover = tRevoke3 + (GRACE_WINDOW_MIN + 1) * MINUTE
     const reinstatedLate = roll.reinstateMember(0, {
       newChangingDigest: memberChanging(globalThis.crypto.getRandomValues(new Uint8Array(32))),
@@ -2139,7 +2102,7 @@ describe('Sign in with Home security regressions', () => {
     // 5. Agent seat cannot escalate to human / COHORT_VOTING_MEMBER via revoke + reinstate!
     const tBotRevoke = tLateRecover + MINUTE
     const tBotReinstate = tLateRecover + 2 * MINUTE
-    roll.revokeMember(1, tBotRevoke)
+    roll.revokeAndCommit(1, tBotRevoke)
     const botReinstated = roll.reinstateMember(1, {
       newChangingDigest: memberChanging(globalThis.crypto.getRandomValues(new Uint8Array(32))),
       deviceKeyIdHex: agentDev.homeSigning.keyIdHex,
@@ -2152,20 +2115,25 @@ describe('Sign in with Home security regressions', () => {
     expect(botReinstated.verifiedHuman).toBe(false)
     expect((memberUnnamedSeat(botReinstated).ending & (1n << BigInt(COHORT_VOTING_MEMBER)))).toBe(0n)
 
-    // 6. Deterministic log replay reproduces exact authority & seats roots across all actions
-    expect(verifyRollLog(roll.log, roll.signerPublicKeyHex).ok).toBe(true)
-    const replayed = MembershipRoll.fromLog(roll.log, { trustedSignerPublicKeyHex: roll.signerPublicKeyHex })
-    expect(replayed.latestPoint.authorityRootHex).toBe(roll.latestPoint.authorityRootHex)
-    expect(replayed.latestPoint.seatsRootHex).toBe(roll.latestPoint.seatsRootHex)
-    expect(replayed.seatCount).toBe(roll.seatCount)
-    replayed.release()
+    // 6. Log-signed head verifies final batchEpoch, seatCount, and seatsRoot across all actions
+    const finalCheck = verifyLogRollHead(
+      roll.exportHead({ throughMs: tBotReinstate }),
+      roll.anchor(),
+      { nowMs: tBotReinstate, minRollBatchEpoch: 4 },
+    )
+    expect(finalCheck.ok).toBe(true)
+    if (finalCheck.ok) {
+      expect(finalCheck.head.seatsRootHex).toBe(roll.seatsRootHex)
+      expect(finalCheck.head.seatsCount).toBe(roll.seatCount)
+      expect(finalCheck.head.batchEpoch).toBe(4)
+    }
     roll.release()
   }, 60_000)
 
   it('enforces composite COHORT_VOTING_MEMBER, continuous-membership tenure grace window, and govPurposeHash binding', async () => {
     // Minute-aligned origin so boundary arithmetic is exact
     const t0 = Math.floor((Date.now() - 200 * DAY) / MINUTE) * MINUTE
-    const roll = MembershipRoll.create('roll-sec-voting')
+    const roll = TestRollLog.create('roll-sec-voting', { atMs: t0 })
     const aliceDev = createDeviceIdentity('Alice')
     const bobDev = createDeviceIdentity('BobUnpaid')
     const botDev = createDeviceIdentity('PaidAgent')
@@ -2460,8 +2428,8 @@ describe('Sign in with Home security regressions', () => {
       season: 's',
       seasonEndMs: tLapsed + 7 * DAY,
       audience: AUDIENCE_VOTING_MEMBER,
-      publicSeatsBundle: roll.exportPublicSeatsBundle(),
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      publicSeatsBundle: roll.exportPublicSeatsBundle({ throughMs: tLapsed }),
+      rollAnchor: roll.anchor(),
       secrets: alice.secrets,
       validAtMs: tLapsed,
       runtime: fakeRuntime,
@@ -2470,8 +2438,7 @@ describe('Sign in with Home security regressions', () => {
       rp: RP,
       place: 'space/gov',
       audience: AUDIENCE_VOTING_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       memberSinceMaxMinute: Math.floor((tLapsed - 30 * DAY) / MINUTE),
       nowMs: tLapsed,
     })

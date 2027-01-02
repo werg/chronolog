@@ -19,7 +19,6 @@ import {
   isMeant,
   linkPowerIdHex,
   markToUuid,
-  MembershipRoll,
   NOT_HELD,
   rollSubjectCommitment,
   signAgentPowerLink,
@@ -35,6 +34,7 @@ import {
   verifySignInWithHome,
   verifyZkDeviceRevocation,
   type HomeSignInChallenge,
+  type LogRollAnchor,
   type MlDsaKeyPair,
   type NamedStandingParent,
   type Narrowing,
@@ -47,12 +47,15 @@ import {
   type ZkFacetCredential,
   type ZkPseudonymStandingParent,
 } from './index.js'
+import { TestRollLog } from './roll-test.fixture.js'
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
 const RP = 'https://namlu.test'
 const PLACE = 'space/x'
 const ALICE = '11111111-1111-4111-8111-111111111111'
+const FAKE_ROLL_ID = 'ab'.repeat(32)
+const FAKE_ROLL_ANCHOR: LogRollAnchor = { rollLogId: FAKE_ROLL_ID }
 
 const give = (may: readonly string[], at = '/', more: Partial<Omit<Power, 'who' | 'may' | 'at'>> = {}): Power => ({
   who: GUEST,
@@ -101,8 +104,7 @@ function setup(place = PLACE) {
   const challenge = (more: Partial<Parameters<typeof createSignInChallenge>[0]> = {}): HomeSignInChallenge => createSignInChallenge({
     rp: RP,
     place,
-    rollLogId: 'roll',
-    trustedRollSignerPublicKeyHex: 'ab'.repeat(32),
+    rollAnchor: FAKE_ROLL_ANCHOR,
     nowMs: now,
     ...more,
   })
@@ -150,7 +152,7 @@ describe('attacks on standing agent chains', () => {
       expect(res).toEqual({ ok: false, reason: 'agent_account_invalid' })
     }
     // A person's own device is no more trusted with it than an agent is
-    const named = { kind: 'named', rollLogId: 'roll', accountId: ALICE, devicePublicKeyHex: hex(issuer) } as const
+    const named = { kind: 'named', rollLogId: FAKE_ROLL_ID, accountId: ALICE, devicePublicKeyHex: hex(issuer) } as const
     const stolen = forge(issuer, standingParentIdHex(named), { agent, agentAccountId: ownAccount(victim), issuedAtMs: now - 1, powers: [lend(['read'], PLACE, { until: now + HOUR })] })
     const res = await verify(challenge(), { version: 1, parent: named, links: [stolen] }, agent, { ...options, verifyNamedDevice: () => ({ validUntilMs: now + DAY }) })
     expect(res).toEqual({ ok: false, reason: 'agent_account_invalid' })
@@ -232,7 +234,7 @@ describe('attacks on standing agent chains', () => {
   it('holds a named standing parent to the roll epoch that the challenge asks for', async () => {
     const { now, issuer, challenge, options } = setup()
     const agent = key('Agent')
-    const parent = { kind: 'named', rollLogId: 'roll', accountId: ALICE, devicePublicKeyHex: hex(issuer) } as const
+    const parent = { kind: 'named', rollLogId: FAKE_ROLL_ID, accountId: ALICE, devicePublicKeyHex: hex(issuer) } as const
     const link0 = signAgentPowerLink({ issuerKey: issuer, parent, agentPublicKey: agent.publicKey, label: 'a', issuedAtMs: now - 1, powers: [lend(['read'], PLACE, { until: now + HOUR })] })
     const chain: StandingAgentChain = { version: 1, parent, links: [link0] }
     const ch = challenge({ minRollEpoch: 10 })
@@ -257,7 +259,7 @@ describe('attacks on standing agent chains', () => {
   it('signs the label of a pseudonym and ends its rights with its membership proof', async () => {
     const now = Date.now()
     const season = '2027-W01'
-    const roll = MembershipRoll.create('roll-adversarial-zk')
+    const roll = TestRollLog.create('roll-adversarial-zk', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const agent = key('AnonAgent')
     const alice = HomeIdentity.create({ homeLogId: 'home', accountId: ALICE, rollLogId: roll.rollLogId, seat: 0, primaryDevice: laptop, atMs: now })
@@ -280,12 +282,12 @@ describe('attacks on standing agent chains', () => {
       season,
       seasonEndMs: now + 14 * DAY,
       publicSeatsBundle: roll.exportPublicSeatsBundle(),
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       secrets: alice.secrets,
       validAtMs: now,
       runtime,
     })
-    const ch = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+    const ch = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), nowMs: now })
     const options: VerifySignInOptions = { nowMs: now, expectedRp: RP, runtime, isRevoked: () => false }
 
     const signed = signZkPseudonymSignIn({ challenge: ch, credential, deviceFacetKey: facetKey, displayLabel: 'me' })
@@ -310,7 +312,7 @@ describe('attacks on standing agent chains', () => {
   it('rejects non-canonical uppercase hex so markHex, keys, and revocations cannot be bypassed', async () => {
     const now = Date.now()
     const season = '2027-W01'
-    const roll = MembershipRoll.create('roll-adversarial-hex')
+    const roll = TestRollLog.create('roll-adversarial-hex', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const agent = key('AnonAgent')
     const aliceSalt = new Uint8Array(32).fill(7)
@@ -335,14 +337,14 @@ describe('attacks on standing agent chains', () => {
       season,
       seasonEndMs: now + 14 * DAY,
       publicSeatsBundle: roll.exportPublicSeatsBundle(),
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       secrets: alice.secrets,
       validAtMs: now,
       runtime,
     })
     const upperMark = cred.markHex.toUpperCase()
     expect(upperMark).not.toBe(cred.markHex)
-    const ch = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+    const ch = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), nowMs: now })
 
     let barChecks = 0
     const barredOpts: VerifySignInOptions = {
@@ -363,7 +365,7 @@ describe('attacks on standing agent chains', () => {
     const signedGood = signZkPseudonymSignIn({ challenge: ch, credential: cred, deviceFacetKey: facetKey })
     expect(await verifySignInWithHome(ch, { ...signedGood, signatureHex: signedGood.signatureHex.toUpperCase() }, barredOpts)).toEqual({ ok: false, reason: 'malformed_hex' })
     expect(await verifySignInWithHome(ch, { ...signedGood, credential: { ...cred, proofHex: cred.proofHex.toUpperCase() } }, barredOpts)).toEqual({ ok: false, reason: 'malformed_hex' })
-    expect(await verifySignInWithHome(ch, { ...signedGood, credential: { ...cred, rollPoint: { ...cred.rollPoint, signatureHex: cred.rollPoint.signatureHex.toUpperCase() } } }, barredOpts)).toEqual({ ok: false, reason: 'malformed_hex' })
+    expect(await verifySignInWithHome(ch, { ...signedGood, credential: { ...cred, rollHead: { ...cred.rollHead, shownHex: cred.rollHead.shownHex.toUpperCase() } } }, barredOpts)).toEqual({ ok: false, reason: 'malformed_roll_head' })
     expect(await verifySignInWithHome(ch, { ...signedGood, credential: { ...cred, deviceFacetPublicKeyHex: cred.deviceFacetPublicKeyHex.toUpperCase() } }, barredOpts)).toEqual({ ok: false, reason: 'malformed_hex' })
 
     // ZkPseudonymStandingParent with uppercased markHex cannot bypass isMarkBarred
@@ -382,13 +384,12 @@ describe('attacks on standing agent chains', () => {
       targetDeviceKeyIdHex: facetKey.keyIdHex,
       rotatedSecrets: alice.secrets,
       publicSeatsBundle: roll.exportPublicSeatsBundle(),
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       validAtMs: now,
       runtime,
     })
     expect(await verifyZkDeviceRevocation({ ...zkRev, markHex: zkRev.markHex.toUpperCase() }, {
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       place: PLACE,
       nowMs: now,
       runtime,
@@ -404,9 +405,9 @@ describe('attacks on standing agent chains', () => {
     expect(verifyPowerRevocation({ ...pRev, signatureHex: pRev.signatureHex.toUpperCase() }, { endedBy: [agent.keyIdHex] })).toEqual({ ok: false, reason: 'malformed_hex' })
 
     const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: ALICE, subjectSalt: aliceSalt })!
-    const namedSigned = signNamedSignIn({ challenge: ch, accountId: ALICE, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
+    const namedSigned = signNamedSignIn({ challenge: ch, accountId: ALICE, handle: null, rollHead: opened.head, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
     expect(await verifySignInWithHome(ch, { ...namedSigned, devicePublicKeyHex: namedSigned.devicePublicKeyHex.toUpperCase() }, { nowMs: now, expectedRp: RP })).toEqual({ ok: false, reason: 'malformed_hex' })
-    expect(await verifySignInWithHome(ch, { ...namedSigned, rollPoint: { ...namedSigned.rollPoint, signatureHex: namedSigned.rollPoint.signatureHex.toUpperCase() } }, { nowMs: now, expectedRp: RP })).toEqual({ ok: false, reason: 'malformed_hex' })
+    expect(await verifySignInWithHome(ch, { ...namedSigned, rollHead: { ...namedSigned.rollHead, shownHex: namedSigned.rollHead.shownHex.toUpperCase() } }, { nowMs: now, expectedRp: RP })).toEqual({ ok: false, reason: 'malformed_roll_head' })
 
     roll.release()
   })
@@ -414,7 +415,7 @@ describe('attacks on standing agent chains', () => {
   it('requires exact place equality for ZkPseudonymStandingParent to prevent Sybil and ban evasion', async () => {
     const now = Date.now()
     const season = '2027-W01'
-    const roll = MembershipRoll.create('roll-adversarial-zk-place')
+    const roll = TestRollLog.create('roll-adversarial-zk-place', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const agent = key('SybilAgent')
     const alice = HomeIdentity.create({ homeLogId: 'home', accountId: ALICE, rollLogId: roll.rollLogId, seat: 0, primaryDevice: laptop, atMs: now })
@@ -430,7 +431,7 @@ describe('attacks on standing agent chains', () => {
     alice.home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: 'anon', role: 'prover', powers: DEFAULT_FACET_POWERS, atMs: now })
     const runtime = { statementBytes: 179, proveRaw: () => new Uint8Array([0xab]), checkRaw: () => true, memoryBytes: () => 0 }
     const bundle = roll.exportPublicSeatsBundle()
-    const chSpace = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, maxPseudonymsPerHuman: 1, nowMs: now })
+    const chSpace = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), maxPseudonymsPerHuman: 1, nowMs: now })
     const opts: VerifySignInOptions = { nowMs: now, expectedRp: RP, runtime, isRevoked: () => false }
 
     // Ancestor places ('/', '*', 'space', 'space/*') each produce a distinct mark and MUST NOT sign into 'space/x'
@@ -444,7 +445,7 @@ describe('attacks on standing agent chains', () => {
         seasonEndMs: now + 14 * DAY,
         powers: [give(['read'], ancestorPlace)],
         publicSeatsBundle: bundle,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         secrets: alice.secrets,
         validAtMs: now,
         runtime,
@@ -464,7 +465,7 @@ describe('attacks on standing agent chains', () => {
       seasonEndMs: now + 14 * DAY,
       powers: [give(['read'], PLACE)],
       publicSeatsBundle: bundle,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       secrets: alice.secrets,
       validAtMs: now,
       runtime,
@@ -473,7 +474,7 @@ describe('attacks on standing agent chains', () => {
     const exactLink = signAgentPowerLink({ issuerKey: exactKey, parent: exactParent, agentPublicKey: agent.publicKey, label: 'a', issuedAtMs: now, powers: [lend(['read'], PLACE, { until: now + HOUR })] })
     expect((await verify(chSpace, { version: 1, parent: exactParent, links: [exactLink] }, agent, opts)).ok).toBe(true)
 
-    const chSub = createSignInChallenge({ rp: RP, place: `${PLACE}/cas/a`, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, maxPseudonymsPerHuman: 1, nowMs: now })
+    const chSub = createSignInChallenge({ rp: RP, place: `${PLACE}/cas/a`, rollAnchor: roll.anchor(), maxPseudonymsPerHuman: 1, nowMs: now })
     expect(await verify(chSub, { version: 1, parent: exactParent, links: [exactLink] }, agent, opts)).toEqual({ ok: false, reason: 'place_mismatch' })
 
     roll.release()
@@ -482,7 +483,7 @@ describe('attacks on standing agent chains', () => {
   it('binds ZkPseudonymStandingParent audience, powers, seasonEndMs, and chainDigestHex against parent swapping', async () => {
     const now = Date.now()
     const season = '2027-W01'
-    const roll = MembershipRoll.create('roll-adversarial-zk-swap')
+    const roll = TestRollLog.create('roll-adversarial-zk-swap', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const agent = key('SwapAgent')
     const alice = HomeIdentity.create({ homeLogId: 'home', accountId: ALICE, rollLogId: roll.rollLogId, seat: 0, primaryDevice: laptop, atMs: now })
@@ -510,7 +511,7 @@ describe('attacks on standing agent chains', () => {
         powers: more.powers ?? [give(['read'], PLACE)],
         audience: more.audience ?? AUDIENCE_CURRENT_MEMBER,
         publicSeatsBundle: bundle,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         secrets: alice.secrets,
         validAtMs: now,
         runtime,
@@ -524,8 +525,8 @@ describe('attacks on standing agent chains', () => {
     const parentNarrow: ZkPseudonymStandingParent = { kind: 'zk_pseudonym', credential: credNarrow }
     const link0 = signAgentPowerLink({ issuerKey: facetKey, parent: parentNarrow, agentPublicKey: agent.publicKey, label: 'a', issuedAtMs: now, powers: [lend(['*'], PLACE, { until: now + 14 * DAY })] })
 
-    const ch = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
-    const chVoting = createSignInChallenge({ rp: RP, place: PLACE, audience: AUDIENCE_VOTING_MEMBER, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+    const ch = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), nowMs: now })
+    const chVoting = createSignInChallenge({ rp: RP, place: PLACE, audience: AUDIENCE_VOTING_MEMBER, rollAnchor: roll.anchor(), nowMs: now })
     const opts: VerifySignInOptions = { nowMs: now, expectedRp: RP, runtime, isRevoked: () => false }
 
     // Swapping credential for wider powers, stronger audience, or longer seasonEndMs breaks link0's parent binding!
@@ -635,7 +636,7 @@ describe('attacks on standing agent chains', () => {
     expect(revCalls).toBe(0)
 
     // Direct ZK sign-in with forged signature must fail before isMarkBarred or isRevoked is consulted
-    const roll = MembershipRoll.create('roll-adversarial-deferred')
+    const roll = TestRollLog.create('roll-adversarial-deferred', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const alice = HomeIdentity.create({ homeLogId: 'home', accountId: ALICE, rollLogId: roll.rollLogId, seat: 0, primaryDevice: laptop, atMs: now })
     roll.admitMember({
@@ -657,12 +658,12 @@ describe('attacks on standing agent chains', () => {
       season: '2027-W01',
       seasonEndMs: now + 14 * DAY,
       publicSeatsBundle: roll.exportPublicSeatsBundle(),
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       secrets: alice.secrets,
       validAtMs: now,
       runtime,
     })
-    const zkCh = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+    const zkCh = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), nowMs: now })
     let barCalls = 0
     const zkSpyOpts: VerifySignInOptions = { nowMs: now, expectedRp: RP, runtime, isRevoked: () => { revCalls++; return false }, isMarkBarred: () => { barCalls++; return false } }
     const zkSigned = signZkPseudonymSignIn({ challenge: zkCh, credential: cred, deviceFacetKey: facetKey })
@@ -694,7 +695,7 @@ describe('attacks on standing agent chains', () => {
     expect(await verify(challenge({ minRollEpoch: 1 }), chainV, agent, options)).toEqual({ ok: false, reason: 'roll_epoch_too_old' })
 
     // NamedStandingParent fails closed on tenure, secret age, and unknown audience
-    const namedParent: NamedStandingParent = { kind: 'named', rollLogId: 'roll', accountId: ALICE, devicePublicKeyHex: hex(issuer) }
+    const namedParent: NamedStandingParent = { kind: 'named', rollLogId: FAKE_ROLL_ID, accountId: ALICE, devicePublicKeyHex: hex(issuer) }
     const linkN = signAgentPowerLink({ issuerKey: issuer, parent: namedParent, agentPublicKey: agent.publicKey, label: 'a', issuedAtMs: now - 1, powers: [lend(['read'], PLACE, { until: now + HOUR })] })
     const chainN: StandingAgentChain = { version: 1, parent: namedParent, links: [linkN] }
     const namedOpts: VerifySignInOptions = { ...options, verifyNamedDevice: () => ({ validUntilMs: now + DAY, rollEpoch: 5 }) }
@@ -703,7 +704,7 @@ describe('attacks on standing agent chains', () => {
     expect(await verify(challenge({ audience: 'vip_admin' }), chainN, agent, namedOpts)).toEqual({ ok: false, reason: 'unknown_audience' })
 
     // Direct NamedSignInAssertion fails closed on tenure and secret age
-    const roll = MembershipRoll.create('roll-adversarial-req')
+    const roll = TestRollLog.create('roll-adversarial-req', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const aliceSalt = new Uint8Array(32).fill(5)
     const alice = HomeIdentity.create({ homeLogId: 'home', accountId: ALICE, rollLogId: roll.rollLogId, seat: 0, primaryDevice: laptop, atMs: now })
@@ -716,10 +717,10 @@ describe('attacks on standing agent chains', () => {
       atMs: now,
     })
     const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: ALICE, subjectSalt: aliceSalt })!
-    const chTenure = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, memberSinceMaxMinute: 100, nowMs: now })
-    const chSecret = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, secretBeforeMinute: 100, nowMs: now })
-    const namedTenure = signNamedSignIn({ challenge: chTenure, accountId: ALICE, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
-    const namedSecret = signNamedSignIn({ challenge: chSecret, accountId: ALICE, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
+    const chTenure = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), memberSinceMaxMinute: 100, nowMs: now })
+    const chSecret = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), secretBeforeMinute: 100, nowMs: now })
+    const namedTenure = signNamedSignIn({ challenge: chTenure, accountId: ALICE, handle: null, rollHead: opened.head, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
+    const namedSecret = signNamedSignIn({ challenge: chSecret, accountId: ALICE, handle: null, rollHead: opened.head, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
     expect(await verifySignInWithHome(chTenure, namedTenure, { nowMs: now, expectedRp: RP })).toEqual({ ok: false, reason: 'tenure_requirement_not_met' })
     expect(await verifySignInWithHome(chSecret, namedSecret, { nowMs: now, expectedRp: RP })).toEqual({ ok: false, reason: 'secret_age_requirement_not_met' })
 
@@ -727,8 +728,8 @@ describe('attacks on standing agent chains', () => {
     expect(await verify(challenge(), chainV, agent, { ...options, nowMs: Number.NaN })).toEqual({ ok: false, reason: 'invalid_time' })
     expect(await verify({ ...challenge(), maxAgentDelegationMs: Number.NaN }, chainV, agent, options)).toEqual({ ok: false, reason: 'invalid_challenge' })
     expect(await verify({ ...challenge(), minRollEpoch: Number.NaN }, chainN, agent, namedOpts)).toEqual({ ok: false, reason: 'roll_epoch_too_old' })
-    const chNamed = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
-    const namedOk = signNamedSignIn({ challenge: chNamed, accountId: ALICE, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
+    const chNamed = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), nowMs: now })
+    const namedOk = signNamedSignIn({ challenge: chNamed, accountId: ALICE, handle: null, rollHead: opened.head, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
     expect(await verifySignInWithHome({ ...chNamed, maxRollAgeMs: Number.NaN }, namedOk, { nowMs: now, expectedRp: RP })).toEqual({ ok: false, reason: 'invalid_challenge' })
 
     roll.release()
@@ -738,7 +739,7 @@ describe('attacks on standing agent chains', () => {
     const now = Math.floor(Date.now() / 60_000) * 60_000
     const issuer = key('Issuer'), agent = key('Agent'), helper = key('Helper')
     const parent: VouchedStandingParent = { kind: 'vouched', issuerPublicKeyHex: hex(issuer), accountId: ALICE, issuedAtMs: now - HOUR }
-    const chA = createSignInChallenge({ rp: RP, place: 'space/a', rollLogId: 'roll', trustedRollSignerPublicKeyHex: 'ab'.repeat(32), nowMs: now })
+    const chA = createSignInChallenge({ rp: RP, place: 'space/a', rollAnchor: FAKE_ROLL_ANCHOR, nowMs: now })
     const opts: VerifySignInOptions = { nowMs: now, expectedRp: RP, trustedVouchIssuers: [hex(issuer)], isRevoked: () => false }
 
     // Multi-power link0 (`read` at space/a for 1s, `write` at space/b for 10d) + link1 claiming `read` at space/a for 10d
@@ -770,7 +771,7 @@ describe('attacks on standing agent chains', () => {
     }
 
     // NamedStandingParent with shorter-lived verifyNamedDevice.powers clamps membershipValidUntilMs via rights.wasm
-    const namedParent: NamedStandingParent = { kind: 'named', rollLogId: 'roll', accountId: ALICE, devicePublicKeyHex: hex(issuer) }
+    const namedParent: NamedStandingParent = { kind: 'named', rollLogId: FAKE_ROLL_ID, accountId: ALICE, devicePublicKeyHex: hex(issuer) }
     const namedLink0 = signAgentPowerLink({ issuerKey: issuer, parent: namedParent, agentPublicKey: agent.publicKey, label: 'a', issuedAtMs: now - 1000, powers: [lend(['read'], 'space/a', { until: now + 10 * DAY })] })
     const resNamed = await verify(chA, { version: 1, parent: namedParent, links: [namedLink0] }, agent, {
       ...opts,
@@ -784,7 +785,7 @@ describe('attacks on standing agent chains', () => {
     // Direct ZK pseudonym whose validAtMinute is 2 min past maxRollAgeMs (inside CLOCK_SKEW_MS) is refused
     const rollAt = now - DEFAULT_MAX_ROLL_AGE_MS + 60_000
     const staleValidAtMs = rollAt - 3 * 60_000 // validAtMinute + maxRollAgeMs === now - 2 min < now
-    const roll = MembershipRoll.create('roll-adversarial-skew')
+    const roll = TestRollLog.create('roll-adversarial-skew', { atMs: rollAt })
     const laptop = createDeviceIdentity('Laptop')
     const aliceSalt = new Uint8Array(32).fill(6)
     const alice = HomeIdentity.create({ homeLogId: 'home', accountId: ALICE, rollLogId: roll.rollLogId, seat: 0, primaryDevice: laptop, atMs: staleValidAtMs })
@@ -806,24 +807,24 @@ describe('attacks on standing agent chains', () => {
       place: PLACE,
       season: '2027-W01',
       seasonEndMs: now + 14 * DAY,
-      publicSeatsBundle: roll.exportPublicSeatsBundle(),
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      publicSeatsBundle: roll.exportPublicSeatsBundle({ throughMs: rollAt }),
+      rollAnchor: roll.anchor(),
       secrets: alice.secrets,
       validAtMs: staleValidAtMs,
       runtime,
     })
-    const zkCh = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+    const zkCh = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), nowMs: now })
     const zkSigned = signZkPseudonymSignIn({ challenge: zkCh, credential: skewCred, deviceFacetKey: facetKey })
     expect(await verifySignInWithHome(zkCh, zkSigned, { nowMs: now, expectedRp: RP, runtime })).toEqual({ ok: false, reason: 'membership_proof_stale' })
 
-    // Direct named sign-in on untimed cohort AUDIENCE_ADMITTED is bounded by rollPoint.atMs + maxRollAgeMs
-    const openedAdmitted = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_ADMITTED, { accountId: ALICE, subjectSalt: aliceSalt })!
-    const chAdmitted = createSignInChallenge({ rp: RP, place: PLACE, audience: AUDIENCE_ADMITTED, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
-    const namedAdmitted = signNamedSignIn({ challenge: chAdmitted, accountId: ALICE, handle: null, rollPoint: openedAdmitted.point, seatProof: openedAdmitted.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
+    // Direct named sign-in on untimed cohort AUDIENCE_ADMITTED is bounded by rollHead.throughMs + maxRollAgeMs
+    const openedAdmitted = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_ADMITTED, { accountId: ALICE, subjectSalt: aliceSalt }, { throughMs: rollAt })!
+    const chAdmitted = createSignInChallenge({ rp: RP, place: PLACE, audience: AUDIENCE_ADMITTED, rollAnchor: roll.anchor(), nowMs: now })
+    const namedAdmitted = signNamedSignIn({ challenge: chAdmitted, accountId: ALICE, handle: null, rollHead: openedAdmitted.head, seatProof: openedAdmitted.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
     const resAdmitted = await verifySignInWithHome(chAdmitted, namedAdmitted, { nowMs: now, expectedRp: RP })
     expect(resAdmitted.ok).toBe(true)
     if (resAdmitted.ok) {
-      const expectedUntil = openedAdmitted.point.atMs + DEFAULT_MAX_ROLL_AGE_MS
+      const expectedUntil = rollAt + DEFAULT_MAX_ROLL_AGE_MS
       expect(resAdmitted.identity.membershipValidUntilMs).toBe(expectedUntil)
       expect(resAdmitted.identity.rights.can('read', PLACE, expectedUntil)).toBe(true)
       expect(resAdmitted.identity.rights.can('read', PLACE, expectedUntil + 1)).toBe(false)
@@ -883,7 +884,7 @@ describe('attacks on standing agent chains', () => {
     expect(await verify(challenge({ maxAgentDelegationMs: null }), { version: 1, parent, links: [standingLink] }, agent, fakeIsRevoked)).toEqual({ ok: false, reason: 'standing_chain_requires_revocation_check' })
 
     // Oversized powers (> 64) on NamedSignInAssertion are rejected cleanly
-    const roll = MembershipRoll.create('roll-adversarial-cap')
+    const roll = TestRollLog.create('roll-adversarial-cap', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const aliceSalt = new Uint8Array(32).fill(8)
     const alice = HomeIdentity.create({ homeLogId: 'home', accountId: ALICE, rollLogId: roll.rollLogId, seat: 0, primaryDevice: laptop, atMs: now })
@@ -896,8 +897,8 @@ describe('attacks on standing agent chains', () => {
       atMs: now,
     })
     const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: ALICE, subjectSalt: aliceSalt })!
-    const chNamed = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
-    const namedSigned = signNamedSignIn({ challenge: chNamed, accountId: ALICE, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
+    const chNamed = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), nowMs: now })
+    const namedSigned = signNamedSignIn({ challenge: chNamed, accountId: ALICE, handle: null, rollHead: opened.head, seatProof: opened.shown, deviceKey: laptop.homeSigning, powers: DEFAULT_FACET_POWERS })
     const tooManyPowers = Array.from({ length: 65 }, (_, i) => give(['read'], `space/p${i}`))
     expect(await verifySignInWithHome(chNamed, { ...namedSigned, powers: tooManyPowers }, { nowMs: now, expectedRp: RP })).toEqual({ ok: false, reason: 'invalid_power' })
 
@@ -926,7 +927,7 @@ describe('attacks on standing agent chains', () => {
     // Spliced link1 (signed under narrow link0) onto wider link0 with the same a0 key
     expect(await verify(challenge(), { version: 1, parent, links: [link0Wide, link1] }, a1, options)).toEqual({ ok: false, reason: 'agent_delegation_invalid' })
     // Swapping parent kind (vouched -> named with exact same key & accountId)
-    const namedParent: NamedStandingParent = { kind: 'named', rollLogId: 'roll', accountId: ALICE, devicePublicKeyHex: hex(issuer) }
+    const namedParent: NamedStandingParent = { kind: 'named', rollLogId: FAKE_ROLL_ID, accountId: ALICE, devicePublicKeyHex: hex(issuer) }
     expect(await verify(challenge(), { version: 1, parent: namedParent, links: [link0Narrow] }, a0, { ...options, verifyNamedDevice: () => ({ validUntilMs: now + DAY }) })).toEqual({ ok: false, reason: 'agent_delegation_invalid' })
   })
 
@@ -961,14 +962,14 @@ describe('attacks on standing agent chains', () => {
     // Cross-rp, cross-place, cross-audience, and cross-nonce replay of an AgentSignInAssertion
     const chOrig = challenge()
     const signed = signAgentSignIn({ challenge: chOrig, chain: { version: 1, parent, links: [link0] }, agentKey: a0 })
-    const chOtherRp = createSignInChallenge({ rp: 'https://other.test', place: PLACE, rollLogId: 'roll', trustedRollSignerPublicKeyHex: 'ab'.repeat(32), nowMs: now })
+    const chOtherRp = createSignInChallenge({ rp: 'https://other.test', place: PLACE, rollAnchor: FAKE_ROLL_ANCHOR, nowMs: now })
     expect(await verifySignInWithHome(chOtherRp, signed, { ...options, expectedRp: 'https://other.test' })).toEqual({ ok: false, reason: 'nonce_mismatch' })
     expect(await verifySignInWithHome({ ...chOtherRp, nonce: chOrig.nonce }, signed, { ...options, expectedRp: 'https://other.test' })).toEqual({ ok: false, reason: 'rp_mismatch' })
     expect(await verifySignInWithHome({ ...chOtherRp, nonce: chOrig.nonce }, { ...signed, rp: 'https://other.test' }, { ...options, expectedRp: 'https://other.test' })).toEqual({ ok: false, reason: 'invalid_agent_signature' })
     expect(await verifySignInWithHome({ ...chOrig, place: 'space/x/sub' }, signed, options)).toEqual({ ok: false, reason: 'invalid_agent_signature' })
     expect(await verifySignInWithHome(challenge(), signed, options)).toEqual({ ok: false, reason: 'nonce_mismatch' })
 
-    const namedParent: NamedStandingParent = { kind: 'named', rollLogId: 'roll', accountId: ALICE, devicePublicKeyHex: hex(issuer) }
+    const namedParent: NamedStandingParent = { kind: 'named', rollLogId: FAKE_ROLL_ID, accountId: ALICE, devicePublicKeyHex: hex(issuer) }
     const namedLink = signAgentPowerLink({ issuerKey: issuer, parent: namedParent, agentPublicKey: a0.publicKey, label: 'n0', issuedAtMs: now - 1, powers: [lend(['read'], PLACE, { until: now + HOUR })] })
     const namedSigned = signAgentSignIn({ challenge: chOrig, chain: { version: 1, parent: namedParent, links: [namedLink] }, agentKey: a0 })
     const namedOpts: VerifySignInOptions = { ...options, verifyNamedDevice: () => ({ validUntilMs: now + DAY }) }
@@ -1069,7 +1070,7 @@ describe('attacks on standing agent chains', () => {
     }
 
     // 3. Narrowed NamedSignInAssertion, NamedStandingParent (`verifyNamedDevice.powers`), and ZkPseudonymStandingParent cannot be stripped or widened
-    const roll = MembershipRoll.create('roll-adversarial-only')
+    const roll = TestRollLog.create('roll-adversarial-only', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const aliceSalt = new Uint8Array(32).fill(9)
     const alice = HomeIdentity.create({ homeLogId: 'home', accountId: ALICE, rollLogId: roll.rollLogId, seat: 0, primaryDevice: laptop, atMs: now })
@@ -1082,7 +1083,7 @@ describe('attacks on standing agent chains', () => {
       atMs: now,
     })
     const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: ALICE, subjectSalt: aliceSalt })!
-    const chRoll = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+    const chRoll = createSignInChallenge({ rp: RP, place: PLACE, rollAnchor: roll.anchor(), nowMs: now })
 
     // Direct NamedSignInAssertion with narrowed `wiki.edit` + plain `write`: stripping `only` breaks device signature
     const namedNarrowPowers: readonly Power[] = [give(['write'], PLACE), give(['wiki.edit'], PLACE, { only: [docs] })]
@@ -1090,7 +1091,7 @@ describe('attacks on standing agent chains', () => {
       challenge: chRoll,
       accountId: ALICE,
       handle: null,
-      rollPoint: opened.point,
+      rollHead: opened.head,
       seatProof: opened.shown,
       deviceKey: laptop.homeSigning,
       powers: namedNarrowPowers,
@@ -1132,7 +1133,7 @@ describe('attacks on standing agent chains', () => {
       season: '2027-W01',
       seasonEndMs: now + 14 * DAY,
       publicSeatsBundle: roll.exportPublicSeatsBundle(),
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       secrets: alice.secrets,
       validAtMs: now,
       runtime,

@@ -71,10 +71,15 @@ import {
   AUDIENCE_CURRENT_MEMBER,
   audienceCohortMask,
   audienceForbiddenCohortMask,
-  verifyNamedRight,
-  verifyRollPoint,
+  isValidRollAnchor,
+  verifyLogRollHead,
+  verifyNamedRightAtHead,
+  type LogRollAnchor,
+  type LogRollHead,
   type NamedSeatProofPayload,
-  type RollPoint,
+  type RollHeadTracker,
+  type StepName,
+  type VerifiedLogRollHead,
 } from './membership-roll.js'
 
 export const SIGNIN_PROTOCOL = 'chronolog/home-signin/v1'
@@ -161,9 +166,11 @@ export interface HomeSignInChallenge {
   readonly allowNamed: boolean
   readonly allowZkPseudonym: boolean
   readonly maxPseudonymsPerHuman: number
-  readonly trustedRollSignerPublicKeyHex: string
-  readonly rollLogId: string
+  /** Chronolog Roll log trust anchor (genesis logId, domain, topic, optional quorum/signers/step floor). */
+  readonly rollAnchor: LogRollAnchor
   readonly minRollEpoch?: number
+  readonly minRollBatchEpoch?: number
+  readonly minRollThroughMs?: number
   readonly maxRollAgeMs?: number
   readonly maxSeasonDurationMs?: number
   /**
@@ -185,7 +192,7 @@ export interface NamedSignInAssertion {
   readonly audience: string
   readonly accountId: string
   readonly handle: string | null
-  readonly rollPoint: RollPoint
+  readonly rollHead: LogRollHead
   readonly seatProof: NamedSeatProofPayload
   readonly devicePublicKeyHex: string
   readonly deviceKeyIdHex: string
@@ -252,6 +259,8 @@ export interface VerifiedHomeIdentity {
   readonly rights: ChainRights
   readonly membershipValidUntilMs: number
   readonly rollEpoch: number | null
+  readonly rollBatchEpoch: number | null
+  readonly rollStep: StepName | null
   readonly rollRootHex: string | null
 }
 
@@ -259,6 +268,8 @@ export interface VerifySignInOptions {
   readonly nowMs?: number
   /** Normalized relying-party origin expected by this verifier (`challenge.rp === expectedRp`). */
   readonly expectedRp: string
+  /** Optional stateful Roll head tracker enforcing step progression and equivocation detection. */
+  readonly rollTracker?: RollHeadTracker
   /**
    * Required when verifying a `StandingAgentChain` with `parent.kind === 'named'`:
    * verifies live against the Roll that `deviceKeyIdHex` belongs to `accountId` and holds `audience` at `atMs`.
@@ -282,12 +293,13 @@ export function createSignInChallenge(params: {
   readonly rp: string
   readonly place: Place
   readonly audience?: string
-  readonly rollLogId: string
-  readonly trustedRollSignerPublicKeyHex: string
+  readonly rollAnchor: LogRollAnchor
   readonly allowNamed?: boolean
   readonly allowZkPseudonym?: boolean
   readonly maxPseudonymsPerHuman?: number
   readonly minRollEpoch?: number
+  readonly minRollBatchEpoch?: number
+  readonly minRollThroughMs?: number
   readonly maxRollAgeMs?: number
   readonly maxSeasonDurationMs?: number
   readonly maxAgentDelegationMs?: number | null
@@ -297,6 +309,9 @@ export function createSignInChallenge(params: {
   readonly nowMs?: number
 }): HomeSignInChallenge {
   assertValidChallengeRp(params.rp, params.place)
+  if (!isValidRollAnchor(params.rollAnchor)) {
+    throw new Error('HOME_ROLL_ANCHOR_INVALID: invalid LogRollAnchor')
+  }
   const nowMs = params.nowMs ?? Date.now()
   const nonce = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(24)))
   return {
@@ -310,9 +325,10 @@ export function createSignInChallenge(params: {
     allowNamed: params.allowNamed ?? true,
     allowZkPseudonym: params.allowZkPseudonym ?? true,
     maxPseudonymsPerHuman: params.maxPseudonymsPerHuman ?? 1,
-    trustedRollSignerPublicKeyHex: params.trustedRollSignerPublicKeyHex,
-    rollLogId: params.rollLogId,
+    rollAnchor: params.rollAnchor,
     ...(params.minRollEpoch !== undefined ? { minRollEpoch: params.minRollEpoch } : {}),
+    ...(params.minRollBatchEpoch !== undefined ? { minRollBatchEpoch: params.minRollBatchEpoch } : {}),
+    ...(params.minRollThroughMs !== undefined ? { minRollThroughMs: params.minRollThroughMs } : {}),
     ...(params.maxRollAgeMs !== undefined ? { maxRollAgeMs: params.maxRollAgeMs } : {}),
     ...(params.maxSeasonDurationMs !== undefined ? { maxSeasonDurationMs: params.maxSeasonDurationMs } : {}),
     ...(params.maxAgentDelegationMs !== undefined ? { maxAgentDelegationMs: params.maxAgentDelegationMs } : {}),
@@ -359,12 +375,12 @@ function agentChallengeBytes(
   return encodeCanonicalCbor(['agent', ['rp', rp], place, audience, nonce, agentKeyIdHex, terminalPowerIdHex, chainDigest])
 }
 
-/** Sign a Named "Sign in with Home" assertion using a Home device key + compact ~1.5 KB seat proof. */
+/** Sign a Named "Sign in with Home" assertion using a Home device key + compact seat proof anchored to a log-signed Roll head. */
 export function signNamedSignIn(params: {
   readonly challenge: HomeSignInChallenge
   readonly accountId: string
   readonly handle: string | null
-  readonly rollPoint: RollPoint
+  readonly rollHead: LogRollHead
   readonly seatProof: NamedSeatProofPayload
   readonly deviceKey: MlDsaKeyPair
   readonly powers?: readonly Power[]
@@ -394,7 +410,7 @@ export function signNamedSignIn(params: {
     audience: params.challenge.audience,
     accountId: params.accountId,
     handle: params.handle,
-    rollPoint: params.rollPoint,
+    rollHead: params.rollHead,
     seatProof: params.seatProof,
     devicePublicKeyHex: bytesToHex(params.deviceKey.publicKey),
     deviceKeyIdHex: params.deviceKey.keyIdHex,
@@ -492,6 +508,7 @@ function provenRecently(minute: number, nowMs: number, maxAgeMs: number): boolea
 
 interface VerifiedRollProofWindow {
   readonly ok: true
+  readonly head: VerifiedLogRollHead
   readonly cohortsMask: bigint
   readonly forbiddenCohortsMask: bigint
   readonly seatsRootBytes: Uint8Array
@@ -502,7 +519,7 @@ interface VerifiedRollProofWindow {
 function verifyRollAndProofWindow(
   proof: {
     readonly version: number
-    readonly rollPoint: RollPoint
+    readonly rollHead: LogRollHead
     readonly place: Place
     readonly audience: string
     readonly facetSlot: number
@@ -512,19 +529,21 @@ function verifyRollAndProofWindow(
     readonly proofHex: string
   },
   expected: {
-    readonly rollLogId: string
-    readonly trustedRollSignerPublicKeyHex: string
+    readonly rollAnchor: LogRollAnchor
+    readonly rollTracker: RollHeadTracker | undefined
     readonly place: Place
     readonly audience: string
     readonly nowMs: number
     readonly maxFacetSlotExclusive: number | undefined
     readonly minRollEpoch: number | undefined
+    readonly minRollBatchEpoch: number | undefined
+    readonly minRollThroughMs: number | undefined
     readonly maxRollAgeMs: number | undefined
     readonly maxSeasonDurationMs: number | undefined
   },
 ): VerifiedRollProofWindow | { readonly ok: false; readonly reason: string } {
   if (!Number.isSafeInteger(expected.nowMs) || expected.nowMs < 0) return { ok: false, reason: 'invalid_time' }
-  if (proof.version !== 1) return { ok: false, reason: 'unsupported_version' }
+  if (proof.version !== 2) return { ok: false, reason: 'unsupported_version' }
   if (!isPlace(proof.place) || proof.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
   if (proof.audience !== expected.audience) return { ok: false, reason: 'audience_mismatch' }
   let cohortsMask: bigint
@@ -534,13 +553,6 @@ function verifyRollAndProofWindow(
     forbiddenCohortsMask = audienceForbiddenCohortMask(expected.audience)
   } catch {
     return { ok: false, reason: 'unknown_audience' }
-  }
-  if (proof.rollPoint.rollLogId !== expected.rollLogId) return { ok: false, reason: 'roll_mismatch' }
-  if (
-    expected.minRollEpoch !== undefined
-    && (!Number.isSafeInteger(expected.minRollEpoch) || expected.minRollEpoch < 0 || !Number.isSafeInteger(proof.rollPoint.epoch) || proof.rollPoint.epoch < expected.minRollEpoch)
-  ) {
-    return { ok: false, reason: 'roll_epoch_too_old' }
   }
   if (
     !Number.isInteger(proof.facetSlot)
@@ -563,72 +575,75 @@ function verifyRollAndProofWindow(
     return { ok: false, reason: 'season_duration_exceeded' }
   }
   if (
-    typeof proof.rollPoint.seatsRootHex !== 'string' || !HEX64.test(proof.rollPoint.seatsRootHex)
-    || !isSignatureHex(proof.rollPoint.signatureHex)
-    || typeof proof.markHex !== 'string' || !HEX64.test(proof.markHex)
+    typeof proof.markHex !== 'string' || !HEX64.test(proof.markHex)
     || typeof proof.proofHex !== 'string' || !LOWER_HEX.test(proof.proofHex)
   ) {
     return { ok: false, reason: 'malformed_hex' }
-  }
-  if (!verifyRollPoint(proof.rollPoint, expected.trustedRollSignerPublicKeyHex)) {
-    return { ok: false, reason: 'invalid_roll_signature' }
   }
   const maxRollAgeMs = expected.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS
   if (!Number.isSafeInteger(maxRollAgeMs) || maxRollAgeMs <= 0) {
     return { ok: false, reason: 'invalid_challenge' }
   }
-  if (!Number.isSafeInteger(proof.rollPoint.atMs) || proof.rollPoint.atMs < 0 || proof.rollPoint.atMs > expected.nowMs + CLOCK_SKEW_MS) {
-    return { ok: false, reason: 'roll_point_in_future' }
-  }
-  if (expected.nowMs - proof.rollPoint.atMs > maxRollAgeMs) {
-    return { ok: false, reason: 'roll_point_stale' }
-  }
+  const headCheck = verifyLogRollHead(proof.rollHead, expected.rollAnchor, {
+    nowMs: expected.nowMs,
+    maxRollAgeMs,
+    ...(expected.minRollEpoch !== undefined ? { minRollEpoch: expected.minRollEpoch } : {}),
+    ...(expected.minRollBatchEpoch !== undefined ? { minRollBatchEpoch: expected.minRollBatchEpoch } : {}),
+    ...(expected.minRollThroughMs !== undefined ? { minRollThroughMs: expected.minRollThroughMs } : {}),
+    ...(expected.rollTracker !== undefined ? { tracker: expected.rollTracker } : {}),
+  })
+  if (!headCheck.ok) return headCheck
+  const verifiedHead = headCheck.head
+
   if (!provenRecently(proof.validAtMinute, expected.nowMs, maxRollAgeMs)) {
     return { ok: false, reason: 'membership_proof_stale' }
   }
-  // A proof under a fresh RollPoint must not backdate `validAtMinute` before that RollPoint to revive an expired timed cohort
-  if (proof.validAtMinute < Math.floor((proof.rollPoint.atMs - CLOCK_SKEW_MS) / MINUTE)) {
+  // A proof under a fresh Roll head must not backdate `validAtMinute` before that head to revive an expired timed cohort
+  if (proof.validAtMinute < Math.floor((verifiedHead.throughMs - CLOCK_SKEW_MS) / MINUTE)) {
     return { ok: false, reason: 'membership_proof_stale' }
   }
-  const seatsRootBytes = hexToBytes(proof.rollPoint.seatsRootHex)
   const markBytes = hexToBytes(proof.markHex)
   const proofBytes = hexToBytes(proof.proofHex)
-  return { ok: true, cohortsMask, forbiddenCohortsMask, seatsRootBytes, markBytes, proofBytes }
+  return { ok: true, head: verifiedHead, cohortsMask, forbiddenCohortsMask, seatsRootBytes: verifiedHead.seatsRoot, markBytes, proofBytes }
 }
 
-/** Verify a standalone `ZkFacetCredential` (Plonky3 STARK proof + Roll signature + `Power[]` validation + expiry). */
+/** Verify a standalone `ZkFacetCredential` (Plonky3 STARK proof + log-signed Roll head + `Power[]` validation + expiry). */
 export async function verifyZkFacetCredential(
   credential: ZkFacetCredential,
   expected: {
-    readonly rollLogId: string
-    readonly trustedRollSignerPublicKeyHex: string
+    readonly rollAnchor: LogRollAnchor
+    readonly rollTracker?: RollHeadTracker
     readonly place: Place
     readonly audience: string
     readonly maxPseudonymsPerHuman: number
     readonly nowMs?: number
     readonly minRollEpoch?: number
+    readonly minRollBatchEpoch?: number
+    readonly minRollThroughMs?: number
     readonly maxRollAgeMs?: number
     readonly maxSeasonDurationMs?: number
     readonly secretBeforeMinute?: number
     readonly memberSinceMaxMinute?: number
     readonly runtime?: ZkSeatRuntime
   },
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-  await preloadStateTree()
-  if (!isRecord(credential) || !isRecord(credential.rollPoint)) return { ok: false, reason: 'malformed_credential' }
+): Promise<{ readonly ok: true; readonly head: VerifiedLogRollHead } | { readonly ok: false; readonly reason: string }> {
+  await Promise.all([preloadStateTree(), preloadTreeCheck()])
+  if (!isRecord(credential) || !isRecord(credential.rollHead)) return { ok: false, reason: 'malformed_credential' }
   if (!isWellFormedText(credential.season, 256)) return { ok: false, reason: 'malformed_credential' }
   if (!isU32Minute(credential.secretBeforeMinute) || !isU32Minute(credential.memberSinceMaxMinute)) {
     return { ok: false, reason: 'malformed_credential' }
   }
   const nowMs = expected.nowMs ?? Date.now()
   const checked = verifyRollAndProofWindow(credential, {
-    rollLogId: expected.rollLogId,
-    trustedRollSignerPublicKeyHex: expected.trustedRollSignerPublicKeyHex,
+    rollAnchor: expected.rollAnchor,
+    rollTracker: expected.rollTracker,
     place: expected.place,
     audience: expected.audience,
     nowMs,
     maxFacetSlotExclusive: expected.maxPseudonymsPerHuman,
     minRollEpoch: expected.minRollEpoch,
+    minRollBatchEpoch: expected.minRollBatchEpoch,
+    minRollThroughMs: expected.minRollThroughMs,
     maxRollAgeMs: expected.maxRollAgeMs,
     maxSeasonDurationMs: expected.maxSeasonDurationMs,
   })
@@ -659,7 +674,7 @@ export async function verifyZkFacetCredential(
     return { ok: false, reason: 'pseudonym_uuid_mismatch' }
   }
 
-  const scope = facetScopeHash(expected.rollLogId, expected.place, credential.facetSlot)
+  const scope = facetScopeHash(checked.head.rollLogId, expected.place, credential.facetSlot)
   const purpose = facetPurposeHash({
     action: 'bind_device',
     place: expected.place,
@@ -675,7 +690,7 @@ export async function verifyZkFacetCredential(
     const verified = await verifySeatProof(
       {
         mode: 'lasting',
-        depth: credential.rollPoint.seatsDepth,
+        depth: checked.head.seatsDepth,
         seatsRoot: checked.seatsRootBytes,
         mark: checked.markBytes,
         scope,
@@ -689,42 +704,56 @@ export async function verifyZkFacetCredential(
       checked.proofBytes,
       runtime,
     )
-    return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_proof' }
+    return verified ? { ok: true, head: checked.head } : { ok: false, reason: 'invalid_zk_proof' }
   } catch {
     return { ok: false, reason: 'invalid_zk_proof' }
   }
 }
 
-/** Verify an anonymous mid-season per-device revocation proof (`ZkDeviceRevocationProof`). */
+/** Verify an anonymous mid-season per-device revocation proof (`ZkDeviceRevocationProof`) anchored to a log-signed `LogRollHead`. */
 export async function verifyZkDeviceRevocation(
   revocation: ZkDeviceRevocationProof,
   expected: {
-    readonly rollLogId: string
-    readonly trustedRollSignerPublicKeyHex: string
+    readonly rollAnchor: LogRollAnchor
+    readonly rollTracker?: RollHeadTracker
     readonly place: Place
     readonly audience?: string
     readonly minRollEpoch?: number
+    readonly minRollBatchEpoch?: number
+    readonly minRollThroughMs?: number
     readonly nowMs?: number
     readonly maxRollAgeMs?: number
     readonly maxSeasonDurationMs?: number
     readonly runtime?: ZkSeatRuntime
   },
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-  await preloadStateTree()
-  if (!isRecord(revocation) || !isRecord(revocation.rollPoint)) return { ok: false, reason: 'malformed_revocation' }
+): Promise<{ readonly ok: true; readonly head: VerifiedLogRollHead } | { readonly ok: false; readonly reason: string }> {
+  await Promise.all([preloadStateTree(), preloadTreeCheck()])
+  if (!isRecord(revocation) || !isRecord(revocation.rollHead)) return { ok: false, reason: 'malformed_revocation' }
   if (!isU32Minute(revocation.secretBeforeMinute) || !isU32Minute(revocation.memberSinceMaxMinute)) {
     return { ok: false, reason: 'malformed_revocation' }
   }
   const nowMs = expected.nowMs ?? Date.now()
   const audience = expected.audience ?? AUDIENCE_CURRENT_MEMBER
+  // When a RollHeadTracker is supplied, enforce its highest observed batch floor so a stolen device
+  // holding a retired `s_changing` cannot forge a device revocation against a pre-batch Roll head.
+  const trackerBatchFloor = expected.rollTracker !== undefined
+    ? Math.max(expected.rollTracker.latestBatchEpoch, expected.rollTracker.latestMinRotationBatchEpoch)
+    : 0
+  const effectiveMinBatchEpoch = expected.minRollBatchEpoch !== undefined
+    ? Math.max(expected.minRollBatchEpoch, trackerBatchFloor)
+    : trackerBatchFloor > 0
+      ? trackerBatchFloor
+      : undefined
   const checked = verifyRollAndProofWindow(revocation, {
-    rollLogId: expected.rollLogId,
-    trustedRollSignerPublicKeyHex: expected.trustedRollSignerPublicKeyHex,
+    rollAnchor: expected.rollAnchor,
+    rollTracker: expected.rollTracker,
     place: expected.place,
     audience,
     nowMs,
     maxFacetSlotExclusive: undefined,
     minRollEpoch: expected.minRollEpoch,
+    minRollBatchEpoch: effectiveMinBatchEpoch,
+    minRollThroughMs: expected.minRollThroughMs,
     maxRollAgeMs: expected.maxRollAgeMs,
     maxSeasonDurationMs: expected.maxSeasonDurationMs,
   })
@@ -732,7 +761,7 @@ export async function verifyZkDeviceRevocation(
   if (typeof revocation.targetDeviceKeyIdHex !== 'string' || !HEX64.test(revocation.targetDeviceKeyIdHex)) {
     return { ok: false, reason: 'malformed_hex' }
   }
-  const scope = facetScopeHash(expected.rollLogId, expected.place, revocation.facetSlot)
+  const scope = facetScopeHash(checked.head.rollLogId, expected.place, revocation.facetSlot)
   const purpose = facetPurposeHash({
     action: 'revoke_device',
     place: expected.place,
@@ -747,7 +776,7 @@ export async function verifyZkDeviceRevocation(
     const verified = await verifySeatProof(
       {
         mode: 'lasting',
-        depth: revocation.rollPoint.seatsDepth,
+        depth: checked.head.seatsDepth,
         seatsRoot: checked.seatsRootBytes,
         mark: checked.markBytes,
         scope,
@@ -761,7 +790,7 @@ export async function verifyZkDeviceRevocation(
       checked.proofBytes,
       runtime,
     )
-    return verified ? { ok: true } : { ok: false, reason: 'invalid_zk_revocation_proof' }
+    return verified ? { ok: true, head: checked.head } : { ok: false, reason: 'invalid_zk_revocation_proof' }
   } catch {
     return { ok: false, reason: 'invalid_zk_revocation_proof' }
   }
@@ -780,12 +809,12 @@ function clampPowersUntil(powers: readonly Power[], untilMs: number): Power[] {
   }))
 }
 
-/** The proof shows membership as of both its roll and its proven minute: past `maxRollAgeMs` from the earlier of the two it has to be proven again. */
-function credentialValidUntilMs(cred: ZkFacetCredential, challenge: HomeSignInChallenge): number {
+/** The proof shows membership as of both its roll head and its proven minute: past `maxRollAgeMs` from the earlier of the two it has to be proven again. */
+function credentialValidUntilMs(cred: ZkFacetCredential, verifiedHead: VerifiedLogRollHead, challenge: HomeSignInChallenge): number {
   const maxRollAgeMs = challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS
   return Math.min(
     cred.seasonEndMs,
-    Math.min(NEVER, Math.min(cred.rollPoint.atMs, cred.validAtMinute * MINUTE) + maxRollAgeMs),
+    Math.min(NEVER, Math.min(verifiedHead.throughMs, cred.validAtMinute * MINUTE) + maxRollAgeMs),
   )
 }
 
@@ -812,7 +841,7 @@ function isWellFormed(assertion: unknown): boolean {
   if (!isRecord(assertion) || typeof assertion['rp'] !== 'string' || typeof assertion['challengeNonce'] !== 'string') return false
   switch (assertion['kind']) {
     case 'named':
-      return isRecord(assertion['rollPoint'])
+      return isRecord(assertion['rollHead'])
         && isRecord(assertion['seatProof'])
         && Array.isArray(assertion['powers'])
         && isWellFormedText(assertion['accountId'], 256)
@@ -897,7 +926,7 @@ export async function verifySignInWithHome(
     challenge.protocol !== SIGNIN_PROTOCOL
     || !isWellFormedText(challenge.nonce, 256)
     || !isWellFormedText(challenge.audience, 256)
-    || !isWellFormedText(challenge.rollLogId, 256)
+    || !isValidRollAnchor(challenge.rollAnchor)
   ) {
     return { ok: false, reason: 'invalid_challenge' }
   }
@@ -919,28 +948,13 @@ export async function verifySignInWithHome(
     const reqFailure = unverifiedSecretAgeOrTenure(challenge)
     if (reqFailure !== null) return reqFailure
     if (givenPowersProblem(assertion.powers) !== null) return { ok: false, reason: 'invalid_power' }
-    if (assertion.rollPoint.rollLogId !== challenge.rollLogId) return { ok: false, reason: 'roll_mismatch' }
-    if (
-      challenge.minRollEpoch !== undefined
-      && (!Number.isSafeInteger(challenge.minRollEpoch) || challenge.minRollEpoch < 0 || !Number.isSafeInteger(assertion.rollPoint.epoch) || assertion.rollPoint.epoch < challenge.minRollEpoch)
-    ) {
-      return { ok: false, reason: 'roll_epoch_too_old' }
-    }
     const maxRollAgeMs = challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS
     if (!Number.isSafeInteger(maxRollAgeMs) || maxRollAgeMs <= 0) {
       return { ok: false, reason: 'invalid_challenge' }
     }
-    if (!Number.isSafeInteger(assertion.rollPoint.atMs) || assertion.rollPoint.atMs < 0 || assertion.rollPoint.atMs > nowMs + CLOCK_SKEW_MS) {
-      return { ok: false, reason: 'roll_point_in_future' }
-    }
-    if (nowMs - assertion.rollPoint.atMs > maxRollAgeMs) {
-      return { ok: false, reason: 'roll_point_stale' }
-    }
     if (
       !isSigningPublicKeyHex(assertion.devicePublicKeyHex)
       || !isSignatureHex(assertion.signatureHex)
-      || !isSignatureHex(assertion.rollPoint.signatureHex)
-      || typeof assertion.rollPoint.authorityRootHex !== 'string' || !HEX64.test(assertion.rollPoint.authorityRootHex)
       || typeof assertion.deviceKeyIdHex !== 'string' || !HEX64.test(assertion.deviceKeyIdHex)
     ) {
       return { ok: false, reason: 'malformed_hex' }
@@ -955,8 +969,35 @@ export async function verifySignInWithHome(
     if (handleAttested && (typeof assertion.handle !== 'string' || assertion.handle.length === 0 || assertion.seatProof.handle !== assertion.handle)) {
       return { ok: false, reason: 'named_seat_proof_invalid' }
     }
-    const held = verifyNamedRight(
-      assertion.rollPoint,
+    // Snapshot tracker revocation watermarks BEFORE ingesting this head so a pre-revocation or
+    // pre-demotion Named proof cannot replay once the tracker has observed a newer batch or `lost` watermark.
+    const trackerBatchFloor = options.rollTracker !== undefined
+      ? Math.max(options.rollTracker.latestBatchEpoch, options.rollTracker.latestMinRotationBatchEpoch)
+      : 0
+    const trackerAudienceLost = options.rollTracker !== undefined
+      ? options.rollTracker.latestAudienceLost(challenge.audience)
+      : 0
+    const effectiveMinBatchEpoch = challenge.minRollBatchEpoch !== undefined
+      ? Math.max(challenge.minRollBatchEpoch, trackerBatchFloor)
+      : trackerBatchFloor > 0
+        ? trackerBatchFloor
+        : undefined
+    const headCheck = verifyLogRollHead(assertion.rollHead, challenge.rollAnchor, {
+      nowMs,
+      maxRollAgeMs,
+      ...(challenge.minRollEpoch !== undefined ? { minRollEpoch: challenge.minRollEpoch } : {}),
+      ...(effectiveMinBatchEpoch !== undefined ? { minRollBatchEpoch: effectiveMinBatchEpoch } : {}),
+      ...(challenge.minRollThroughMs !== undefined ? { minRollThroughMs: challenge.minRollThroughMs } : {}),
+      ...(options.rollTracker !== undefined ? { tracker: options.rollTracker } : {}),
+    })
+    if (!headCheck.ok) return headCheck
+    const verifiedHead = headCheck.head
+    if (trackerAudienceLost > 0 && verifiedHead.placeMs < trackerAudienceLost) {
+      return { ok: false, reason: 'roll_head_stale' }
+    }
+
+    const held = verifyNamedRightAtHead(
+      verifiedHead,
       {
         audience: challenge.audience,
         deviceKeyIdHex: assertion.deviceKeyIdHex,
@@ -965,7 +1006,6 @@ export async function verifySignInWithHome(
         atMs: nowMs,
       },
       assertion.seatProof,
-      challenge.trustedRollSignerPublicKeyHex,
     )
     if (!held) return { ok: false, reason: 'named_seat_proof_invalid' }
     const payload = namedChallengeBytes(
@@ -992,8 +1032,8 @@ export async function verifySignInWithHome(
     })) {
       return { ok: false, reason: 'facet_device_revoked' }
     }
-    const membershipValidUntilMs = Math.min(held.until, Math.min(NEVER, assertion.rollPoint.atMs + maxRollAgeMs))
-    if (membershipValidUntilMs < nowMs) return { ok: false, reason: 'roll_point_stale' }
+    const membershipValidUntilMs = Math.min(held.until, Math.min(NEVER, verifiedHead.throughMs + maxRollAgeMs))
+    if (membershipValidUntilMs < nowMs) return { ok: false, reason: 'roll_head_stale' }
     const rights = evaluatePowers({
       rootWho: assertion.accountId,
       rootPowers: clampPowersUntil(assertion.powers, membershipValidUntilMs),
@@ -1023,8 +1063,10 @@ export async function verifySignInWithHome(
         ancestorKeyIds: [],
         rights,
         membershipValidUntilMs,
-        rollEpoch: assertion.rollPoint.epoch,
-        rollRootHex: assertion.rollPoint.authorityRootHex,
+        rollEpoch: verifiedHead.epoch,
+        rollBatchEpoch: verifiedHead.batchEpoch,
+        rollStep: verifiedHead.step,
+        rollRootHex: verifiedHead.domainRootHex,
       },
     }
   }
@@ -1033,13 +1075,15 @@ export async function verifySignInWithHome(
     if (!challenge.allowZkPseudonym) return { ok: false, reason: 'zk_pseudonym_not_allowed' }
     const cred = assertion.credential
     const check = await verifyZkFacetCredential(cred, {
-      rollLogId: challenge.rollLogId,
-      trustedRollSignerPublicKeyHex: challenge.trustedRollSignerPublicKeyHex,
+      rollAnchor: challenge.rollAnchor,
+      ...(options.rollTracker !== undefined ? { rollTracker: options.rollTracker } : {}),
       place: challenge.place,
       audience: challenge.audience,
       maxPseudonymsPerHuman: challenge.maxPseudonymsPerHuman,
       nowMs,
       ...(challenge.minRollEpoch !== undefined ? { minRollEpoch: challenge.minRollEpoch } : {}),
+      ...(challenge.minRollBatchEpoch !== undefined ? { minRollBatchEpoch: challenge.minRollBatchEpoch } : {}),
+      ...(challenge.minRollThroughMs !== undefined ? { minRollThroughMs: challenge.minRollThroughMs } : {}),
       ...(challenge.maxRollAgeMs !== undefined ? { maxRollAgeMs: challenge.maxRollAgeMs } : {}),
       ...(challenge.maxSeasonDurationMs !== undefined ? { maxSeasonDurationMs: challenge.maxSeasonDurationMs } : {}),
       ...(challenge.secretBeforeMinute !== undefined ? { secretBeforeMinute: challenge.secretBeforeMinute } : {}),
@@ -1048,7 +1092,7 @@ export async function verifySignInWithHome(
     })
     if (!check.ok) return check
 
-    const membershipValidUntilMs = credentialValidUntilMs(cred, challenge)
+    const membershipValidUntilMs = credentialValidUntilMs(cred, check.head, challenge)
     if (membershipValidUntilMs < nowMs) return { ok: false, reason: 'membership_proof_stale' }
 
     if (!isSignatureHex(assertion.signatureHex)) return { ok: false, reason: 'malformed_hex' }
@@ -1112,8 +1156,10 @@ export async function verifySignInWithHome(
         ancestorKeyIds: [],
         rights,
         membershipValidUntilMs,
-        rollEpoch: cred.rollPoint.epoch,
-        rollRootHex: cred.rollPoint.seatsRootHex,
+        rollEpoch: check.head.epoch,
+        rollBatchEpoch: check.head.batchEpoch,
+        rollStep: check.head.step,
+        rollRootHex: check.head.seatsRootHex,
       },
     }
   }
@@ -1147,6 +1193,8 @@ export async function verifySignInWithHome(
   let facetSlot: number | null = null
   let seat: number | null = null
   let rollEpoch: number | null = null
+  let rollBatchEpoch: number | null = null
+  let rollStep: StepName | null = null
   let rollRootHex: string | null = null
 
   if (parent.kind === 'named') {
@@ -1158,7 +1206,7 @@ export async function verifySignInWithHome(
     }
     const reqFailure = unverifiedSecretAgeOrTenure(challenge)
     if (reqFailure !== null) return reqFailure
-    if (parent.rollLogId !== challenge.rollLogId) return { ok: false, reason: 'roll_mismatch' }
+    if (parent.rollLogId !== challenge.rollAnchor.rollLogId) return { ok: false, reason: 'roll_mismatch' }
     if (!isSigningPublicKeyHex(parent.devicePublicKeyHex)) return { ok: false, reason: 'malformed_hex' }
     const pub = hexToBytes(parent.devicePublicKeyHex)
     parentPublicKeyHex = parent.devicePublicKeyHex
@@ -1178,6 +1226,18 @@ export async function verifySignInWithHome(
     ) {
       return { ok: false, reason: 'roll_epoch_too_old' }
     }
+    if (
+      challenge.minRollBatchEpoch !== undefined
+      && (!Number.isSafeInteger(challenge.minRollBatchEpoch) || challenge.minRollBatchEpoch < 0 || typeof verified.rollBatchEpoch !== 'number' || !Number.isSafeInteger(verified.rollBatchEpoch) || verified.rollBatchEpoch < challenge.minRollBatchEpoch)
+    ) {
+      return { ok: false, reason: 'roll_batch_epoch_too_old' }
+    }
+    if (
+      challenge.minRollThroughMs !== undefined
+      && (!Number.isSafeInteger(challenge.minRollThroughMs) || challenge.minRollThroughMs < 0 || typeof verified.rollThroughMs !== 'number' || !Number.isSafeInteger(verified.rollThroughMs) || verified.rollThroughMs < challenge.minRollThroughMs)
+    ) {
+      return { ok: false, reason: 'roll_head_stale' }
+    }
     if (!Number.isSafeInteger(verified.validUntilMs) || verified.validUntilMs <= nowMs) {
       return { ok: false, reason: 'named_membership_expired' }
     }
@@ -1192,6 +1252,8 @@ export async function verifySignInWithHome(
     parentValidUntilMs = verified.validUntilMs
     seat = verified.seat ?? null
     rollEpoch = verified.rollEpoch ?? null
+    rollBatchEpoch = verified.rollBatchEpoch ?? null
+    rollStep = verified.rollStep ?? null
     rollRootHex = verified.rollRootHex ?? null
   } else if (parent.kind === 'zk_pseudonym') {
     if (!challenge.allowZkPseudonym) return { ok: false, reason: 'zk_pseudonym_not_allowed' }
@@ -1201,13 +1263,15 @@ export async function verifySignInWithHome(
       return { ok: false, reason: 'place_mismatch' }
     }
     const check = await verifyZkFacetCredential(cred, {
-      rollLogId: challenge.rollLogId,
-      trustedRollSignerPublicKeyHex: challenge.trustedRollSignerPublicKeyHex,
+      rollAnchor: challenge.rollAnchor,
+      ...(options.rollTracker !== undefined ? { rollTracker: options.rollTracker } : {}),
       place: challenge.place,
       audience: challenge.audience,
       maxPseudonymsPerHuman: challenge.maxPseudonymsPerHuman,
       nowMs,
       ...(challenge.minRollEpoch !== undefined ? { minRollEpoch: challenge.minRollEpoch } : {}),
+      ...(challenge.minRollBatchEpoch !== undefined ? { minRollBatchEpoch: challenge.minRollBatchEpoch } : {}),
+      ...(challenge.minRollThroughMs !== undefined ? { minRollThroughMs: challenge.minRollThroughMs } : {}),
       ...(challenge.maxRollAgeMs !== undefined ? { maxRollAgeMs: challenge.maxRollAgeMs } : {}),
       ...(challenge.maxSeasonDurationMs !== undefined ? { maxSeasonDurationMs: challenge.maxSeasonDurationMs } : {}),
       ...(challenge.secretBeforeMinute !== undefined ? { secretBeforeMinute: challenge.secretBeforeMinute } : {}),
@@ -1221,9 +1285,11 @@ export async function verifySignInWithHome(
     responsibleAuthMode = 'zk_pseudonym'
     markHex = cred.markHex
     facetSlot = cred.facetSlot
-    rollEpoch = cred.rollPoint.epoch
-    rollRootHex = cred.rollPoint.seatsRootHex
-    parentValidUntilMs = credentialValidUntilMs(cred, challenge)
+    rollEpoch = check.head.epoch
+    rollBatchEpoch = check.head.batchEpoch
+    rollStep = check.head.step
+    rollRootHex = check.head.seatsRootHex
+    parentValidUntilMs = credentialValidUntilMs(cred, check.head, challenge)
     if (parentValidUntilMs < nowMs) return { ok: false, reason: 'parent_membership_proof_stale' }
     rootPowers = clampPowersUntil(cred.powers, parentValidUntilMs)
   } else {
@@ -1231,6 +1297,8 @@ export async function verifySignInWithHome(
     // A vouch says whose the agent is, and nothing about which cohort, Roll epoch, secret age, or tenure they hold
     if (challenge.audience !== AUDIENCE_CURRENT_MEMBER) return { ok: false, reason: 'vouched_audience_not_proven' }
     if (challenge.minRollEpoch !== undefined) return { ok: false, reason: 'roll_epoch_too_old' }
+    if (challenge.minRollBatchEpoch !== undefined) return { ok: false, reason: 'roll_batch_epoch_too_old' }
+    if (challenge.minRollThroughMs !== undefined) return { ok: false, reason: 'roll_head_stale' }
     const reqFailure = unverifiedSecretAgeOrTenure(challenge)
     if (reqFailure !== null) return reqFailure
     if (!Number.isSafeInteger(parent.issuedAtMs) || parent.issuedAtMs < 0 || parent.issuedAtMs > nowMs + CLOCK_SKEW_MS) {
@@ -1530,6 +1598,8 @@ export async function verifySignInWithHome(
       rights: prevRights,
       membershipValidUntilMs: effectiveValidUntilMs,
       rollEpoch,
+      rollBatchEpoch,
+      rollStep,
       rollRootHex,
     },
   }

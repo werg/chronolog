@@ -45,6 +45,7 @@ import {
   principalIdSync,
   sha256Sync,
   utf8,
+  type StepName,
 } from '@chronolog/canonical'
 import { markToUuid } from '@chronolog/zk-seat'
 import { signBytes, verifyBytes, type MlDsaKeyPair } from './device-keys.js'
@@ -155,6 +156,9 @@ export interface VerifiedNamedDevice {
   readonly validUntilMs: number
   readonly seat?: number | null
   readonly rollEpoch?: number
+  readonly rollBatchEpoch?: number
+  readonly rollThroughMs?: number
+  readonly rollStep?: StepName
   readonly rollRootHex?: string
   /** Optional ceiling powers for this device (defaults to `[{ who: '@guest', may: ['*'], at: '/' }]`). */
   readonly powers?: readonly Power[]
@@ -245,7 +249,10 @@ export function standingParentIdHex(parent: StandingParent): string {
     case 'zk_pseudonym': {
       const cred = parent.credential
       if (
-        typeof cred.rollPoint.rollLogId !== 'string' || !cred.rollPoint.rollLogId.isWellFormed()
+        !isRecord(cred.rollHead)
+        || typeof cred.rollHead.rollLogId !== 'string' || !cred.rollHead.rollLogId.isWellFormed()
+        || typeof cred.rollHead.domain !== 'string' || !cred.rollHead.domain.isWellFormed()
+        || typeof cred.rollHead.topic !== 'string' || !cred.rollHead.topic.isWellFormed()
         || typeof cred.place !== 'string' || !cred.place.isWellFormed()
         || typeof cred.audience !== 'string' || !cred.audience.isWellFormed()
         || !Number.isSafeInteger(cred.facetSlot) || cred.facetSlot < 0
@@ -262,7 +269,9 @@ export function standingParentIdHex(parent: StandingParent): string {
             utf8(STANDING_PARENT_DOMAIN),
             encodeCanonicalCbor([
               'zk_pseudonym',
-              cred.rollPoint.rollLogId,
+              cred.rollHead.rollLogId,
+              cred.rollHead.domain,
+              cred.rollHead.topic,
               cred.place,
               cred.audience,
               BigInt(cred.facetSlot),
@@ -356,7 +365,7 @@ export function chainDigestHex(chain: StandingAgentChain): string {
           standingParentIdHex(chain.parent),
           credential === null
             ? null
-            : [credential.powersHash, credential.season, credential.rollPoint.signatureHex, credential.proofHex],
+            : [credential.powersHash, credential.season, credential.rollHead.shownHex, credential.rollHead.seatsRootHex, credential.proofHex],
           chain.links.map(link => [link.signatureHex, link.rekeys.map(r => [r.signatureHex, r.acceptSignatureHex])]),
         ]),
       ),

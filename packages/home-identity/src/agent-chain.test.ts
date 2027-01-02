@@ -16,7 +16,6 @@ import {
   isMeant,
   linkPowerIdHex,
   MAX_LOANS,
-  MembershipRoll,
   powerIdToUuid,
   rollSubjectCommitment,
   signAgentPowerLink,
@@ -38,6 +37,7 @@ import {
   type VouchedStandingParent,
   type ZkPseudonymStandingParent,
 } from './index.js'
+import { TestRollLog } from './roll-test.fixture.js'
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
@@ -74,7 +74,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
   it('verifies offline NamedStandingParent via live verifyNamedDevice and fails closed when omitted or revoked', async () => {
     const t0 = Date.now() - 40 * DAY
     const now = t0 + 40 * DAY // Human laptop has been offline for 40 days!
-    const roll = MembershipRoll.create('roll-standing-named')
+    const roll = TestRollLog.create('roll-standing-named', { atMs: now })
     const laptop = createDeviceIdentity('OfflineLaptop')
     const agent = createDeviceIdentity('WorkspaceAgent')
     const helper = createDeviceIdentity('HelperAgent')
@@ -116,8 +116,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       rp: RP,
       place: RP,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       maxAgentDelegationMs: null,
       nowMs: now,
     })
@@ -152,8 +151,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       rp: RP,
       place: RP,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now, // default 31-day cap, standing not allowed
     })
     const standingRefused = await verifySignInWithHome(
@@ -246,8 +244,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       rp: RP,
       place: 'space/other',
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       maxAgentDelegationMs: null,
       nowMs: now,
     })
@@ -279,7 +276,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
         audience: standingChallenge.audience,
         accountId: aliceId,
         handle: null,
-        rollPoint: roll.latestPoint,
+        rollHead: roll.exportHead({ throughMs: now }),
         seatProof: { seat: 0, cohort: 1, untilMinute: 1, slotsHex: '00', proofHex: '00', accountId: aliceId, subjectSaltHex: '00'.repeat(32) },
         devicePublicKeyHex: parent.devicePublicKeyHex,
         deviceKeyIdHex: laptop.homeSigning.keyIdHex,
@@ -298,7 +295,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
     const placeA = 'space/aaa'
     const placeB = 'space/bbb'
     const season = '2027-W01'
-    const roll = MembershipRoll.create('roll-standing-zk')
+    const roll = TestRollLog.create('roll-standing-zk', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const agent = createDeviceIdentity('AnonAgent')
     const alice = HomeIdentity.create({
@@ -334,7 +331,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       season,
       seasonEndMs: now + 14 * DAY,
       publicSeatsBundle: roll.exportPublicSeatsBundle(),
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       secrets: alice.secrets,
       validAtMs: now,
       runtime,
@@ -344,8 +341,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       rp: RP,
       place: placeA,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
 
@@ -402,8 +398,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
         rp: RP,
         place: otherPlace,
         audience: AUDIENCE_CURRENT_MEMBER,
-        rollLogId: roll.rollLogId,
-        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        rollAnchor: roll.anchor(),
         nowMs: now,
       })
       const res = await verifySignInWithHome(
@@ -419,7 +414,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
 
   it('supports SignedAgentRekey preserving agentAccountId and helpers while refusing key reuse, wrong signer, fork, and missing acceptSignatureHex', async () => {
     const now = Date.now()
-    const roll = MembershipRoll.create('roll-rekey')
+    const roll = TestRollLog.create('roll-rekey', { atMs: now })
     const vouch = createDeviceIdentity('NamluVouch')
     const agentK0 = createDeviceIdentity('AgentK0')
     const agentK1 = createDeviceIdentity('AgentK1')
@@ -506,8 +501,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
     const ch = createSignInChallenge({
       rp: RP,
       place: 'space/s1',
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       maxAgentDelegationMs: null,
       nowMs: now,
     })
@@ -636,7 +630,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
 
   it('enforces SignedPowerRevocation (ancestor & self allowed, sibling/helper/stranger refused), made_by cutoffs, Power.only narrowing, and Power.modes refusal', async () => {
     const now = Date.now()
-    const roll = MembershipRoll.create('roll-revoke')
+    const roll = TestRollLog.create('roll-revoke', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const agentA = createDeviceIdentity('AgentA')
     const siblingB = createDeviceIdentity('SiblingB')
@@ -686,8 +680,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
     const ch = createSignInChallenge({
       rp: RP,
       place: 'space/s1',
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       maxAgentDelegationMs: null,
       nowMs: now,
     })

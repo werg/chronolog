@@ -71,8 +71,44 @@ export class LogShowing {
       // Where it takes others too, they add their word at the service
       if (host !== null) await this.#parts.publishing.publishCheckpoint(domain)
     }
-    const latest = await host?.getLatestCheckpoint(this.#parts.genesis.logId, domain, session.reader(domain)), bundle = latest && await this.#parts.starts.readBundle_(latest, false)
-    return latest && bundle ? shown(latest, decodeCheckpointBundle(bundle)) : null
+    const hostLatest = host === null
+      ? null
+      : await host.getLatestCheckpoint(this.#parts.genesis.logId, domain, session.reader(domain)).catch((error: unknown) => {
+          throwHostFault(error)
+          return null
+        })
+    const localHeld = session.heldCheckpoint(domain) ?? null
+    const candidates: Array<{ readonly checkpoint: BootCheckpoint; readonly localOnly: boolean }> = []
+    if (localHeld !== null) candidates.push({ checkpoint: localHeld, localOnly: true })
+    if (hostLatest !== null) candidates.push({ checkpoint: hostLatest, localOnly: false })
+    // Try the newest verified checkpoint first; on equal `throughMs`, prefer the locally held copy so a
+    // lying, stale, or offline log service cannot stall or downgrade `show()`.
+    candidates.sort((a, b) => b.checkpoint.throughMs - a.checkpoint.throughMs || (a.localOnly === b.localOnly ? 0 : a.localOnly ? -1 : 1))
+    for (const { checkpoint, localOnly } of candidates) {
+      const bundle = await this.#parts.starts.readBundle_(checkpoint, localOnly).catch((error: unknown) => {
+        throwHostFault(error)
+        return null
+      })
+      if (bundle === null) continue
+      let decoded: SignedState
+      try {
+        decoded = decodeCheckpointBundle(bundle)
+      } catch (error) {
+        throwHostFault(error)
+        continue
+      }
+      try {
+        const res = await shown(checkpoint, decoded)
+        if (res !== null) return res
+      } catch (error) {
+        if ((error as { code?: unknown }).code === 'SHOW_ROW_MISSING') throw error
+        throwHostFault(error)
+        const msg = error instanceof Error ? error.message : String(error)
+        if (msg.startsWith('SHOW_STATE:') || msg.startsWith('SHOW_STEP_OLD:') || msg.startsWith('CHECKPOINT_VOTES_INVALID')) continue
+        throw error
+      }
+    }
+    return null
   }
 
   /** What this device signed last of each domain to show it: the same state isn't signed twice. */

@@ -700,6 +700,13 @@ declare module 'chronolog/quotas' {
   export default tokenBucketQuotas
 }
 
+declare module 'chronolog/roll' {
+  import type { BuiltReducer } from 'chronolog/reducer'
+  export function emptyRollState(): Record<string, unknown>
+  export const rollProgram: BuiltReducer
+  export default rollProgram
+}
+
 declare module 'chronolog/effects' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const effects: BuiltReducer

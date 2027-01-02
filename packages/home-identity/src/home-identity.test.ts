@@ -13,8 +13,8 @@ import {
   HomeIdentity,
   importHomeVaultState,
   linkPowerIdHex,
-  MembershipRoll,
   openZkSeatWitnessFromPublicSeats,
+  RollHeadTracker,
   rollHandleCommitment,
   rollSubjectCommitment,
   rotateVaultChangingSecret,
@@ -23,7 +23,7 @@ import {
   signAgentSignIn,
   signNamedSignIn,
   signZkPseudonymSignIn,
-  verifyRollLog,
+  verifyLogRollHead,
   verifySignInWithHome,
   verifyZkDeviceRevocation,
   type DeclaredWords,
@@ -32,6 +32,7 @@ import {
   type StandingAgentChain,
   type ZkPseudonymStandingParent,
 } from './index.js'
+import { TestRollLog } from './roll-test.fixture.js'
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
@@ -62,7 +63,7 @@ const SPACE_WORDS: DeclaredWords = {
 describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with Home', () => {
   it('supports Named Sign in with Home, membership fee expiry, and device removal', async () => {
     const now = Date.now()
-    const roll = MembershipRoll.create('roll-namlu-test')
+    const roll = TestRollLog.create('roll-namlu-test', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const phone = createDeviceIdentity('Phone')
 
@@ -99,8 +100,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       rp: RP,
       place: 'space/stays-main',
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now,
     })
 
@@ -112,7 +112,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       challenge,
       accountId: home.accountId,
       handle: home.handle,
-      rollPoint: opened!.point,
+      rollHead: opened!.head,
       seatProof: opened!.shown,
       deviceKey: laptop.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -134,15 +134,14 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       rp: RP,
       place: 'space/stays-main',
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       nowMs: now + 31 * DAY,
     })
     const expiredAssertion = signNamedSignIn({
       challenge: futureChallenge,
       accountId: home.accountId,
       handle: home.handle,
-      rollPoint: opened!.point,
+      rollHead: opened!.head,
       seatProof: opened!.shown,
       deviceKey: laptop.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -157,7 +156,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       challenge: futureChallenge,
       accountId: home.accountId,
       handle: home.handle,
-      rollPoint: renewedOpened.point,
+      rollHead: renewedOpened.head,
       seatProof: renewedOpened.shown,
       deviceKey: laptop.homeSigning,
       powers: DEFAULT_FACET_POWERS,
@@ -175,7 +174,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     const placeA = 'space/neighborhood'
     const placeB = 'space/research'
 
-    const roll = MembershipRoll.create('roll-namlu-zk')
+    const roll = TestRollLog.create('roll-namlu-zk', { atMs: now })
     const laptop = createDeviceIdentity('Laptop')
     const phone = createDeviceIdentity('Phone')
     const bobDevice = createDeviceIdentity('BobLaptop')
@@ -252,7 +251,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       place: placeA,
       season,
       seasonEndMs,
-      rollPoint: witness.point,
+      rollHead: witness.head,
       unnamed: witness.unnamed,
       listWitness: witness.listWitness,
       secrets: aliceInit.secrets,
@@ -267,7 +266,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       place: placeA,
       season,
       seasonEndMs,
-      rollPoint: witness.point,
+      rollHead: witness.head,
       unnamed: witness.unnamed,
       listWitness: witness.listWitness,
       secrets: aliceInit.secrets,
@@ -294,8 +293,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       rp: RP,
       place: placeA,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       maxPseudonymsPerHuman: 1,
       nowMs: now,
     })
@@ -334,7 +332,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       place: placeB,
       season,
       seasonEndMs,
-      rollPoint: witness.point,
+      rollHead: witness.head,
       unnamed: witness.unnamed,
       listWitness: witness.listWitness,
       secrets: aliceInit.secrets,
@@ -400,17 +398,17 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
 
     // 4. INSTANT MID-SEASON PER-DEVICE REVOCATION when Phone is stolen!
     const newChangingSecret = globalThis.crypto.getRandomValues(new Uint8Array(32))
-    roll.rotateChangingSecret(0, memberChanging(newChangingSecret), phone.homeSigning.keyIdHex, now + 60_000)
+    roll.rotateChangingAndCommit(0, memberChanging(newChangingSecret), phone.homeSigning.keyIdHex, now + 60_000)
     home.revokeDevice(phone.deviceId, now + 60_000)
     const rotatedSecrets = { seat: 0, changingSecret: newChangingSecret, lastingSecret: aliceInit.secrets.lastingSecret }
-    const newWitness = roll.openZkSeatWitness(0)
+    const newWitness = roll.openZkSeatWitness(0, { throughMs: now + 60_000 })
 
     const revocationProof = await home.createZkDeviceRevocation({
       facetId: fNeighborhood.facetId,
       place: placeA,
       seasonEndMs,
       targetDeviceKeyIdHex: phoneKeyA.keyIdHex,
-      rollPoint: newWitness.point,
+      rollHead: newWitness.head,
       unnamed: newWitness.unnamed,
       listWitness: newWitness.listWitness,
       rotatedSecrets,
@@ -418,10 +416,11 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     })
 
     const revCheck = await verifyZkDeviceRevocation(revocationProof, {
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: roll.anchor(),
       place: placeA,
-      minRollEpoch: newWitness.point.epoch,
+      minRollEpoch: roll.epoch,
+      minRollBatchEpoch: 1,
+      nowMs: now + 60_000,
     })
     expect(revCheck.ok).toBe(true)
     revokedDevices.add(`${revocationProof.markHex}:${revocationProof.targetDeviceKeyIdHex}`)
@@ -453,13 +452,13 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     roll.release()
   }, 30_000)
 
-  it('replays signed Roll log deterministically, builds zero-leak local witnesses from PublicSeatsBundle, and supports emergency s_lasting rotation', async () => {
+  it('tracks log-signed Roll heads, builds zero-leak local witnesses from PublicSeatsBundle, and supports batched emergency s_lasting rotation', async () => {
     const now = Date.now()
     const season = '2026-W52'
     const seasonEndMs = now + 28 * DAY
     const place = 'space/zero-leak'
 
-    const roll = MembershipRoll.create('roll-log-audit')
+    const roll = TestRollLog.create('roll-log-audit', { atMs: now })
     const vaultDev = createDeviceIdentity('ColdVault')
     const dailyLaptop = createDeviceIdentity('DailyLaptop')
     const bobDev = createDeviceIdentity('BobVault')
@@ -502,17 +501,19 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       atMs: now + 1000,
     })
 
-    // 1. Signed Roll Log audit + deterministic replay + tamper detection
-    const logCheck = verifyRollLog(roll.log, roll.signerPublicKeyHex)
-    expect(logCheck.ok).toBe(true)
-    const replayed = MembershipRoll.fromLog(roll.log, { trustedSignerPublicKeyHex: roll.signerPublicKeyHex })
-    expect(replayed.latestPoint.authorityRootHex).toBe(roll.latestPoint.authorityRootHex)
-    expect(replayed.latestPoint.seatsRootHex).toBe(roll.latestPoint.seatsRootHex)
-    replayed.release()
+    // 1. Log-signed Roll head verification + RollHeadTracker progression + tamper detection
+    const anchor = roll.anchor()
+    const tracker = new RollHeadTracker(anchor)
+    const head0 = roll.exportHead({ throughMs: now + 1000 })
+    const headCheck = tracker.verifyHead(head0, { nowMs: now + 1000 })
+    expect(headCheck.ok).toBe(true)
+    if (headCheck.ok) {
+      expect(headCheck.head.domainRootHex).toBe(roll.domainRootHex)
+      expect(headCheck.head.seatsRootHex).toBe(roll.seatsRootHex)
+    }
 
-    // Tampering with a single entry breaks verification!
-    const tampered = roll.log.map((e, idx) => (idx === 0 ? { ...e, epoch: 999 } : e))
-    expect(verifyRollLog(tampered, roll.signerPublicKeyHex).ok).toBe(false)
+    // Tampering with seatsRootHex breaks log-signed verification!
+    expect(verifyLogRollHead({ ...head0, seatsRootHex: 'ff'.repeat(32) }, anchor, { nowMs: now + 1000 }).ok).toBe(false)
 
     // 2. Cold-Vault vs Daily-Driver separation
     alice.home.addDevice(dailyLaptop, false, now)
@@ -525,19 +526,19 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     expect(alice.home.canDeviceProveDirectly(dailyLaptop.deviceId, facet.facetId, now)).toBe(false)
 
     // 3. Zero-leak PublicSeatsBundle -> local witness derivation + proving!
-    const pubBundle = roll.exportPublicSeatsBundle()
+    const pubBundle = roll.exportPublicSeatsBundle({ throughMs: now + 1000 })
     expect(JSON.stringify(pubBundle)).not.toContain(alice.home.accountId)
     expect(JSON.stringify(pubBundle)).not.toContain(alice.home.homeLogId)
 
-    const localWit = openZkSeatWitnessFromPublicSeats(pubBundle, 0, roll.signerPublicKeyHex)
-    expect(bytesToHex(localWit.listWitness.root)).toBe(roll.latestPoint.seatsRootHex)
+    const localWit = openZkSeatWitnessFromPublicSeats(pubBundle, 0, anchor)
+    expect(bytesToHex(localWit.listWitness.root)).toBe(roll.seatsRootHex)
 
     // Tampered bundle is refused!
     const tamperedBundle = {
       ...pubBundle,
       seats: pubBundle.seats.map((s, i) => (i === 0 ? { ...s, record64Hex: '00'.repeat(64) } : s)),
     }
-    expect(() => openZkSeatWitnessFromPublicSeats(tamperedBundle, 0, roll.signerPublicKeyHex)).toThrow(/PUBLIC_SEATS_INVALID/)
+    expect(() => openZkSeatWitnessFromPublicSeats(tamperedBundle, 0, anchor)).toThrow(/PUBLIC_SEATS_INVALID/)
 
     // Mint credential directly from PublicSeatsBundle (no server witness fetch!)
     const vaultState0 = exportHomeVaultState(roll.rollLogId, alice.secrets, { rotatedAtMs: now })
@@ -550,27 +551,26 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       season,
       seasonEndMs,
       publicSeatsBundle: pubBundle,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: anchor,
       secrets: importHomeVaultState(vaultState0),
-      validAtMs: now,
+      validAtMs: now + 1000,
     })
 
     const ch = createSignInChallenge({
       rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
-      nowMs: now,
+      rollAnchor: anchor,
+      nowMs: now + 1000,
     })
     const opened = (await alice.home.openDelegatedFacet(dailyLaptop, facet.facetId, place, season))!
-    const ok1 = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: opened.bundle.credential, deviceFacetKey: opened.facetKeyPair }), { nowMs: now, expectedRp: RP })
+    const ok1 = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: opened.bundle.credential, deviceFacetKey: opened.facetKeyPair }), { nowMs: now + 1000, expectedRp: RP, rollTracker: tracker })
     expect(ok1.ok).toBe(true)
 
-    // 4. Normal s_changing rotation preserves mark M
+    // 4. Normal batched s_changing rotation preserves mark M
     const rotChg = rotateVaultChangingSecret(vaultState0, now + 5000)
-    roll.rotateChangingSecret(0, rotChg.newChangingDigest, undefined, now + 5000)
-    const pubBundle2 = roll.exportPublicSeatsBundle()
+    roll.rotateChangingAndCommit(0, rotChg.newChangingDigest, undefined, now + 5000)
+    const pubBundle2 = roll.exportPublicSeatsBundle({ throughMs: now + 5000 })
     const credAfterChg = await alice.home.mintZkFacetCredential({
       facetId: facet.facetId,
       targetDevice: { deviceId: vaultDev.deviceId, facetKeyPair: deriveFacetDeviceKey(vaultDev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season }) },
@@ -578,17 +578,17 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       season,
       seasonEndMs,
       publicSeatsBundle: pubBundle2,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: anchor,
       secrets: rotChg.secrets,
       validAtMs: now + 5000,
     })
     expect(credAfterChg.markHex).toBe(sealed.credential.markHex)
 
-    // 5. Emergency s_lasting rotation (vault compromise): retires old mark M and yields fresh unlinkable M'!
+    // 5. Emergency batched s_lasting rotation (vault compromise): retires old mark M and yields fresh unlinkable M'!
     const rotLast = rotateVaultLastingSecret(rotChg.vault, now + 10_000)
     expect(rotLast.vault.lastingGeneration).toBe(2)
-    roll.rotateLastingSecret(0, rotLast.newChangingDigest, rotLast.newLastingDigest, undefined, now + 10_000)
-    const pubBundle3 = roll.exportPublicSeatsBundle()
+    roll.rotateLastingAndCommit(0, rotLast.newChangingDigest, rotLast.newLastingDigest, undefined, now + 10_000)
+    const pubBundle3 = roll.exportPublicSeatsBundle({ throughMs: now + 10_000 })
 
     // Old secrets CANNOT produce a valid STARK proof against the new Roll root (verifier MUST reject)!
     const vaultKey = deriveFacetDeviceKey(vaultDev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season })
@@ -599,7 +599,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       season,
       seasonEndMs,
       publicSeatsBundle: pubBundle3,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: anchor,
       secrets: rotChg.secrets, // stale s_lasting!
       validAtMs: now + 10_000,
     })
@@ -607,14 +607,14 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
-      rollLogId: roll.rollLogId,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: anchor,
+      minRollBatchEpoch: 2,
       nowMs: now + 10_000,
     })
     const forgedCheck = await verifySignInWithHome(
       ch3,
       signZkPseudonymSignIn({ challenge: ch3, credential: forgedCred, deviceFacetKey: vaultKey }),
-      { nowMs: now + 10_000, expectedRp: RP },
+      { nowMs: now + 10_000, expectedRp: RP, rollTracker: tracker },
     )
     expect(forgedCheck.ok).toBe(false)
 
@@ -626,18 +626,18 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       season,
       seasonEndMs,
       publicSeatsBundle: pubBundle3,
-      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      rollAnchor: anchor,
       secrets: rotLast.secrets,
       validAtMs: now + 10_000,
     })
     const freshCheck = await verifySignInWithHome(
       ch3,
       signZkPseudonymSignIn({ challenge: ch3, credential: credFresh, deviceFacetKey: vaultKey }),
-      { nowMs: now + 10_000, expectedRp: RP },
+      { nowMs: now + 10_000, expectedRp: RP, rollTracker: tracker },
     )
     expect(freshCheck.ok).toBe(true)
     expect(credFresh.markHex).not.toBe(sealed.credential.markHex)
-    expect(verifyRollLog(roll.log, roll.signerPublicKeyHex).ok).toBe(true)
+    expect(tracker.latestBatchEpoch).toBe(2)
 
     roll.release()
   }, 30_000)

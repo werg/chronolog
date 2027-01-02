@@ -12,6 +12,7 @@
     "@chronolog/authority": "workspace:*",
     "@chronolog/canonical": "workspace:*",
     "@chronolog/crypto": "workspace:*",
+    "@chronolog/kernel": "workspace:*",
     "@chronolog/state-tree": "workspace:*",
     "@chronolog/zk-seat": "workspace:*"
   }

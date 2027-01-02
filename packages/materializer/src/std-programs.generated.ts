@@ -23,5 +23,6 @@ export const STANDARD_PROGRAMS: Readonly<Record<string, StandardProgram>> = {
   "chronolog/votes": { ref: "cas:sha256-5b3985c608afc94c71d26478154150a37a3f703298cbea7eee9b79889e94ad32", release: 4, imports: [], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/votes.generated.js') },
   "chronolog/private-state": { ref: "cas:sha256-be4feac5f4fac90bbaf93abaf2d90a43642b4030ad398db172c0165cce046658", release: 12, imports: [], builtins: ["chronolog:crypto","chronolog:blob","chronolog:derive","chronolog:prolly"], load: () => import(/*! @chronolog-lazy */ './std/text/private-state.generated.js') },
   "chronolog/quotas": { ref: "cas:sha256-8de28c58ebbc6902b76df38d94071634fb4d7931120af452784a6380be8cc29e", release: 4, imports: [], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/quotas.generated.js') },
+  "chronolog/roll": { ref: "cas:sha256-db6aa59cc78cd4f0e63781c34a150d536363d1f22ee11483c96d7e102fe1750c", release: 1, imports: [], builtins: [], load: () => import(/*! @chronolog-lazy */ './std/text/roll.generated.js') },
   "chronolog/effects": { ref: "cas:sha256-d1b364014b0df433ca8750e0a5156fe3f214d454d163b90c6bee9cd2312c9a9c", release: null, imports: [], builtins: ["chronolog:sqlite","chronolog:crypto"], load: () => import(/*! @chronolog-lazy */ './std/text/effects.generated.js') },
 }

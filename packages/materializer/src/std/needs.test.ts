@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import { checkedApplicationInputSchema, type ApplicationInputSchema } from '@chronolog/authority'
+import { PHASES } from '@chronolog/kernel'
 import { isWord, type JsonValue } from '@chronolog/protocol'
 import { STANDARD_PROGRAMS } from '../std-modules.js'
 import { oneProgram } from './one-program.fixture.js'
@@ -31,6 +32,7 @@ const NEEDS: Readonly<Record<string, Readonly<Record<string, string | null>>>> =
   'chronolog/private-state default': { advance: null, spend: null, keep: null, vouch: null, add: null },
   'chronolog/quotas tokenBucketQuotas': { consume: null },
   'chronolog/effects effects': { release: null },
+  'chronolog/roll default': { admit_member: 'bind', renew: 'bind', set_standing: 'bind', add_device: 'bind', reinstate: 'bind', queue_rotation: 'bind', queue_revoke: 'bind', commit_batch: 'bind', publish_season: 'bind' },
 }
 const programOf = (key: string): readonly [string, string] => key.split(' ') as [string, string]
 
@@ -44,11 +46,14 @@ it.each(Object.keys(NEEDS))('%s says what each of its commands needs', async key
     const { commands } = await program.describe()
     expect(Object.fromEntries(commands.map(({ name, needs }) => [name, needs ?? null]))).toEqual(NEEDS[key])
     expect(new Set(commands.map(({ name }) => name)).size).toBe(commands.length)
-    for (const { needs } of commands) if (needs !== undefined) expect(isWord(needs)).toBe(true)
+    for (const { name, needs } of commands) if (needs !== undefined) {
+      expect(isWord(needs)).toBe(true)
+      expect(PHASES.some(phase => phase === name)).toBe(false)
+    }
   } finally { program.dispose() }
 })
 
-it.each(['publications signedReleases', 'source sourceRepo', 'builders attestedBuilders', 'release-channel releaseChannel', 'quotas tokenBucketQuotas'])('chronolog/%s describes what its commands take', async key => {
+it.each(['publications signedReleases', 'source sourceRepo', 'builders attestedBuilders', 'release-channel releaseChannel', 'quotas tokenBucketQuotas', 'roll default'])('chronolog/%s describes what its commands take', async key => {
   const program = await oneProgram(...programOf(`chronolog/${key}`))
   try {
     for (const { name, input } of (await program.describe()).commands) expect(() => checkedApplicationInputSchema(input as ApplicationInputSchema), name).not.toThrow()
@@ -90,6 +95,7 @@ const TAKES_A_WORD: readonly (readonly [string, string, JsonValue])[] = [
   ['publications signedReleases', 'publish', { action: 'publish' }],
   ['release-channel releaseChannel', 'stage', { action: 'stage' }],
   ['source sourceRepo', 'push', { action: 'push' }],
+  ['roll default', 'admit_member', {}],
 ]
 
 it.each(TAKES_A_WORD)('chronolog/%s needs the word of `policy.word` wherever it needs `bind`', async (key, command, payload) => {

@@ -320,7 +320,7 @@ The main entry also reads content lists and blobs (`contentListNodes`, `contentR
 | `/canonical` | Canonical CBOR, SHA-256, `principalOf`, and byte/hex helpers without importing the full session |
 | `/rules` | What a log's records and registers say (domain privacy, programs, sequence policy, subjects), for a program that reads them itself and opens no session |
 | `/shown` | Cross-log shown-row and source-rule verification (`checkShown`, `takeShown`, `installTreeCheck`, `preloadTreeCheck`; see [docs/SHOWN.md](../../docs/SHOWN.md)) |
-| `/home-identity` | Re-export of [`@chronolog/home-identity`](../home-identity/README.md): faceted Home identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll`, and Sign in with Home |
+| `/home-identity` | Re-export of [`@chronolog/home-identity`](../home-identity/README.md) plus `rollBinding` / `RollClient` for the `chronolog/roll` domain program: faceted Home identity, keyless ZK pseudonyms, device delegation matrix, log-signed Membership Roll heads, revocation fan-out, and Sign in with Home |
 | `/zk-seat` | Re-export of [`@chronolog/zk-seat`](../zk-seat/README.md): Plonky3 BLAKE3 STARK seat prover and verifier (`proveSeat`, `verifySeatProof`, `loadZkSeat`, `installZkSeatWasm`) |
 | `/approval` | Page-side client (`openApproval`, `alsoApproved`, `APPROVAL_PROTOCOL`) for asking the separate-origin approval window to review and sign sensitive changes ([docs/APPROVALS.md](../../docs/APPROVALS.md)) |
 | `/approval-window` | Standalone approval-window entrypoint (`serveApprovals`, `readAuthority`, `readMerge`, `checkedRows`, `visible`) |

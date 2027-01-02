@@ -117,6 +117,11 @@ export class SessionPeerAccess {
    */
   readonly peerCheckpoints_ = new Map<string, LogCheckpoint>()
 
+  /** The newest verified checkpoint this device installed or published for `domain`, if any. */
+  heldCheckpoint(domain: string): LogCheckpoint | undefined {
+    return this.peerCheckpoints_.get(domain)
+  }
+
   /** Offer `checkpoint` to peers if it is newer than the one offered for its domain (and names its bundle). */
   notePeerCheckpoint(checkpoint: LogCheckpoint): void {
     const { domain } = checkpoint
@@ -385,4 +390,4 @@ export class SessionPeerAccess {
 }
 
 /** What `LogSession` hands on to `SessionPeerAccess`. */
-export type SessionPeerAccessCalls = Pick<SessionPeerAccess, 'attachBodyPeer' | 'checkpointPeers' | 'onPeerSource' | 'notePeerCheckpoint' | 'peerCheckpoint' | 'tagLinks' | 'tagRelay' | 'exportNegentropyItems' | 'onPeerFacts' | 'peerDomains' | 'peerDomain' | 'peerSpan' | 'peerMisses' | 'peerAsked' | 'cameByLinks' | 'peerVoteItems' | 'signersKeys' | 'peerVotesBefore' | 'votesAfter' | 'peerVotesSigning' | 'peerVotes' | 'ingestPeerVotes' | 'peerListedAgain' | 'peerEarlier' | 'peerItems' | 'isOwnEntry' | 'peerResults' | 'peerEntries' | 'ingestPeerEntries' | 'peerEntryTopics' | 'linkNewsAt'>
+export type SessionPeerAccessCalls = Pick<SessionPeerAccess, 'attachBodyPeer' | 'checkpointPeers' | 'onPeerSource' | 'heldCheckpoint' | 'notePeerCheckpoint' | 'peerCheckpoint' | 'tagLinks' | 'tagRelay' | 'exportNegentropyItems' | 'onPeerFacts' | 'peerDomains' | 'peerDomain' | 'peerSpan' | 'peerMisses' | 'peerAsked' | 'cameByLinks' | 'peerVoteItems' | 'signersKeys' | 'peerVotesBefore' | 'votesAfter' | 'peerVotesSigning' | 'peerVotes' | 'ingestPeerVotes' | 'peerListedAgain' | 'peerEarlier' | 'peerItems' | 'isOwnEntry' | 'peerResults' | 'peerEntries' | 'ingestPeerEntries' | 'peerEntryTopics' | 'linkNewsAt'>

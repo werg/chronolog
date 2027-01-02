@@ -3,6 +3,7 @@ export * from './membership-roll.js'
 export * from './home-facets.js'
 export * from './agent-chain.js'
 export * from './signin-with-home.js'
+export * from './revocations.js'
 export { bytesToHex, hexToBytes, nameInKey } from '@chronolog/canonical'
 export { memberChanging, memberLasting } from '@chronolog/crypto'
 export {

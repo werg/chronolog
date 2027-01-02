@@ -58,8 +58,10 @@ import {
   audienceCohortMask,
   audienceForbiddenCohortMask,
   openZkSeatWitnessFromPublicSeats,
+  type LogRollAnchor,
+  type LogRollHead,
   type PublicSeatsBundle,
-  type RollPoint,
+  type RollHeadTracker,
 } from './membership-roll.js'
 
 export type FacetKind = 'named' | 'zk_pseudonym'
@@ -207,8 +209,8 @@ export interface DeviceFacetGrantRecord {
  * and sealed via ML-KEM-768 HPKE to a `'delegated'` device (which NEVER sees `s_lasting`).
  */
 export interface ZkFacetCredential {
-  readonly version: 1
-  readonly rollPoint: RollPoint
+  readonly version: 2
+  readonly rollHead: LogRollHead
   readonly audience: string
   readonly place: Place
   readonly facetSlot: number
@@ -235,13 +237,13 @@ export interface DelegatedFacetBundle {
 
 /**
  * Anonymous mid-season per-device revocation proof for a ZK pseudonym `markHex`.
- * Generated under a NEW Roll root after `s_changing` has been rotated so the stolen device
- * cannot forge revocations or renew credentials, while surviving devices continue under `markHex`.
- * The target may be an agent's key too: so a person ends an agent whose device is lost.
+ * Generated under a NEW log-signed Roll head after `s_changing` has been rotated in a committed
+ * batch so the stolen device cannot forge revocations or renew credentials, while surviving devices
+ * continue under `markHex`. The target may be an agent's key too: so a person ends an agent whose device is lost.
  */
 export interface ZkDeviceRevocationProof {
-  readonly version: 1
-  readonly rollPoint: RollPoint
+  readonly version: 2
+  readonly rollHead: LogRollHead
   readonly audience: string
   readonly place: Place
   readonly facetSlot: number
@@ -254,23 +256,30 @@ export interface ZkDeviceRevocationProof {
   readonly proofHex: string
 }
 
-/** Where a prover has its seat's place in the Roll from: everybody's bundle, checked against the Roll's signer, or a witness it already has. */
+/** Where a prover has its seat's place in the Roll from: everybody's bundle, checked against the Roll log anchor, or a witness it already has. */
 export interface SeatWitnessSource {
   readonly publicSeatsBundle?: PublicSeatsBundle
-  readonly trustedRollSignerPublicKeyHex?: string
-  readonly rollPoint?: RollPoint
+  readonly rollAnchor?: LogRollAnchor
+  readonly rollTracker?: RollHeadTracker
+  readonly rollHead?: LogRollHead
   readonly unnamed?: UnnamedSeat
   readonly listWitness?: SeatsListWitness
 }
 
-function seatWitness(source: SeatWitnessSource, seat: number): { readonly point: RollPoint; readonly unnamed: UnnamedSeat; readonly listWitness: SeatsListWitness } {
+function seatWitness(source: SeatWitnessSource, seat: number): { readonly head: LogRollHead; readonly unnamed: UnnamedSeat; readonly listWitness: SeatsListWitness } {
   if (source.publicSeatsBundle) {
-    if (!source.trustedRollSignerPublicKeyHex) throw new Error('HOME_PROVE: trustedRollSignerPublicKeyHex is required when using publicSeatsBundle')
-    return openZkSeatWitnessFromPublicSeats(source.publicSeatsBundle, seat, source.trustedRollSignerPublicKeyHex)
+    if (!source.rollAnchor) throw new Error('HOME_PROVE: rollAnchor is required when using publicSeatsBundle')
+    const opened = openZkSeatWitnessFromPublicSeats(
+      source.publicSeatsBundle,
+      seat,
+      source.rollAnchor,
+      source.rollTracker !== undefined ? { tracker: source.rollTracker } : undefined,
+    )
+    return { head: opened.head, unnamed: opened.unnamed, listWitness: opened.listWitness }
   }
-  const { rollPoint: point, unnamed, listWitness } = source
-  if (!point || !unnamed || !listWitness) throw new Error('HOME_PROVE: either publicSeatsBundle or (rollPoint, unnamed, listWitness) is required')
-  return { point, unnamed, listWitness }
+  const { rollHead: head, unnamed, listWitness } = source
+  if (!head || !unnamed || !listWitness) throw new Error('HOME_PROVE: either publicSeatsBundle or (rollHead, unnamed, listWitness) is required')
+  return { head, unnamed, listWitness }
 }
 
 export interface RollSecrets {
@@ -708,8 +717,8 @@ export class HomeIdentity {
     )
 
     return {
-      version: 1,
-      rollPoint: resolved.point,
+      version: 2,
+      rollHead: resolved.head,
       audience,
       place: params.place,
       facetSlot: facet.slot,
@@ -841,8 +850,8 @@ export class HomeIdentity {
       params.runtime,
     )
     return {
-      version: 1,
-      rollPoint: resolved.point,
+      version: 2,
+      rollHead: resolved.head,
       audience,
       place: params.place,
       facetSlot: facet.slot,
