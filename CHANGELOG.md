@@ -15,6 +15,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - Fixed in `@chronolog/ui`: in Chromium a longer command, such as a payment, could not be sent (“Maximum call stack size exceeded”): the Guard's second computation counted bytes one stack frame at a time.
 - Runs on split data: `@chronolog/derivations/split` deals hidden inputs to three named seats, runs them and reads
   what they give back. Its protocol has had no review from outside.
+- Fixed: where a rule counted a named group, a keyring whose secret the host has too, enrolled by somebody of the group,
+  could be removed only by somebody whom the rule would let change who counts. It has no voice, so whoever may admit and
+  holds what it holds removes it, as any key. The same for a recovery code that no `agree` asks for.
+- Fixed: `@chronolog/pack/reducer-env` lacked fields that programs read of `tx` (`guest`, `account`, `approved`,
+  `ballot`, `shown`, `intent`, `updates`, `factFuel`).
 - **Breaking: everything about a law stands at a place.** `law_commit`, `law_show` and `law_convict` name it (`at`), as `law_policy` does. Commands of a topic go by what is shown or convicted at its place, as `bind` did already: a program
   that only a subtree's own checkers have shown runs there now and isn't refused with `PROGRAM_NOT_SHOWN`, and a conviction there stops it there. Whoever has `bind` or `govern` at a place can show a law by proof there. In sessions `showLaw`, `commitLawCheck`,
   `convictLaw`, `shownLaws` and `lawCommits` take `at`, and `shownLaw` and `isLawShown` take it last; without it, it is `/`. `ctx.lawShown` goes by the place of the topic, and `@chronolog/ui` shows a release at the topic that it is for.

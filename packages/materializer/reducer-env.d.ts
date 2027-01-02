@@ -246,6 +246,20 @@ declare module 'chronolog/reducer' {
     readonly payload?: unknown
     readonly effectId?: string
   }
+  export interface ReducerBallot {
+    readonly vote: string
+    /** The place of the rule that counts it. */
+    readonly at: string
+    /** What is proposed, by the names of its relations. */
+    readonly kinds: readonly string[]
+    readonly openedMs: number
+    /** After this nobody can go on with it. */
+    readonly expiresMs: number
+    /** How many could vote when it was proposed. */
+    readonly people: number
+    /** The author's name as a voter, the same on all of a person's devices, or null: they have no voice here. It says nothing about who they are, and programs go by nothing else. */
+    readonly voter: string | null
+  }
   export interface ReducerTx<TPayload = unknown> {
     /**
      * This command's own id, to name what it makes. It covers the author, the log, the request and what the write does, so
@@ -283,6 +297,65 @@ declare module 'chronolog/reducer' {
     readonly agent?: true
     /** More than a sign-in says that the author's device is its person's. Absent where nothing does. */
     readonly confirmed?: true
+    /** The fuel this command may spend here, the same on every device. Past it the whole entry is refused. */
+    readonly factFuel: number
+    readonly intent?: string
+    readonly updates?: readonly { readonly topic: string; readonly input: unknown }[]
+    /**
+     * Rows of other logs that the write shows (docs/SHOWN.md), checked before the command runs: each `root` is what `by` says, and the rows stand under it. `of` is the
+     * name of a source of this domain, `[log, domain]` for one that introduced itself, or null: then `by` is null too, and only `root` says what it is.
+     * Bytes are lowercase hex. A row that is `taken` was taken by nobody before.
+     */
+    readonly shown?: readonly {
+      readonly of: string | readonly [log: string, domain: string] | readonly ['self', string] | null
+      readonly root: string
+      readonly by: { readonly throughMs: number; readonly authorityMs: number; readonly step: { readonly number: number; readonly hash: string }; readonly weight: number } | null
+      readonly rows: readonly { readonly path: readonly (string | number)[]; readonly found: false | 'value' | 'record' | 'map' | 'list' | 'text' | 'bytes'; readonly value: unknown; readonly taken: readonly (string | number)[] | null }[]
+      readonly zk?: {
+        readonly verifier: string
+        readonly shape: 'seat' | 'message' | 'total' | 'lasting' | 'map_message' | 'balance'
+        readonly anchorPath: readonly (string | number)[]
+        readonly depth: number
+        readonly listRoot: string
+        readonly mark: string
+        readonly scope: string
+        readonly cohortsMask: string
+        readonly validAtMinute: number
+        /**
+         * Of a `seat` or `lasting`: its secret counts since before the first minute, and its member has been one since the second or longer. So a program that wants
+         * seats from before a minute `T` refuses where one is greater than `T`: `4294967295` says that it was not asked. In other shapes both are 0 and say nothing.
+         */
+        readonly secretBeforeMinute: number
+        readonly memberSinceMaxMinute: number
+        readonly least: string
+        readonly msgKind: number
+        readonly to: number
+        readonly purpose: string
+        readonly taken: readonly (string | number)[] | null
+      }
+    }[]
+    /**
+     * Present when the author wrote without joining (a guest: a grant to `@anyone`, `@signed-in` or its key gives it `write`): the account its
+     * sign-in credential names, or `null` for anyone's write, and the name a signed-in guest chose to
+     * write under (`displayName`; absent when it stays anonymous). Absent: the author is a member.
+     */
+    readonly guest?: { readonly account: string | null; readonly displayName?: string }
+    /**
+     * The account the author signed in as: a member device's account, or a signed-in guest's (then
+     * `guest.account`). Every device of one person carries the same account; absent for a device that
+     * joined without one and for anyone's write.
+     */
+    readonly account?: string
+    /**
+     * Present where the log lets something of this topic change only with an approval (docs/APPROVALS.md): whether this entry has one that
+     * counts. The program says what of its topic that is, and refuses it where this is false.
+     */
+    readonly approved?: boolean
+    /**
+     * Present in the domain where voices on the log's own proposals stand (`votes` of a rule's `agree`), in the topic of an open vote and those below it
+     * (`<votes>/<vote>`, `<votes>/<vote>/…`).
+     */
+    readonly ballot?: ReducerBallot
   }
   export interface ReducerContext<TConfig = unknown> {
     readonly logId: string | null
