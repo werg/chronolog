@@ -14711,7 +14711,7 @@
    "packages": {},
    "executables": [
     {
-     "package": "cas:sha256-9e90468a9b43f9c3754d1da34dc0a8fd57a8d9d756afde956ace9231098786e3",
+     "package": "cas:sha256-544eca2d293a839f8a8cddda65daef0c2101b8909f0c79b8b7385c5a6ad7625c",
      "bin": "",
      "module": "../../../packages/peer-session/wasm/bound-code.wasm",
      "env": {}
@@ -14727,9 +14727,9 @@
    "answers": [],
    "users": []
   },
-  "run": "453dd06cfba1d8a2e4dec0174bc23ee0ccf52ca3be7cc4721c516504dec03ae4",
+  "run": "bb0e8f29359ac89b8657d836e371c674395026a247b150b7160b43cf8eb86c8f",
   "leaves": [
-   "75c57bd00605c35751cec295ab56a438818018db6d5d11068e7f3031595535fc",
+   "05eb7569a9173782f41f7c6e9ed8571d466ec1aae609074c2b0569b01e978567",
    "213a2f59a877c919eaf644e3e9c95193a2fb17af96033294822be78fb3277a59",
    "ea2e459a8fea9dc5a8d68552246c8cd5698bb47ea8799c189a6fa42e9caff796",
    "adf5d4f04ad7d64288750dc0bbf3ac18637473dca5ee4c71e855557f7c7c0a2f",
@@ -14743,10 +14743,10 @@
    "5e0ad6ba1a3aa27c72664f96dce53c399d19faf2006b2a75a00646757c4bd5dc",
    "5d2cefee7c5179c2276a5e933c02b34ab815619dadfc2226453c3cea7cd1e637",
    "0f9f36daf56052963e7f637c993c686f0d88d84f162f836943c438e23d8269c1",
-   "38ac218cc80ea3785b6d7f6f0e69fdce29f78692a99ce503c67da07e2f6d10a1",
+   "949e287ea4e472663835d0c12debb7c069f6f7c60ba730d87dc805ccfc2e2286",
    "4e29a4849c32fa300823315e1e102a59b4cb7c3b134ef143b778387dfdb46ac0"
   ],
-  "hidden": "b761b883076d6a3c08c570d8f2d50f447e50af779bac71f926663dbec20e161d"
+  "hidden": "d8080047e2da796b10c4bf8c8e4ca6c45a63f9b074114516c2ee531bdc883abb"
  },
  {
   "name": "private-balance",
