@@ -19,7 +19,7 @@ await app.askFirst(['branch main', 'source'], {   // what is guarded
 | a branch, `branch main` | publishing on it or taking its release back, and who gets which branch |
 | any | the rules themselves |
 
-- `source` asks for an approval for every change of the default branch, and `publications` for publishing on it. A program of your own reads `tx.approved`: true or false where its topic is guarded, absent where it isn't.
+- `source` asks for an approval for every change of the default branch, and `publications` for publishing on it. A program of your own reads `tx.approved`: true or false where a rule about `bind`, `rebind` or `write` on the way to its topic asks for an approval, absent where none does. It is true only if all of these rules are met. A rule about `write` is the program's to enforce: the log takes the entry, and the program refuses it where `tx.approved` is false.
 - **Setting it** takes `govern`, and there has to be a passkey of the owner that signs here. `askFirst` lets that key in, so it can do what it approves. Changing it, or ending it (`askFirst(places, null)`), takes an approval.
 - **What it writes:** at each place a rule about `bind`, `release`, `sources` and `withdraw`, which is met `together`, by one of the owner's passkeys, `from` that page. Beside them stand rules at `/` about `route` or `sources`. For anything else, write such a rule yourself:
   `app.rule({ at: 'ledger', may: ['govern'], ways: [agree({ of, need: 1, keys: ['passkey'], together: true, from: origin })] })`.

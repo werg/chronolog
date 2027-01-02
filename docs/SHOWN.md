@@ -12,7 +12,7 @@ An entry of the one log **shows** rows of the other: the rows, one short proof t
 It is checked before any program runs. Everybody who has the entry comes to the same answer, with nothing but the entry, so nobody has to reach or trust the other log's service.
 
 In all three the reading log first gives the other one a name, with `setSource(name, …)`. That is a **source** (§4). An owner or
-admin does it, or, for one domain's programs, whoever may `bind` there. Where a quorum decides about the programs (`gated` with `bind`), it decides about this as well. `setSource(name, null)` undoes it.
+admin does it, or, for one domain's programs, whoever may `bind` there. Where a rule about `bind` or `sources` asks several people, they decide about this as well ([rules](AUTHORITY_MODEL.md) §2.7). `setSource(name, null)` undoes it.
 
 The examples below are whole programs but for their first lines, and are run by the tests: [`people-from-home`](../examples/people-from-home.ts),
 [`row-from-another-log`](../examples/row-from-another-log.ts), [`release-line`](../examples/release-line.ts). What they share is in [`logs.ts`](../examples/logs.ts): one service, a new
@@ -128,7 +128,7 @@ whose signers were replaced against their will.)
 | `removePerson` here, by their seat | They stay out, whatever the other log says, until somebody who may let people in shows their seat |
 | `removeDevice` here | That device alone |
 | Somebody waits for approval, and loses the right there meanwhile | Their request goes, with the same news. Whoever it isn't about waits on and need not ask again |
-| The page approves who comes in | Adding a source is the owner's act and names everybody in the audiences that are given something: **they get in without asking,** with each of their devices. With `approvalScope: 'every'` each device waits. Whoever waits is in by their seat once approved |
+| The page approves who comes in | Adding a source is the owner's act and names everybody in the audiences that are given something: **they get in without asking,** with each of their devices. Where the page approves every device (`approvedFirst('every')`), each waits. Whoever waits is in by their seat once approved |
 | A device that is in the other log on a sign-in's word alone | It is so here too, by what its seat says, and counts like one that a sign-in let in here: where the page approves, its person waits once. As soon as somebody confirms it there, whoever has both logs says so here |
 | The source goes, or is another log from now on | Everybody who came by it is out |
 | It splits, or ends by a stronger step (`stop`) | The same, by the entry that shows it |

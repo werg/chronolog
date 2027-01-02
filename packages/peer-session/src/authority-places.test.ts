@@ -4,12 +4,12 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { rulesAt } from './authority-acts.js'
-import { expectReplay, grant, page, START, type Page } from './authority-page.fixture.js'
+import { expectReplay, grant, page, START, wholeCheck, type Page } from './authority-page.fixture.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { readStatement } from './authority-relations.js'
 import { isBindSealed } from './authority-rights.js'
-import { lawCommit, signLawClaim, signLawRefutation } from './laws.js'
-import { AuthorityRegisters, admitAs, historyRetentionOf, lawPolicyAt, lawShownAt, proposalIdOf, registryAt, signsAs, type AuthorityAssertion, type AuthorityGenesis } from './datalog-authority.js'
+import { lawCommit, lawId, signLawClaim, signLawRefutation, type Law } from './laws.js'
+import { AuthorityRegisters, admitAs, historyRetentionOf, lawCommitsAt, lawPolicyAt, lawShownAt, proposalIdOf, registryAt, signsAs, type AuthorityAssertion, type AuthorityGenesis } from './datalog-authority.js'
 import { agree, approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { programRef } from './program-bodies.js'
@@ -247,16 +247,17 @@ describe('what is said at a place', () => {
     w.ok(w.owner, [...admitAs(near.id, 'reader', 'near'), ...admitAs(far.id, 'reader', 'far')])
     expect(w.submit(w.ben, [trusts('games', near)]).ok).toBe(true)
     expect(['/', 'games/7', 'shop'].map(at => lawPolicyAt(w.regs(), at)?.checkers)).toEqual([undefined, [near.publicKeyHex], undefined])
-    const shows = (who: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'law_show', program, law, by: 'claims', from: proof, marks, claims: [signLawClaim(w.genesis.logId, who, { law, program, proof, marks })] })
-    const commits = (who: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'law_commit', program, law, commitment: lawCommit(law, program, proof, who.id, marks) })
+    const shows = (who: LogPrincipalIdentity, at: Place): AuthorityAssertion => ({ relation: 'law_show', at, program, law, by: 'claims', from: proof, marks, claims: [signLawClaim(w.genesis.logId, who, { law, program, proof, marks })] })
+    const commits = (who: LogPrincipalIdentity, at: Place): AuthorityAssertion => ({ relation: 'law_commit', at, program, law, commitment: lawCommit(law, program, proof, who.id, marks) })
     const shown = () => ['/', 'games', 'games/7', 'shop'].map(at => lawShownAt(w.regs(), program, law, at))
-    expect(w.submit(far, [commits(far)])).toMatchObject(refused('AUTHORITY_LAW_NOT_CHECKER'))
-    w.ok(near, [commits(near)])
-    w.ok(near, [shows(near)])
+    expect(w.submit(far, [commits(far, 'games')])).toMatchObject(refused('AUTHORITY_LAW_NOT_CHECKER'))
+    for (const at of ['/', 'shop']) expect([at, w.submit(near, [commits(near, at)])]).toMatchObject([at, refused('AUTHORITY_LAW_DISABLED')])
+    w.ok(near, [commits(near, 'games')])
+    w.ok(near, [shows(near, 'games')])
     expect(shown()).toEqual([false, true, true, false])
     // What the log's own checkers say holds everywhere
     w.ok(w.owner, [trusts('/', far)])
-    const wrong = signLawRefutation(w.genesis.logId, [far], { law, program, proof, reason: 'no' }), convict: AuthorityAssertion = { relation: 'law_convict', program, law, proof, reason: 'no', refuters: wrong.refuters, signatures: wrong.signatures }
+    const wrong = signLawRefutation(w.genesis.logId, [far], { law, program, proof, reason: 'no' }), convict: AuthorityAssertion = { relation: 'law_convict', at: '/', program, law, proof, reason: 'no', refuters: wrong.refuters, signatures: wrong.signatures }
     expectSameFromStore(w)
     w.ok(far, [convict])
     expect(shown()).toEqual([false, false, false, false])
@@ -267,11 +268,39 @@ describe('what is said at a place', () => {
     const w = world(), [near, far] = [createLogIdentity(), createLogIdentity()], [program, law, proof, marks] = ['program', 'law', 'proof', 'marks'].map(digest) as [string, string, string, string]
     const trusts = (at: Place, who: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'law_policy', at, policy: { liars: 0, checkers: [who.publicKeyHex] } })
     w.ok(w.owner, [...admitAs(near.id, 'reader', 'near'), ...admitAs(far.id, 'reader', 'far'), trusts('/', far), trusts('games', near)])
-    w.ok(far, [{ relation: 'law_commit', program, law, commitment: lawCommit(law, program, proof, far.id, marks) }])
-    w.ok(far, [{ relation: 'law_show', program, law, by: 'claims', from: proof, marks, claims: [signLawClaim(w.genesis.logId, far, { law, program, proof, marks })] }])
+    w.ok(far, [{ relation: 'law_commit', at: '/', program, law, commitment: lawCommit(law, program, proof, far.id, marks) }])
+    w.ok(far, [{ relation: 'law_show', at: '/', program, law, by: 'claims', from: proof, marks, claims: [signLawClaim(w.genesis.logId, far, { law, program, proof, marks })] }])
     expect(lawShownAt(w.regs(), program, law, 'games')).toBe(true)
     const wrong = signLawRefutation(w.genesis.logId, [near], { law, program, proof, reason: 'no' })
-    expect(w.submit(near, [{ relation: 'law_convict', program, law, proof, reason: 'no', refuters: wrong.refuters, signatures: wrong.signatures }])).toMatchObject(refused('AUTHORITY_LAW_NOT_SHOWN'))
+    const convicts = (at: Place): AuthorityAssertion => ({ relation: 'law_convict', at, program, law, proof, reason: 'no', refuters: wrong.refuters, signatures: wrong.signatures })
+    expect(w.submit(near, [convicts('games')])).toMatchObject(refused('AUTHORITY_LAW_NOT_SHOWN'))
+    expect(w.submit(near, [convicts('/')])).toMatchObject(refused('AUTHORITY_LAW_NOT_CHECKER'))
     expect(lawShownAt(w.regs(), program, law, '/')).toBe(true)
+  })
+
+  it('what a checker commits to for one place counts at no other', () => {
+    const w = world(), near = createLogIdentity(), [program, law, proof, marks] = ['program', 'law', 'proof', 'marks'].map(digest) as [string, string, string, string]
+    const policy = { liars: 0, checkers: [near.publicKeyHex] }, said = { program, law }
+    w.ok(w.owner, [...admitAs(near.id, 'reader', 'near'), { relation: 'law_policy', at: 'games', policy }, { relation: 'law_policy', at: 'shop', policy }])
+    const commits = (at: Place): AuthorityAssertion => ({ relation: 'law_commit', at, ...said, commitment: lawCommit(law, program, proof, near.id, marks) })
+    const shows = (at: Place): AuthorityAssertion => ({ relation: 'law_show', at, ...said, by: 'claims', from: proof, marks, claims: [signLawClaim(w.genesis.logId, near, { law, program, proof, marks })] })
+    w.ok(near, [commits('games')])
+    expect(w.submit(near, [commits('games')])).toMatchObject(refused('AUTHORITY_LAW_ALREADY_COMMITTED'))
+    expect(w.submit(near, [shows('shop')])).toMatchObject(refused('AUTHORITY_LAW_UNCOMMITTED'))
+    w.ok(near, [commits('shop')])
+    expect(['/', 'games', 'shop'].map(at => lawCommitsAt(w.regs(), at).map(({ checker }) => checker))).toEqual([[], [near.id], [near.id]])
+    w.ok(near, [shows('games')])
+    expect(['/', 'games', 'shop'].map(at => lawShownAt(w.regs(), program, law, at))).toEqual([false, true, false])
+    expectSameFromStore(w)
+    expectReplay(w.p)
+  })
+
+  it('whoever may bind at a place shows a law by proof there, and nowhere else', () => {
+    const p = page({}, { ...wholeCheck, lawProof: () => ({ ok: true, output: null }) }), ben = createLogIdentity(), lawSpec: Law = { checker: digest('checker'), asks: ['keeps(', ')'], shell: null, of: 'answer' }
+    const program = digest('program'), law = lawId(lawSpec), shows = (at: Place): AuthorityAssertion => ({ relation: 'law_show', at, program, law, lawSpec, by: 'proof', from: digest('proof') })
+    p.ok(p.owner, [...admitAs(ben.id, null, 'ben'), grant('acct:ben', 'owner', GAMES)])
+    for (const at of ['/', 'shop']) expect([at, p.submit(ben, [shows(at)])]).toMatchObject([at, refused('AUTHORITY_UNAUTHORIZED')])
+    p.ok(ben, [shows('games')])
+    expect(['/', 'games', 'games/7', 'shop'].map(at => lawShownAt(p.regs(), program, law, at))).toEqual([false, true, true, false])
   })
 })

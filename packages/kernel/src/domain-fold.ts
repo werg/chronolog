@@ -221,9 +221,9 @@ function requestMarks({ rules, withdrawn }: FoldRow, writing: LogEntry): readonl
 }
 
 /** What a batch program is given of `row`: the same whether its command runs in a group or beside others, since every device has to come to the same. */
-const batchCommandOf = (row: FoldRow, input: Uint8Array, shown: readonly Given[] = []): BatchCommand => ({
+const batchCommandOf = (row: FoldRow, topic: string, input: Uint8Array, shown: readonly Given[] = []): BatchCommand => ({
   entry: row.entry, input, atMs: clockOf(row), placeMs: placeOf(row), ...(shown.length > 0 ? { shown } : {}),
-  ...(row.rules.lawShown === undefined ? {} : { lawShown: (program: string, law: string) => row.rules.lawShown!(program, law) !== null }),
+  ...(row.rules.lawShown === undefined ? {} : { lawShown: (program: string, law: string) => row.rules.lawShown!(program, law, topic) !== null }),
 })
 
 /** What the log itself says to a part that shows a domain of its own, or a proof that hides what it is about. */
@@ -609,7 +609,7 @@ export interface DomainFoldContext {
   topicPrograms(): ReadonlyMap<string, string>
   /** The domain's topic and author heads before this write (the whole fact: its parts commit together). */
   foldHeads(): DomainFoldHeads
-  /** Whether `program` is shown to keep `law` where this command stands (`LogRules.lawShown`). */
+  /** Whether `program` is shown to keep `law` at the place of `topic` when this command counts (`LogRules.lawShown`). */
   lawShown?(program: string, law: string): LawStands | null
   /** Present when the author wrote as a guest: a key that has not joined the log. */
   readonly guest?: GuestStanding
@@ -1792,7 +1792,7 @@ export class DomainFoldEngine {
     void (async () => {
       const states = new Map<string, TreeState | null>()
       for (const [topic, tree] of group.topics) states.set(topic, await this.#merged(topic, tree))
-      const commands = group.jobs.map(({ row, plan }, i) => batchCommandOf(row, plan!.batch!.input, group.shown[i]?.given))
+      const commands = group.jobs.map(({ row, plan }, i) => batchCommandOf(row, plan!.batch!.topic, plan!.batch!.input, group.shown[i]?.given))
       // One that may not run ends the run before it
       let held: { readonly error: unknown } | null = null
       for (const [i, { row }] of group.jobs.entries()) {
@@ -2389,7 +2389,7 @@ export class DomainFoldEngine {
           label: this.label,
           topic,
           whoMay: rightsFor(rules, authorHex, may),
-          lawShown: (program, law) => rules.lawShown?.(program, law) ?? null,
+          lawShown: (program, law) => rules.lawShown?.(program, law, topic) ?? null,
           // Each of these is of the moment it is asked for, whatever commits while the program runs
           foldHeads: () => {
             const cut = copyRows(this.#at)
@@ -2711,7 +2711,7 @@ export class DomainFoldEngine {
               for (const [name, tree] of trees) states.set(name, await this.#merged(name, tree))
               beforeWork()
               const atMs = clockOf(row)
-              await batch.program.run([batchCommandOf(row, batch.input, given)], states, atMs, result => { done = result })
+              await batch.program.run([batchCommandOf(row, batch.topic, batch.input, given)], states, atMs, result => { done = result })
               if (done === undefined) throw new Error('BATCH_RUN_INCOMPLETE')
               const next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
               for (const [name, state] of done.states) next.set(name, new TopicTree(state))

@@ -1,14 +1,15 @@
 ---- MODULE AuthorityModel ----
-\* Bounded model of the capability authority model (docs/AUTHORITY_MODEL.md §2, §12): two
-\* principals, one group, two roles (capability sets, no rank), the page and one topic under it
-\* whose inheritance can be cut, expiry, device revocation and grant seals. The topic is public or
-\* private (`priv`, chosen at the start): a cut on a private topic limits read too.
+\* Bounded model of who has what on a page (docs/AUTHORITY_MODEL.md, sections 2 and 12): two principals, one group, two roles
+\* (sets of words, no rank), the page and one topic under it, expiry, removal of devices, and two rules at the topic:
+\*   own     ways `here` and `above`: what was given on the page counts at the topic only with `govern` from there. About every word but
+\*           `read`, and about `read` too if the topic is private (`priv`, chosen at the start)
+\*   sealed  no ways, about `admit`: no grant there changes
+\* Whoever governs the page writes and ends both. Rules that ask several people, places below places and loans are in PowersRules,
+\* PowersProposals and PowersModel.
 \*
-\* A grant needs admit on its target and every capability of its role there (dominance). Adding to
-\* or removing from a group, and revoking a device, need dominance over the whole subject. What is
-\* given lasts no longer than the author has it (`CanAt`). Below a
-\* cut, grants above give non-read capabilities (and read, when private) only to govern holders. A change that leaves no live
-\* principal holding govern without expiry is refused (the non-bricking probe). `escalated` and
+\* A grant needs admit on its target and every word of its role there (dominance). Adding to or removing from a group, and
+\* removing a device, need dominance over the whole subject. What is given lasts no longer than the author has it (`CanAt`). A
+\* change that leaves no live principal holding govern without expiry is refused (the non-bricking probe). `escalated` and
 \* `sealBroken` are ghost variables: what an unguarded step would break.
 \*
 \* A grant value names its role, and `0` marks one that expires once the clock passes 0. The
@@ -30,17 +31,19 @@ Values(slot) ==
     [] slot = <<G, "page">> -> {"owner", "admin"}
     [] OTHER -> {"admin", "admin0"}
 
-VARIABLES grant, members, revoked, cut, sealed, now, sealBroken, escalated, priv
-vars == <<grant, members, revoked, cut, sealed, now, sealBroken, escalated, priv>>
+VARIABLES grant, members, revoked, own, sealed, now, sealBroken, escalated, priv
+vars == <<grant, members, revoked, own, sealed, now, sealBroken, escalated, priv>>
 
 SubjectsOf(p) == IF p \in revoked THEN {} ELSE {p} \cup (IF p \in members THEN {G} ELSE {})
 LiveAt(s, t, at) == (<<s, t>> \in Slots /\ grant[<<s, t>>] # "none" /\ (at = 0 \/ ~Expiring(grant[<<s, t>>]))) = TRUE
 HoldsAt(S, c, t, at) == (\E s \in S : LiveAt(s, t, at) /\ c \in RoleCaps(RoleOf(grant[<<s, t>>]))) = TRUE
 HoldsOn(S, c, t) == HoldsAt(S, c, t, now)
-\* The evaluator: a subject holds a capability on the target, or on the page above it unless a cut
-\* keeps it from anyone but a govern holder: a non-read capability always, read when the topic is private
+\* One power from the page that gives c, and `govern` with it: this is what meets `above`
+AboveAt(S, c, at) == (\E s \in S : LiveAt(s, "page", at) /\ {c, "govern"} \subseteq RoleCaps(RoleOf(grant[<<s, "page">>]))) = TRUE
+\* The evaluator: a subject has a word on the target, or on the page above it, unless the rule `own` is about that word and the power
+\* from the page doesn't meet it
 CanAt(S, c, t, at) ==
-  (HoldsAt(S, c, t, at) \/ (t = "t" /\ HoldsAt(S, c, "page", at) /\ (~cut \/ (c = "read" /\ ~priv) \/ HoldsAt(S, "govern", "page", at)))) = TRUE
+  (HoldsAt(S, c, t, at) \/ (t = "t" /\ HoldsAt(S, c, "page", at) /\ (~own \/ (c = "read" /\ ~priv) \/ AboveAt(S, c, at)))) = TRUE
 CanSet(S, c, t) == CanAt(S, c, t, now)
 Can(p, c, t) == CanSet(SubjectsOf(p), c, t)
 \* Whole-subject dominance: the author holds everything the subject holds, everywhere
@@ -58,7 +61,7 @@ Init ==
   /\ grant = [s \in Slots |-> IF s = <<"o", "page">> THEN "owner" ELSE "none"]
   /\ members = {}
   /\ revoked = {}
-  /\ cut = FALSE
+  /\ own = FALSE
   /\ sealed = {}
   /\ now = 0
   /\ sealBroken = FALSE
@@ -75,7 +78,7 @@ Grant(p, slot, v) ==
   /\ grant' = [grant EXCEPT ![slot] = v]
   /\ escalated' = (escalated \/ ~(\A at \in {now, 1} : Lasts(p, slot[2], v, at)))
   /\ sealBroken' = (sealBroken \/ slot[2] \in sealed)
-  /\ UNCHANGED <<members, revoked, cut, sealed, now, priv>>
+  /\ UNCHANGED <<members, revoked, own, sealed, now, priv>>
 
 RevokeGrant(p, slot) ==
   /\ grant[slot] # "none"
@@ -85,7 +88,7 @@ RevokeGrant(p, slot) ==
   /\ GovernableIn([grant EXCEPT ![slot] = "none"], members, revoked)
   /\ grant' = [grant EXCEPT ![slot] = "none"]
   /\ sealBroken' = (sealBroken \/ slot[2] \in sealed)
-  /\ UNCHANGED <<members, revoked, cut, sealed, now, escalated, priv>>
+  /\ UNCHANGED <<members, revoked, own, sealed, now, escalated, priv>>
 
 AddMember(p, q) ==
   /\ q \notin members
@@ -94,7 +97,7 @@ AddMember(p, q) ==
   /\ LastsAsGroup(p, 1)
   /\ members' = members \cup {q}
   /\ escalated' = (escalated \/ ~(\A at \in {now, 1} : LastsAsGroup(p, at)))
-  /\ UNCHANGED <<grant, revoked, cut, sealed, now, sealBroken, priv>>
+  /\ UNCHANGED <<grant, revoked, own, sealed, now, sealBroken, priv>>
 
 RemoveMember(p, q) ==
   /\ q \in members
@@ -102,7 +105,7 @@ RemoveMember(p, q) ==
   /\ Dominates(p, G)
   /\ GovernableIn(grant, members \ {q}, revoked)
   /\ members' = members \ {q}
-  /\ UNCHANGED <<grant, revoked, cut, sealed, now, sealBroken, escalated, priv>>
+  /\ UNCHANGED <<grant, revoked, own, sealed, now, sealBroken, escalated, priv>>
 
 RevokeDevice(p, q) ==
   /\ q \notin revoked
@@ -110,30 +113,36 @@ RevokeDevice(p, q) ==
   /\ Dominates(p, q)
   /\ GovernableIn(grant, members, revoked \cup {q})
   /\ revoked' = revoked \cup {q}
-  /\ UNCHANGED <<grant, members, cut, sealed, now, sealBroken, escalated, priv>>
+  /\ UNCHANGED <<grant, members, own, sealed, now, sealBroken, escalated, priv>>
 
-SetCut(p) ==
-  /\ ~cut
+\* The rule `own` comes in or ends. Without `above` among its ways it would shut out the page, and with it, whoever governs there stays
+SetOwn(p) ==
   /\ Can(p, "govern", "page")
-  /\ cut' = TRUE
+  /\ own' = ~own
   /\ UNCHANGED <<grant, members, revoked, sealed, now, sealBroken, escalated, priv>>
 
-\* Seal grants:t: no grant on t changes again
+\* The rule without ways: whoever has `seal` at its place writes it
 Seal(p) ==
   /\ "t" \notin sealed
   /\ Can(p, "seal", "t")
   /\ sealed' = sealed \cup {"t"}
-  /\ UNCHANGED <<grant, members, revoked, cut, now, sealBroken, escalated, priv>>
+  /\ UNCHANGED <<grant, members, revoked, own, now, sealBroken, escalated, priv>>
+\* and only who governs strictly above ends it
+Unseal(p) ==
+  /\ "t" \in sealed
+  /\ Can(p, "govern", "page")
+  /\ sealed' = sealed \ {"t"}
+  /\ UNCHANGED <<grant, members, revoked, own, now, sealBroken, escalated, priv>>
 
 Tick ==
   /\ now = 0
   /\ now' = 1
-  /\ UNCHANGED <<grant, members, revoked, cut, sealed, sealBroken, escalated, priv>>
+  /\ UNCHANGED <<grant, members, revoked, own, sealed, sealBroken, escalated, priv>>
 
 Next ==
   \/ \E p \in Principals \ revoked, slot \in Slots : \E v \in Values(slot) : Grant(p, slot, v)
   \/ \E p \in Principals \ revoked, slot \in Slots : RevokeGrant(p, slot)
-  \/ \E p \in Principals \ revoked : SetCut(p) \/ Seal(p)
+  \/ \E p \in Principals \ revoked : SetOwn(p) \/ Seal(p) \/ Unseal(p)
   \/ \E p \in Principals \ revoked, q \in Principals : AddMember(p, q) \/ RemoveMember(p, q) \/ RevokeDevice(p, q)
   \/ Tick
 
@@ -148,12 +157,12 @@ ExpiryRespected == \A p \in Principals, c \in Caps, t \in Targets :
     /\ grant[<<s, x>>] # "none"
     /\ (now = 0 \/ ~Expiring(grant[<<s, x>>]))
     /\ c \in RoleCaps(RoleOf(grant[<<s, x>>]))
+\* No grant at a place changes while it is sealed
 SealedImmutable == ~sealBroken
 NeverBricked == Governable
-\* Below the cut a non-read capability (any capability, on a private topic) comes from the topic
-\* itself or from governing the page
-InheritanceCut == \A p \in Principals, c \in Caps \ (IF priv THEN {} ELSE {"read"}) :
-  (cut /\ Can(p, c, "t")) => (HoldsOn(SubjectsOf(p), c, "t") \/ HoldsOn(SubjectsOf(p), "govern", "page"))
-\* A cut on a public topic never limits read: a page reader reads the topic
-ReadInherits == \A p \in Principals : (~(cut /\ priv) /\ HoldsOn(SubjectsOf(p), "read", "page")) => Can(p, "read", "t")
+\* Where the rule `own` is about a word, whoever has it there has it from the topic itself or from governing the page
+OwnPeopleOnly == \A p \in Principals, c \in Caps \ (IF priv THEN {} ELSE {"read"}) :
+  (own /\ Can(p, c, "t")) => (HoldsOn(SubjectsOf(p), c, "t") \/ HoldsOn(SubjectsOf(p), "govern", "page"))
+\* and it says nothing about `read` on a public topic: a page reader reads it
+ReadInherits == \A p \in Principals : (~(own /\ priv) /\ HoldsOn(SubjectsOf(p), "read", "page")) => Can(p, "read", "t")
 ====

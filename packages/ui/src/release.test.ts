@@ -63,8 +63,8 @@ describe('a log that asks for a proof', () => {
     expect(new TextDecoder().decode((await ben.content.get(parseCasRef(done.program)))!)).toBe(program)
     // App release was let in via Chronolog's unified `showLaw` and verified on every syncing device
     const asks = ann.session.bindings().find(b => b.topics.includes('app'))!.config as Asks
-    expect(ben.session.isLawShown(parseCasRef(done.release), lawId(appLaw(asks)))).toBe(true)
-    expect(ben.session.shownLaw(parseCasRef(done.release), lawId(appLaw(asks)))?.output).toBe(parseCasRef(done.program))
+    expect(ben.session.isLawShown(parseCasRef(done.release), lawId(appLaw(asks)), 'app')).toBe(true)
+    expect(ben.session.shownLaw(parseCasRef(done.release), lawId(appLaw(asks)), 'app')?.output).toBe(parseCasRef(done.program))
     // Submitting a raw `{ release }` command for an unshown hash is REFUSED by RELEASE_REDUCER (`ctx.lawShown`)
     const fakeRef = `cas:sha256-${'1'.repeat(64)}`
     const direct = await (await ann.submit({ updates: [{ topic: 'app', command: 'release', input: { release: fakeRef } }], operationId: id() })).materialized()

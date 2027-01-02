@@ -62,7 +62,7 @@ describe('a rule about governing the page that nobody could meet', () => {
     const p = page({ creator: owner.id, signers: genesisSigners(owner.publicKeyHex, undefined, { proofs: { [passkey.id]: 'passkey' } }) })
     return { p, owner, passkey }
   }
-  const LOCKS = { ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' }
+  const LOCKS = { ok: false, code: 'AUTHORITY_TOO_FEW_DECIDE' }
 
   it('is refused where it takes a kind of key that nobody has, and so is taking the last such key away', () => {
     // An approval keyring is a passkey's. A key that signs for the log leaves by a step of the signers, not this way

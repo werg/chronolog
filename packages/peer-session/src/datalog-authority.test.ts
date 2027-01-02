@@ -1300,11 +1300,11 @@ describe('where several have to agree', () => {
   it('refuses a rule or a removal that leaves too few to decide who governs, and changes the rule only by its own decision', () => {
     const s = org(), id = () => ruleAbout(s.regs(), '/', 'govern').id
     // Three people let others in: if four had to agree nobody could govern any more
-    expect(s.submit(s.owner, [rule('/', ['govern'], agreed(4))])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
+    expect(s.submit(s.owner, [rule('/', ['govern'], agreed(4))])).toMatchObject({ ok: false, code: 'AUTHORITY_TOO_FEW_DECIDE' })
     expect(s.submit(s.owner, [rule('/', ['govern'], agreed(3))]).ok).toBe(true)
     // b leaving (itself, or removed by proposal) would leave two
-    expect(s.submit(s.b, [{ relation: 'revoke_device', principalHex: s.b.id }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
-    expect(s.propose(s.a1, [{ relation: 'revoke_device', principalHex: s.b.id }], 9).res).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
+    expect(s.submit(s.b, [{ relation: 'revoke_device', principalHex: s.b.id }])).toMatchObject({ ok: false, code: 'AUTHORITY_TOO_FEW_DECIDE' })
+    expect(s.propose(s.a1, [{ relation: 'revoke_device', principalHex: s.b.id }], 9).res).toMatchObject({ ok: false, code: 'AUTHORITY_TOO_FEW_DECIDE' })
     // a's devices are one person's: one of them may leave
     expect(s.submit(s.a2, [{ relation: 'revoke_device', principalHex: s.a2.id }]).ok).toBe(true)
     // Asking fewer and removing b together is fine

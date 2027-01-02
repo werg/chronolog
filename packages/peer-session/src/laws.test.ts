@@ -113,7 +113,7 @@ describe('laws of programs', () => {
 
     // Raw authority assertion without proof/lawSpec is ALSO rejected at wire & service!
     expect(await sOwner.submitAuthority([{
-      relation: 'law_show', program: 'aa'.repeat(32), law: 'bb'.repeat(32), by: 'proof',
+      relation: 'law_show', at: '/', program: 'aa'.repeat(32), law: 'bb'.repeat(32), by: 'proof',
     }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
 
     // A checker that isn't there is no verdict: nothing is written, and the same may be shown once it is

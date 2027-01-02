@@ -110,13 +110,13 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   ],
   registry_entry: [{ at: '/', registry: 'interpreter', name: 'other-js', ref: MODULE, profile: 'p' }, { at: 'notes', registry: 'proof', name: 'own', ref: MODULE, profile: 'p', body: new Uint8Array([1, 2]) }],
   law_policy: [{ at: '/', policy: { liars: 0, checkers: [whole as KeyHex] } }, { at: 'notes', policy: null }],
-  law_commit: [{ program: hash('prog'), law: hash('law'), commitment: hash('commit') }],
+  law_commit: [{ at: '/', program: hash('prog'), law: hash('law'), commitment: hash('commit') }],
   law_show: [
-    { program: hash('prog'), law: sampleLawId, lawSpec: sampleLaw, by: 'proof', from: hash('proof'), output: hash('out') },
-    { program: hash('prog'), law: hash('law'), by: 'claims', from: hash('proof'), marks: hash('marks'), claims: [{ checker: ann, signatureHex: some(3309, 6) }] },
-    { program: hash('prog'), law: hash('law2'), by: 'lemma', from: hash('law') },
+    { at: 'notes', program: hash('prog'), law: sampleLawId, lawSpec: sampleLaw, by: 'proof', from: hash('proof'), output: hash('out') },
+    { at: '/', program: hash('prog'), law: hash('law'), by: 'claims', from: hash('proof'), marks: hash('marks'), claims: [{ checker: ann, signatureHex: some(3309, 6) }] },
+    { at: '/', program: hash('prog'), law: hash('law2'), by: 'lemma', from: hash('law') },
   ],
-  law_convict: [{ program: hash('prog'), law: hash('law'), proof: hash('proof'), reason: 'wrong marks', refuters: [ann], signatures: [some(3309, 7)] }],
+  law_convict: [{ at: 'notes', program: hash('prog'), law: hash('law'), proof: hash('proof'), reason: 'wrong marks', refuters: [ann], signatures: [some(3309, 7)] }],
 }
 
 const all = Object.entries(SAID).flatMap(([relation, said]) => said.map(fields => ({ relation, ...fields }) as AuthorityAssertion))

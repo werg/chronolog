@@ -211,7 +211,7 @@ describe('a recovery code belongs to one person', () => {
   it('a rule that takes two is refused to one person and their code', async () => {
     const p = await page({ approvers: 'none' })
     const refused = await p.a.rule(quorumRule(2)).catch((e: Error) => e)
-    expect(refused).toMatchObject({ code: 'AUTHORITY_QUORUM_LOCKOUT', message: expect.stringContaining('a person counts once') })
+    expect(refused).toMatchObject({ code: 'AUTHORITY_TOO_FEW_DECIDE', message: expect.stringContaining('a person counts once') })
     await p.close()
   }, 180_000)
 

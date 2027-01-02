@@ -75,6 +75,11 @@ fn only_who_governs_all_may_not_become_too_few() {
     assert!(!must_keep_enough(G, true) && !must_keep_enough(ROOT, false));
 }
 
+/// Whether `yes` are enough, as `deciding.ts` counts them.
+fn enough(need: u64, of: u64, yes: u64, among: u64) -> bool {
+    if of == 0 { yes >= need } else { yes as u128 * of as u128 > need as u128 * among as u128 }
+}
+
 #[test]
 fn the_fewest_are_enough_and_one_less_is_not() {
     for (need, of) in [(1, 2), (2, 3), (1, 3), (999, 1000)] {

@@ -142,7 +142,7 @@ Whoever must not depend on a log's root has a log of their own, and the two talk
 
 Each has a test that fails without its guard, and a state in the models (§13).
 
-1. **Up through a child.** A passed proposal counts at every counting place today (`authority-rights.ts` ~204), carrying it ignores the target (`datalog-authority.ts` ~5269), and `gained.rs` ~106 lifts what the author lacks everywhere. Harmless only while there is one quorum: fixed **before** there can be a second.
+1. **Up through a child.** What a place decided counts for the rule that was met, at its place and below, and nowhere above. Each rule has a ballot of its own, and carrying a proposal out says which rules are met by it (`Counting::Met`).
 2. **Up through what the root relies on:** the topic where its votes are counted, a source it lets people in by, a release it follows. What stands above relies on is worked out from the rows. Whatever changes the program there, its settings, or whether those who count can write there, by whichever row, takes the rule of whoever relies on it too. Other grants there ask nobody. Otherwise a subtree that holds the topic of the root's votes could forbid the root to vote.
 3. **Its own judge.** Whether a program keeps a law is judged by the checkers of the place that asked for the law, and a name in a list is looked up where the list was written. A place may add checkers and names for what it asks itself.
 4. **Lockout as a veto.** If somebody's removal leaves a subtree too few voters, it is done all the same: those above can name new ones. Only the rule about `govern` at `/` refuses a change that leaves fewer than it needs, unless the same entry lowers the number or names others. It looks at whether anybody could ever meet the rule: voters need a key of a kind that `keys` takes, a way whose `acts` leave out rules is none for this, `least` and agents by the head count as the vote itself counts them, and with `notAuthor` enough must be left without one of those who could propose. Where too few are there at another place, writing the rule only says so (`app.rule` returns `warnings`).
@@ -286,7 +286,7 @@ A program in a `who` counts as "anybody", and a law as "maybe no barrier", unles
 
 ## 9. Kept apart
 
-Money: nothing leaves an account but by its own word, and **entries of a batch program are never judged by powers of the log**, or governors could freeze a payment and its finality would wait for the authority. Who signs for the log. Reading, which encryption enforces and which can't be undone. Identity: devices, keyrings, recovery, seats, presence.
+Money: nothing leaves an account but by its own word, and **entries of a batch program are never judged by powers of the log**, or governors could freeze a payment and its finality would wait for the authority. Who signs for the log: no power makes a step of the signers, and a stolen key has to go at once. How many a step takes, who counts the days and how long one key waits is asked of the rules at `/` about `signers` and `govern`, though, and under one without ways it stays as it is. Reading, which encryption enforces and which can't be undone. Identity: devices, keyrings, recovery, seats, presence.
 
 ## 10. Every relation
 
@@ -307,7 +307,7 @@ Money: nothing leaves an account but by its own word, and **entries of a batch p
 | `decline_join`, `approve_join` | `answer_join` |
 | `bind`, `rebind`, `settings`, `route`, `history_retention` | stay. Each is its word at *its* place, no longer `govern` at the page |
 | `registry_entry`, `law_policy` | stay, at the place they hold for |
-| `law_commit`, `law_show`, `law_convict` | stay: evidence, judged by content |
+| `law_commit`, `law_show`, `law_convict` | stay, at the place they hold for: evidence, judged by content |
 | `hide` | stays: `moderate` at the entry's topic |
 | `admit`, `responsible`, `accept` (an agent, a job and a key with a limit become one thing, §6.1), `revoke_device`, `revoke_keyring`, `group_member`, `join`, `redeem`, `ban`, `remove_person`, `guardians`, `recovery_request`, `recovery_number`, `recovery_share`, `cancel_recovery`, `recover`, `display_name`, `withdraw`, `stands`, `present`, `seat_secret`, `new_seat`, `refresh` | stay: identity. They move to a file and a judge of their own |
 | `group_epoch`, `group_pseudonyms`, `circle`, `wrap_key`, `member_wrap_key`, `release`, `unrelease` | stay: keys |
@@ -381,12 +381,14 @@ Models before code. Each step lands whole and deletes what it replaces.
 In `specs/tla`, each with the head that says what its guards are and what it leaves out:
 
 - `PowersModel`, over `/`, `g`, `g/x`, `h`, with people, an agent, a tenant's newcomer and a group: `NoEscalation` (also of a thief with a stolen key), `EveryRightHasARoot`, `LoanLeavesNothing` for tied loans, `MadeByReachesAll` for the others, `LineIsLeast`, `ChildStaysBelow`, `RootReaches`, `TenantsPeopleStayThere`.
-- `PowersProposals`, with two proposals at one place, and with a seal between `/` and a place that governs itself: `DecidedByItsOwnVoices`, `NoBallotOfAnEndedRule`, `NothingElseIsCleared`, `RulesOfNowAreMet`, `ReplacesWhatStands`, `SealHolds`.
-- `PowersRules`, with rules at `/` and `g`: `DecidedWhereItCounts`, `OnlyVotersMakeVoters`, `OneBodyOneVoice`, `FixedRuleHolds`, `NoticeKept`, `RootIsNeverHeldUp`, `NoStopForEver`, `ReliedOnNeedsBoth`.
+- `PowersProposals`, in four stories. Two proposals at one place: `DecidedByItsOwnVoices`, `NoBallotOfAnEndedRule`, `NothingElseIsCleared`, `RulesOfNowAreMet`, `ReplacesWhatStands`. A seal at `/` or between it and a place that governs itself, also against a program for `g/*` and a step of the signers: `SealHolds`.
+  In whose name something is carried out: `SomebodyCanDoIt`, `AgreedIsDone`, `DoneByWhoAgreed`, `NoneAfterItLapsed`. Somebody renews a key of theirs: `KeysAreWhoseTheySay`, `RenewalGainsNothing`.
+- `PowersRules`, with rules at `/` and `g`: `DecidedWhereItCounts`, `OnlyVotersMakeVoters`, `OneBodyOneVoice`, `FixedRuleHolds`, `NoticeKept`, `RootIsNeverHeldUp`, `NoStopForEver`, `ReliedOnNeedsBoth`. `RootIsNeverHeldUp` says also that `/` keeps enough people who have a key that its rule takes, whoever leaves and whatever number it asks for.
+- `AuthorityModel`, over `/` and one topic, with roles, groups and ends, a rule with `here` and `above` and one without ways. `SealRatchet`: what a seal keeps of bindings and registry entries, and that no stale rebind applies.
 - `PowersFinality`: what it would take to let a domain in its authors' order be final ahead of the authority. No code does that.
 - `PowersLimits`: a count is a function of the set of entries, in whatever order they came.
 
-Each guard of this text that the review of 2027-01-01 asked for has a mutant without it that must fail: among them `above` at its own place, rules always asked up to `/`, the greatest set instead of the least, `here` by a loan's own place, a link whose lender left, an admission that outlives its loan, a tenant that says whose a key is, giving without `admit`, an asker who says yes, a voice of somebody removed, a choice by count that isn't recorded.
+Each guard of this text that the review of 2027-01-01 asked for has a mutant without it that must fail: among them `above` at its own place, rules always asked up to `/`, the greatest set instead of the least, `here` by a loan's own place, a link whose lender left, an admission that outlives its loan, a tenant that says whose a key is, giving without `admit`, an asker who says yes, a voice of somebody removed, a choice by count that isn't recorded. So does each of these: a word and a `govern` from two powers that meet `above` together, people without the right key counted as enough, a seal passed by `g/*` or by the signers, a proposal that nobody could carry out, and one carried out in the name of somebody who didn't agree.
 
 ## 14. Borrowed, and not
 

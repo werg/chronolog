@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
 import { rightsWork } from '@chronolog/authority/rights'
 import { LogAuthorityView } from './log-authority-view.js'
+import { pid } from './authority-page.fixture.js'
+import { agree, ruleStatement } from './log-session-rules.js'
 import { rightsFold } from './rights-fold.fixture.js'
 import { buildLogGenesis, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
@@ -110,6 +112,25 @@ describe('the authority view', () => {
     }
     // Who holds something on the page: not who was let in with nothing, nor whoever wasn't
     expect(view.members(now())).toEqual([owner.id, ada.id].sort())
+  })
+
+  it('tells a program whether what comes was approved wherever a rule asks for that, about its program or about what is written', async () => {
+    const HOME = 'https://home.example', { owner, say, view, write } = await rightsFold({ source: 'export default {}', topics: ['crm', 'news', 'notes'] })
+    const window = (at: string, ...may: string[]) => ruleStatement({ at, may, ways: [agree({ of: [pid(owner)], need: 1, together: true, from: HOME })] })
+    const told = (topic: string, more: Partial<LogEntry> = {}) => {
+      const entry = { ...write(owner, topic, 'say', {}), ...more }, at = entry.head.at!
+      const standing = view.rulesAt('/', { position: at, dateMs: at }, { fuel: () => 1, signedIn: () => { /* no sign-in in it */ } }).admit(entry, topic)
+      expect(standing).not.toBeNull()
+      return standing!.approved
+    }
+    expect(['crm', 'news', 'notes'].map(topic => told(topic))).toEqual([undefined, undefined, undefined])
+    say(owner, [window('crm', 'write'), window('news', 'rebind')])
+    for (const topic of ['crm', 'news']) {
+      expect([topic, told(topic), told(topic, { approved: true, askedFrom: 'https://other.example' }), told(topic, { approved: true, askedFrom: HOME })]).toEqual([topic, false, false, true])
+    }
+    // What is asked about something else says nothing about a topic
+    say(owner, [window('/', 'route')])
+    expect(told('notes')).toBeUndefined()
   })
 
   it('two acts by one key at the same moment both count, and come to the same in either order of arrival', async () => {

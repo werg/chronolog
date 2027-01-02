@@ -497,10 +497,10 @@ export class LogApplicationSession {
   lawPolicy(at?: Place): ReturnType<LogSession['lawPolicy']> { return this.session.lawPolicy(at) }
 
   /** The `ShownRecord` for `(program, law)`, or null if never shown (`LogSession.shownLaw`). */
-  shownLaw(program: string, law: string): ReturnType<LogSession['shownLaw']> { return this.session.shownLaw(program, law) }
+  shownLaw(...args: Parameters<LogSession['shownLaw']>): ReturnType<LogSession['shownLaw']> { return this.session.shownLaw(...args) }
 
   /** Whether `program` is currently shown to keep `law` (`LogSession.isLawShown`). */
-  isLawShown(program: string, law: string): boolean { return this.session.isLawShown(program, law) }
+  isLawShown(...args: Parameters<LogSession['isLawShown']>): boolean { return this.session.isLawShown(...args) }
 
   /** Enumerate authority `shown` law rows (`LogSession.shownLaws`). */
   shownLaws(...args: Parameters<LogSession['shownLaws']>): ReturnType<LogSession['shownLaws']> { return this.session.shownLaws(...args) }
