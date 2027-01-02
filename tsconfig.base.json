@@ -46,12 +46,6 @@
       "@chronolog/derivations/runs": [
         "./packages/derivations/src/runs.ts"
       ],
-      "@chronolog/derivations/modes": [
-        "./packages/derivations/src/modes.ts"
-      ],
-      "@chronolog/derivations/split": [
-        "./packages/derivations/src/split/index.ts"
-      ],
       "@chronolog/derivations/standing": [
         "./packages/derivations/src/standing/index.ts"
       ],
@@ -162,9 +156,6 @@
       ],
       "chronolog-db": [
         "./packages/sqlite-cas/src/index.ts"
-      ],
-      "@chronolog/he": [
-        "./packages/he/src/index.ts"
       ],
       "@chronolog/relay": [
         "./packages/relay/src/index.ts"

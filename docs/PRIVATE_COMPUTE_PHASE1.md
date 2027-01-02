@@ -69,7 +69,7 @@ It is a run bundle without an outcome (`RunBundle` has to name one, and `exportR
 | salt | sealed: `HKDF-SHA256(key, salt = '', info = 'chronolog-run-salt/v1', 32)`. Public: 32 zero bytes |
 | `run`, sealed | `sha256('chronolog-run-commit/v1' ‖ 0 ‖ salt ‖ run id)` |
 
-`executor` is the id by which the place of the ask knows them: a key id in a log, a principal in a ledger. Price, deadline and who asks are no part of it: they are terms of the ask. A later mode gets its fields in `runs` with its own phase. Nothing here ranks modes: whether one request is weaker than another goes by who can read the input ([PRIVATE_COMPUTE_PROOFS.md](PRIVATE_COMPUTE_PROOFS.md) §5.1), and a device decides that before it seals.
+`executor` is the id by which the place of the ask knows them: a key id in a log, a principal in a ledger. Price, deadline and who asks are no part of it: they are terms of the ask. A later mode gets its fields in `runs` with its own phase. Nothing here ranks modes: whether one request is weaker than another goes by who can read the input (PRIVATE_COMPUTE_PROOFS.md (on the branch `private-compute`) §5.1), and a device decides that before it seals.
 
 **Signed by** the entry that asks. There is no signature of its own.
 

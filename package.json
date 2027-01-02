@@ -44,7 +44,6 @@
     "package:materializer": "node tools/package-standalone.ts materializer",
     "package:derivations": "node tools/package-standalone.ts derivations",
     "package:ui": "node tools/package-standalone.ts ui",
-    "package:he": "node tools/package-standalone.ts he",
     "package:relay": "node tools/package-standalone.ts relay",
     "package:standalone": "node tools/package-standalone.ts --all --output artifacts/standalone",
     "package:all": "pnpm package:standalone && pnpm package:session && pnpm package:pack",
@@ -100,7 +99,6 @@
   "localPackages": {
     "@chronolog/crypto": "node tools/package-standalone.ts crypto --allow-dirty --output $OUT",
     "@chronolog/derivations": "node tools/package-standalone.ts derivations --allow-dirty --output $OUT",
-    "@chronolog/he": "node tools/package-standalone.ts he --allow-dirty --output $OUT",
     "@chronolog/kernel": "node tools/package-standalone.ts kernel --allow-dirty --output $OUT",
     "@chronolog/materializer": "node tools/package-standalone.ts materializer --allow-dirty --output $OUT",
     "@chronolog/prolly": "node tools/package-standalone.ts prolly --allow-dirty --output $OUT",

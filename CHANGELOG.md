@@ -10,12 +10,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - A newcomer whose clock is more than 30 s behind a member already on the page now hears of it: the member announces itself instead of finding nobody to answer. Before, the two never linked, not even after a reload.
 
-### Private runs
+### Removed
 
-- Private matching between two devices of a log ([what each side learns](docs/HOMOMORPHIC.md)): the program `match` (`@chronolog/he/match.wasm`), and `MatchAnswerer` and `MatchAsker` in `@chronolog/he`. The log counts answers per asking device and for all askers in a period. The other side and the log's operator see who asks whom, when, and which items, not the query or the scores. **Breaking:** `matchTake` (op 41 of `he.wasm`) is gone.
-- **Breaking: names in place of accounts in drawn groups** ([what it hides, and what it doesn't](docs/PRIVATE_COMPUTE_PHASE2-4.md#57-anonymous-asking)). The config of the program `groups` ends with a sixth value, `hidden`. Where it is true, whoever stands to be drawn or asks has a new key and proves to be one of the log's people without saying which (`standClaim`, `askClaim` of `@chronolog/derivations/split`, with `proveSeat`). Each person stands once and asks eight times a day. The circuit had no review from outside, so call it neither private nor anonymous yet.
-- **Breaking: a domain can offer one tolerance for all** ([who learns it, and why it can't be hidden](docs/PRIVATE_COMPUTE.md#128-who-learns-the-tolerance-and-how-to-say-nothing-by-it)). The config of the program `groups` ends with a seventh value, `offers`, a list of up to four `[c, d, redos]`; `[]` is as before. Where there are some, every other drawn group is refused, and a request no longer shows what its asker would have been content with. `askingFor` of `@chronolog/derivations/split` says what to ask for.
-- Whoever cheated in a drawn group is barred also if they left, or stood with another device, before the others said so. An agent's account can't stand any more, since one person may have many.
+- **Breaking: computing on hidden data is gone** ([why](docs/PRIVATE_COMPUTE.md)): the package `@chronolog/he`; `@chronolog/derivations/split`, `/split/worker` and `/modes`; the modules `runs.wasm`, `engine.wasm`, `groups.wasm`, `secret-compiler.wasm` and `secret-programs.wasm`; and the program `groups`. Run requests, standing tasks, the program `tasks` and `@chronolog/relay` stay. The code is on the branch `private-compute`.
 
 ### Powers
 

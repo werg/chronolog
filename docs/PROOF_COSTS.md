@@ -1,6 +1,8 @@
 # What proofs cost, and how to make them cheaper
 
-Status: study, 1 January 2027. Nothing here is built. It is about the prover of [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md), for private computing ([PRIVATE_COMPUTE.md](PRIVATE_COMPUTE.md)) and for ordinary jobs. The case that started it is `he-seal`, whose proof failed its gate ([HOMOMORPHIC.md](HOMOMORPHIC.md) §2.3).
+Paths under `rust/he` and other removed folders are on the branch `private-compute`.
+
+Status: study, 1 January 2027. Nothing here is built. It is about the prover of [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md), for private computing ([PRIVATE_COMPUTE.md](PRIVATE_COMPUTE.md)) and for ordinary jobs. The case that started it is `he-seal`, whose proof failed its gate (HOMOMORPHIC.md (on the branch `private-compute`) §2.3).
 
 **How numbers are marked:** **(m)** counted or timed for this page, **(r)** read in our documents or code, **(c)** computed from those, **(e)** estimated, **(lit)** from the literature, with the source in §9. No proof was made for this page.
 

@@ -47,24 +47,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "chronolog-draw"
-version = "0.1.0"
-dependencies = [
- "sha2",
-]
-
-[[package]]
-name = "chronolog-groups-program"
-version = "0.1.0"
-dependencies = [
- "chronolog-draw",
- "chronolog-tree",
- "chronolog_shares",
- "runs",
- "sha2",
-]
-
-[[package]]
 name = "chronolog-tasks-program"
 version = "0.1.0"
 dependencies = [
@@ -79,31 +61,6 @@ name = "chronolog-tree"
 version = "0.1.0"
 dependencies = [
  "blake3",
-]
-
-[[package]]
-name = "chronolog_engine"
-version = "0.1.0"
-dependencies = [
- "chronolog_shares",
- "sha2",
-]
-
-[[package]]
-name = "chronolog_engine_life"
-version = "0.1.0"
-dependencies = [
- "chronolog_engine",
- "chronolog_shares",
- "sha2",
-]
-
-[[package]]
-name = "chronolog_shares"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -188,16 +145,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "outcome"
-version = "0.1.0"
-dependencies = [
- "chronolog-tree",
- "chronolog_engine",
- "chronolog_shares",
- "sha2",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -214,10 +161,6 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
-
-[[package]]
-name = "runs"
-version = "0.1.0"
 
 [[package]]
 name = "rustversion"

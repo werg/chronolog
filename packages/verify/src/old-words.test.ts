@@ -11,7 +11,7 @@ import { oldWords } from './old-words.js'
 const REPOSITORY = fileURLToPath(new URL('../../../', import.meta.url))
 const FOLDERS = ['../../../tools/', '../../../examples/', '../../../bench/', '../../../docs/', '../../../AGENTS.md', '../../../README.md'].map(path => fileURLToPath(new URL(path, import.meta.url)))
 /** Packages that no other test here loads, and that are read as well. */
-const ALSO = ['@chronolog/ui', '@chronolog/pack', '@chronolog/authority', '@chronolog/he']
+const ALSO = ['@chronolog/ui', '@chronolog/pack', '@chronolog/authority']
 
 /** Files that say an old word on purpose, and which: to see it refused, or to say what became of it. Any other in them counts. */
 const ON_PURPOSE: Readonly<Record<string, readonly string[]>> = {

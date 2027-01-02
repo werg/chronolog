@@ -4,7 +4,6 @@ import { buildStandalonePackage, REPO_ROOT, type BuildStandaloneResult, type Sta
 import { cargoNotices } from './lib/cargo-notices.ts'
 import { STANDALONE_PACKAGES } from './lib/packages.ts'
 import { UI_PACKAGE } from './lib/ui-package.ts'
-import { HE_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST } from './lib/wasm-artifacts.ts'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -297,41 +296,19 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       index: 'packages/derivations/src/index.ts',
       'clean-fork': 'packages/derivations/src/clean-fork.ts',
       runs: 'packages/derivations/src/runs.ts',
-      modes: 'packages/derivations/src/modes.ts',
       standing: 'packages/derivations/src/standing/index.ts',
-      split: 'packages/derivations/src/split/index.ts',
-      'split/worker': 'packages/derivations/src/split/worker.ts',
     },
-    portableEntries: ['index', 'clean-fork', 'runs', 'modes', 'standing', 'split', 'split/worker'],
+    portableEntries: ['index', 'clean-fork', 'runs', 'standing'],
     assets: [
-      { src: 'packages/derivations/wasm/runs.wasm', dest: 'wasm/runs.wasm' },
-      { src: 'packages/derivations/wasm/runs.manifest.json', dest: 'wasm/runs.manifest.json' },
-      { src: 'packages/derivations/wasm/engine.wasm', dest: 'wasm/engine.wasm' },
-      { src: 'packages/derivations/wasm/engine.manifest.json', dest: 'wasm/engine.manifest.json' },
-      { src: 'packages/derivations/wasm/groups.wasm', dest: 'wasm/groups.wasm' },
-      { src: 'packages/derivations/wasm/groups.manifest.json', dest: 'wasm/groups.manifest.json' },
       { src: 'packages/derivations/wasm/tasks.wasm', dest: 'wasm/tasks.wasm' },
       { src: 'packages/derivations/wasm/tasks.manifest.json', dest: 'wasm/tasks.manifest.json' },
-      { src: 'packages/derivations/wasm/secret-compiler.wasm', dest: 'wasm/secret-compiler.wasm' },
-      { src: 'packages/derivations/wasm/secret-programs.wasm', dest: 'wasm/secret-programs.wasm' },
-      { src: 'packages/derivations/wasm/secret.manifest.json', dest: 'wasm/secret.manifest.json' },
     ],
-    extraExports: {
-      './runs.wasm': './wasm/runs.wasm', './engine.wasm': './wasm/engine.wasm', './groups.wasm': './wasm/groups.wasm', './tasks.wasm': './wasm/tasks.wasm',
-      './secret-compiler.wasm': './wasm/secret-compiler.wasm', './secret-programs.wasm': './wasm/secret-programs.wasm',
-    },
+    extraExports: { './tasks.wasm': './wasm/tasks.wasm' },
     extraInputs: [
-      'rust/private/Cargo.toml', 'rust/private/Cargo.lock', ...['runs', 'engine', 'shares', 'draw', 'groups-program', 'standing', 'tasks-program'].map(crate => `rust/private/${crate}/Cargo.toml`), 'rust/core/Cargo.toml', 'rust/core/tree/Cargo.toml',
-      'rust/secret/Cargo.toml', 'rust/secret/Cargo.lock', ...['wires', 'compiler', 'source', 'programs'].map(crate => `rust/secret/${crate}/Cargo.toml`),
-      'proofs/system/Cargo.toml', ...['core', 'compiler', 'run-statement'].map(crate => `proofs/system/${crate}/Cargo.toml`),
+      'rust/private/Cargo.toml', 'rust/private/Cargo.lock', ...['standing', 'tasks-program'].map(crate => `rust/private/${crate}/Cargo.toml`), 'rust/core/Cargo.toml', 'rust/core/tree/Cargo.toml',
     ],
-    // These have crates of others in them: SHA-256, and what reads WebAssembly
-    extraNotices: async root => (await Promise.all([
-      cargoNotices(root, 'rust/private/engine/Cargo.toml', 'wasm32-unknown-unknown'),
-      cargoNotices(root, 'rust/private/groups-program/Cargo.toml', 'wasm32-unknown-unknown'),
-      cargoNotices(root, 'rust/private/tasks-program/Cargo.toml', 'wasm32-unknown-unknown'),
-      cargoNotices(root, 'rust/secret/compiler/Cargo.toml', 'wasm32-wasip1'),
-    ])).join('\n'),
+    // The module has crates of others in it
+    extraNotices: async root => cargoNotices(root, 'rust/private/tasks-program/Cargo.toml', 'wasm32-unknown-unknown'),
     keywords: ['chronolog', 'derivations', 'attestations', 'clean-fork', 'sqlite'],
     async smokeTest(dir) {
       runNode(dir, `
@@ -339,73 +316,18 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
         import { evaluateClaims } from '@chronolog/derivations'
         import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
         import { readFile } from 'node:fs/promises'
-        import { readRuns, useRunsModule } from '@chronolog/derivations/modes'
         import { standingTask } from '@chronolog/derivations/standing'
         assert.equal(typeof evaluateClaims, 'function')
         assert.equal(typeof reconstructCleanForkDb, 'function')
         assert.equal(typeof standingTask, 'function')
-        const runs = { mode: 'trusted', executor: 'a'.repeat(64) }
-        assert.deepEqual(readRuns(runs), runs)
-        useRunsModule(new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/runs.wasm')))))
-        assert.deepEqual(readRuns(runs), runs)
-        import { Worker } from 'node:worker_threads'
-        import { splitEngine, workerEngine } from '@chronolog/derivations/split'
-        for (const [name, from, has] of [['groups', ['state'], 'call'], ['tasks', ['state'], 'call'], ['secret-compiler', ['wasi_snapshot_preview1'], '_start'], ['secret-programs', [], 'second_price']]) {
-          const module = new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/' + name + '.wasm'))))
-          assert.deepEqual([...new Set(WebAssembly.Module.imports(module).map(i => i.module))], from)
-          assert.ok(WebAssembly.Module.exports(module).some(e => e.name === has))
-        }
-        // One word of 64 bits, given back as it came
-        const circuit = Uint8Array.of(...Buffer.from('clgmix01'), 1, 64, 0, 1, 64, 1, 0)
-        const here = await splitEngine(new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/engine.wasm')))))
-        // Not with the flags of this script, which a worker would inherit
-        const worker = new Worker(new URL(import.meta.resolve('@chronolog/derivations/split/worker')), { execArgv: [] })
-        assert.deepEqual(await workerEngine(worker).cost(circuit), await here.cost(circuit))
-        await worker.terminate()
+        const tasks = new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/tasks.wasm'))))
+        assert.deepEqual([...new Set(WebAssembly.Module.imports(tasks).map(i => i.module))], ['state'])
+        assert.ok(WebAssembly.Module.exports(tasks).some(e => e.name === 'call'))
       `)
     },
   },
 
   ui: UI_PACKAGE,
-
-  he: {
-    name: '@chronolog/he',
-    slug: 'chronolog-he',
-    description: 'Computing on encrypted data on Chronolog: sealed entries, threshold keys without a trusted dealer, and the duties of a keyholder',
-    repositoryDirectory: 'packages/he',
-    workspacePackageJson: 'packages/he/package.json',
-    readmePath: 'packages/he/README.md',
-    entries: { index: 'packages/he/src/index.ts' },
-    portableEntries: ['index'],
-    assets: [
-      { src: 'packages/he/wasm/he.wasm', dest: 'wasm/he.wasm' },
-      { src: 'packages/he/wasm/he.manifest.json', dest: 'wasm/he.manifest.json' },
-      { src: 'packages/he/wasm/logic.wasm', dest: 'wasm/logic.wasm' },
-      { src: 'packages/he/wasm/logic.manifest.json', dest: 'wasm/logic.manifest.json' },
-      { src: 'packages/he/wasm/match.wasm', dest: 'wasm/match.wasm' },
-      { src: 'packages/he/wasm/match.manifest.json', dest: 'wasm/match.manifest.json' },
-    ],
-    extraExports: { './he.wasm': './wasm/he.wasm', './logic.wasm': './wasm/logic.wasm', './match.wasm': './wasm/match.wasm' },
-    extraInputs: [
-      HE_CARGO_MANIFEST, HE_CARGO_MANIFEST.replace(/toml$/u, 'lock'), HE_LOGIC_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST.replace(/toml$/u, 'lock'), 'rust/he/match-program/Cargo.toml', 'rust/he/match-program/Cargo.lock', 'rust/core/tree/Cargo.toml', 'tools/lib/cargo-notices.ts',
-    ],
-    extraNotices: async root => (await Promise.all([HE_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST, 'rust/he/match-program/Cargo.toml'].map(manifest => cargoNotices(root, manifest, 'wasm32-unknown-unknown')))).join('\n'),
-    keywords: ['chronolog', 'homomorphic-encryption', 'bgv', 'threshold', 'post-quantum', 'wasm'],
-    async smokeTest(dir) {
-      runNode(dir, `
-        import assert from 'node:assert/strict'
-        import { readFile } from 'node:fs/promises'
-        import { fileURLToPath } from 'node:url'
-        import { loadHe } from '@chronolog/he'
-        const given = new WebAssembly.Module(await readFile(fileURLToPath(import.meta.resolve('@chronolog/he/he.wasm'))))
-        for (const he of [await loadHe(), await loadHe(given)]) {
-          const { secretKey, publicKey } = he.keygen({ set: 'B12' })
-          const { values } = he.decrypt(secretKey, he.mulPlain(he.encrypt(publicKey, Int32Array.of(3, -4)), Int32Array.of(2)))
-          assert.deepEqual([...values.slice(0, 3)], [6n, -8n, 0n])
-        }
-      `)
-    },
-  },
 
   relay: {
     name: '@chronolog/relay',

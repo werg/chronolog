@@ -144,18 +144,6 @@ importers:
         specifier: workspace:*
         version: link:../records
 
-  packages/he:
-    dependencies:
-      '@chronolog/canonical':
-        specifier: workspace:*
-        version: link:../canonical
-      '@chronolog/crypto':
-        specifier: workspace:*
-        version: link:../crypto
-      '@chronolog/records':
-        specifier: workspace:*
-        version: link:../records
-
   packages/home-identity:
     dependencies:
       '@chronolog/authority':

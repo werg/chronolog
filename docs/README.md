@@ -73,8 +73,6 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [What one log can believe about another](PROVEN_LOGS.md) (partly built): the reasons behind the state tree and [going by another log](SHOWN.md), and what is still open, such as evidence that a state follows by the log's rules.
 - [Attacks on it, and what reviews found](PROVEN_LOGS_REVIEW.md): each attack with what remains, each mistake with what changed, and the test that keeps it out.
 - [Between a log and Namlu's Postgres](LOGS_AND_POSTGRES.md) (design): values, entries and permissions of a private log shown to a database one at a time, hiding who, freshness, using something once without a name, and what a log can take from Postgres.
-- [Programs over hidden values, and their circuits](SECRET_PROGRAMS.md) (begun): one Rust program as WebAssembly and as a circuit, the circuit's file, and what is proved of it.
-- [Logic on encrypted data, under one's own key](HOMOMORPHIC_LOGIC.md) (written, not reviewed): the same circuits on ciphertexts, what a gate costs, parameters, noise, and what an executor can still do.
 - [One state tree for every domain](STATE_TREE.md): maps and lists in one binary tree as the state root of ledgers and pages, what it does to checkpoints and large values, and what a page author notices.
 - [Releases on a log](SOVEREIGN_UPDATES.md): a project's source, builds, checks and releases on a log of its own, which others are shown a release of.
 - [WASI process proofs](WASI_PROCESS_PROOFS.md): what a run is as a statement, certificates, hidden runs, and how a device takes a proof for a derivation.
@@ -92,7 +90,6 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/home-identity`](../packages/home-identity/README.md): Design S faceted identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll` and Sign in with Home.
 - [`@chronolog/zk-seat`](../packages/zk-seat/README.md): Plonky3 BLAKE3 STARK seat prover and verifier (`zk-seat.wasm`).
 - [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
-- [`@chronolog/he`](../packages/he/README.md): [computing on encrypted data](HOMOMORPHIC.md) over `he.wasm`: sealing, contributions, and the duties of a keyholder.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`LogApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.
 - [`@chronolog/materializer`](../packages/materializer/README.md): the kernel, the JavaScript and WebAssembly sandboxes, fuel and stack limits, derivations and the standard modules.

@@ -154,18 +154,6 @@ export const WORKSPACE_PACKAGES: readonly WorkspacePackage[] = [
     evidenceDir: 'standalone/ui',
   },
   {
-    id: 'he',
-    name: '@chronolog/he',
-    dir: 'packages/he',
-    manifest: 'packages/he/package.json',
-    kind: 'standalone',
-    publishable: true,
-    coordinatedVersion: true,
-    slug: 'chronolog-he',
-    artifactDir: 'artifacts/standalone/he',
-    evidenceDir: 'standalone/he',
-  },
-  {
     id: 'relay',
     name: '@chronolog/relay',
     dir: 'packages/relay',

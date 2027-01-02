@@ -48,7 +48,6 @@ const GLOBAL_INPUT_FILES = [
 /** Directories whose files the tests of a package read by a list (a build's manifest names its sources) or a name put together, so no string in the package shows them. */
 const PACKAGE_EXTRA_DIRS: Readonly<Record<string, readonly string[]>> = {
   authority: ['rust/core'],
-  he: ['rust/core', 'rust/he'],
   materializer: ['proofs/system', 'proofs/wasm-native', 'rust'],
   pack: ['examples'],
   'peer-session': ['rust/core'],

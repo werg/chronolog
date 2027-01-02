@@ -7,16 +7,8 @@
     ".": "./src/index.ts",
     "./clean-fork": "./src/clean-fork.ts",
     "./runs": "./src/runs.ts",
-    "./modes": "./src/modes.ts",
-    "./runs.wasm": "./wasm/runs.wasm",
     "./standing": "./src/standing/index.ts",
-    "./split": "./src/split/index.ts",
-    "./split/worker": "./src/split/worker.ts",
-    "./engine.wasm": "./wasm/engine.wasm",
-    "./groups.wasm": "./wasm/groups.wasm",
-    "./tasks.wasm": "./wasm/tasks.wasm",
-    "./secret-compiler.wasm": "./wasm/secret-compiler.wasm",
-    "./secret-programs.wasm": "./wasm/secret-programs.wasm"
+    "./tasks.wasm": "./wasm/tasks.wasm"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

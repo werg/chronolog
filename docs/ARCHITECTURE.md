@@ -359,7 +359,6 @@ Chronolog requires **Node.js >= 24.5** and has **no native C/C++ build dependenc
 | [`@chronolog/zk-seat`](../packages/zk-seat/README.md) | Plonky3 BLAKE3 STARK seat prover and verifier (`zk-seat.wasm`) for anonymous membership proofs and keyless ZK pseudonyms. |
 | [`@chronolog/home-identity`](../packages/home-identity/README.md) | Design S faceted Home identity, keyless ZK pseudonyms, device delegation matrix, signed `MembershipRoll`, and Sign in with Home (`verifySignInWithHome`). |
 | [`@chronolog/kernel`](../packages/kernel/src/index.ts) | ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy. |
-| [`@chronolog/he`](../packages/he/README.md) | [Computing on encrypted data](HOMOMORPHIC.md): the crate `rust/he` as WebAssembly (`he.wasm`), records, sealing, contributions, and what a keyholder posts when. |
 | [`@chronolog/derivations`](../packages/derivations/src/index.ts) | Claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
 | [`@chronolog/peer-session`](../packages/peer-session/README.md) | `LogApplicationSession`, `LogSession`, `LogService`, genesis builders, HTTP sync, tab owners, the kernel entrypoint (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
 | [`chronolog-consensus-cores`](../protocols/README.md) | Pinned Raft/Malachite cores behind one step machine and WASI reactor, certified checkpoint compaction/catch-up, and actual Stateright model checking. |
