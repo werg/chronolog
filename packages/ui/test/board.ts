@@ -6,22 +6,15 @@
 import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { gunzipSync, gzipSync } from 'node:zlib'
-import { chromium, firefox, webkit } from '@playwright/test'
-import { buildTry } from '../src/build.js'
-import { made, madeText } from '../src/made.fixture.js'
+import { boardFiles, hearErrors, launch, serve } from './page.js'
 
 const [engine = 'chromium', shots] = process.argv.slice(2)
-const law = await made('Board.spec.json')
-const files = await buildTry({ program: await madeText('Board.program'), module: 'Board', title: 'Tasks', release: { spec: law, release: await made('Board.release'), other: new Uint8Array(gzipSync(gunzipSync(await made('Board.release')), { level: 1 })) } })
-const browser = await { chromium, firefox, webkit }[engine as 'chromium'].launch(), page = await browser.newPage({ viewport: { width: 1600, height: 900 } }), errors: string[] = []
+const { files, spec: law } = await boardFiles()
+const browser = await launch(engine), page = await browser.newPage({ viewport: { width: 1600, height: 900 } }), errors: string[] = []
 if (shots) await mkdir(shots, { recursive: true })
 try {
-  page.on('pageerror', e => errors.push(e.message)); page.on('console', m => { if (m.type() === 'error') errors.push(m.text()) })
-  await page.route('http://localhost:8123/**', async route => {
-    const name = new URL(route.request().url()).pathname.slice(1) || 'index.html', body = files[name]
-    await route.fulfill(body === undefined ? { status: 404 } : { body, contentType: name.endsWith('.html') ? 'text/html' : 'text/javascript' })
-  })
+  hearErrors(page, errors)
+  const address = await serve(page, files)
   page.setDefaultTimeout(8_000)
   const step = async (what: string, run: () => Promise<unknown>) => { const t = Date.now(); await run(); console.log(`${engine}: ${what}, ${Date.now() - t} ms`) }
   const a = page.locator('#a'), b = page.locator('#b'), lane = (who: typeof a, name: string) => who.getByRole('group', { name, exact: true }), shot = (name: string) => (shots ? page.screenshot({ path: join(shots, `${engine}-board-${name}.png`) }) : null)
@@ -33,7 +26,7 @@ try {
     if (engine === 'webkit') await page.mouse.click(5, 5)
   }
   // Both kernels look at the release here first
-  await step('open', async () => { await page.goto('http://localhost:8123/'); for (const who of [a, b]) await who.getByText('New card').waitFor({ timeout: 60_000 }) })
+  await step('open', async () => { await page.goto(address); for (const who of [a, b]) await who.getByText('New card').waitFor({ timeout: 60_000 }) })
   await step('what is proved here and what is left to trust', async () => {
     const fold = a.locator('.ui-proofs'), says = (text: RegExp) => fold.getByRole('listitem').filter({ hasText: text }).waitFor()
     await fold.getByText('What is proved here').click()

@@ -4,33 +4,20 @@
  * Run: `pnpm tsx packages/ui/test/radix-fallback.ts [chromium|firefox|webkit]`
  */
 import assert from 'node:assert/strict'
-import { chromium, firefox, webkit } from '@playwright/test'
-import { buildTry } from '../src/build.js'
-import { made, madeText } from '../src/made.fixture.js'
+import { hearErrors, launch, radixFiles, serve } from './page.js'
 
 const [engine = 'chromium'] = process.argv.slice(2)
-const radixFiles = await buildTry({
-  program: await madeText('RadixStars.program'),
-  module: 'RadixStars',
-  title: 'Radix Stars',
-  release: { spec: await made('RadixStars.spec.json'), release: await made('RadixStars.release') },
-})
-
-const browser = await { chromium, firefox, webkit }[engine as 'chromium'].launch()
+const files = await radixFiles(), browser = await launch(engine)
 const errors: string[] = []
 try {
   // ---- 1. Radix UI generated library (`RadixStars`)
   {
     const page = await browser.newPage({ viewport: { width: 1600, height: 700 } })
-    page.on('pageerror', e => errors.push(`radix:${e.message}`))
-    page.on('console', m => { if (m.type() === 'error') errors.push(`radix:${m.text()}`) })
-    await page.route('http://localhost:8125/**', async route => {
-      const name = new URL(route.request().url()).pathname.slice(1) || 'index.html', body = radixFiles[name]
-      await route.fulfill(body === undefined ? { status: 404 } : { body, contentType: name.endsWith('.html') ? 'text/html' : 'text/javascript' })
-    })
+    hearErrors(page, errors)
+    const address = await serve(page, files, { port: 8125 })
     page.setDefaultTimeout(20_000)
     const a = page.locator('#a'), b = page.locator('#b')
-    await page.goto('http://localhost:8125/')
+    await page.goto(address)
     // Both kernels look at the release here first
     await a.getByText('How was it? (Radix UI)').waitFor({ timeout: 60_000 })
     await b.getByText('How was it? (Radix UI)').waitFor()
@@ -59,18 +46,13 @@ try {
 
   // ---- 2. Automatic failover on broken library chunk (NO ?fallback=1 — abort the lazy radix chunk!)
   {
-    const radixChunk = Object.entries(radixFiles).find(([name, body]) => name.startsWith('tab-') && typeof body === 'string' && body.includes('ui-rx-btn'))?.[0]
+    const radixChunk = Object.entries(files).find(([name, body]) => name.startsWith('tab-') && typeof body === 'string' && body.includes('ui-rx-btn'))?.[0]
     assert.ok(radixChunk, 'Expected a lazy radix chunk in RadixStars build')
     const page = await browser.newPage({ viewport: { width: 1600, height: 700 } })
-    await page.route('http://localhost:8128/**', async route => {
-      const name = new URL(route.request().url()).pathname.slice(1) || 'index.html'
-      if (name === radixChunk) { await route.abort('failed'); return }
-      const body = radixFiles[name]
-      await route.fulfill(body === undefined ? { status: 404 } : { body, contentType: name.endsWith('.html') ? 'text/html' : 'text/javascript' })
-    })
+    const address = await serve(page, files, { port: 8128, broken: radixChunk })
     page.setDefaultTimeout(20_000)
     const a = page.locator('#a'), b = page.locator('#b')
-    await page.goto('http://localhost:8128/')
+    await page.goto(address)
     // Screen automatically fails over to Fallback Display without ?fallback=1!
     await a.locator('.ui-fb-banner').waitFor({ timeout: 60_000 })
     await a.getByText('How was it? (Radix UI)').waitFor()

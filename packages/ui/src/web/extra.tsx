@@ -35,7 +35,7 @@ export interface DraggableProps { value: string; disabled?: boolean; children?: 
 export function Draggable({ value, disabled = false, children, ...rest }: DraggableProps) {
   const area = useContext(Dragging), btn = useRef<HTMLButtonElement>(null)
   const { dragProps, dragButtonProps, isDragging } = useDrag({ isDisabled: disabled, hasDragButton: true, getItems: () => [{ 'text/plain': '' }], getAllowedDropOperations: () => ['move'], onDragStart() { area.from = value } })
-  const { buttonProps } = useButton({ ...dragButtonProps, 'aria-label': 'Move', isDisabled: disabled }, btn)
+  const { buttonProps } = useButton({ ...dragButtonProps, 'aria-label': `Move ${textOf(children).trim()}`.trim(), isDisabled: disabled }, btn)
   const { focusProps, isFocusVisible } = useFocusRing()
   return (
     <div {...rest} {...dragProps} onFocus={focusProps.onFocus} onBlur={focusProps.onBlur} className="ui-draggable" data-dragging={isDragging || undefined} data-focus={isFocusVisible || undefined}>
@@ -48,7 +48,7 @@ export interface DroppableProps { value: string; label?: ReactNode; disabled?: b
 export function Droppable({ value, label, disabled = false, children, ...rest }: DroppableProps) {
   const area = useContext(Dragging), box = useRef<HTMLDivElement>(null), id = useId(), { dropProps, isDropTarget } = useDrop({ ref: box, isDisabled: disabled, getDropOperation: () => 'move', onDrop() { area.drop(value) } })
   const note = (e: { readonly nativeEvent: Event }) => { markTrustedDrop(e.nativeEvent.isTrusted) }
-  return <div {...rest} {...dropProps} onDropCapture={note} onPointerUpCapture={note} onMouseUpCapture={note} onKeyDownCapture={note} ref={box} role="group" tabIndex={-1} aria-labelledby={id} className="ui-droppable" data-over={isDropTarget || undefined}>{label !== undefined && <div id={id} className="ui-droppable-label">{label}</div>}{children}</div>
+  return <div {...rest} {...dropProps} onDropCapture={note} onPointerUpCapture={note} onMouseUpCapture={note} onKeyDownCapture={note} ref={box} role="group" tabIndex={-1} {...(label === undefined ? {} : { 'aria-labelledby': id })} className="ui-droppable" data-over={isDropTarget || undefined}>{label !== undefined && <div id={id} className="ui-droppable-label">{label}</div>}{children}</div>
 }
 
 /** Pinned vector icon symbols (safe beside renderer-filled sending text; zero arbitrary SVG/HTML). */

@@ -6,17 +6,11 @@
 import assert from 'node:assert/strict'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { chromium, firefox, webkit, type Locator, type Page } from '@playwright/test'
-import { makeApp } from '../src/app.js'
-import { buildTry } from '../src/build.js'
-import { madeText } from '../src/made.fixture.js'
+import type { Locator, Page } from '@playwright/test'
+import { galleryFiles, hearErrors, launch, serve } from './page.js'
 
 const [engine = 'chromium', shots] = process.argv.slice(2)
-const program = await madeText('Gallery.program'), PICTURE = 'iVBORw0KGgoAAAANSUhEUgAAAAwAAAAMCAIAAADZF8uwAAAAE0lEQVR4nGM4oaFBEDGMKhqMigD4tJ2BxR6lwQAAAABJRU5ErkJggg=='
-const files = await buildTry({ program, module: 'Gallery', title: 'Gallery',
-  over: { module: fileURLToPath(new URL('./gallery-world.ts', import.meta.url)), files: { rules: new TextEncoder().encode(makeApp(program, 'Gallery').reducer!), picture: new Uint8Array(Buffer.from(PICTURE, 'base64')) } } })
-const browser = await { chromium, firefox, webkit }[engine as 'chromium'].launch()
+const files = await galleryFiles(), browser = await launch(engine)
 const page = await browser.newPage({ viewport: { width: 1000, height: 900 } })
 const errors: string[] = []
 const failed: string[] = []
@@ -54,14 +48,11 @@ const TRIES: readonly (readonly [heard: string, did: () => Promise<unknown>])[] 
   }],
 ]
 try {
-  page.on('pageerror', e => errors.push(e.message)); page.on('console', m => { if ((m.type() === 'error' || m.type() === 'warning') && !m.text().includes('microtasks on this page was reordered')) errors.push(m.text()) })
-  await page.route('http://localhost:8123/**', async route => {
-    const name = new URL(route.request().url()).pathname.slice(1) || 'index.html', body = files[name]
-    await route.fulfill(body === undefined ? { status: 404 } : { body, contentType: name.endsWith('.html') ? 'text/html' : 'text/javascript' })
-  })
+  hearErrors(page, errors, m => (m.type() === 'error' || m.type() === 'warning') && !m.text().includes('microtasks on this page was reordered'))
+  const address = await serve(page, files)
   // A busy computer takes seconds for what is done at once elsewhere
   page.setDefaultTimeout(20_000)
-  await page.goto('http://localhost:8123/'); await a.getByText('Nothing yet').waitFor({ timeout: 40_000 })
+  await page.goto(address); await a.getByText('Nothing yet').waitFor({ timeout: 40_000 })
   // Out of the log's content, and nobody else is asked for it. What isn't there says what it is of
   const picture = a.locator('img[alt="A red square"]')
   await picture.waitFor({ timeout: 40_000 })

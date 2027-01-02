@@ -6,7 +6,8 @@
  * A browser opens a window only in a click. Mostly the press that sent something still counts. If it doesn't any more, a button of its own asks for one.
  */
 import { openApproval, type ApprovalWindow } from '@chronolog/peer-session/approval'
-import { createElement, useEffect, useRef, useSyncExternalStore, type ReactNode } from 'react'
+import { createElement, useId, useLayoutEffect, useRef, useSyncExternalStore, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import type { Asked, PasskeyHere } from '../device.js'
 
 type Call = (name: string, args: unknown[]) => Promise<unknown>
@@ -93,13 +94,23 @@ export class Approvals {
 }
 const blocked = (error: unknown): boolean => (error as { code?: unknown } | null)?.code === 'blocked'
 
-export function ApprovalSheet({ approvals }: { readonly approvals: Approvals }): ReactNode {
-  const it = useSyncExternalStore(approvals.on, approvals.waits), trouble = useSyncExternalStore(approvals.on, approvals.trouble), ref = useRef<HTMLDialogElement | null>(null)
-  useEffect(() => { if (it && ref.current && !ref.current.open) ref.current.showModal() }, [it])
-  if (!it) return null
-  return createElement('dialog', { ref, lang: 'en', className: 'ui-guard-sheet', 'data-approval': '', 'aria-labelledby': 'ui-approval-title', onCancel: (e: Event) => { e.preventDefault(); it.no?.() } },
-    createElement('div', { className: 'ui-guard-said' }, createElement('h2', { className: 'ui-guard-title', id: 'ui-approval-title' }, it.title), createElement('p', null, it.says), trouble !== null && createElement('p', { role: 'alert' }, trouble)),
+/** Beside the page, as the Guard's own sheet is. `vars`: the colours that the page chose. */
+export function ApprovalSheet({ approvals, vars }: { readonly approvals: Approvals; readonly vars: object | undefined }): ReactNode {
+  const it = useSyncExternalStore(approvals.on, approvals.waits), trouble = useSyncExternalStore(approvals.on, approvals.trouble)
+  return it && createElement(Asking, { it, trouble, vars })
+}
+/** It goes as a whole: only what is closed while it is still in the page gives the focus back to where it was. */
+function Asking({ it, trouble, vars }: { readonly it: NonNullable<ReturnType<Approvals['waits']>>; readonly trouble: ReturnType<Approvals['trouble']>; readonly vars: object | undefined }): ReactNode {
+  const ref = useRef<HTMLDialogElement | null>(null), title = useId()
+  useLayoutEffect(() => {
+    const d = ref.current
+    if (!d) return
+    d.showModal()
+    return () => { d.close() }
+  }, [it])
+  return createPortal(createElement('dialog', { ref, lang: 'en', className: 'ui-guard-sheet', style: vars, 'data-approval': '', 'aria-labelledby': title, onCancel: (e: Event) => { e.preventDefault(); it.no?.() }, onClose: () => { if (ref.current?.open !== false) return; if (it.no) it.no(); else ref.current.showModal() } },
+    createElement('div', { className: 'ui-guard-said' }, createElement('h2', { className: 'ui-guard-title', id: title }, it.title), createElement('p', null, it.says), trouble !== null && createElement('p', { role: 'alert' }, trouble)),
     createElement('div', { className: 'ui-guard-actions' },
       it.no && createElement('button', { type: 'button', className: 'ui-guard-cancel', onClick: it.no }, 'Cancel'),
-      createElement('button', { type: 'button', className: 'ui-guard-confirm', onClick: it.go }, it.yes)))
+      createElement('button', { type: 'button', className: 'ui-guard-confirm', onClick: it.go }, it.yes))), document.body)
 }

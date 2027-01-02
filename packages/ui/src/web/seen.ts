@@ -15,7 +15,9 @@
  */
 
 /** Events that somebody's hand makes. Others (focus, hover, scroll) come by themselves. */
-const HAND = new Set(['click', 'dblclick', 'keydown', 'keyup', 'input', 'change', 'pointerup', 'mouseup', 'touchend', 'pointerdown', 'mousedown', 'touchstart', 'touchmove', 'paste', 'cut', 'drop', 'compositionend'])
+const HAND = new Set(['click', 'dblclick', 'keydown', 'keyup', 'input', 'change', 'pointerup', 'mouseup', 'touchend', 'pointerdown', 'mousedown', 'touchstart', 'touchmove', 'paste', 'cut', 'drop', 'compositionend',
+  // Escape in a dialog, or the gesture that takes its place on a phone. A browser may close it at the second one without asking
+  'cancel', 'close'])
 
 /** Single-use trusted drop token recorded synchronously inside a genuine `isTrusted` drop/pointerup/keydown on a trusted `Droppable`. */
 let trustedDropAt = 0
@@ -29,6 +31,14 @@ function consumeTrustedDrop(): boolean {
 }
 
 /**
+ * What is pressed and is no `<button>` (a line of a menu, a chip) Material UI clicks by itself once it hears of Enter or Space. That counts only while the browser still tells the page of
+ * that very key, and only on what has it: a click that anything else makes is nobody's.
+ */
+let keyed: KeyboardEvent | null = null
+const byKey = (event: globalThis.Event): boolean => event.type === 'click' && keyed !== null && keyed.eventPhase !== keyed.NONE && event.target === keyed.target
+const hearKey = (e: KeyboardEvent): void => { if (e.isTrusted) keyed = e.type === (e.key === ' ' ? 'keyup' : 'keydown') && (e.key === ' ' || e.key === 'Enter') ? e : null }
+
+/**
  * Whether a genuine hand gesture is happening right now.
  * `allowDeferred`: true ONLY for non-sending local events (e.g. deferred CodeMirror typing);
  * for anything that sends a command, `allowDeferred` MUST be false (never accepts `userActivation`).
@@ -38,6 +48,7 @@ function consumeTrustedDrop(): boolean {
 export function byHand(allowDeferred = false, isDrop = false, isTyped = false): boolean {
   const { event } = window
   if (event?.isTrusted && (HAND.has(event.type) || ((event.type === 'mousemove' || event.type === 'pointermove') && (event as MouseEvent).buttons > 0))) return true
+  if (event && byKey(event)) return true
   if (isDrop && consumeTrustedDrop()) return true
   // An editor says what somebody typed a moment after the browser did
   if (isTyped && typedAt >= 0 && performance.now() - typedAt < SOON) { typedAt = -1; return true }
@@ -46,10 +57,10 @@ export function byHand(allowDeferred = false, isDrop = false, isTyped = false): 
 
 /**
  * Which press of somebody's hand this is, counted up: a pointer or a key that goes down, with the click that follows as it comes up. A click without either, as from a screen
- * reader or a voice, is a press of its own, and so is a text that comes without a key, as from dictation, a menu or a keyboard for another script, also right after a click. The
- * Guard sends one command for each, however many handlers hear of it.
+ * reader or a voice, is a press of its own, and so is a text that comes without a key, as from dictation, a menu or a keyboard for another script, also right after a click. So is
+ * what such a reader sets on a slider, long after the last press. The Guard sends one command for each, however many handlers hear of it.
  */
-let presses = 0, clicked = -1, up = -1, by: 'key' | 'pointer' | null = null, watched = false, typedAt = -1
+let presses = 0, downAt = -1, clicked = -1, up = -1, by: 'key' | 'pointer' | null = null, watched = false, typedAt = -1
 /** Longer than a browser takes from one event of a press to the next, such as from a label's click to that of its control. */
 const SOON = 50, AFTER = 500
 export const press = (): number => presses
@@ -59,19 +70,44 @@ const writes = (at: EventTarget | null): boolean => at instanceof HTMLInputEleme
 export function watchPresses(): void {
   if (watched) return
   watched = true
-  const down = (e: UIEvent) => { if (e.isTrusted && !(e instanceof KeyboardEvent && e.repeat)) { presses++; clicked = up = -1; by = e instanceof KeyboardEvent ? 'key' : 'pointer' } }
+  const down = (e: UIEvent) => { if (e.isTrusted && !(e instanceof KeyboardEvent && e.repeat)) { presses++; downAt = e.timeStamp; clicked = up = -1; by = e instanceof KeyboardEvent ? 'key' : 'pointer' } }
   const rises = (e: UIEvent) => { if (e.isTrusted) up = e.timeStamp }
+  addEventListener('keydown', hearKey, true); addEventListener('keyup', hearKey, true)
   addEventListener('pointerdown', down, true); addEventListener('keydown', down, true); addEventListener('pointerup', rises, true); addEventListener('keyup', rises, true)
   addEventListener('click', e => {
     if (!e.isTrusted) return
-    if (clicked >= 0 ? e.timeStamp - clicked > SOON : presses === 0 || (up >= 0 && e.timeStamp - up > AFTER)) { presses++; by = 'pointer' }
+    // The key may have come up in another window, which this one never hears of
+    if (clicked >= 0 ? e.timeStamp - clicked > SOON : presses === 0 || e.timeStamp - Math.max(up, downAt) > AFTER) { presses++; by = 'pointer' }
     clicked = e.timeStamp
   }, true)
   addEventListener('input', e => {
     if (!e.isTrusted) return
-    if (by === null || (by === 'pointer' && writes(e.target))) presses++
+    const last = Math.max(up, clicked)
+    if (by === null || (by === 'pointer' && (writes(e.target) || (last >= 0 && e.timeStamp - last > AFTER)))) presses++
     by = null; typedAt = performance.now()
   }, true)
+}
+
+/** All that the page is laid out in. Where somebody has zoomed in with two fingers, some browsers say of `innerWidth` only what is in sight then. */
+const screenSize = (): readonly [width: number, height: number] => [Math.max(innerWidth, document.documentElement.clientWidth), Math.max(innerHeight, document.documentElement.clientHeight)]
+/**
+ * A screen reader can press what has been scrolled away, and then nobody could have read it there. This scrolls it into sight, and says whether that helped: then another press counts.
+ * If it was in sight already, or can't be, this is false.
+ */
+export function broughtIntoSight(el: Element): boolean {
+  const away = (): boolean => {
+    // What a control is called may stand over its edge, and has to be read too
+    const all = [el, ...el.querySelectorAll('label')].map(x => x.getBoundingClientRect()), r = { left: Math.min(...all.map(b => b.left)), top: Math.min(...all.map(b => b.top)), right: Math.max(...all.map(b => b.right)), bottom: Math.max(...all.map(b => b.bottom)) }, [width, height] = screenSize(), beyond = (left: number, top: number, right: number, bottom: number) => r.left < left - EDGE || r.top < top - EDGE || r.right > right + EDGE || r.bottom > bottom + EDGE
+    if (beyond(0, 0, width, height)) return true
+    for (let at = el.parentElement; at && at !== document.body; at = at.parentElement) {
+      const { overflowX, overflowY } = getComputedStyle(at)
+      if (/auto|scroll/u.test(overflowX + overflowY)) { const edge = at.getBoundingClientRect(); if (beyond(edge.left, edge.top, edge.right, edge.bottom)) return true }
+    }
+    return false
+  }
+  if (!away()) return false
+  el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+  return !away()
 }
 
 const plain = (text: string): string => text.replace(/\s+/gu, ' ').trim()
@@ -230,7 +266,8 @@ export function readable(root: Element, clear: boolean, strict = false): string[
       }
       if (!clear || away) return true
       // When `clear = true`, off-viewport text is NOT readable!
-      if (box.left < -EDGE || box.top < -EDGE || box.right > innerWidth + EDGE || box.bottom > innerHeight + EDGE) return false
+      const [width, height] = screenSize()
+      if (box.left < -EDGE || box.top < -EDGE || box.right > width + EDGE || box.bottom > height + EDGE) return false
       // Sample 5 points (center + 4 inset corners) so partial covering (e.g. hiding "1" in "100.00") is caught
       const dx = Math.min(2, box.width / 4), dy = Math.min(2, box.height / 4)
       const pts: readonly [number, number][] = [

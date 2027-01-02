@@ -172,4 +172,4 @@ await main({ over: async module => ({ … }), page: module => ({ … }), beside:
 ## In the source tree
 
 `pnpm tsx tools/build-ui-lean.ts --check` builds the library and the apps in `lean`, proves all of it and compares it with `fixtures`; `--update` writes them anew. The tests in browsers are in `test`:
-`pnpm tsx packages/ui/test/board.ts chromium`, or `firefox` or `webkit`.
+`pnpm tsx packages/ui/test/board.ts chromium`, or `firefox` or `webkit`. `a11y.ts` goes through all of it with axe-core, by keyboard, as a screen reader presses, and on narrow screens.

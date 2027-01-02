@@ -15,7 +15,8 @@ import * as RxSeparatorPrim from '@radix-ui/react-separator'
 import * as RxSliderPrim from '@radix-ui/react-slider'
 import * as RxSwitchPrim from '@radix-ui/react-switch'
 import * as RxTabsPrim from '@radix-ui/react-tabs'
-import { Children, isValidElement, useId, type CSSProperties, type ReactElement, type ReactNode } from 'react'
+import { Children, isValidElement, useContext, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react'
+import { VarsOf } from './vars.js'
 
 export interface RxLayoutProps {
   sx?: Record<string, unknown>
@@ -56,6 +57,12 @@ const sxToStyle = (sx?: Record<string, unknown>): CSSProperties | undefined => {
     else out[k] = v
   }
   return out
+}
+
+/** The name that an app gives a control, for what of it has a role, and the rest for the box around it. */
+function named(props: object): readonly [called: string | undefined, rest: object] {
+  const { 'aria-label': called, ...rest } = props as { readonly 'aria-label'?: string }
+  return [called, rest]
 }
 
 export interface RxBoxProps extends RxLayoutProps { maxWidth?: 'xs' | 'sm' | 'md' | 'lg' }
@@ -136,14 +143,16 @@ export interface RxTextFieldProps {
 }
 export function RxTextField({ label, helperText, value = '', placeholder, type = 'text', multiline = false, disabled = false, error = false, sx, onChange, ...rest }: RxTextFieldProps) {
   const id = useId()
-  const { onKeyDown, ...outer } = rest as Record<string, unknown>
+  // These are for the control inside, and say nothing on the box around it
+  const { onKeyDown, inputMode, 'aria-label': called, 'aria-describedby': why, ...outer } = rest as Record<string, unknown>
+  const control = { inputMode, 'aria-label': called, 'aria-invalid': error || undefined, 'aria-describedby': [helperText === undefined ? undefined : `${id}-help`, why].filter(Boolean).join(' ') || undefined } as object
   return (
     <div {...outer} className={`ui-rx-field ${error ? 'ui-rx-field-err' : ''}`} style={sxToStyle(sx)}>
       {label !== undefined && <label htmlFor={id} className="ui-rx-label">{label}</label>}
       {multiline
-        ? <textarea id={id} className="ui-rx-input" rows={4} value={value} placeholder={placeholder} disabled={disabled} onChange={e => onChange?.(e, e.target.value)} />
-        : <input id={id} className="ui-rx-input" type={type} value={value} placeholder={placeholder} disabled={disabled} onChange={e => onChange?.(e, e.target.value)} onKeyDown={onKeyDown as never} />}
-      {helperText !== undefined && <span className="ui-rx-helper">{helperText}</span>}
+        ? <textarea {...control} id={id} className="ui-rx-input" rows={4} value={value} placeholder={placeholder} disabled={disabled} onChange={e => onChange?.(e, e.target.value)} />
+        : <input {...control} id={id} className="ui-rx-input" type={type} value={value} placeholder={placeholder} disabled={disabled} onChange={e => onChange?.(e, e.target.value)} onKeyDown={onKeyDown as never} />}
+      {helperText !== undefined && <span id={`${id}-help`} className="ui-rx-helper">{helperText}</span>}
     </div>
   )
 }
@@ -153,10 +162,11 @@ export interface RxTabsProps {
   children?: ReactNode
   onChange?: (event: unknown, value: string) => void
 }
-export function RxTabs({ value, onChange, children, ...rest }: RxTabsProps) {
+export function RxTabs({ value, onChange, children, ...all }: RxTabsProps) {
+  const [called, rest] = named(all)
   return (
     <RxTabsPrim.Root {...rest} value={value} onValueChange={v => onChange?.(null, v)} className="ui-rx-tabs-root">
-      <RxTabsPrim.List className="ui-rx-tabs">{children}</RxTabsPrim.List>
+      <RxTabsPrim.List aria-label={called} className="ui-rx-tabs">{children}</RxTabsPrim.List>
     </RxTabsPrim.Root>
   )
 }
@@ -167,7 +177,8 @@ export interface RxTabProps {
   disabled?: boolean
 }
 export function RxTab({ value, label, disabled = false, ...rest }: RxTabProps) {
-  return <RxTabsPrim.Trigger {...rest} value={value} disabled={disabled} className="ui-rx-tab">{label}</RxTabsPrim.Trigger>
+  // What a tab shows lies anywhere in the app, and not in the part that the library would name here
+  return <RxTabsPrim.Trigger {...rest} aria-controls={undefined} value={value} disabled={disabled} className="ui-rx-tab">{label}</RxTabsPrim.Trigger>
 }
 
 export interface RxDialogProps {
@@ -177,17 +188,25 @@ export interface RxDialogProps {
   onClose?: () => void
 }
 export function RxDialog({ open = false, title, onClose, children, ...rest }: RxDialogProps) {
+  const vars = useContext(VarsOf), from = useRef<Element | null>(null)
   const preventIfGuardSheet = (event: { preventDefault(): void; target?: EventTarget | null }) => {
     const t = event.target instanceof Element ? event.target : null
     if (t?.closest('dialog.ui-guard-sheet') || document.querySelector('dialog.ui-guard-sheet[open]')) {
       event.preventDefault()
     }
   }
+  // The library hears it first, and would close this dialog and not the sheet over it. Once it is held back the browser closes nothing either
+  const escape = (event: KeyboardEvent) => {
+    const sheet = [...document.querySelectorAll('dialog.ui-guard-sheet[open]')].at(-1)
+    if (sheet) { event.preventDefault(); sheet.dispatchEvent(new Event('cancel', { cancelable: true })) }
+  }
   return (
     <RxDialogPrim.Root open={open} onOpenChange={next => { if (!next) onClose?.() }}>
       <RxDialogPrim.Portal>
         <RxDialogPrim.Overlay className="ui-rx-modal-backdrop" />
-        <RxDialogPrim.Content {...rest} className="ui-rx-modal" onPointerDownOutside={preventIfGuardSheet} onInteractOutside={preventIfGuardSheet}>
+        <RxDialogPrim.Content aria-describedby={undefined} {...rest} style={vars} className="ui-rx-modal" onPointerDownOutside={preventIfGuardSheet} onInteractOutside={preventIfGuardSheet} onEscapeKeyDown={escape}
+          // The library gives the focus back only to a button of its own
+          onOpenAutoFocus={() => { from.current = document.activeElement }} onCloseAutoFocus={event => { event.preventDefault(); if (from.current instanceof HTMLElement) from.current.focus() }}>
           {title !== undefined && <RxDialogPrim.Title className="ui-rx-modal-title">{title}</RxDialogPrim.Title>}
           {children}
         </RxDialogPrim.Content>
@@ -202,11 +221,11 @@ export interface RxCheckboxProps {
   disabled?: boolean
   onChange?: (event: unknown, checked: boolean) => void
 }
-export function RxCheckbox({ label, checked = false, disabled = false, onChange, ...rest }: RxCheckboxProps) {
-  const id = useId()
+export function RxCheckbox({ label, checked = false, disabled = false, onChange, ...all }: RxCheckboxProps) {
+  const id = useId(), [called, rest] = named(all)
   return (
     <div {...rest} className="ui-rx-check-row">
-      <RxCheckboxPrim.Root id={id} className="ui-rx-check-box" checked={checked} disabled={disabled} onCheckedChange={v => onChange?.(null, v === true)}>
+      <RxCheckboxPrim.Root id={id} aria-label={called} className="ui-rx-check-box" checked={checked} disabled={disabled} onCheckedChange={v => onChange?.(null, v === true)}>
         <RxCheckboxPrim.Indicator className="ui-rx-check-ind">✓</RxCheckboxPrim.Indicator>
       </RxCheckboxPrim.Root>
       {label !== undefined && <label htmlFor={id} className="ui-rx-check-label">{label}</label>}
@@ -220,11 +239,11 @@ export interface RxSwitchProps {
   disabled?: boolean
   onChange?: (event: unknown, checked: boolean) => void
 }
-export function RxSwitch({ label, checked = false, disabled = false, onChange, ...rest }: RxSwitchProps) {
-  const id = useId()
+export function RxSwitch({ label, checked = false, disabled = false, onChange, ...all }: RxSwitchProps) {
+  const id = useId(), [called, rest] = named(all)
   return (
     <div {...rest} className="ui-rx-check-row">
-      <RxSwitchPrim.Root id={id} className="ui-rx-switch-root" checked={checked} disabled={disabled} onCheckedChange={v => onChange?.(null, v)}>
+      <RxSwitchPrim.Root id={id} aria-label={called} className="ui-rx-switch-root" checked={checked} disabled={disabled} onCheckedChange={v => onChange?.(null, v)}>
         <RxSwitchPrim.Thumb className="ui-rx-switch-thumb" />
       </RxSwitchPrim.Root>
       {label !== undefined && <label htmlFor={id} className="ui-rx-check-label">{label}</label>}
@@ -241,8 +260,8 @@ export interface RxSliderProps {
   disabled?: boolean
   onChange?: (event: unknown, value: number) => void
 }
-export function RxSlider({ label, value = 0, min = 0, max = 100, step = 1, disabled = false, onChange, ...rest }: RxSliderProps) {
-  const lbl = typeof label === 'string' ? label : undefined
+export function RxSlider({ label, value = 0, min = 0, max = 100, step = 1, disabled = false, onChange, ...all }: RxSliderProps) {
+  const [called, rest] = named(all), lbl = called ?? (typeof label === 'string' ? label : undefined)
   return (
     <div {...rest} className="ui-rx-slider-wrap">
       {label !== undefined && <span className="ui-rx-label">{label}</span>}
@@ -275,19 +294,26 @@ export interface RxSelectProps {
   children?: ReactNode
   onChange?: (event: unknown, value: string) => void
 }
-export function RxSelect({ label, value = '', placeholder = 'Choose…', disabled = false, children, onChange, lang, ...rest }: RxSelectProps) {
-  const id = useId()
+export function RxSelect({ label, value = '', placeholder = 'Choose…', disabled = false, children, onChange, lang, ...all }: RxSelectProps) {
+  const id = useId(), [called, rest] = named(all), vars = useContext(VarsOf), [open, setOpen] = useState(false)
+  // The library hides the rest of the page from screen readers while the list is open, but leaves all of it to be focused there
+  useLayoutEffect(() => {
+    if (!open) return
+    const behind = [...document.body.children].filter((el): el is HTMLElement => el instanceof HTMLElement && !el.inert && el.querySelector('.ui-rx-select-content') === null)
+    for (const el of behind) el.inert = true
+    return () => { for (const el of behind) el.inert = false }
+  }, [open])
   const items = Children.toArray(children).filter((c): c is ReactElement<RxOptionProps> => isValidElement(c))
   return (
     <div {...rest} lang={lang} className="ui-rx-field">
       {label !== undefined && <label htmlFor={id} className="ui-rx-label">{label}</label>}
-      <RxSelectPrim.Root value={value} disabled={disabled} onValueChange={v => onChange?.(null, v)}>
-        <RxSelectPrim.Trigger id={id} className="ui-rx-select-trigger" aria-label={typeof label === 'string' ? label : undefined}>
+      <RxSelectPrim.Root open={open} onOpenChange={setOpen} value={value} disabled={disabled} onValueChange={v => onChange?.(null, v)}>
+        <RxSelectPrim.Trigger id={id} className="ui-rx-select-trigger" aria-label={called ?? (typeof label === 'string' ? label : undefined)}>
           <RxSelectPrim.Value placeholder={placeholder} />
           <RxSelectPrim.Icon>▾</RxSelectPrim.Icon>
         </RxSelectPrim.Trigger>
         <RxSelectPrim.Portal>
-          <RxSelectPrim.Content lang={lang} className="ui-rx-select-content" position="popper">
+          <RxSelectPrim.Content lang={lang} style={vars} className="ui-rx-select-content" position="popper">
             <RxSelectPrim.Viewport>{items}</RxSelectPrim.Viewport>
           </RxSelectPrim.Content>
         </RxSelectPrim.Portal>
@@ -340,12 +366,13 @@ export function RxChip({ label, tone = 'neutral', onDelete, ...rest }: RxChipPro
 }
 
 export interface RxProgressProps { value?: number; max?: number; label?: ReactNode }
-export function RxProgress({ value = 0, max = 100, label, ...rest }: RxProgressProps) {
+export function RxProgress({ value = 0, max = 100, label, ...all }: RxProgressProps) {
+  const id = useId(), [called, rest] = named(all)
   const pct = max > 0 ? Math.max(0, Math.min(100, Math.round((value / max) * 100))) : 0
   return (
     <div {...rest} className="ui-rx-progress-wrap">
-      {label !== undefined && <span className="ui-rx-label">{label}</span>}
-      <div role="progressbar" aria-valuenow={value} aria-valuemin={0} aria-valuemax={max} className="ui-rx-progress-track">
+      {label !== undefined && <span id={id} className="ui-rx-label">{label}</span>}
+      <div role="progressbar" aria-label={called} aria-labelledby={label === undefined ? undefined : id} aria-valuenow={value} aria-valuemin={0} aria-valuemax={max} className="ui-rx-progress-track">
         <div className="ui-rx-progress-fill" style={{ width: `${pct}%` }} />
       </div>
     </div>
