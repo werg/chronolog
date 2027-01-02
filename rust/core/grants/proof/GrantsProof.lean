@@ -455,6 +455,231 @@ theorem what_an_agent_was_given_rests_without_its_person_or_a_key (has_key : Boo
   unfold rests
   cases has_key <;> simp [who_joined_further_down_is_not_among_those_here]
 
+-- Limits
+
+/-- What has been used of a limit as a use dated `at_` finds its counter: a later period starts at nothing. -/
+def UsedNow (l : Limit) (c : Count) (at_ : U64) : Nat := if at_.val / l.per.val ≤ c.period.val then c.used.val else 0
+def Fits (l : Limit) (c : Count) (a at_ : U64) : Prop := UsedNow l c at_ + a.val ≤ l.n.val
+/-- What a counter is after `a` was taken from it. -/
+def Took (l : Limit) (c : Count) (a at_ : U64) (m : Count) : Prop :=
+  m.period.val = max c.period.val (at_.val / l.per.val) ∧ m.used.val = UsedNow l c at_ + a.val
+
+theorem period_of_is (per at_ : U64) : period_of per at_ ⦃ p => p.val = at_.val / per.val ⦄ := by
+  unfold period_of
+  split
+  · rename_i h; subst h; simp
+  · rename_i h
+    have : per.val ≠ 0 := fun k => h (UScalar.eq_of_val_eq (by simpa using k))
+    step as ⟨p, hp⟩
+    exact hp
+
+theorem now_of_is (l : Limit) (c : Count) (at_ : U64) : now_of l c at_
+    ⦃ m => m.period.val = max c.period.val (at_.val / l.per.val) ∧ m.used.val = UsedNow l c at_ ⦄ := by
+  unfold now_of UsedNow
+  step with period_of_is as ⟨p, hp⟩
+  split
+  · rename_i h
+    have : at_.val / l.per.val ≤ c.period.val := by scalar_tac
+    simp [if_pos this, Nat.max_eq_left this]
+  · rename_i h
+    have : ¬ at_.val / l.per.val ≤ c.period.val := by scalar_tac
+    simp only [spec_ok, if_neg this, hp]
+    refine ⟨by omega, by simp⟩
+
+theorem has_room_is (l : Limit) (m : Count) (a : U64) : has_room l m a ⦃ r => r = true ↔ m.used.val + a.val ≤ l.n.val ⦄ := by
+  unfold has_room
+  split
+  · rename_i h
+    have : a.val ≤ l.n.val := by scalar_tac
+    step as ⟨i, hi⟩
+    simp only [spec_ok, decide_eq_true_eq]
+    scalar_tac
+  · rename_i h
+    have : ¬ a.val ≤ l.n.val := by scalar_tac
+    simp only [spec_ok, Bool.false_eq_true, false_iff]
+    omega
+
+theorem after_is (m : Count) (a : U64) (room : m.used.val + a.val ≤ U64.max) :
+    after m a ⦃ r => r.period = m.period ∧ r.used.val = m.used.val + a.val ⦄ := by
+  unfold after
+  step as ⟨i, hi⟩
+  simp [hi]
+
+theorem what_was_tried_or_done_stays (per : U64) (is_amount counted : Bool) :
+    stays per is_amount counted = ok (counted || (decide (per.val ≠ 0) && !is_amount)) := by
+  unfold stays
+  by_cases h : per = 0#u64
+  · subst h; cases counted <;> cases is_amount <;> simp
+  · have : per.val ≠ 0 := fun k => h (UScalar.eq_of_val_eq (by simpa using k))
+    cases counted <;> cases is_amount <;> simp [h, this]
+
+section
+variable (ls : Aeneas.Std.Slice Limit) (cs : Aeneas.Std.Slice Count) (as_ : Aeneas.Std.Slice U64) (at_ : U64)
+  (hc : cs.val.length = ls.val.length) (ha : as_.val.length = ls.val.length)
+
+/-- The second loop of `take_all`: where every limit has room, every counter is taken from. -/
+theorem all_are_written (fits : ∀ j (h : j < ls.val.length), Fits ls.val[j] (cs.val[j]'(by omega)) (as_.val[j]'(by omega)) at_) :
+    take_all_loop0_loop0 ls cs as_ at_ 0#usize
+      ⦃ out => ∃ h : out.val.length = ls.val.length,
+        ∀ j (k : j < ls.val.length), Took ls.val[j] (cs.val[j]'(by omega)) (as_.val[j]'(by omega)) at_ (out.val[j]'(by omega)) ⦄ := by
+  unfold take_all_loop0_loop0
+  apply loop.spec_decr_nat (fun p => ls.val.length - p.2.val)
+    (fun p => p.2.val ≤ ls.val.length ∧ ∃ h : p.1.val.length = ls.val.length,
+      ∀ j (k : j < ls.val.length),
+        (j < p.2.val → Took ls.val[j] (cs.val[j]'(by omega)) (as_.val[j]'(by omega)) at_ (p.1.val[j]'(by omega)))
+        ∧ (p.2.val ≤ j → p.1.val[j]'(by omega) = cs.val[j]'(by omega)))
+  · rintro ⟨now, k⟩ ⟨hk, hlen, inv⟩
+    simp only at hk hlen inv
+    unfold take_all_loop0_loop0.body
+    simp only
+    split
+    · rename_i h
+      have hk' : k.val < ls.val.length := by scalar_tac
+      step as ⟨l, hl⟩
+      step as ⟨c, hcn⟩
+      have same : c = cs.val[k.val]'(by omega) := by rw [hcn]; exact (inv k.val hk').2 (Nat.le_refl _)
+      have f := fits k.val hk'
+      unfold Fits at f
+      step with now_of_is as ⟨c1, p1, u1⟩
+      step as ⟨i1, h1⟩
+      have top : l.n.val ≤ U64.max := by scalar_tac
+      have room : c1.used.val + i1.val ≤ U64.max := by rw [← hl, ← same, ← h1] at f; omega
+      step with after_is as ⟨c2, q1, q2⟩
+      step as ⟨s, hs⟩
+      step as ⟨k1, hk1⟩
+      refine ⟨by omega, ⟨by simp [hs, hlen], fun j hj => ⟨?_, ?_⟩⟩, by omega⟩
+      · intro below
+        by_cases e : j = k.val
+        · subst e
+          have at_k : s.val[k.val]'(by simp [hs]; omega) = c2 := by simp [hs]
+          rw [at_k]
+          unfold Took
+          refine ⟨by rw [q1, p1, same, hl], by rw [q2, u1, same, hl, h1]⟩
+        · have was : s.val[j]'(by simp [hs]; omega) = now.val[j]'(by omega) := by
+            simp [hs, List.getElem_set, Ne.symm e]
+          rw [was]
+          exact (inv j hj).1 (by omega)
+      · intro above
+        have e : j ≠ k.val := by omega
+        have was : s.val[j]'(by simp [hs]; omega) = now.val[j]'(by omega) := by
+          simp [hs, List.getElem_set, Ne.symm e]
+        rw [was]
+        exact (inv j hj).2 (by omega)
+    · rename_i h
+      have : ls.val.length ≤ k.val := by scalar_tac
+      simp only [spec_ok]
+      exact ⟨hlen, fun j hj => (inv j hj).1 (by omega)⟩
+  · refine ⟨by simp, hc, fun j hj => ⟨fun h => by simp at h, fun _ => rfl⟩⟩
+
+/-- `take_all` fails for no input. It takes from every counter where each limit has room for its amount, and otherwise from none. -/
+theorem take_all_is : take_all ls cs as_ at_ ⦃ r =>
+    (r.1 = true ∧ (∀ j (h : j < ls.val.length), Fits ls.val[j] (cs.val[j]'(by omega)) (as_.val[j]'(by omega)) at_)
+      ∧ ∃ h : r.2.val.length = ls.val.length,
+        ∀ j (k : j < ls.val.length), Took ls.val[j] (cs.val[j]'(by omega)) (as_.val[j]'(by omega)) at_ (r.2.val[j]'(by omega)))
+    ∨ (r.1 = false ∧ r.2 = cs ∧ ∃ j, ∃ h : j < ls.val.length, ¬ Fits ls.val[j] (cs.val[j]'(by omega)) (as_.val[j]'(by omega)) at_) ⦄ := by
+  unfold take_all
+  have one : ¬ Slice.len cs != Slice.len ls := by simp; scalar_tac
+  have two : ¬ Slice.len as_ != Slice.len ls := by simp; scalar_tac
+  simp only [one, two, Bool.false_eq_true, if_false]
+  unfold take_all_loop0
+  apply loop.spec_decr_nat (fun i => ls.val.length - i.val)
+    (fun i => i.val ≤ ls.val.length
+      ∧ ∀ j (h : j < ls.val.length), j < i.val → Fits ls.val[j] (cs.val[j]'(by omega)) (as_.val[j]'(by omega)) at_)
+  · rintro i ⟨hi, inv⟩
+    unfold take_all_loop0.body
+    simp only
+    split
+    · rename_i h
+      have hi' : i.val < ls.val.length := by scalar_tac
+      step as ⟨l, hl⟩
+      step as ⟨c, hcn⟩
+      step with now_of_is as ⟨c1, p1, u1⟩
+      step as ⟨i2, h2⟩
+      step with has_room_is as ⟨b, hb⟩
+      have iff_ : b = true ↔ Fits ls.val[i.val] (cs.val[i.val]'(by omega)) (as_.val[i.val]'(by omega)) at_ := by
+        rw [hb, u1, h2, hcn, hl]; rfl
+      split
+      · rename_i yes
+        step as ⟨i3, h3⟩
+        refine ⟨by omega, fun j hj below => ?_, by omega⟩
+        by_cases e : j = i.val
+        · subst e; exact iff_.1 yes
+        · exact inv j hj (by omega)
+      · rename_i no
+        simp only [spec_ok]
+        exact Or.inr ⟨by simp, by simp, i.val, hi', fun f => no (iff_.2 f)⟩
+    · rename_i h
+      have : ls.val.length ≤ i.val := by scalar_tac
+      have fits : ∀ j (h : j < ls.val.length), Fits ls.val[j] (cs.val[j]'(by omega)) (as_.val[j]'(by omega)) at_ :=
+        fun j hj => inv j hj (by omega)
+      obtain ⟨out, ho, written⟩ := got (all_are_written ls cs as_ at_ hc ha fits)
+      simp [ho]
+      exact ⟨fits, written⟩
+  · exact ⟨by simp, fun j _ h => by simp at h⟩
+
+end
+
+/-- What `take_all` does to one counter, use after use: each use that was taken fitted. The list is of their dates and amounts. -/
+inductive Used (l : Limit) : Count → List (U64 × U64) → Count → Prop
+  | nil (c : Count) : Used l c [] c
+  | cons {c m n : Count} {at_ a : U64} {us : List (U64 × U64)} :
+      Fits l c a at_ → Took l c a at_ m → Used l m us n → Used l c ((at_, a) :: us) n
+
+def amounts (us : List (U64 × U64)) : Nat := (us.map fun u => u.2.val).sum
+
+theorem periods_only_go_forward {l : Limit} {c n : Count} {us : List (U64 × U64)} (r : Used l c us n) : c.period.val ≤ n.period.val := by
+  induction r with
+  | nil => exact Nat.le_refl _
+  | cons _ t _ ih => have := t.1; omega
+
+/-- As long as the counter stands in one period, all that was taken adds up on it and is no more than `n`. No order of the dates is assumed: one before the
+counter's period counts in that period. -/
+theorem never_more_in_a_period {l : Limit} {c n : Count} {us : List (U64 × U64)} (r : Used l c us n) (same : n.period.val = c.period.val)
+    (within : c.used.val ≤ l.n.val) : c.used.val + amounts us = n.used.val ∧ n.used.val ≤ l.n.val := by
+  induction r with
+  | nil => simpa [amounts] using within
+  | @cons c m n at_ a us f t rest ih =>
+    have up := periods_only_go_forward rest
+    have here : at_.val / l.per.val ≤ c.period.val := by have := t.1; omega
+    have kept : m.period.val = c.period.val := by have := t.1; omega
+    have added : m.used.val = c.used.val + a.val := by rw [t.2, UsedNow, if_pos here]
+    have fits : m.used.val ≤ l.n.val := by rw [t.2]; exact f
+    have := ih (by omega) fits
+    simp only [amounts, List.map_cons, List.sum_cons] at this ⊢
+    omega
+
+/-- A period's first use is counted from nothing, so all its uses together are no more than `n`. -/
+theorem a_new_period_starts_at_nothing {l : Limit} {c m : Count} {a at_ : U64} (t : Took l c a at_ m) (later : c.period.val < at_.val / l.per.val) :
+    m.used.val = a.val := by
+  have : ¬ at_.val / l.per.val ≤ c.period.val := by omega
+  rw [t.2, UsedNow, if_neg this]; omega
+
+/-- A limit without a period is a limit on all there ever is. -/
+theorem never_more_than_the_total {l : Limit} {c n : Count} {us : List (U64 × U64)} (r : Used l c us n) (no_period : l.per.val = 0)
+    (start : c.used.val = 0) : amounts us ≤ l.n.val := by
+  have stays_ : n.period.val = c.period.val := by
+    clear start
+    induction r with
+    | nil => rfl
+    | cons _ t _ ih =>
+      have := t.1
+      simp only [no_period, Nat.div_zero] at this
+      omega
+  have := never_more_in_a_period r stays_ (by omega)
+  omega
+
+#print axioms period_of_is
+#print axioms now_of_is
+#print axioms has_room_is
+#print axioms after_is
+#print axioms what_was_tried_or_done_stays
+#print axioms all_are_written
+#print axioms take_all_is
+#print axioms periods_only_go_forward
+#print axioms never_more_in_a_period
+#print axioms a_new_period_starts_at_nothing
+#print axioms never_more_than_the_total
+
 #print axioms what_a_place_decides_asks_nothing_above
 #print axioms a_seal_is_always_asked
 #print axioms from_above_all_are_asked

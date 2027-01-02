@@ -200,5 +200,60 @@ pub fn rests(has_key: bool, person: Option<Depth>, place: Depth) -> bool {
     }
 }
 
+// ---- Limits ----
+
+/// So many uses, or so much of an amount (docs/POWERS.md §7): in each period of `per` ms, or with `per` 0 in all.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Limit {
+    pub n: u64,
+    pub per: u64,
+}
+/// What a counter has come to, and in which of its periods.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Count {
+    pub period: u64,
+    pub used: u64,
+}
+pub fn period_of(per: u64, at: u64) -> u64 {
+    if per == 0 { 0 } else { at / per }
+}
+/// The counter as a use dated `at` finds it: a later period starts at nothing. One dated before the counter's period counts in that one, so no date gets
+/// a fresh count twice.
+pub fn now_of(limit: Limit, count: Count, at: u64) -> Count {
+    let period = period_of(limit.per, at);
+    if count.period >= period { count } else { Count { period, used: 0 } }
+}
+pub fn has_room(limit: Limit, now: Count, amount: u64) -> bool {
+    amount <= limit.n && now.used <= limit.n - amount
+}
+/// Only where there is room.
+pub fn after(now: Count, amount: u64) -> Count {
+    Count { period: now.period, used: now.used + amount }
+}
+/// Takes the amounts from the counters of a line's limits, from all of them or from none.
+pub fn take_all(limits: &[Limit], counts: &mut [Count], amounts: &[u64], at: u64) -> bool {
+    if counts.len() != limits.len() || amounts.len() != limits.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < limits.len() {
+        if !has_room(limits[i], now_of(limits[i], counts[i], at), amounts[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < limits.len() {
+        counts[k] = after(now_of(limits[k], counts[k], at), amounts[k]);
+        k += 1;
+    }
+    true
+}
+/// Whether what a command took stays taken. With a period it counts what was tried, or a program that always refuses would cost nothing; without, what was
+/// done. An amount always comes back: a payment that fails spends no money.
+pub fn stays(per: u64, is_amount: bool, counted: bool) -> bool {
+    counted || (per != 0 && !is_amount)
+}
+
 #[cfg(test)]
 mod tests;

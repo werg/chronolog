@@ -225,3 +225,51 @@ fn what_an_agent_was_given_rests_without_its_person_or_a_key() {
     assert!(!rests(true, Some(ROOT), G) && !rests(true, Some(G), G));
     assert!(rests(true, Some(X), G) && rests(true, None, G) && rests(false, Some(ROOT), G));
 }
+
+const EACH_MINUTE: Limit = Limit { n: 3, per: 60_000 };
+const IN_ALL: Limit = Limit { n: 100, per: 0 };
+const NOTHING: Count = Count { period: 0, used: 0 };
+
+#[test]
+fn a_use_needs_room_in_every_limit_and_takes_from_all_or_none() {
+    let limits = [EACH_MINUTE, IN_ALL];
+    let mut counts = [NOTHING, NOTHING];
+    assert!(take_all(&limits, &mut counts, &[1, 60], 61_000));
+    assert_eq!(counts, [Count { period: 1, used: 1 }, Count { period: 0, used: 60 }]);
+    let before = counts;
+    assert!(!take_all(&limits, &mut counts, &[1, 41], 61_000));
+    assert_eq!(counts, before);
+    assert!(take_all(&limits, &mut counts, &[1, 40], 61_000));
+    assert!(take_all(&limits, &mut counts, &[1, 0], 61_000));
+    assert!(!take_all(&limits, &mut counts, &[1, 0], 61_000));
+    assert!(!take_all(&limits, &mut counts, &[2], 61_000));
+}
+
+#[test]
+fn a_later_period_starts_at_nothing_and_an_earlier_date_gets_none_of_its_own() {
+    let mut counts = [NOTHING];
+    for _ in 0..3 {
+        assert!(take_all(&[EACH_MINUTE], &mut counts, &[1], 125_000));
+    }
+    assert!(!take_all(&[EACH_MINUTE], &mut counts, &[1], 125_000));
+    assert!(!take_all(&[EACH_MINUTE], &mut counts, &[1], 5_000));
+    assert!(take_all(&[EACH_MINUTE], &mut counts, &[1], 180_000));
+    assert_eq!(counts, [Count { period: 3, used: 1 }]);
+}
+
+#[test]
+fn no_numbers_are_too_large() {
+    let all = Limit { n: u64::MAX, per: 0 };
+    let mut counts = [Count { period: 0, used: u64::MAX - 1 }];
+    assert!(!take_all(&[all], &mut counts, &[2], u64::MAX));
+    assert!(take_all(&[all], &mut counts, &[1], u64::MAX));
+    assert!(!has_room(Limit { n: 3, per: 0 }, Count { period: 0, used: 5 }, 0));
+}
+
+#[test]
+fn what_was_tried_stays_with_a_period_and_amounts_come_back() {
+    assert!(stays(60_000, false, false));
+    assert!(!stays(0, false, false));
+    assert!(!stays(60_000, true, false));
+    assert!(stays(0, true, true));
+}
