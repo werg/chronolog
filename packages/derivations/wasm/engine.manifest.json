@@ -4,12 +4,14 @@
   "target": "wasm32-unknown-unknown",
   "sources": [
     "rust/private/engine/Cargo.toml",
+    "rust/private/engine/src/audit.rs",
     "rust/private/engine/src/check.rs",
     "rust/private/engine/src/circuit.rs",
     "rust/private/engine/src/cost.rs",
     "rust/private/engine/src/drawn.rs",
     "rust/private/engine/src/lib.rs",
     "rust/private/engine/src/line.rs",
+    "rust/private/engine/src/live.rs",
     "rust/private/engine/src/plan.rs",
     "rust/private/engine/src/run.rs",
     "rust/private/engine/src/scheme.rs",
@@ -26,6 +28,6 @@
     "rust/private/shares/src/tower.rs",
     "rust/private/shares/src/word.rs"
   ],
-  "sourceSha256": "2e855b8423a92cb8783c9321bb9487e1a4ce459a10200c23d4f7c5ed9ca96c31",
-  "wasmSha256": "00176dd0222947e00c8018d5333524b76d8a5e42d723ecad9a9beec66e31de14"
+  "sourceSha256": "a3409ae035665d84a8b45b359bf7b7f5fba250e6e49211c132a9bb7a3d657034",
+  "wasmSha256": "d3554a916342eff9bfa901559ea61e92b663c5772c75a01dc2c8813ff8c97632"
 }

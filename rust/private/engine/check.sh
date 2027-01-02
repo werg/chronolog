@@ -40,11 +40,13 @@ controls() {
   done <<'RULES'
 exactly 2t + 1 seats~seat.rs~exactly_as_many_seats~seats.len() == 2 * t as usize + 1~seats.len() > 2 * t as usize
 one answer for everything~three.rs~a_stop_says_one_thing~if w.iter().all(|w| *w == 0) && b.iter()~if !w.iter().all(|w| *w == 0) { return Err(Stop::Over); } if b.iter()
-random bits are checked before they are used~drawn.rs~bits_are_checked_before_they_are_used~check::<Drawn>(self, claims, Claims::new()).await?;~
+random bits are checked before they are used~drawn.rs~bits_are_checked_before_they_are_used~check::<Self>(self, claims, Claims::new()).await?;~
 the check~run.rs~three_seats_find_every_lie~if level.check {~if false {
 the check, for drawn seats~run.rs~drawn_seats_find_every_lie~if level.check {~if false {
-opened words are checked~drawn.rs~drawn_seats_find_every_lie~got.zero_words.push((steps::kept(&up.share, m), up.bits));~
-opened bits are checked~drawn.rs~drawn_seats_find_every_lie~got.zero_lanes.push((steps::kept(&up.share, c), up.bits));~
+opened words are checked~drawn.rs~drawn_seats_find_every_lie~got.zero_words.push((open.claim, up.bits));~
+opened bits are checked~drawn.rs~drawn_seats_find_every_lie~got.zero_lanes.push((open.claim, up.bits));~
+opened inputs are checked~drawn.rs~drawn_seats_find_every_lie~zero_words: said.iter().zip(&words).map(|(open, up)| (open.claim, up.bits))~zero_words: said.iter().zip(&words).map(|(open, up)| (ring::sub(&open.claim, &open.claim), up.bits))
+opened input bits are checked~drawn.rs~drawn_seats_find_a_lie_that_leaves_a_bit~zero_lanes: said_lanes.iter().zip(&lanes).map(|(open, up)| (open.claim, up.bits))~zero_lanes: said_lanes.iter().zip(&lanes).map(|(open, up)| (ring::sub(&open.claim, &open.claim), up.bits))
 both other seats say the same~steps.rs~three_seats_find_every_lie~from_next.same(from_before)~from_next.same(from_next)
 all saw the same~line.rs~seats_that_saw_different_numbers_stop~good &= r.take(32)? == mine;~r.take(32)?;
 only a root comes out~steps.rs~random_bits_are_bits~sure(q, r)~Some(r)

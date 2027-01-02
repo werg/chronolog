@@ -2,7 +2,7 @@
 //! where this differs from the plan. GATES.md is for whoever makes circuits.
 //!
 //! A seat is a state machine without network, clock or random numbers of its own: `Seat::step(messages in) → messages out`. It is a function of its seed and of what it
-//! got. So whoever keeps both can bring it back after a crash, and it says the very same again.
+//! got. So whoever keeps both can bring it back after a crash, and it says the very same again. `audit.rs` uses that to find out who lied.
 //!
 //! **Times.** What a seat does, and the length of everything it sends, follow from the circuit and the group. No branch and no memory access depends on a share, a
 //! seed or a hidden word. On values that were opened, and are uniform, the code does branch (the numbers of the check, `m` in a `split`).
@@ -13,11 +13,13 @@ extern crate alloc;
 
 pub use chronolog_shares::{rep3, ring, shamir, tower, word};
 
+pub mod audit;
 mod check;
 pub mod circuit;
 mod cost;
 mod drawn;
 mod line;
+mod live;
 mod plan;
 mod run;
 mod scheme;
@@ -29,5 +31,6 @@ pub mod wasm;
 
 pub use circuit::{Circuit, Gate};
 pub use cost::{cost, Cost};
+pub use drawn::COVER;
 pub use line::Stop;
 pub use seat::{open_drawn, open_three, Group, Seat, Shares, Step};

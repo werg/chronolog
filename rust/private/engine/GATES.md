@@ -33,11 +33,12 @@ What one seat sends, in bytes, without the check **[calc]**. `cost(circuit, grou
 | `Dot` of 64 bits, any length | 8 | 114 | 37 |
 | `Dot` of 32 bits | 4 | 57 | 19 |
 | 64 `Dot`s of bits in one layer | 8 | 114 | 37 |
-| `Split` of 64 bits | 54 | 4,710 | 4,290 |
-| `Split` of 32 bits | 22 | 1,380 | 1,210 |
-| the same, if only the lowest 16 bits are used | 9 | 430 | 370 |
-| `Join` into 64 bits | 296 | 4,160 | 4,110 |
-| `Join` into 32 bits | 84 | 1,170 | 1,140 |
+| `Split` of 64 bits | 54 | 4,740 | 4,290 |
+| `Split` of 32 bits | 22 | 1,400 | 1,210 |
+| the same, if only the lowest 16 bits are used | 9 | 440 | 370 |
+| `Join` into 64 bits | 296 | 4,190 | 4,110 |
+| `Join` into 32 bits | 84 | 1,190 | 1,140 |
+| an input word of 64 bits, or 64 input bits | 0 | 114 | 37 |
 
 | Layers | three named seats | drawn seats |
 | :-- | --: | --: |

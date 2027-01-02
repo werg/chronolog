@@ -3,11 +3,15 @@
 //!
 //! **Exactly `2t + 1`:** then any values of the `t + 1` honest seats lie on one polynomial of degree `t`. Whatever a liar sends to whom, they hold shares of *some* word, and
 //! no two of them ever send something that had to fit together (docs/PRIVATE_COMPUTE_PHASE2-4.md §2.4).
+//!
+//! **Given what was opened, each share is a sum** of what the dealers dealt to the seat, each times a number that everybody knows, and of what the owner dealt to it. So a run
+//! can be gone through again with what one dealer dealt alone (`audit.rs`). `Link` is the only thing that is different then.
 use crate::check::{check, Claims};
-use crate::line::{agree, bytes_of, elems, greet, low, put, put_elem, Kind, Line, Reader, Stop};
+use crate::line::{elems, low, put_elem, Kind, Reader, Stop};
 use crate::plan::{Need, SEGMENT};
 use crate::ring::{self, Elem};
-use crate::scheme::{Got, Round, Scheme};
+use crate::scheme::{End, Entered, Got, Round, Scheme};
+use crate::seat::Shares;
 use crate::shamir::{dot, weights};
 use crate::steps;
 use crate::tower::{self, Big};
@@ -21,17 +25,22 @@ const DEAL: &[u8] = b"chronolog-engine-deal/v1";
 const ZERO: &[u8] = b"chronolog-engine-zero/v1";
 const COIN: &[u8] = b"chronolog-engine-coin/v1";
 
-/// What the seats' points give, for one kind of number. Nothing of it is secret.
-struct Rows<W> {
+/// How many random words, and lanes of 64 random bits, an owner adds after its inputs, so that a seat which lied can be found (`audit.rs`).
+pub const COVER: usize = 45;
+
+// ---- What the seats' points give ----
+
+/// For one kind of number. Nothing of it is secret.
+pub(crate) struct Rows<W> {
     /// From all seats' shares to the value at 0, of a polynomial of degree up to `2t`.
-    word: Vec<Elem<W>>,
+    pub word: Vec<Elem<W>>,
     /// Number `j` has the points' `j`-th powers. Any `t + 1` columns have an inverse, so `t + 1` honest dealers make all `t + 1` sums uniform (`mixed`).
     mix: Vec<Vec<Elem<W>>>,
     /// Where this seat deals: from its own share and those of the `t` seats after it to each of the other `t`.
     deal: Vec<Vec<Elem<W>>>,
     /// What makes this seat's share, of all others', one of 0.
     zero: Vec<Elem<W>>,
-    opener: Opener<W>,
+    pub opener: Opener<W>,
 }
 impl<W: Kind> Rows<W> {
     fn new(seats: &[u8], t: usize, me: usize) -> Option<Rows<W>> {
@@ -49,34 +58,259 @@ impl<W: Kind> Rows<W> {
         Some(Rows { word, mix, deal, zero, opener: Opener::new(seats, t as u8)? })
     }
 }
-
-/// A share that goes to the seat which opens it.
-struct Up<W> {
-    share: Elem<W>,
-    bits: u8,
-    /// What comes back is a word, and not any element.
-    word: bool,
+pub(crate) struct Tables {
+    pub n: usize,
+    pub t: usize,
+    pub me: usize,
+    pub words: Rows<u64>,
+    pub lanes: Rows<Bits>,
+}
+impl Tables {
+    pub fn new(seats: &[u8], t: usize, me: usize) -> Option<Tables> {
+        Some(Tables { n: seats.len(), t, me, words: Rows::new(seats, t, me)?, lanes: Rows::new(seats, t, me)? })
+    }
 }
 
-pub(crate) struct Drawn {
-    line: Line,
-    me: usize,
-    n: usize,
-    t: usize,
-    words: Rows<u64>,
-    lanes: Rows<Bits>,
-    keys: Vec<Key>,
-    seen: Sha256,
-    /// Who opens next.
-    turn: usize,
+// ---- What is dealt ahead ----
+
+/// How much of one kind of number the run needs.
+pub(crate) struct Wants {
+    /// How many bits of each random number count, the widest first, so that each batch of `t + 1` is as wide as its first.
+    mixed: Vec<u8>,
+    alone: Vec<u8>,
+    zeros: usize,
+    zeros_alone: usize,
+}
+impl Wants {
+    /// Of words, and of bits.
+    pub fn of(need: &Need) -> [Wants; 2] {
+        let mut mixed: Vec<u8> = need.bits.iter().chain(&need.words).copied().collect();
+        mixed.sort_unstable_by(|a, b| b.cmp(a));
+        [
+            Wants { mixed, alone: need.alone.clone(), zeros: need.zeros, zeros_alone: need.zeros_alone },
+            Wants { mixed: vec![64; need.lanes], alone: vec![64; need.lanes_alone], zeros: need.zero_lanes, zeros_alone: need.zero_lanes_alone },
+        ]
+    }
+    /// The width of each number that a seat deals.
+    pub fn widths(&self, t: usize) -> Vec<u8> {
+        self.mixed.chunks(t + 1).map(|c| c[0]).chain(self.alone.iter().copied()).collect()
+    }
+    pub fn zeros(&self, t: usize) -> usize {
+        self.zeros.div_ceil(t + 1) + self.zeros_alone
+    }
+}
+
+/// What one dealer dealt to one seat.
+pub(crate) struct Col<W> {
+    pub random: Vec<Elem<W>>,
+    pub zeros: Vec<Elem<W>>,
+}
+pub(crate) struct Column {
+    pub words: Col<u64>,
+    pub lanes: Col<Bits>,
+}
+
+/// Dealing, by the seat of these tables.
+pub(crate) struct Hand<'a> {
+    pub tables: &'a Tables,
+    pub keys: &'a [Key],
+    pub seed: &'a Key,
+}
+impl Hand<'_> {
+    /// Nobody sends anything: each dealer's shares for the others come from common keys, and its own is what makes the value 0. First what this seat deals to each, then what
+    /// each deals to it.
+    pub fn zeros<W: Kind>(&self, rows: &Rows<W>, kind: u8, count: usize) -> (Vec<Vec<Elem<W>>>, Vec<Vec<Elem<W>>>) {
+        let (n, me) = (self.tables.n, self.tables.me);
+        let from = |key: &Key, dealer: usize| elems::<W>(key, &[ZERO, &[0, kind, dealer as u8]].concat(), count);
+        let mut gave: Vec<Vec<_>> = (0..n).map(|j| if j == me { vec![ring::zero(); count] } else { from(&self.keys[j], me) }).collect();
+        let mut own = vec![ring::zero(); count];
+        for (_, (theirs, by)) in gave.iter().zip(&rows.zero).enumerate().filter(|(j, _)| *j != me) {
+            own.iter_mut().zip(theirs).for_each(|(sum, z)| *sum = ring::add(sum, &ring::mul(by, z)));
+        }
+        let got = (0..n).map(|i| if i == me { own.clone() } else { from(&self.keys[i], i) }).collect();
+        gave[me] = own;
+        (gave, got)
+    }
+    /// This seat's random elements, as it deals them to each: its own share is from its seed, those of the next `t` seats from common keys, and the others' go into messages.
+    pub fn deal<W: Kind>(&self, rows: &Rows<W>, kind: u8, widths: &[u8], out: &mut [Vec<u8>]) -> Result<Vec<Vec<Elem<W>>>, Stop> {
+        let (n, t, me) = (self.tables.n, self.tables.t, self.tables.me);
+        let tag = [DEAL, &[0, kind, me as u8]].concat();
+        let mut gave = vec![Vec::new(); n];
+        gave[me] = elems::<W>(self.seed, &tag, widths.len());
+        for to in (1..=t).map(|j| (me + j) % n) {
+            gave[to] = elems(&self.keys[to], &tag, widths.len());
+        }
+        for (b, bits) in widths.iter().enumerate() {
+            let values: Vec<_> = (0..=t).map(|j| gave[(me + j) % n][b]).collect();
+            for (j, row) in rows.deal.iter().enumerate() {
+                let to = (me + t + 1 + j) % n;
+                let share = dot(row, &values).ok_or(Stop::Broken)?;
+                put_elem(&mut out[to], &share, *bits);
+                gave[to].push(share);
+            }
+        }
+        Ok(gave)
+    }
+    /// What each seat dealt to this one.
+    pub fn dealt<W: Kind>(&self, own: &[Elem<W>], kind: u8, widths: &[u8], readers: &mut [Reader<'_>]) -> Result<Vec<Vec<Elem<W>>>, Stop> {
+        let (n, t, me) = (self.tables.n, self.tables.t, self.tables.me);
+        (0..n)
+            .map(|i| {
+                if i == me {
+                    Ok(own.to_vec())
+                } else if (me + n - i) % n <= t {
+                    Ok(elems(&self.keys[i], &[DEAL, &[0, kind, i as u8]].concat(), widths.len()))
+                } else {
+                    widths.iter().map(|bits| readers[i].elem(*bits)).collect()
+                }
+            })
+            .collect()
+    }
+}
+
+/// Numbers of one kind, made ahead and not used yet.
+struct Pool<W> {
     /// Shares of hidden random elements, by how many of their bits count.
-    random: Vec<Vec<Elem<u64>>>,
-    random_lanes: Vec<Elem<Bits>>,
+    random: Vec<Vec<Elem<W>>>,
+    alone: Vec<Vec<Elem<W>>>,
     /// Shares of 0 on polynomials of degree `2t`.
-    zeros: Vec<Elem<u64>>,
-    zero_lanes: Vec<Elem<Bits>>,
+    zeros: Vec<Elem<W>>,
+    zeros_alone: Vec<Elem<W>>,
+}
+fn added<W: Kind>(all: impl Iterator<Item = Elem<W>>) -> Elem<W> {
+    all.fold(ring::zero(), |sum, e| ring::add(&sum, &e))
+}
+impl<W: Kind> Pool<W> {
+    /// Sums of what all dealt: `t + 1` of each batch, or one. A dealer that isn't there dealt 0.
+    fn filled(rows: &Rows<W>, wants: &Wants, t: usize, columns: &[Option<&Col<W>>]) -> Pool<W> {
+        let sums = |of: fn(&Col<W>) -> &[Elem<W>], batches: usize, alone: usize| -> (Vec<Elem<W>>, Vec<Elem<W>>) {
+            let dealt: Vec<Option<&[Elem<W>]>> = columns.iter().map(|c| c.map(of)).collect();
+            let mixed = |b: usize, row: &Vec<Elem<W>>| added(dealt.iter().zip(row).filter_map(|(d, by)| d.map(|d| ring::mul(&d[b], by))));
+            (
+                (0..batches).flat_map(|b| rows.mix.iter().map(move |row| (b, row))).map(|(b, row)| mixed(b, row)).collect(),
+                (batches..batches + alone).map(|b| added(dealt.iter().filter_map(|d| d.map(|d| d[b])))).collect(),
+            )
+        };
+        let by_width = |widths: &[u8], all: Vec<Elem<W>>| {
+            let mut out = vec![Vec::new(); 65];
+            widths.iter().zip(all).for_each(|(bits, e)| out[*bits as usize].push(e));
+            out
+        };
+        let (random, alone) = sums(|c| &c.random, wants.mixed.len().div_ceil(t + 1), wants.alone.len());
+        let (zeros, zeros_alone) = sums(|c| &c.zeros, wants.zeros.div_ceil(t + 1), wants.zeros_alone);
+        Pool { random: by_width(&wants.mixed, random), alone: by_width(&wants.alone, alone), zeros, zeros_alone }
+    }
+    fn take(&mut self, bits: u8) -> Result<Elem<W>, Stop> {
+        self.random[bits as usize].pop().ok_or(Stop::Broken)
+    }
+    fn take_alone(&mut self, bits: u8) -> Result<Elem<W>, Stop> {
+        self.alone[bits as usize].pop().ok_or(Stop::Broken)
+    }
+    fn zero(&mut self) -> Result<Elem<W>, Stop> {
+        self.zeros.pop().ok_or(Stop::Broken)
+    }
+    fn large(&mut self, bits: u8) -> Result<Big<W>, Stop> {
+        let all = (0..9).map(|_| self.take_alone(bits)).collect::<Result<Vec<_>, _>>()?;
+        whole(&all).ok_or(Stop::Broken)
+    }
+    fn sizes(&self) -> Vec<usize> {
+        self.random.iter().chain(&self.alone).chain([&self.zeros, &self.zeros_alone]).map(Vec::len).collect()
+    }
+    fn cut(&mut self, sizes: &[usize]) {
+        self.random.iter_mut().chain(&mut self.alone).chain([&mut self.zeros, &mut self.zeros_alone]).zip(sizes).for_each(|(all, size)| all.truncate(*size));
+    }
+}
+pub(crate) struct Pools {
+    words: Pool<u64>,
+    lanes: Pool<Bits>,
     /// Shares of hidden random bits, each as a word, by how many bits of it count.
     bits: Vec<Vec<Elem<u64>>>,
+}
+impl Pools {
+    pub fn filled(tables: &Tables, wants: &[Wants; 2], columns: &[Option<&Column>]) -> Pools {
+        let words: Vec<_> = columns.iter().map(|c| c.map(|c| &c.words)).collect();
+        let lanes: Vec<_> = columns.iter().map(|c| c.map(|c| &c.lanes)).collect();
+        Pools {
+            words: Pool::filled(&tables.words, &wants[0], tables.t, &words),
+            lanes: Pool::filled(&tables.lanes, &wants[1], tables.t, &lanes),
+            bits: vec![Vec::new(); 65],
+        }
+    }
+    /// How much there is, and back to where there was less. A check uses none of the random bits.
+    pub fn sizes(&self) -> [Vec<usize>; 2] {
+        [self.words.sizes(), self.lanes.sizes()]
+    }
+    pub fn cut(&mut self, sizes: &[Vec<usize>; 2]) {
+        self.words.cut(&sizes[0]);
+        self.lanes.cut(&sizes[1]);
+    }
+    fn take_bit(&mut self, bits: u8) -> Result<Elem<u64>, Stop> {
+        self.bits[bits as usize].pop().ok_or(Stop::Broken)
+    }
+}
+
+// ---- What is opened ----
+
+/// A share that goes to the seat which opens it.
+pub(crate) struct Up<W> {
+    pub share: Elem<W>,
+    /// What is taken from the number that was said. The rest is what the check is told.
+    mask: Elem<W>,
+    pub zero: Elem<W>,
+    pub bits: u8,
+    /// Whether the hidden number is a word. If anything else is said, the check has to fail.
+    word: bool,
+}
+impl<W: Kind> Up<W> {
+    fn product(product: &Elem<W>, mask: Elem<W>, zero: Elem<W>, bits: u8) -> Up<W> {
+        Up { share: steps::sent(product, &mask, &zero), mask, zero, bits, word: false }
+    }
+    /// A share as it is. Without itself it has to be 0.
+    fn plain(share: Elem<W>, bits: u8, word: bool) -> Up<W> {
+        Up { share, mask: share, zero: ring::zero(), bits, word }
+    }
+    pub fn counts(&self, said: &Elem<W>) -> Elem<W> {
+        if self.word {
+            ring::embed(said.c0)
+        } else {
+            *said
+        }
+    }
+    pub fn claim(&self, said: &Elem<W>) -> Elem<W> {
+        steps::kept(&self.counts(said), &self.mask)
+    }
+}
+pub(crate) struct Open<W> {
+    pub said: Elem<W>,
+    /// `Up::claim` of it, for a seat that computes.
+    pub claim: Elem<W>,
+}
+pub(crate) type Opens = (Vec<Open<u64>>, Vec<Open<Bits>>);
+pub(crate) type Elems = (Vec<Elem<u64>>, Vec<Elem<Bits>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shown {
+    Coin,
+    Factors,
+    End,
+}
+/// How a seat hears from the others: `live.rs` from themselves, and `audit.rs` from what was written down.
+pub(crate) trait Link {
+    /// Two rounds: each number goes to one seat, in turn, which adds up and tells everybody.
+    async fn open(&mut self, words: &[Up<u64>], lanes: &[Up<Bits>]) -> Result<Opens, Stop>;
+    /// One round, to each seat from all others, and refused unless all shares lie on one polynomial of degree `t`. So many bits of each count.
+    async fn reveal(&mut self, what: Shown, words: &[(Elem<u64>, u8)], lanes: &[(Elem<Bits>, u8)]) -> Result<Elems, Stop>;
+    async fn vanish(&mut self, words: Option<End<Big<u64>, u64>>, lanes: Option<End<Big<Bits>, Bits>>) -> Result<(), Stop>;
+    async fn agree(&mut self) -> Result<(), Stop>;
+    fn skip(&mut self, pools: &mut Pools) -> bool;
+    fn passed(&mut self, pools: &Pools);
+}
+
+pub(crate) struct Drawn<L> {
+    pools: Pools,
+    link: L,
+    /// What the owner added. It goes into the first check after the inputs came in.
+    cover: Option<(Big<u64>, Big<Bits>)>,
 }
 
 /// A bit's share from the word's: modulo 2.
@@ -87,113 +321,58 @@ fn cut_elem<W: Kind>(e: &Elem<W>, bits: u8) -> Elem<W> {
     let cut = |w: &W| W::of(w.raw() & low(bits));
     Elem { c0: cut(&e.c0), c1: cut(&e.c1), c2: cut(&e.c2), c3: cut(&e.c3), c4: cut(&e.c4) }
 }
+fn gathered(into: &mut Elem<Bits>, bit: u8, lane: usize) {
+    for (i, c) in [&mut into.c0, &mut into.c1, &mut into.c2, &mut into.c3, &mut into.c4].into_iter().enumerate() {
+        c.lanes |= u64::from((bit >> i) & 1) << lane;
+    }
+}
+pub(crate) fn whole<W: Kind>(pieces: &[Elem<W>]) -> Option<Big<W>> {
+    Some(Big { parts: pieces.try_into().ok()? })
+}
 
-impl Drawn {
-    /// Makes ahead all that the run needs, and checks it. None of it depends on an input.
-    pub async fn start(line: Line, seats: &[u8], t: usize, me: usize, context: &Key, seed: &Key, need: &Need) -> Result<Drawn, Stop> {
-        let n = seats.len();
-        let (words, lanes) = (Rows::new(seats, t, me).ok_or(Stop::Broken)?, Rows::new(seats, t, me).ok_or(Stop::Broken)?);
-        let keys = greet(&line, n, me, context, seed).await?;
-        let mut s = Drawn {
-            line,
-            me,
-            n,
-            t,
-            words,
-            lanes,
-            keys,
-            seen: Sha256::new(),
-            turn: 0,
-            random: vec![Vec::new(); 65],
-            random_lanes: Vec::new(),
-            zeros: Vec::new(),
-            zero_lanes: Vec::new(),
-            bits: vec![Vec::new(); 65],
+/// A seat's shares of the circuit's inputs, its bits in lanes of up to 64, and of what the owner added.
+pub(crate) struct Given {
+    pub words: Vec<Elem<u64>>,
+    pub lanes: Vec<(Elem<Bits>, u8)>,
+    pub cover: Option<(Big<u64>, Big<Bits>)>,
+}
+impl Given {
+    /// Of `words` words the circuit has. What is over is the cover, or there is none (`seat.rs`).
+    pub fn new(shares: &Shares<Elem<u64>>, words: usize) -> Option<Given> {
+        let covered = shares.words.len() > words;
+        let (words, more) = shares.words.split_at_checked(words)?;
+        let (bits, more_bits) = shares.bits.split_at_checked(shares.bits.len().checked_sub(if covered { 64 * COVER } else { 0 })?)?;
+        let in_lanes = |bits: &[u8]| -> Vec<(Elem<Bits>, u8)> {
+            let lane = |bits: &[u8]| {
+                let mut e = ring::zero();
+                bits.iter().enumerate().for_each(|(i, b)| gathered(&mut e, *b, i));
+                (e, bits.len() as u8)
+            };
+            bits.chunks(64).map(lane).collect()
         };
-        s.zeros = s.make_zeros(&s.words, 0, need.zeros);
-        s.zero_lanes = s.make_zeros(&s.lanes, 1, need.zero_lanes);
-        s.make_random(seed, need).await?;
-        s.make_bits(&need.bits).await?;
-        Ok(s)
+        let more_lanes: Vec<_> = in_lanes(more_bits).into_iter().map(|(e, _)| e).collect();
+        let cover = if covered { Some((of_words(more)?, of_words(&more_lanes)?)) } else { None };
+        Some(Given { words: words.to_vec(), lanes: in_lanes(bits), cover })
     }
+}
+/// One element of the ring of degree 45 from as many words.
+fn of_words<W: Kind>(words: &[Elem<W>]) -> Option<Big<W>> {
+    let small = |five: &[Elem<W>]| added(five.iter().enumerate().map(|(b, w)| ring::mul(w, &ring::point(1 << b))));
+    whole(&words.chunks(5).map(small).collect::<Vec<_>>())
+}
+/// 32 bytes from a hidden number that was revealed.
+pub(crate) fn coin(e: &Elem<u64>) -> Key {
+    let mut hash = Sha256::new().chain_update(COIN).chain_update([0]);
+    [e.c0, e.c1, e.c2, e.c3, e.c4].iter().for_each(|w| hash.update(w.to_le_bytes()));
+    hash.finalize().into()
+}
 
-    /// Whether a dealer's shares for a seat come from their common key, in place of a message.
-    fn seeded(&self, dealer: usize, seat: usize) -> bool {
-        (seat + self.n - dealer) % self.n <= self.t
-    }
-    /// Sums of what all dealt, `t + 1` of each batch: `dealt[i]` are dealer `i`'s shares for this seat.
-    fn mixed<W: Kind>(&self, rows: &Rows<W>, dealt: &[Vec<Elem<W>>], batches: usize) -> Vec<Elem<W>> {
-        let mut out = Vec::with_capacity(batches * (self.t + 1));
-        for b in 0..batches {
-            let column: Vec<_> = dealt.iter().map(|d| d[b]).collect();
-            out.extend(rows.mix.iter().filter_map(|row| dot(row, &column)));
-        }
-        out
-    }
-    /// Nobody sends anything: each dealer's shares for the others come from common keys, and its own is what makes the value 0.
-    fn make_zeros<W: Kind>(&self, rows: &Rows<W>, kind: u8, count: usize) -> Vec<Elem<W>> {
-        let batches = count.div_ceil(self.t + 1);
-        let from = |key: &Key, dealer: usize| elems::<W>(key, &[ZERO, &[0, kind, dealer as u8]].concat(), batches);
-        let mut own = vec![ring::zero(); batches];
-        for j in (0..self.n).filter(|&j| j != self.me) {
-            for (sum, z) in own.iter_mut().zip(from(&self.keys[j], self.me)) {
-                *sum = ring::add(sum, &ring::mul(&rows.zero[j], &z));
-            }
-        }
-        let dealt: Vec<Vec<_>> = (0..self.n).map(|i| if i == self.me { own.clone() } else { from(&self.keys[i], i) }).collect();
-        self.mixed(rows, &dealt, batches)
-    }
-    /// Deals this seat's random elements: puts into the messages what no common key gives, and returns its own shares.
-    fn deal<W: Kind>(&self, rows: &Rows<W>, kind: u8, seed: &Key, widths: &[u8], out: &mut [Vec<u8>]) -> Result<Vec<Elem<W>>, Stop> {
-        let tag = [DEAL, &[0, kind, self.me as u8]].concat();
-        let mut from = vec![elems::<W>(seed, &tag, widths.len())];
-        from.extend((1..=self.t).map(|j| elems(&self.keys[(self.me + j) % self.n], &tag, widths.len())));
-        for (b, bits) in widths.iter().enumerate() {
-            let values: Vec<_> = from.iter().map(|f| f[b]).collect();
-            for (j, row) in rows.deal.iter().enumerate() {
-                put_elem(&mut out[(self.me + self.t + 1 + j) % self.n], &dot(row, &values).ok_or(Stop::Broken)?, *bits);
-            }
-        }
-        Ok(from.swap_remove(0))
-    }
-    fn dealt<W: Kind>(&self, own: Vec<Elem<W>>, kind: u8, widths: &[u8], readers: &mut [Reader<'_>]) -> Result<Vec<Vec<Elem<W>>>, Stop> {
-        let mut own = Some(own);
-        (0..self.n)
-            .map(|i| {
-                if i == self.me {
-                    own.take().ok_or(Stop::Broken)
-                } else if self.seeded(i, self.me) {
-                    Ok(elems(&self.keys[i], &[DEAL, &[0, kind, i as u8]].concat(), widths.len()))
-                } else {
-                    widths.iter().map(|bits| readers[i].elem(*bits)).collect()
-                }
-            })
-            .collect()
-    }
-    /// One round. Each seat deals random elements, and sums of them are random if `t + 1` dealers are honest. What a liar deals only adds a number that it knows.
-    async fn make_random(&mut self, seed: &Key, need: &Need) -> Result<(), Stop> {
-        // The widest first, so that each batch is as wide as its first
-        let mut wanted: Vec<u8> = need.bits.iter().chain(&need.words).copied().collect();
-        wanted.sort_unstable_by(|a, b| b.cmp(a));
-        let widths: Vec<u8> = wanted.chunks(self.t + 1).map(|c| c[0]).collect();
-        let whole = vec![64; need.lanes.div_ceil(self.t + 1)];
-        if widths.is_empty() && whole.is_empty() {
-            return Ok(());
-        }
-        let mut out = vec![Vec::new(); self.n];
-        let words = self.deal(&self.words, 0, seed, &widths, &mut out)?;
-        let lanes = self.deal(&self.lanes, 1, seed, &whole, &mut out)?;
-        let inn = self.line.swap(out).await;
-        let mut readers = Reader::all(&inn);
-        let words = self.dealt(words, 0, &widths, &mut readers)?;
-        let lanes = self.dealt(lanes, 1, &whole, &mut readers)?;
-        Reader::ends(&readers)?;
-        let made = self.mixed(&self.words, &words, widths.len());
-        for (bits, e) in wanted.iter().zip(made) {
-            self.random[*bits as usize].push(e);
-        }
-        self.random_lanes = self.mixed(&self.lanes, &lanes, whole.len());
-        Ok(())
+impl<L: Link> Drawn<L> {
+    /// Makes the random bits, and checks them. None of what is made ahead depends on an input.
+    pub async fn start(pools: Pools, link: L, bits: &[u8]) -> Result<Self, Stop> {
+        let mut s = Drawn { pools, link, cover: None };
+        s.make_bits(bits).await?;
+        Ok(s)
     }
     /// Random bits. For a hidden random `u`, `q = u^2 + u` is opened. Its two solutions are `u` and `-1 - u`, and nobody knows which of them `steps::root` found. That is
     /// the bit. **They are checked before the first is used:** with a wrong `q`, the "bit" is none, and the word that it has to hide shows through.
@@ -201,108 +380,30 @@ impl Drawn {
         let mut hidden = Vec::with_capacity(widths.len());
         let mut up = Vec::with_capacity(widths.len());
         for bits in widths {
-            let (u, zero) = (self.take(*bits)?, self.zeros.pop().ok_or(Stop::Broken)?);
-            up.push(Up { share: steps::sent(&ring::mul(&u, &u), &u, &zero), bits: *bits, word: false });
+            let (u, zero) = (self.pools.words.take(*bits)?, self.pools.words.zero()?);
+            // u^2 + u, where u is its own mask
+            up.push(Up::product(&ring::mul(&u, &u), u, zero, *bits));
             hidden.push(u);
         }
         if up.is_empty() {
             return Ok(());
         }
-        let (squares, _) = self.opened(&up, &[]).await?;
+        let (squares, _) = self.link.open(&up, &[]).await?;
         for ((widths, hidden), squares) in widths.chunks(SEGMENT).zip(hidden.chunks(SEGMENT)).zip(squares.chunks(SEGMENT)) {
-            let mut claims = Claims::<Drawn, u64>::new();
+            let mut claims = Claims::<Self, u64>::new();
             for ((bits, u), q) in widths.iter().zip(hidden).zip(squares) {
-                claims.push(core::iter::once((*u, *u)), steps::kept(q, u), *bits);
-                let root = steps::root(q).ok_or(Stop::Check)?;
-                self.bits[*bits as usize].push(steps::random_bit(&root, u));
+                claims.push(core::iter::once((*u, *u)), q.claim, *bits);
+                // If there is none somebody lied, and the check says so
+                let root = steps::root(&q.said).unwrap_or(steps::Root { v: ring::zero(), w: ring::zero() });
+                self.pools.bits[*bits as usize].push(steps::random_bit(&root, u));
             }
-            check::<Drawn>(self, claims, Claims::new()).await?;
+            check::<Self>(self, claims, Claims::new()).await?;
         }
         Ok(())
     }
-    fn take(&mut self, bits: u8) -> Result<Elem<u64>, Stop> {
-        self.random[bits as usize].pop().ok_or(Stop::Broken)
-    }
-    fn take_bit(&mut self, bits: u8) -> Result<Elem<u64>, Stop> {
-        self.bits[bits as usize].pop().ok_or(Stop::Broken)
-    }
-
-    /// Two rounds: each number goes to one seat, in turn, which adds up and tells everybody. It uses all `2t + 1` shares, and has none to compare them with.
-    async fn opened(&mut self, words: &[Up<u64>], lanes: &[Up<Bits>]) -> Result<(Vec<Elem<u64>>, Vec<Elem<Bits>>), Stop> {
-        let (n, me, turn) = (self.n, self.me, self.turn);
-        let opens = |i: usize| (turn + i) % n;
-        let count = words.len() + lanes.len();
-        self.turn = opens(count);
-        let mut out = vec![Vec::new(); n];
-        words.iter().enumerate().for_each(|(i, u)| put_elem(&mut out[opens(i)], &u.share, u.bits));
-        lanes.iter().enumerate().for_each(|(i, u)| put_elem(&mut out[opens(words.len() + i)], &u.share, u.bits));
-        let mine = core::mem::take(&mut out[me]);
-        let mut inn = self.line.swap(out).await;
-        inn[me] = mine;
-        let mut readers = Reader::all(&inn);
-        let mut said = Vec::new();
-        for (_, u) in words.iter().enumerate().filter(|(i, _)| opens(*i) == me) {
-            say(&mut said, &self.words.word, &mut readers, u)?;
-        }
-        for (_, u) in lanes.iter().enumerate().filter(|(i, _)| opens(words.len() + *i) == me) {
-            say(&mut said, &self.lanes.word, &mut readers, u)?;
-        }
-        Reader::ends(&readers)?;
-        let mut out = vec![said.clone(); n];
-        out[me] = Vec::new();
-        let mut inn = self.line.swap(out).await;
-        inn[me] = said;
-        let mut readers = Reader::all(&inn);
-        let words = words.iter().enumerate().map(|(i, u)| heard(&mut readers[opens(i)], u, &mut self.seen)).collect::<Result<_, _>>()?;
-        let first = count - lanes.len();
-        let lanes = lanes.iter().enumerate().map(|(i, u)| heard(&mut readers[opens(first + i)], u, &mut self.seen)).collect::<Result<_, _>>()?;
-        Reader::ends(&readers)?;
-        Ok((words, lanes))
-    }
-    /// One round, to each seat from all others, and refused unless all shares lie on one polynomial of degree `t`. The honest seats' alone say which one that is.
-    async fn reveal(&mut self, words: &[Elem<u64>], lanes: &[Elem<Bits>]) -> Result<(Vec<Elem<u64>>, Vec<Elem<Bits>>), Stop> {
-        let mut mine = Vec::new();
-        words.iter().for_each(|e| put_elem(&mut mine, e, 64));
-        lanes.iter().for_each(|e| put_elem(&mut mine, e, 64));
-        let mut out = vec![mine.clone(); self.n];
-        out[self.me] = Vec::new();
-        let mut inn = self.line.swap(out).await;
-        inn[self.me] = mine;
-        let mut readers = Reader::all(&inn);
-        let mut w = Vec::with_capacity(words.len());
-        for _ in words {
-            w.push(self.words.opener.open(&readers.iter_mut().map(|r| r.elem(64)).collect::<Result<Vec<_>, _>>()?));
-        }
-        let mut b = Vec::with_capacity(lanes.len());
-        for _ in lanes {
-            b.push(self.lanes.opener.open(&readers.iter_mut().map(|r| r.elem(64)).collect::<Result<Vec<_>, _>>()?));
-        }
-        Reader::ends(&readers)?;
-        let (w, b): (Option<Vec<_>>, Option<Vec<_>>) = (w.into_iter().collect(), b.into_iter().collect());
-        Ok((w.ok_or(Stop::Check)?, b.ok_or(Stop::Check)?))
-    }
 }
 
-/// Opens one number and writes it down for everybody.
-fn say<W: Kind>(said: &mut Vec<u8>, row: &[Elem<W>], readers: &mut [Reader<'_>], u: &Up<W>) -> Result<(), Stop> {
-    let shares = readers.iter_mut().map(|r| r.elem(u.bits)).collect::<Result<Vec<_>, _>>()?;
-    let value = dot(row, &shares).ok_or(Stop::Broken)?;
-    if u.word {
-        put(said, &value.c0, u.bits);
-    } else {
-        put_elem(said, &value, u.bits);
-    }
-    Ok(())
-}
-fn heard<W: Kind>(reader: &mut Reader<'_>, u: &Up<W>, seen: &mut Sha256) -> Result<Elem<W>, Stop> {
-    let e: Elem<W> = if u.word { ring::embed(reader.word(u.bits)?) } else { reader.elem(u.bits)? };
-    for w in [&e.c0, &e.c1, &e.c2, &e.c3, &e.c4] {
-        seen.update(&w.raw().to_le_bytes()[..bytes_of(u.bits)]);
-    }
-    Ok(e)
-}
-
-impl Scheme for Drawn {
+impl<L: Link> Scheme for Drawn<L> {
     type Share<W: Kind> = Elem<W>;
     type Local<W: Kind> = Elem<W>;
     type Large<W: Kind> = Big<W>;
@@ -333,9 +434,7 @@ impl Scheme for Drawn {
         1
     }
     fn gather(into: &mut Elem<Bits>, bit: u8, lane: usize) {
-        for (i, c) in [&mut into.c0, &mut into.c1, &mut into.c2, &mut into.c3, &mut into.c4].into_iter().enumerate() {
-            c.lanes |= u64::from((bit >> i) & 1) << lane;
-        }
+        gathered(into, bit, lane);
     }
     fn scatter(from: &Elem<Bits>, lane: usize) -> u8 {
         [&from.c0, &from.c1, &from.c2, &from.c3, &from.c4].iter().enumerate().fold(0, |sum, (i, c)| sum | (((c.lanes >> lane) & 1) as u8) << i)
@@ -368,96 +467,148 @@ impl Scheme for Drawn {
         sum.parts.to_vec()
     }
     fn large<W: Kind>(pieces: &[Elem<W>]) -> Option<Big<W>> {
-        Some(Big { parts: pieces.try_into().ok()? })
+        whole(pieces)
     }
 
     fn random_words(&mut self, bits: u8) -> Result<Big<u64>, Stop> {
-        let all = (0..9).map(|_| self.take(bits)).collect::<Result<Vec<_>, _>>()?;
-        Self::large(&all).ok_or(Stop::Broken)
+        self.pools.words.large(bits)
     }
     fn random_lanes(&mut self) -> Result<Big<Bits>, Stop> {
-        let all = (0..9).map(|_| self.random_lanes.pop()).collect::<Option<Vec<_>>>().ok_or(Stop::Broken)?;
-        Self::large(&all).ok_or(Stop::Broken)
+        self.pools.lanes.large(64)
+    }
+
+    const COVERED: bool = true;
+    /// Each input is opened under a mask, and what was said without the mask is its share from then on. So a wrong share of the owner's word matters in one place, where the
+    /// seats can look for it afterwards.
+    async fn enter(&mut self, inputs: Shares<Elem<u64>>, widths: &[u8]) -> Result<Entered<Self>, Stop> {
+        let given = Given::new(&inputs, widths.len()).ok_or(Stop::Broken)?;
+        self.cover = given.cover;
+        let (mut words, mut masks) = (Vec::with_capacity(widths.len()), Vec::with_capacity(widths.len()));
+        for (x, bits) in given.words.iter().zip(widths) {
+            let m = self.pools.words.take(*bits)?;
+            words.push(Up::plain(ring::add(x, &m), *bits, false));
+            masks.push(m);
+        }
+        let (mut lanes, mut lane_masks) = (Vec::with_capacity(given.lanes.len()), Vec::with_capacity(given.lanes.len()));
+        for (x, bits) in &given.lanes {
+            let m = self.pools.lanes.take(64)?;
+            lanes.push(Up::plain(ring::add(x, &m), *bits, false));
+            lane_masks.push(m);
+        }
+        if words.is_empty() && lanes.is_empty() {
+            return Ok(Entered { inputs: Shares { words: Vec::new(), bits: Vec::new() }, zero_words: Vec::new(), zero_lanes: Vec::new() });
+        }
+        let (said, said_lanes) = self.link.open(&words, &lanes).await?;
+        let mut bits = Vec::new();
+        for ((open, m), up) in said_lanes.iter().zip(&lane_masks).zip(&lanes) {
+            let e = steps::kept(&open.said, m);
+            bits.extend((0..up.bits as usize).map(|i| Self::scatter(&e, i)));
+        }
+        Ok(Entered {
+            inputs: Shares { words: said.iter().zip(&masks).map(|(open, m)| steps::kept(&open.said, m)).collect(), bits },
+            zero_words: said.iter().zip(&words).map(|(open, up)| (open.claim, up.bits)).collect(),
+            zero_lanes: said_lanes.iter().zip(&lanes).map(|(open, up)| (open.claim, up.bits)).collect(),
+        })
+    }
+    fn skip(&mut self) -> bool {
+        self.link.skip(&mut self.pools)
+    }
+    fn passed(&mut self) {
+        self.link.passed(&self.pools);
     }
 
     async fn round(&mut self, r: Round<Self>) -> Result<Got<Self>, Stop> {
         let mut words = Vec::with_capacity(r.words.len() + r.opens.len());
-        let mut masks = Vec::with_capacity(r.words.len());
         for (product, bits) in &r.words {
-            let (m, zero) = (self.take(*bits)?, self.zeros.pop().ok_or(Stop::Broken)?);
-            words.push(Up { share: steps::sent(product, &m, &zero), bits: *bits, word: false });
-            masks.push(m);
+            words.push(Up::product(product, self.pools.words.take(*bits)?, self.pools.words.zero()?, *bits));
         }
         // A word of h bits under h random bits, modulo 2^h
         let mut hiding = Vec::with_capacity(r.opens.len());
         for (x, h) in &r.opens {
-            let bits = (0..*h).map(|i| self.take_bit(round8(h - i))).collect::<Result<Vec<_>, _>>()?;
+            let bits = (0..*h).map(|i| self.pools.take_bit(round8(h - i))).collect::<Result<Vec<_>, _>>()?;
             let share = bits.iter().enumerate().fold(*x, |sum, (i, b)| ring::add(&sum, &ring::scale(b, &(1 << i))));
-            words.push(Up { share, bits: *h, word: true });
+            words.push(Up::plain(share, *h, true));
             hiding.push(bits);
         }
         let mut lanes = Vec::with_capacity(r.lanes.len());
-        let mut lane_masks = Vec::with_capacity(r.lanes.len());
         for (product, bits) in &r.lanes {
-            let (m, zero) = (self.random_lanes.pop().ok_or(Stop::Broken)?, self.zero_lanes.pop().ok_or(Stop::Broken)?);
-            lanes.push(Up { share: steps::sent(product, &m, &zero), bits: *bits, word: false });
-            lane_masks.push(m);
+            lanes.push(Up::product(product, self.pools.lanes.take(64)?, self.pools.lanes.zero()?, *bits));
         }
         let mut turned = Vec::with_capacity(r.blends.len());
         for blends in r.blends.chunks(64) {
-            let mut share = Self::none::<Bits>();
+            let mut share = ring::zero();
             for (i, (bit, width)) in blends.iter().enumerate() {
-                let b = self.take_bit(*width)?;
-                Self::gather(&mut share, bit ^ packed(&b), i);
+                let b = self.pools.take_bit(*width)?;
+                gathered(&mut share, bit ^ packed(&b), i);
                 turned.push(b);
             }
-            lanes.push(Up { share, bits: blends.len() as u8, word: true });
+            lanes.push(Up::plain(share, blends.len() as u8, true));
+        }
+        // Products of nothing. Their shares are as random as any, and 0
+        let (covers, lane_covers) = (words.len(), lanes.len());
+        let more = if r.covers == [false; 2] { None } else { self.cover.take() };
+        let (more, more_lanes) = more.unwrap_or((Big::zero(), Big::zero()));
+        if r.covers[0] {
+            for more in &more.parts {
+                let mask = ring::add(&self.pools.words.take_alone(64)?, more);
+                words.push(Up::product(&ring::zero(), mask, self.pools.words.zeros_alone.pop().ok_or(Stop::Broken)?, 64));
+            }
+        }
+        if r.covers[1] {
+            for more in &more_lanes.parts {
+                let mask = ring::add(&self.pools.lanes.take_alone(64)?, more);
+                lanes.push(Up::product(&ring::zero(), mask, self.pools.lanes.zeros_alone.pop().ok_or(Stop::Broken)?, 64));
+            }
         }
 
-        let (said, said_lanes) = self.opened(&words, &lanes).await?;
+        let (said, said_lanes) = self.link.open(&words, &lanes).await?;
 
-        let mut got = Got { words: Vec::new(), lanes: Vec::new(), opens: Vec::new(), blends: Vec::new(), zero_words: Vec::new(), zero_lanes: Vec::new() };
-        got.words = said.iter().zip(&masks).map(|(e, m)| steps::kept(e, m)).collect();
-        for ((m, up), bits) in said[masks.len()..].iter().zip(&words[masks.len()..]).zip(&hiding) {
-            got.zero_words.push((steps::kept(&up.share, m), up.bits));
+        fn share<W: Kind>(said: &[Open<W>], up: &[Up<W>]) -> Vec<Elem<W>> {
+            said.iter().zip(up).map(|(open, up)| steps::kept(&open.said, &up.mask)).collect()
+        }
+        fn claims<W: Kind>(said: &[Open<W>]) -> Vec<Elem<W>> {
+            said.iter().map(|open| open.claim).collect()
+        }
+        let (products, lane_products) = (r.words.len(), r.lanes.len());
+        let mut got = Got::of(
+            share(&said[..products], &words),
+            share(&said_lanes[..lane_products], &lanes),
+            claims(&said[..products]),
+            claims(&said_lanes[..lane_products]),
+        );
+        got.covers = claims(&said[covers..]);
+        got.lane_covers = claims(&said_lanes[lane_covers..]);
+        for ((open, up), bits) in said[products..covers].iter().zip(&words[products..]).zip(&hiding) {
+            got.zero_words.push((open.claim, up.bits));
             // x = m + !r + 1, bit by bit
-            let known = |i: usize| ((m.c0 >> i) & 1) as u8;
+            let known = |i: usize| ((open.said.c0 >> i) & 1) as u8;
             let mut out: Vec<u8> = bits.iter().enumerate().map(|(i, b)| (packed(b) ^ 1) & 0u8.wrapping_sub(known(i))).collect();
             out.extend(bits.iter().enumerate().map(|(i, b)| packed(b) ^ 1 ^ known(i)));
             got.opens.push(out);
         }
-        got.lanes = said_lanes.iter().zip(&lane_masks).map(|(e, m)| steps::kept(e, m)).collect();
-        for ((c, up), bits) in said_lanes[lane_masks.len()..].iter().zip(&lanes[lane_masks.len()..]).zip(turned.chunks(64)) {
-            got.zero_lanes.push((steps::kept(&up.share, c), up.bits));
-            got.blends.extend(bits.iter().enumerate().map(|(i, b)| steps::blend(&((c.c0.lanes >> i) & 1), b)));
+        for ((open, up), bits) in said_lanes[lane_products..lane_covers].iter().zip(&lanes[lane_products..]).zip(turned.chunks(64)) {
+            got.zero_lanes.push((open.claim, up.bits));
+            got.blends.extend(bits.iter().enumerate().map(|(i, b)| steps::blend(&((open.said.c0.lanes >> i) & 1), b)));
         }
         Ok(got)
     }
     async fn coin(&mut self) -> Result<Key, Stop> {
-        let hidden = self.take(64)?;
-        let (e, _) = self.reveal(&[hidden], &[]).await?;
-        let mut hash = Sha256::new().chain_update(COIN).chain_update([0]);
-        [e[0].c0, e[0].c1, e[0].c2, e[0].c3, e[0].c4].iter().for_each(|w| hash.update(w.to_le_bytes()));
-        Ok(hash.finalize().into())
+        let hidden = self.pools.words.take_alone(64)?;
+        let (e, _) = self.link.reveal(Shown::Coin, &[(hidden, 64)], &[]).await?;
+        Ok(coin(e.first().ok_or(Stop::Broken)?))
     }
     async fn show(&mut self, words: &[(Big<u64>, u8)], lanes: &[Big<Bits>]) -> Result<(Vec<Big<u64>>, Vec<Big<Bits>>), Stop> {
-        let words: Vec<_> = words.iter().flat_map(|(b, bits)| b.parts.map(|share| Up { share, bits: *bits, word: false })).collect();
-        let lanes: Vec<_> = lanes.iter().flat_map(|b| b.parts.map(|share| Up { share, bits: 64, word: false })).collect();
-        let (w, b) = self.opened(&words, &lanes).await?;
-        let (w, b): (Option<Vec<_>>, Option<Vec<_>>) = (w.chunks(9).map(Self::large).collect(), b.chunks(9).map(Self::large).collect());
+        let words: Vec<_> = words.iter().flat_map(|(b, bits)| b.parts.map(|share| (share, *bits))).collect();
+        let lanes: Vec<_> = lanes.iter().flat_map(|b| b.parts.map(|share| (share, 64))).collect();
+        let (w, b) = self.link.reveal(Shown::Factors, &words, &lanes).await?;
+        let (w, b): (Option<Vec<_>>, Option<Vec<_>>) = (w.chunks(9).map(whole).collect(), b.chunks(9).map(whole).collect());
         Ok((w.ok_or(Stop::Broken)?, b.ok_or(Stop::Broken)?))
     }
-    async fn vanish(&mut self, words: Option<Big<u64>>, lanes: Option<Big<Bits>>) -> Result<(), Stop> {
-        let (words, lanes): (Vec<_>, Vec<_>) = (words.iter().flat_map(|b| b.parts).collect(), lanes.iter().flat_map(|b| b.parts).collect());
-        let (w, b) = self.reveal(&words, &lanes).await?;
-        if w.iter().all(|e| ring::same(e, &ring::zero())) && b.iter().all(|e| ring::same(e, &ring::zero())) {
-            Ok(())
-        } else {
-            Err(Stop::Check)
-        }
+    async fn vanish(&mut self, words: Option<End<Big<u64>, u64>>, lanes: Option<End<Big<Bits>, Bits>>) -> Result<(), Stop> {
+        self.link.vanish(words, lanes).await
     }
     async fn agree(&mut self) -> Result<(), Stop> {
-        agree(&self.line, self.n, self.me, &self.seen).await
+        self.link.agree().await
     }
 }
 

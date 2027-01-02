@@ -11,7 +11,7 @@
 //!   has a proof of its own, `w` bits wide. What has to be 0 can be added up: times `2^(64 - w)` it is a claim modulo `2^64`.
 use crate::line::{Kind, Stop};
 use crate::plan::folds;
-use crate::scheme::{Round, Scheme};
+use crate::scheme::{End, Round, Scheme};
 use crate::tower::{embed, mul, Big};
 use crate::word::{Bits, Word};
 use alloc::collections::BTreeMap;
@@ -170,25 +170,37 @@ fn each<S: Scheme, W: Kind>(
     Ok(())
 }
 
-/// All that has to be 0, with a random factor each: for each proof `x` and `y` without what was shown of them, and `z` without the product of what was shown.
-fn ends<S: Scheme, W: Kind>(s: &S, proofs: &[Proof<S, W>], shown: &[Big<W>], zeros: &[(S::Share<W>, u8)], key: &Key) -> Option<S::Large<W>> {
+/// The factors of what has to be 0 beside so many proofs. They don't depend on how many there are.
+pub(crate) fn zero_factors<W: Kind>(key: &Key, proofs: usize, zeros: usize) -> Vec<Big<W>> {
+    stream(key, LAST, 3 * proofs + zeros).split_off(3 * proofs).into_iter().map(short).collect()
+}
+/// All that has to be 0, with a random factor each: for each proof `x` and `y` without what was shown of them, and `z` without the product of what was shown. `cover` is added
+/// as it is.
+fn ends<S: Scheme, W: Kind>(
+    s: &S,
+    proofs: &[Proof<S, W>],
+    shown: &[Big<W>],
+    zeros: &[(S::Share<W>, u8)],
+    cover: &[S::Share<W>],
+    key: &Key,
+) -> Option<End<S::Large<W>, W>> {
     if proofs.is_empty() && zeros.is_empty() {
         return None;
     }
-    let raw = stream(key, LAST, 3 * proofs.len() + zeros.len());
-    let (first, second) = raw.split_at(3 * proofs.len());
-    let mut sum = S::nothing::<W>();
-    for ((p, seen), f) in proofs.iter().zip(shown.chunks_exact(2)).zip(first.chunks_exact(3)) {
+    let mut end = End { shown: S::nothing::<W>(), opened: S::large::<W>(cover).unwrap_or(S::nothing::<W>()), by: Vec::with_capacity(proofs.len()) };
+    for ((p, seen), f) in proofs.iter().zip(shown.chunks_exact(2)).zip(stream(key, LAST, 3 * proofs.len()).chunks_exact(3)) {
         let shade = grown(&W::shade(p.bits));
-        for (held, seen, f) in [(&p.x[0], seen[0], f[0]), (&p.y[0], seen[1], f[1]), (&p.z, mul(&seen[0], &seen[1]), f[2])] {
-            let over = s.without::<W>(held, &seen);
-            sum = S::near::<W>(&sum, &over, &mul(&short(f), &shade));
+        let by = [0, 1, 2].map(|i| mul(&short(f[i]), &shade));
+        for (held, seen, f) in [(&p.x[0], seen[0], by[0]), (&p.y[0], seen[1], by[1]), (&S::nothing::<W>(), mul(&seen[0], &seen[1]), by[2])] {
+            end.shown = S::near::<W>(&end.shown, &s.without::<W>(held, &seen), &f);
         }
+        end.opened = S::near::<W>(&end.opened, &p.z, &by[2]);
+        end.by.push(by);
     }
-    for ((zero, bits), f) in zeros.iter().zip(second) {
-        sum = S::near::<W>(&sum, &S::grow::<W>(&S::by::<W>(zero, &W::shade(*bits)), &Big::one()), &short(*f));
+    for ((zero, bits), f) in zeros.iter().zip(zero_factors(key, proofs.len(), zeros.len())) {
+        end.opened = S::near::<W>(&end.opened, &S::grow::<W>(&S::by::<W>(zero, &W::shade(*bits)), &Big::one()), &f);
     }
-    Some(sum)
+    Some(end)
 }
 fn grown<W: Kind>(w: &W) -> Big<W> {
     embed(&crate::ring::embed(*w))
@@ -196,6 +208,10 @@ fn grown<W: Kind>(w: &W) -> Big<W> {
 
 /// `Ok` if everything is as claimed and every seat says so. Nothing of a segment may leave the group before, and no random bit may be used.
 pub(crate) async fn check<S: Scheme>(s: &mut S, words: Claims<S, u64>, lanes: Claims<S, Bits>) -> Result<(), Stop> {
+    let kinds = [!(words.sums.is_empty() && words.zeros.is_empty()), !(lanes.sums.is_empty() && lanes.zeros.is_empty())];
+    if kinds == [false; 2] || s.skip() {
+        return Ok(());
+    }
     let mut w = Vec::new();
     for bits in words.sums.keys() {
         w.push(Proof::<S, u64>::new(*bits, s.random_words(*bits)?, s.random_words(*bits)?));
@@ -206,34 +222,41 @@ pub(crate) async fn check<S: Scheme>(s: &mut S, words: Claims<S, u64>, lanes: Cl
     }
     let (word_sums, lane_sums): (Vec<_>, Vec<_>) = (words.sums.values().collect(), lanes.sums.values().collect());
     let (mut shown_words, mut shown_lanes) = (Vec::new(), Vec::new());
-    if !(w.is_empty() && b.is_empty()) {
+    let (mut cover, mut lane_cover) = (Vec::new(), Vec::new());
+    if S::COVERED || !(w.is_empty() && b.is_empty()) {
         // The masks' products are fixed before any factor is known
         let ((tw, nw), (tb, nb)) = (all(&mut w, Proof::<S, u64>::cover), all(&mut b, Proof::<S, Bits>::cover));
-        let got = s.round(Round::<S>::of(tw, tb)).await?;
-        let key = s.coin().await?;
-        each(&mut w, &nw, &got.words, |i, p, mine| p.begin(word_sums[i], mine, &key))?;
-        each(&mut b, &nb, &got.lanes, |i, p, mine| p.begin(lane_sums[i], mine, &key))?;
+        let got = s.round(Round::<S> { covers: kinds, ..Round::<S>::of(tw, tb) }).await?;
+        (cover, lane_cover) = (got.covers, got.lane_covers);
+        if !(w.is_empty() && b.is_empty()) {
+            let key = s.coin().await?;
+            each(&mut w, &nw, &got.claims, |i, p, mine| p.begin(word_sums[i], mine, &key))?;
+            each(&mut b, &nb, &got.lane_claims, |i, p, mine| p.begin(lane_sums[i], mine, &key))?;
+        }
+    }
+    if !(w.is_empty() && b.is_empty()) {
         let longest = w.iter().map(|p| p.x.len()).chain(b.iter().map(|p| p.x.len())).max().unwrap_or(0);
         for _ in 0..folds(longest) {
             let ((tw, nw), (tb, nb)) = (all(&mut w, Proof::<S, u64>::cross), all(&mut b, Proof::<S, Bits>::cross));
             let got = s.round(Round::<S>::of(tw, tb)).await?;
             let key = s.coin().await?;
-            each(&mut w, &nw, &got.words, |_, p, mine| p.fold(mine, &key))?;
-            each(&mut b, &nb, &got.lanes, |_, p, mine| p.fold(mine, &key))?;
+            each(&mut w, &nw, &got.claims, |_, p, mine| p.fold(mine, &key))?;
+            each(&mut b, &nb, &got.lane_claims, |_, p, mine| p.fold(mine, &key))?;
         }
         let ((tw, nw), (tb, nb)) = (all(&mut w, Proof::<S, u64>::last), all(&mut b, Proof::<S, Bits>::last));
         let got = s.round(Round::<S>::of(tw, tb)).await?;
         let key = s.coin().await?;
-        each(&mut w, &nw, &got.words, |_, p, mine| p.close(mine, &key))?;
-        each(&mut b, &nb, &got.lanes, |_, p, mine| p.close(mine, &key))?;
+        each(&mut w, &nw, &got.claims, |_, p, mine| p.close(mine, &key))?;
+        each(&mut b, &nb, &got.lane_claims, |_, p, mine| p.close(mine, &key))?;
         let covered_words: Vec<_> = w.iter().flat_map(|p| [(p.x[0], p.bits), (p.y[0], p.bits)]).collect();
         let covered_lanes: Vec<_> = b.iter().flat_map(|p| [p.x[0], p.y[0]]).collect();
         (shown_words, shown_lanes) = s.show(&covered_words, &covered_lanes).await?;
-    } else if words.zeros.is_empty() && lanes.zeros.is_empty() {
-        return Ok(());
     }
     let key = s.coin().await?;
-    let (left_words, left_lanes) = (ends(s, &w, &shown_words, &words.zeros, &key), ends(s, &b, &shown_lanes, &lanes.zeros, &key));
+    let left_words = ends(s, &w, &shown_words, &words.zeros, &cover, &key);
+    let left_lanes = ends(s, &b, &shown_lanes, &lanes.zeros, &lane_cover, &key);
     s.vanish(left_words, left_lanes).await?;
-    s.agree().await
+    s.agree().await?;
+    s.passed();
+    Ok(())
 }

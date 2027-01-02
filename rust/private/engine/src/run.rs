@@ -7,11 +7,13 @@ use crate::seat::Shares;
 use crate::word::Bits;
 use alloc::vec::Vec;
 
-pub(crate) async fn run<S: Scheme>(mut s: S, plan: Plan, inputs: Shares<S::Share<u64>>) -> Result<Shares<S::Share<u64>>, Stop> {
-    let (mut words, mut bits) = (inputs.words, inputs.bits);
+pub(crate) async fn run<S: Scheme>(mut s: S, plan: &Plan, inputs: Shares<S::Share<u64>>) -> Result<Shares<S::Share<u64>>, Stop> {
+    let entered = s.enter(inputs, &plan.input_words).await?;
+    let (mut words, mut bits) = (entered.inputs.words, entered.inputs.bits);
     words.resize(plan.words, S::none::<u64>());
     bits.resize(plan.bits, 0);
     let (mut claims, mut lane_claims) = (Claims::<S, u64>::new(), Claims::<S, Bits>::new());
+    (claims.zeros, lane_claims.zeros) = (entered.zero_words, entered.zero_lanes);
     for level in &plan.levels {
         for step in &level.local {
             match step {
@@ -35,19 +37,19 @@ pub(crate) async fn run<S: Scheme>(mut s: S, plan: Plan, inputs: Shares<S::Share
                     .collect(),
                 opens: level.opens.iter().map(|(_, h, of)| (words[*of as usize], *h)).collect(),
                 blends: level.blends.iter().map(|(_, width, of)| (bits[*of as usize], *width)).collect(),
+                covers: [false; 2],
             };
             let got = s.round(round).await?;
-            for ((_, width, of), z) in level.dots.iter().zip(&got.words) {
+            for ((_, width, of), z) in level.dots.iter().zip(&got.claims) {
                 claims.push(of.iter().map(|(a, b)| (words[*a as usize], words[*b as usize])), *z, *width);
             }
             for ((to, _, _), z) in level.dots.iter().zip(&got.words) {
                 words[*to as usize] = *z;
             }
-            for ((lanes, pairs), z) in level.lanes.iter().zip(pairs).zip(&got.lanes) {
+            for (((lanes, pairs), z), claim) in level.lanes.iter().zip(pairs).zip(&got.lanes).zip(&got.lane_claims) {
+                lanes.iter().enumerate().for_each(|(i, (to, _))| bits[*to as usize] = S::scatter(z, i));
                 // The lanes that nothing uses have 0
-                let z = S::by::<Bits>(z, &Bits::shade(lanes.len() as u8));
-                lanes.iter().enumerate().for_each(|(i, (to, _))| bits[*to as usize] = S::scatter(&z, i));
-                lane_claims.push(pairs.into_iter(), z, 64);
+                lane_claims.push(pairs.into_iter(), S::by::<Bits>(claim, &Bits::shade(lanes.len() as u8)), 64);
             }
             for ((to, _, _), opened) in level.opens.iter().zip(&got.opens) {
                 bits[*to as usize..*to as usize + opened.len()].copy_from_slice(opened);
