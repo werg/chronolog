@@ -334,7 +334,8 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
         // One word of 64 bits, given back as it came
         const circuit = Uint8Array.of(...Buffer.from('clgmix01'), 1, 64, 0, 1, 64, 1, 0)
         const here = await splitEngine(new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/engine.wasm')))))
-        const worker = new Worker(new URL(import.meta.resolve('@chronolog/derivations/split/worker')))
+        // Not with the flags of this script, which a worker would inherit
+        const worker = new Worker(new URL(import.meta.resolve('@chronolog/derivations/split/worker')), { execArgv: [] })
         assert.deepEqual(await workerEngine(worker).cost(circuit), await here.cost(circuit))
         await worker.terminate()
       `)
