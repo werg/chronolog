@@ -1186,7 +1186,7 @@ describe('where several have to agree', () => {
     }
     const endorse = (who: LogPrincipalIdentity, proposalId: string, timeMs = 1_000) => s.submit(who, [{ relation: 'voice', proposalId, says: 'yes' }], timeMs)
     /** Who counts where it takes several to govern. */
-    const approvers = () => { const row = ruleAbout(s.regs(), '/', 'govern'); return votersOf(s.regs(), row, agreesOf(row)[0]!, s.regs().timeMs) }
+    const approvers = () => { const row = ruleAbout(s.regs(), '/', 'govern'); return votersOf(authorityStateOf(s.genesis, s.regs()), row, agreesOf(row)[0]!, s.regs().timeMs) }
     return { ...s, a1, a2, b, writer, propose, endorse, approvers }
   }
   const QUORUM = rule('/', ['govern'], agreed(2))
@@ -1446,7 +1446,7 @@ describe('where several have to agree', () => {
     ]) expect(says(bad), JSON.stringify(bad)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     // Fresh writers whom somebody lets in, and open joins, have no voice
     expect(s.submit(s.owner, [QUORUM]).ok).toBe(true)
-    const voters = () => { const row = ruleAbout(s.regs(), '/', 'govern'); return votersOf(s.regs(), row, agreesOf(row)[0]!, s.regs().timeMs) }, before = voters()
+    const voters = () => { const row = ruleAbout(s.regs(), '/', 'govern'); return votersOf(authorityStateOf(s.genesis, s.regs()), row, agreesOf(row)[0]!, s.regs().timeMs) }, before = voters()
     expect(before).toEqual(['acct:acct:a', 'acct:acct:b', 'acct:acct:owner'])
     const fresh = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     expect(s.submit(a, fresh.slice(0, 2).flatMap(d => admitAs(d.id, 'writer'))).ok).toBe(true)

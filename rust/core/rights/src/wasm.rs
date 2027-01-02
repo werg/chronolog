@@ -1,6 +1,6 @@
 //! The module as the runner calls it: `alloc` for a message, `call`, and the runner's words for the state (docs/BATCH_PROGRAMS.md, "The words").
 //! Every call begins with the memory that the module was compiled with.
-use crate::{gained::*, index, may::*, rows::*, state::*};
+use crate::{gained::*, index, may::*, rows::*, state::*, voters::Poll};
 use alloc::{vec, vec::Vec};
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -199,6 +199,7 @@ fn from(r: &mut Reader) -> Option<Vec<u8>> {
 /// edits   n u32, then n of: key (size u16, bytes), 0 (the row goes) or 1, size u32, the row
 /// met     n u16, then n ids (32 each)    the rules that are met, in any order
 /// from    0, or 1 and a place (size u16, name)
+/// proposed  u8    1: it is only to be proposed, and a rule that its author meets by using a word is asked too
 /// who     1, set u32 | 2, person 32 | 3, key 32
 /// ```
 fn change(r: &mut Reader) -> Change {
@@ -218,7 +219,15 @@ fn change(r: &mut Reader) -> Change {
             (key, (r.u8() == 1).then(|| { let n = r.u32() as usize; r.take(n).to_vec() }))
         })
         .collect();
-    Change { author, at, along, facts, edits, met: ids(r), from: from(r) }
+    Change { author, at, along, facts, edits, met: ids(r), from: from(r), proposed: r.u8() == 1 }
+}
+/// One `agree` of a rule at a time, which need not be in force: its place (size u16, name), `at` i64, which of the rule's ways it is (u8), and the rule as a place
+/// would have it alone (size u32, `read_rules`).
+fn poll(r: &mut Reader) -> (Vec<u8>, i64, Rule, usize) {
+    let (place, at, way) = (r.bytes().to_vec(), r.i64(), r.u8() as usize);
+    let n = r.u32() as usize;
+    let rule = read_rules(r.take(n)).and_then(|mut rules| rules.pop()).unwrap_or_else(|| core::arch::wasm32::unreachable());
+    (place, at, rule, way)
 }
 fn put_ids(out: &mut Vec<u8>, ids: &[Id]) {
     out.extend((ids.len() as u16).to_le_bytes());
@@ -234,13 +243,15 @@ fn put_ids(out: &mut Vec<u8>, ids: &[Id]) {
 /// 5: all that somebody may do at a place (each word and its end). 6: by which rows they may do one thing there (the set or 0, the end, where it was given).
 /// 7: the sets that somebody is in, however deep (each with its end). 8: every place where they were given a word, as 6. 9: whether the log names them, at a time.
 /// 10: until when somebody may do this there by the rules that are met, and which others it takes.
+/// 11: everybody who counts where enough have to agree (`poll`, then 0, or 1 and the key that asks for it; each as in 2, without an end). 12: for whom a key speaks
+/// there (`poll`, the key, and 1 if what is said only lets a device of its person back in; somebody, or nothing).
 ///
 /// ```text
 /// 3, 4   asks      the change (`change`)
 ///        answers   0, n u16, n ids (32 each)     allowed once these rules are met too: none of them, and it is allowed (4: and made)
 ///                  why u8 (`Why`), size u8, who (as in a change, or nothing), word u32, the place to the end     refused, whoever agrees
 /// 10     asks      who (as in 1), word u32, n u8, n acts (u32 each), place (size u16, name), at i64,
-///                  met (n u16, n ids), from (0, or 1 and a place)
+///                  met (n u16, n ids), from (0, or 1 and a place), proposed u8 (as in a change)
 ///        answers   until i64, n u16, n ids (32 each)     with ids `until` is -1. With none it is the end, which may be over, or -1: nobody's agreement helps
 /// ```
 ///
@@ -303,11 +314,27 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
         10 => {
             let (who, word) = (subject(&mut r), r.u32());
             let acts: Vec<Word> = (0..r.u8()).map(|_| r.u32()).collect();
-            let (place, at, met, from) = (r.bytes(), r.i64(), ids(&mut r), from(&mut r));
+            let (place, at, met, from, proposed) = (r.bytes(), r.i64(), ids(&mut r), from(&mut r), r.u8() == 1);
             let side = Side::new(&state, None);
-            let (until, asks) = side.may_act(&side.reach_of(&who), word, &acts, place, &Given { met: &met, from: from.as_deref() }, at);
+            let (until, asks) = side.may_act(&side.reach_of(&who), word, &acts, place, &Given { met: &met, from: from.as_deref(), proposed }, at);
             out.extend(until.to_le_bytes());
             put_ids(&mut out, &asks)
+        }
+        11 | 12 => {
+            let (place, now, rule, way) = poll(&mut r);
+            let Some(Way::Agree(agree)) = rule.ways.get(way) else { core::arch::wasm32::unreachable() };
+            let side = Side::new(&state, None);
+            let poll = Poll { side: &side, rule: &rule, agree, place: &place, now };
+            let some: Vec<Who> = if kind == 11 {
+                let author = (r.u8() == 1).then(|| r.id());
+                poll.voters(author.as_ref()).into_iter().collect()
+            } else {
+                let key = r.id();
+                poll.speaks(&key, r.u8() == 1).into_iter().collect()
+            };
+            for who in some {
+                out.extend(&who.key()[1..])
+            }
         }
         3 | 4 => {
             let c = change(&mut r);

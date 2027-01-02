@@ -7,12 +7,13 @@ import {
   targetKind, topicTarget, UNNAMED, type Enough, type Held, type Place, type RowId, type RuleRow,
 } from '@chronolog/authority'
 import {
-  ACTS, ALL_WORDS, BANNED, countedAt, ELSEWHERE, ENTER, EVERYBODY, FIRST_SET, FIRST_WORD, FOUNDER, GONE, INVITATION, INVITEES, JOINED, KEPT, KEYRING, keyParty, LENT, maskOf, NOT_HELD, ORG, ORGS, packRow,
-  packRules, personId, personParty, placeKey, placeOf, RENEW, runtimeWord, setParty, SIGNED, UNCONFIRMED, VISITORS, type Party, type PartyRow, type Power, type RightsRows, type RowRule, type RowWay, type RowWhom,
+  ACTS, ALL_WORDS, BANNED, BY_KIND, CODE, countedAt, ELSEWHERE, ENTER, EVERYBODY, FIRST_SET, FIRST_WORD, FOUNDER, GONE, HOSTED, INVITATION, INVITEES, JOINED, KEPT, KEYRING, keyParty, LENT, maskOf, NOT_HELD, ORG, ORGS, packRow, PASSKEY,
+  packRules, personId, placeKey, placeOf, RENEW, runtimeWord, SAYS, setParty, SIGNED, SIGNING, UNCONFIRMED, VISITORS,
+  type Party, type PartyRow, type Poll, type Power, type RightsRows, type RowMore, type RowRule, type RowWay, type RowWhom,
 } from '@chronolog/authority/rights'
 import { isTemplate, ROOT_TOPIC, type PrincipalId } from '@chronolog/canonical'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
-import { withheldFrom, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
+import { isHostedAccount, keyringKind, memberIndex, withheldFrom, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
 import { keysChanged, layersNow, LayeredMap, sameLayers } from './layered-map.js'
 
 // ---- names ----
@@ -28,7 +29,7 @@ class Names {
   of(name: string): number { return this.known(name) ?? this.#put(name, this.#next++) }
   name(n: number): string | undefined { return this.#names.get(n) }
 }
-export const SETS = new Names(FIRST_SET, [[ANYONE, EVERYBODY], [SIGNED_IN, SIGNED], [UNNAMED, VISITORS], [ORG_KIND, ORGS], [INVITED, INVITEES]])
+export const SETS = new Names(FIRST_SET, [[ANYONE, EVERYBODY], [SIGNED_IN, SIGNED], [UNNAMED, VISITORS], [ORG_KIND, ORGS], [INVITED, INVITEES], [SIGNERS, SIGNING]])
 const APP_WORDS = new Names(FIRST_WORD, [])
 /** What no role gives and a rule can hold back. */
 const UNGIVEN: ReadonlyMap<string, number> = new Map([[ENTERS, ENTER], ['act:renew', RENEW]])
@@ -40,8 +41,22 @@ export const capOf = (word: number): string => RUNTIME_CAPABILITIES[word] ?? (wo
 const wordHeld = (held: Held): number => wordOf((RULE_ACTS as readonly string[]).includes(held) || held.includes(':') ? `act:${held}` : held)
 /** The set of whoever shows the secret of an invitation. */
 export const inviteSet = (id: string): string => `invite:${id}`
+/** Whoever stands in rows by the digest of their account, by it. */
+const PEOPLE = new Map<string, string>()
+export function personIn(account: string): string {
+  const id = personId(account)
+  if (!PEOPLE.has(id)) PEOPLE.set(id, accountSubject(account))
+  return id
+}
+/** The name that the log has for somebody or a set. */
+export function nameOf(party: Party): string {
+  const id = party.slice(1)
+  if (party[0] === '\x03') return `pid:${[...id].map(c => c.charCodeAt(0).toString(16).padStart(2, '0')).join('')}`
+  if (party[0] === '\x01') return SETS.name(id.charCodeAt(0) | id.charCodeAt(1) << 8 | id.charCodeAt(2) << 16 | id.charCodeAt(3) << 24) ?? 'a set'
+  return PEOPLE.get(id) ?? 'somebody'
+}
 export const partyOf = (subject: string): Party =>
-  subject.startsWith('acct:') ? personParty(subject.slice(5)) : subject.startsWith('pid:') ? keyParty(subject.slice(4)) : setParty(SETS.of(subject))
+  subject.startsWith('acct:') ? `\x02${personIn(subject.slice(5))}` : subject.startsWith('pid:') ? keyParty(subject.slice(4)) : setParty(SETS.of(subject))
 const UTF8_DECODER = new TextDecoder()
 const utf8Of = (latin1: string): string => {
   const bytes = new Uint8Array(latin1.length)
@@ -96,18 +111,37 @@ function* namedBy(r: RuleRow): Iterable<readonly [who: string, set: string | nul
 /** Those of `of` by words, and the others by the set that they are in. */
 const whom = (of: readonly string[], set: string): readonly RowWhom[] => [...(of.every(isHolder) ? [] : [[0, SETS.of(set)] as const]), ...of.filter(isHolder).map(who => [1, wordOf(who.slice(4))] as const)]
 const PLAIN = { here: 0, above: 1, named: 4 } as const
+/** What an `agree` says besides whom it counts, and how many of them it takes. */
+function moreOf({ need, least, each, acts, keys, notAuthor, together, from, voteMs, waitMs, votes }: Enough): RowMore {
+  const [n, parts] = least === undefined ? [0, 0] as const : typeof least === 'number' ? [least, 0] as const : least
+  const says = [
+    [SAYS.eachAgent, each === 'agent'], [SAYS.notAuthor, notAuthor === true], [SAYS.together, together === true], [SAYS.noRules, acts !== undefined && !acts.includes('rule') && !acts.includes('end')],
+    [SAYS.more, [acts, from, voteMs, waitMs, votes].some(more => more !== undefined)], [SAYS.ofVoices, typeof need === 'object' && need.of === 'voices'],
+  ] as const
+  return { least: n, leastParts: parts, keys: (keys ?? []).reduce((all, kind) => all | BY_KIND[kind], 0), says: says.reduce((all, [bit, is]) => (is ? all | bit : all), 0) }
+}
+/** Whether an `agree` asks no more than that one who has a word does it: whoever uses the word meets it (`Agree::is_use` in `rows.rs`). */
+export function isUse(enough: Enough): boolean {
+  const { least, keys, says } = moreOf(enough)
+  return enough.need === 1 && least + keys + says === 0 && enough.of.every(isHolder)
+}
 /** A rule as the module reads it. `signers`: how many of them it takes for a step. */
 function ruleRow(r: RuleRow, signers: number): RowRule {
   const every = r.may.includes('*'), held = r.may.filter(word => word !== '*').map(wordHeld), ways: RowWay[] = []
   for (const way of r.ways) if (typeof way !== 'object') ways.push([PLAIN[way]])
   for (const [n, e] of agreesOf(r).entries()) {
     const [need, parts] = e.need === 'signers' ? [signers, 0] as const : typeof e.need === 'number' ? [e.need, 0] as const : e.need.part
-    ways.push([2, need, parts, whom(e.of, countsSigners(e) ? SIGNERS : countedSet(r.id, n)), whom(guarded(e), guardedSet(r.id, n))])
+    ways.push([2, need, parts, whom(e.of, countsSigners(e) ? SIGNERS : countedSet(r.id, n)), whom(guarded(e), guardedSet(r.id, n)), moreOf(e)])
   }
   return {
     id: r.id, words: held.filter(w => w < FIRST_WORD).reduce((mask, w) => mask | 1 << w, every ? ALL_WORDS : 0) >>> 0, apps: every ? 'all' : held.filter(w => w >= FIRST_WORD),
     to: r.to === undefined ? 0 : SETS.of(isSomebody(r.to) ? receiverSet(r.id) : r.to), fixed: r.fixed === true, ways,
   }
+}
+
+/** The question who agrees by one `agree` of a rule, by its place among them. */
+export function pollOf(regs: Pick<AuthorityRegisters, 'signers'>, r: RuleRow, n: number, at: number): Poll {
+  return { place: placeKey(r.at), rule: ruleRow(r, regs.signers.need ?? 1), way: r.ways.filter(way => typeof way !== 'object').length + n, at }
 }
 
 /** What a row was written from: `text` is the row, `bytes` that as it is read. */
@@ -139,7 +173,7 @@ function* found(party: Party, row: PartyRow): Iterable<readonly [group: string, 
   for (const place of new Set(row.may.filter(p => p.words >> GOVERN & 1).map(p => p.place))) yield [`${GIVEN}${place} govern\0`, party]
   if (row.flags & ORG) yield [IN + four(ORGS), party]
   if (row.flags & INVITATION) yield [IN + four(INVITEES), party]
-  if (party[0] === '\x03' && row.whose !== undefined) yield [KEYS + row.whose, party.slice(1)]
+  if (row.whose !== undefined) yield [KEYS + row.whose, party]
 }
 /** The place and word of each thing that a row gives. */
 function* gives(row: PartyRow): Iterable<readonly [group: string, step: string]> {
@@ -227,6 +261,10 @@ export class RegisterRows implements RightsRows {
       for (const org of was?.joinGroups.get(account) ?? []) this.#count(this.#named, orgSubject(org), -1, subjects)
       for (const org of regs.joinGroups.get(account) ?? []) this.#count(this.#named, orgSubject(org), 1, subjects)
     }
+    // What kind of account it is says the row of whoever has a key
+    for (const id of keysChanged<PrincipalId>(was?.accounts, regs.accounts)) for (const account of [was?.accounts.get(id), regs.accounts.get(id)]) if (account !== undefined && isHostedAccount(account)) subjects.add(accountSubject(account))
+    const had: AuthorityRegisters['signers']['proofs'] = was?.signers.proofs ?? {}, has = regs.signers.proofs
+    if (had !== has) for (const id of new Set([...Object.keys(had), ...Object.keys(has)]) as Set<PrincipalId>) if (had[id] !== has[id]) key(id)
     if (was === undefined) { key(genesis.creator); if (genesis.creatorAccountId !== undefined) subjects.add(accountSubject(genesis.creatorAccountId)) }
   }
   #count(counts: LayeredMap<string, number>, key: string, by: 1 | -1, moved: Set<string>): void {
@@ -288,14 +326,11 @@ export class RegisterRows implements RightsRows {
     }
     if (was?.signers !== regs.signers || counted(before) !== counted(this)) { sign(before, -1); sign(this, 1) }
     if (was !== undefined && was.signers.need !== regs.signers.need && counted(this)) for (const r of regs.rules.values()) if (agreesOf(r).some(e => e.need === 'signers')) places.add(r.at)
-    // A key that acts for a person has nothing of its own: where it is named it stands for them, whoever they are by now
-    for (const id of keysChanged(was?.accounts, regs.accounts)) { const who = deviceSubjectOf(id), sets = this.#seated.get(who); if (sets !== undefined && !moved.has(who)) moved.set(who, sets) }
-    const speaker = (by: AuthorityRegisters, who: string): string => { const a = who.startsWith('pid:') ? by.accounts.get(principalOfSubject(who)) : undefined; return a === undefined ? who : accountSubject(a) }
     const forGood = (sets: readonly string[]): Partial<Given> => ({ sets: sets.map(set => [set, NEVER] as const) })
     for (const [who, had] of moved) {
       const has = this.#seated.get(who) ?? []
-      if (was !== undefined && had.length > 0) this.#give(speaker(was, who), forGood(had), {}, subjects)
-      if (has.length > 0) this.#give(speaker(regs, who), {}, forGood(has), subjects)
+      if (was !== undefined && had.length > 0) this.#give(who, forGood(had), {}, subjects)
+      if (has.length > 0) this.#give(who, {}, forGood(has), subjects)
     }
     return places
   }
@@ -315,12 +350,13 @@ export class RegisterRows implements RightsRows {
       const invite = regs.invites.get(subject.slice(7))
       return invite === undefined || invite.revoked || invite.expiresAtMs <= this.atMs ? { flags: 0, sets, may: [] } : { flags: INVITATION, sets, may: powersOf(regs, invite.role, PAGE, NEVER) }
     }
-    const works = regs.worksFor.get(subject), lent = works === undefined ? {} : { ...(works.person === undefined ? {} : { whose: personId(works.person) }) }
+    const works = regs.worksFor.get(subject), lent = works === undefined ? {} : { ...(works.person === undefined ? {} : { whose: personIn(works.person) }) }
     let flags = (regs.banned.has(subject) ? BANNED : 0) | (works === undefined ? 0 : LENT)
     if (subject.startsWith('acct:')) {
       const account = subject.slice(5)
       if (regs.removedPeople.has(account)) flags |= GONE
       if (account === genesis.creatorAccountId) flags |= FOUNDER
+      if (isHostedAccount(account) && (memberIndex(regs).devices.get(subject)?.size ?? 0) > 0) flags |= HOSTED
       orgs(regs.joinGroups.get(account) ?? [])
       return { flags, ...lent, sets, may: [] }
     }
@@ -334,14 +370,14 @@ export class RegisterRows implements RightsRows {
     if (lacks !== null) flags |= lacks.has('admit') ? UNCONFIRMED : KEPT
     if (works === undefined && account !== undefined) flags |= ACTS
     if (scope !== undefined) { flags |= KEYRING; sets.push([SETS.of(keyringSubject(scope)), NEVER]) }
-    const whose = owner !== undefined ? personId(owner) : works !== undefined ? lent.whose : account !== undefined ? personId(account) : undefined
+    const kind = regs.signers.proofs[id] ?? (scope !== undefined && keyringKind(regs, id) === 'approval' ? 'passkey' : undefined)
+    if (kind !== undefined) flags |= kind === 'passkey' ? PASSKEY : CODE
+    const whose = owner !== undefined ? personIn(owner) : works !== undefined ? lent.whose : account !== undefined ? personIn(account) : undefined
     return { flags, ...(whose === undefined ? {} : { whose }), ...(back === undefined || regs.revoked.has(id) ? {} : { came: [keyParty(back.keyringHex).slice(1), back.atMs ?? NOT_HELD] as const }), sets, may: [] }
   }
   #write(subject: string): void {
     const { sets, may } = this.#given.get(subject) ?? NOTHING, is = this.#is(subject), party = partyOf(subject), was = this.who.get(party)
-    // (two keys of one person that a rule names are one of whoever counts)
-    const own = new Map(sets.map(([set, until]) => [`${set} ${until}`, [SETS.of(set), until] as const])).values()
-    const row: PartyRow = { ...is, sets: [...is.sets, ...own], may: [...is.may, ...may] }
+    const row: PartyRow = { ...is, sets: [...is.sets, ...sets.map(([set, until]) => [SETS.of(set), until] as const)], may: [...is.may, ...may] }
     const some = row.flags !== 0 || row.whose !== undefined || row.sets.length + row.may.length > 0, text = some ? packRow(row) : undefined
     if (text === was?.text) return
     if (was !== undefined) this.#move(party, was.from, -1)

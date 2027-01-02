@@ -92,7 +92,7 @@ export class LogEntering {
    */
   approvalByProposal(principalHex: string = this.#parts.identity.id): ApprovalByProposal | null {
     const at = this.#session.authority?.latest()
-    return at === undefined ? null : approvalByProposal(at.registers, principalHex, this.#parts.identity.id)
+    return at === undefined ? null : approvalByProposal(at.state, principalHex, this.#parts.identity.id)
   }
 
   /**

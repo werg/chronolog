@@ -329,7 +329,7 @@ A program for a name that stands for many topics (`account/*`) also asks the rul
 - Ending or replacing a rule has to meet that rule too, and gives everybody what it held back. So it takes having that.
 
 **Seals.** A rule without ways lets nobody do what it names. Whoever has `seal` there writes it too. `fixed: true` keeps any other rule as it is: nobody at its place or below ends or replaces it. Both are lifted only by who governs strictly above, and
-at `/` by nobody, ever. `app.rule` returns `warnings` that say so. What one seals:
+at `/` by nobody, ever. `app.rule` returns `warnings` that say so, and where a rule anywhere asks for more people than are there. What one seals:
 
 - `words:<name>` at `/` freezes a role's definition.
 - `admit` freezes who has what there: no grant there changes. Use it for a contract's fixed arbiter, or a sealed sovereign domain.
@@ -481,7 +481,7 @@ and to those who decide about any device. A proposal that only lets people in is
 |---|---|---|
 | `APPROVAL_BY_PROPOSAL` | A device waits, and its person would have a voice where every one waits, or a rule at `/` about `enter` or `admit` asks several | `accountId`, `proposalId` (null: nobody proposed it yet), `endorsements` (the voices so far), `threshold` and `missing` (null where the voices stand elsewhere) |
 | `AUTHORITY_RULE_ASKS` | Somebody does alone what a rule asks others about. `app.decided(how => …)` proposes it in place of that | `rules` (their ids), `assertions`, and `together` where signatures of one entry would do |
-| `AUTHORITY_QUORUM_LOCKOUT` | Too few would be left to decide about `govern` at `/`. A person counts once, with all their devices and keyrings | |
+| `AUTHORITY_QUORUM_LOCKOUT` | Too few would be left to decide about `govern` at `/`: who count by a rule there and have a key that it takes. A person counts once, with all their devices and keyrings | |
 | `AUTHORITY_DEVICE_RETURNED` | An older device acts against one that came in through a keyring | The reason names the keyring's scope; `LogMember.returned` the keyring |
 
 ### 2.9 Several agree, and changes that wait
@@ -564,7 +564,7 @@ write themselves, on one genesis (`log-governance.test.ts`).
 **What a place relies on is changed with its agreement.** That is the topic where its votes are counted, a topic of this log that it takes a source from, and one whose releases it follows. Another program or setting there also asks the rule
 about `govern` of whoever relies on it, and so does whatever takes from its voters that they can write there. Everything else there asks nobody more. Otherwise whoever has the topic of the root's votes could forbid the root to vote.
 
-**It can't lock itself out by accident, and nobody can block those above.** A change that leaves too few who decide about `govern` at `/` is refused (`AUTHORITY_QUORUM_LOCKOUT`), unless the same entry asks for fewer or names others. The same goes for a
+**It can't lock itself out by accident, and nobody can block those above.** A change that leaves too few who decide about `govern` at `/` is refused (`AUTHORITY_QUORUM_LOCKOUT`), unless the same entry asks for fewer or names others. So is a rule there that nobody could meet: one for passkeys where nobody has any, or one whose only way is for other acts than rules. The same goes for a
 domain of its votes without a program, or one where these people may not write. At any other place a removal is done all the same: those above can name new ones. What remains at `/` is that nobody comes, or that the program is wrong. For that there is `fallback`, which a rule about `govern` at `/` with `votes` must have:
 
 - *Who holds it:* the people the rule lists there, and only the way in force changes the list.

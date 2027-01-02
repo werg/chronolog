@@ -123,7 +123,7 @@ class Log {
   }
   /** An open proposal under these rules as the registers have one, with what was said on it: for what is about the counting alone. */
   ballot(rules: readonly RowId[], by: LogPrincipalIdentity, said: readonly (readonly [who: string, key: LogPrincipalIdentity, says: 'yes' | 'no' | 'abstain' | { readonly for: string }])[], assertions = [route('beta')]): ProposalRegister {
-    const ballots = Decides.ballotsOf(this.rules, this.regs, 'a'.repeat(64), rules, principalOf(by.publicKeyHex))
+    const ballots = Decides.ballotsOf(authorityStateOf(this.rules, this.regs), 'a'.repeat(64), rules, principalOf(by.publicKeyHex))
     if ('code' in ballots) throw new Error(ballots.code)
     return {
       assertions: assertions as ProposalRegister['assertions'], nonce: '0'.repeat(32), proposer: principalOf(by.publicKeyHex), proposerKey: pid(by), at: '/', proposedAtMs: this.regs.timeMs, expiresAtMs: this.regs.timeMs + 30 * DAY,
@@ -131,7 +131,7 @@ class Log {
     }
   }
   /** Whether each ballot has passed now; null: refused. */
-  counts(p: ProposalRegister, nowMs = this.regs.timeMs): readonly boolean[] | null { return Decides.counted(this.rules, this.regs, p, nowMs)?.ballots.map(b => b.passed !== undefined) ?? null }
+  counts(p: ProposalRegister, nowMs = this.regs.timeMs): readonly boolean[] | null { return Decides.counted(authorityStateOf(this.rules, this.regs), p, nowMs)?.ballots.map(b => b.passed !== undefined) ?? null }
   replays(): void {
     const { registers, rejected } = replayAuthority(this.rules, this.history, this.check)
     expect(registers.toRecord()).toEqual(this.regs.toRecord())
@@ -375,7 +375,7 @@ describe('a ballot for each rule', () => {
   it('from `/` down, each with those whom its rule names, and voices count in all of them', () => {
     const { log, g, root } = placed(), p = log.ballot([g, root], ann, [[acct(ben), ben, 'yes'], [acct(ann), ann, 'yes']])
     expect(p.ballots.map(({ rule, at, rolls }) => [rule, at, rolls])).toEqual([[root, '/', [THREE]], [g, 'g', [[acct(ben), acct(cem)]]]])
-    expect([log.counts(p), Decides.dueMs(log.regs, Decides.counted(log.rules, log.regs, p, log.regs.timeMs)!)]).toEqual([[true, false], null])
+    expect([log.counts(p), Decides.dueMs(log.regs, Decides.counted(authorityStateOf(log.rules, log.regs), p, log.regs.timeMs)!)]).toEqual([[true, false], null])
   })
 
   it('is added for a rule that comes in while it is open, and who voted already counts there if that one names them', () => {
@@ -436,13 +436,13 @@ describe('met by who signs one entry', () => {
     const log = new Log(), [phone] = some(1) as [LogPrincipalIdentity]
     log.ok(ann, ...admitAs(phone.publicKeyHex, null, 'ann'))
     const people = log.rule({ of: THREE, need: 2, together: true }, { may: ['route'] }), keys = log.rule({ of: [pid(ann), pid(phone)].sort(), need: 2, together: true }, { may: ['route'] }), later = log.rule(two, { may: ['route'] })
-    const met = (...along: LogPrincipalIdentity[]) => Decides.metByEntry(log.regs, [people, keys, later], signed(ann, along))
+    const met = (...along: LogPrincipalIdentity[]) => Decides.metByEntry(authorityStateOf(log.rules, log.regs), [people, keys, later], signed(ann, along))
     expect([met(), met(phone), met(ben), met(dan), met(phone, cem)]).toEqual([[], [keys], [people], [], [people, keys]])
   })
 
   it('only as the page that it names asked for it, and not by whoever wrote it where that is asked', () => {
     const log = new Log(), here = log.rule({ of: THREE, need: 1, together: true, from: ORIGIN }, { may: ['route'] }), others = log.rule({ of: THREE, need: 1, together: true, notAuthor: true }, { may: ['route'] })
-    const met = (rule: RowId, ...of: Parameters<typeof signed>) => Decides.metByEntry(log.regs, [rule], signed(...of)).length === 1
+    const met = (rule: RowId, ...of: Parameters<typeof signed>) => Decides.metByEntry(authorityStateOf(log.rules, log.regs), [rule], signed(...of)).length === 1
     expect([met(here, ann, []), met(here, ann, [], { approved: true, askedFrom: 'https://other.example' }), met(here, ann, [], { approved: false, askedFrom: ORIGIN }), met(here, ann, [], { approved: true, askedFrom: ORIGIN })]).toEqual([false, false, false, true])
     expect([met(others, ann, []), met(others, ann, [ben])]).toEqual([false, true])
   })
@@ -548,7 +548,7 @@ describe('voices in a topic of their own', () => {
     log.regs.seats.set('acct:late', { ...log.regs.seats.get(acct(ben))!, since: p.proposedAtMs - (p.proposedAtMs % MIN) })
     log.regs.devices.add(principalOf(late.publicKeyHex))
     log.regs.accounts.set(principalOf(late.publicKeyHex), 'late')
-    const may = (who: LogPrincipalIdentity) => Decides.voterIn(log.regs, p, p.ballots[0]!, 0, principalOf(who.publicKeyHex))
+    const may = (who: LogPrincipalIdentity) => Decides.voterIn(authorityStateOf(log.rules, log.regs), p, p.ballots[0]!, 0, principalOf(who.publicKeyHex))
     expect([may(ben), may(late), may(other)]).toEqual([acct(ben), null, null])
   })
 

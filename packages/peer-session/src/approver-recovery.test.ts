@@ -64,7 +64,7 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
     expect(app.isMember()).toBe(false)
     return app
   }
-  const approves = (app: LogApplicationSession, hex: string = app.publicKeyHex) => speaksAs(app.session.authority!.latest().registers, hex) !== null
+  const approves = (app: LogApplicationSession, hex: string = app.publicKeyHex) => speaksAs(app.session.authority!.latest().state, hex) !== null
   const close = async (...apps: LogApplicationSession[]) => { for (const s of [a, b, c, ...apps]) await s.close() }
   return { host, genesis, open, enter, ada, ben, cem, a, b, c, adaCode, benCode, cemCode, attest, waiting, approves, close, must }
 }

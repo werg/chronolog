@@ -8,6 +8,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: who counts for a rule is worked out in one place**, by the module that decides rights. A rule's row also
+  says `keys`, `each`, `notAuthor`, `together`, `least` and `acts`. What only a person's keyring was given gives the
+  person no voice. A rule that too few could ever meet is refused (`AUTHORITY_QUORUM_LOCKOUT`), also where that is
+  because of the kind of key it asks for, and so is taking the last such key away. A rule met by using a word asks
+  nobody who has the word, and an app may still propose it: the proposer's own voice passes it. `ruleWarnings` says
+  where too few are there to agree.
+- **Breaking:** a grant or a rule may name a place with one `*`, at its end. One at `a/*/*` is refused. Binding or
+  rebinding the program of a template also asks the rules of the topics below it.
 - **What became of what somebody sent** (`@chronolog/ui`): below each proved app stands whether the last command is pending, provisional, final or refused, and why, and in a fold all that was sent from this device, in the words that the Guard had on it, with time and entry id, to copy or save as a receipt. Only the log's own finality makes one final (`World.follow`, `followEntry`). `Kept` has `add` and `last` and moved with `keptHere` and `keptInProfile` to `@chronolog/ui/kept`.
 - **Accessibility of proved apps** (`@chronolog/ui`): confirmation sheets and the word on a press that was left out are heard over open dialogs, the focus goes back to where it was, Enter and Space press a chip or a line of a menu or list again, a press by a screen reader on what is out of sight brings it there and counts the second time, and names, colours, focus rings, forced colours and plain dialogs were mended (`test/a11y.ts`).
 - **`@chronolog/ui/proofs` is published** (`@chronolog/ui`): 0.23.0 exports it in its source and left it out of the package. What is published is now every module the package exports.

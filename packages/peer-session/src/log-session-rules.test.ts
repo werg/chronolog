@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { rowIdOf, type Place, type Rule, type RuleRow } from '@chronolog/authority'
+import { rowIdOf, type Enough, type Place, type Rule, type RuleRow } from '@chronolog/authority'
 import { agree, approvedFirst, holdsBack, isSealedAt, onlyHere, rulesAsked, ruleStatement, ruleWarnings, shortestWaitMs, waitsToEnter } from './log-session-rules.js'
 
 const DAY = 86_400_000
@@ -69,5 +69,12 @@ describe('what an app writes', () => {
     const says = (rule: Partial<Rule>) => ruleWarnings({ at: '/', may: ['govern'], ways: [two], ...rule }).length
     expect([says({}), says({ ways: [] }), says({ fixed: true }), says({ ways: [waits(1)] }), says({ may: ['write'], ways: [waits(1)] })]).toEqual([0, 1, 1, 1, 0])
     expect(ruleWarnings({ at: 'games/7', may: ['bind'], ways: [] })).not.toEqual(ruleWarnings({ at: '/', may: ['bind'], ways: [] }))
+  })
+  it('and where too few are there to agree, at any place', () => {
+    const says = (enough: Enough, count: number, at = 'games/7') => ruleWarnings({ at, may: ['bind'], ways: ['above', agree(enough)] }, { voters: () => count, signers: 2 })
+    expect([says({ of: ['has:bind'], need: 2 }, 2), says({ of: ['has:bind'], need: 2 }, 1).length, says({ of: ['has:bind'], need: 2 }, 1, '/').length]).toEqual([[], 1, 1])
+    expect([says({ of: ['@signers'], need: 'signers' }, 1).length, says({ of: ['@signers'], need: 'signers' }, 2).length]).toEqual([1, 0])
+    // More than half of nobody is somebody
+    expect(says({ of: ['grp:none'], need: { part: [1, 2], of: 'all' } }, 0)).toHaveLength(1)
   })
 })

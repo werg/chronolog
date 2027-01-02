@@ -3,11 +3,14 @@
  * goes by as a source, and the topic where a release line stands. Whoever governs there could decide for it by another program, so a change of that ground takes
  * who governs the place that relies on it, too. All of it is read from the registers, and none is there for it.
  */
-import { agreesOf, depthOf, governsItself, wayTo, type Enough, type Place, type RowId, type RuleRow } from '@chronolog/authority'
+import { agreesOf, governsItself, wayTo, type Place, type RowId } from '@chronolog/authority'
+import { holdsAt, placeKey } from '@chronolog/authority/rights'
 import { bytesToHex } from '@chronolog/canonical'
 import { inPlaces, ownOf, rulesAt, rulesOnTheWay, targetOf } from './authority-acts.js'
-import { givenAt, namesOf, votersOf } from './authority-voters.js'
-import { domainSourceKey, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
+import { authorityStateOf, type AuthorityState } from './authority-rights.js'
+import { partyOf, wordOf } from './authority-rows.js'
+import { votersOf } from './authority-voters.js'
+import { domainSourceKey, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
 import { equal } from './domain-records.js'
 import { keysChanged, layersNow, sameLayers } from './layered-map.js'
 import { decisionTopic, votesTopics } from './votes-binding.js'
@@ -69,33 +72,33 @@ function touched(was: AuthorityRegisters, is: AuthorityRegisters): ReadonlySet<s
 
 /** The rules about writing where the voices of a vote below `votes` stand. */
 const writingRules = (regs: AuthorityRegisters, at: Place): readonly RowId[] => rulesOnTheWay(regs, at).filter(({ to, may }) => to === undefined && (may.includes('write') || may.includes('*'))).map(({ id }) => id)
+/** How deep on this way somebody, or whoever is in a set, was given `write` that they have now; -1: nowhere. */
+function writesAt({ rights }: AuthorityState, who: string, way: readonly Place[], atMs: number): number {
+  const there = new Set(rights.given(partyOf(who), wordOf('write')).filter(({ until }) => holdsAt(until, atMs)).map(({ place }) => place))
+  return way.findLastIndex(place => there.has(placeKey(place)))
+}
 /** Whether an entry took from anybody what lets them write at one of these places. What ends by the clock is nobody's doing. */
-function tookWriting(was: AuthorityRegisters, is: AuthorityRegisters, way: readonly Place[]): boolean {
-  const targets = new Set(way.map(targetOf)), writes = (role: string): boolean => was.roleDefs.get(role)?.caps.includes('write') === true
+function tookWriting(before: AuthorityState, is: AuthorityRegisters, way: readonly Place[]): boolean {
+  const { regs: was } = before, targets = new Set(way.map(targetOf)), writes = (role: string): boolean => was.roleDefs.get(role)?.caps.includes('write') === true
   const less = (old: { readonly untilMs?: number } | undefined, now: { readonly untilMs?: number } | undefined): boolean => old !== undefined && (now === undefined || (now.untilMs ?? Infinity) < (old.untilMs ?? Infinity))
   for (const role of keysChanged(was.roleDefs, is.roleDefs)) if (writes(role) && is.roleDefs.get(role)?.caps.includes('write') !== true) return true
   for (const key of keysChanged(was.grants, is.grants)) { const old = was.grants.get(key); if (less(old, is.grants.get(key)) && writes(old!.role) && targets.has(old!.target)) return true }
   for (const key of keysChanged(was.groupMembers, is.groupMembers)) {
     const old = was.groupMembers.get(key)
-    if (!less(old, is.groupMembers.get(key))) continue
-    const up = new Set([old!.group])
-    // (a set that is walked grows while it is)
-    for (const set of up) for (const [above] of memberIndex(was).memberOf.get(set) ?? []) up.add(above)
-    if (givenAt(was, up, 'write', way, was.timeMs).length > 0) return true
+    if (less(old, is.groupMembers.get(key)) && writesAt(before, old!.group, way, was.timeMs) >= 0) return true
   }
   return false
 }
 /** Whether somebody who counts by a rule, and still does, was kept from writing where its voices stand, or has that only from further up. */
-function keptOut(was: AuthorityRegisters, is: AuthorityRegisters, { by, topic }: Relied): boolean {
-  const at = `${decisionTopic(topic, '0'.repeat(64))}/0`, way = wayTo(at), before = new Set(writingRules(was, at))
-  if (writingRules(is, at).some(id => !before.has(id))) return true
-  if (!tookWriting(was, is, way)) return false
-  const nowMs = is.timeMs, lowest = (regs: AuthorityRegisters, who: string): number => Math.max(-1, ...givenAt(regs, namesOf(regs, who, nowMs), 'write', way, nowMs).map(depthOf))
-  const voters = (regs: AuthorityRegisters, rule: RuleRow, enough: Enough): readonly string[] => votersOf(regs, rule, enough, nowMs)
+function keptOut(genesis: AuthorityGenesis, was: AuthorityRegisters, is: AuthorityRegisters, { by, topic }: Relied): boolean {
+  const before = authorityStateOf(genesis, was), at = `${decisionTopic(topic, '0'.repeat(64))}/0`, way = wayTo(at), had = new Set(writingRules(was, at))
+  if (writingRules(is, at).some(id => !had.has(id))) return true
+  if (!tookWriting(before, is, way)) return false
+  const after = authorityStateOf(genesis, is), nowMs = is.timeMs
   return rulesAt(was, by).some(rule => agreesOf(rule).some(enough => {
     if (enough.votes !== topic) return false
-    const still = new Set(voters(is, rule, enough))
-    return voters(was, rule, enough).some(who => still.has(who) && lowest(is, who) < lowest(was, who))
+    const still = new Set(votersOf(after, rule, enough, nowMs))
+    return votersOf(before, rule, enough, nowMs).some(who => still.has(who) && writesAt(after, who, way, nowMs) < writesAt(before, who, way, nowMs))
   }))
 }
 
@@ -109,7 +112,7 @@ export function reliedAsks(genesis: AuthorityGenesis, was: AuthorityRegisters, i
     if (!ground && !(wrote && on.why === 'votes')) continue
     const asks = rulesAt(was, ownOf(was, on.by)).filter(governsItself).map(({ id }) => id)
     if (asks.every(id => out.has(id))) continue
-    if ((ground && !equal(groundOf(was, on), groundOf(is, on))) || (on.why === 'votes' && keptOut(was, is, on))) for (const id of asks) out.add(id)
+    if ((ground && !equal(groundOf(was, on), groundOf(is, on))) || (on.why === 'votes' && keptOut(genesis, was, is, on))) for (const id of asks) out.add(id)
   }
   return inPlaces(was.rules, out)
 }

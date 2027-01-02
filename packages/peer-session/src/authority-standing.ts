@@ -95,10 +95,10 @@ export function recoveryOf(regs: AuthorityRegisters, who: PrincipalId): Standing
 
 /** What the log holds of `who`, as told to `who` alone. */
 export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, who: PrincipalId, nowMs: number): LogStanding {
-  const device = deviceSubjectOf(who), mine = new Set(subjectsOf(authorityStateOf(genesis, regs), device, nowMs)), waits = regs.joinRequests.get(who)
+  const state = authorityStateOf(genesis, regs), device = deviceSubjectOf(who), mine = new Set(subjectsOf(state, device, nowMs)), waits = regs.joinRequests.get(who)
   mine.delete(ANYONE)
   mine.delete(SIGNED_IN)
-  const approval = approvalByProposal(regs, who), g = regs.guardians, guard = g?.guardians.find(x => x.principalHex === who)
+  const approval = approvalByProposal(state, who), g = regs.guardians, guard = g?.guardians.find(x => x.principalHex === who)
   const accountId = regs.accountOf(who) ?? waits?.accountId ?? null, worker = workerOf(regs, who)
   return {
     reads: capable(genesis, regs, who, 'read', PAGE, nowMs),

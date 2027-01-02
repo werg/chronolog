@@ -38,7 +38,7 @@ export interface LogRuled {
   readonly id: RowId
   /** Null: it is in force. Else whoever decides there is asked, and then it is. */
   readonly proposal: LogProposalResult | null
-  /** What can't be taken back any more (`ruleWarnings`, which tells it beforehand). */
+  /** What can't be taken back any more, and where too few are there to agree (`ruleWarnings`, which tells it beforehand). */
   readonly warnings: readonly string[]
 }
 
@@ -104,11 +104,13 @@ export class LogRules {
    *
    *     await app.rule({ at: 'games/7', may: ['govern'], ways: [agree({ of: ['acct:ann', 'acct:ben', 'acct:eve'], need: 2, waitMs: 86_400_000 }), 'above'] })
    *
-   * Something that nobody can lift (no `ways`, or `fixed`) is written like any other: `ruleWarnings` tells it beforehand.
+   * Something that nobody can lift (no `ways`, or `fixed`) is written like any other: `ruleWarnings` tells it beforehand. So is one for which too few are there, and `warnings` says so.
    */
   async rule(rule: RuleParams, options: DecidedOptions = {}): Promise<LogRuled> {
     const says = ruleStatement(rule), { done, proposal } = await this.#sayAs([says], options)
-    return { id: rowIdOf(proposal?.proposalId ?? done!, 0), proposal, warnings: ruleWarnings(says) }
+    const { state, timeMs } = this.#session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
+    const warnings = ruleWarnings(says, { voters: enough => votersOf(state, says, enough, timeMs).length, signers: state.regs.signers.need ?? 1 })
+    return { id: rowIdOf(proposal?.proposalId ?? done!, 0), proposal, warnings }
   }
 
   /** End a rule: it takes what the rule itself asks for, too. */
@@ -125,14 +127,14 @@ export class LogRules {
    * `shortestWaitMs` is how soon anybody at all, from `/` down, can change who governs there or what runs there: what whoever joins is promised.
    */
   async whoDecides(held: Held, at: Place = '/'): Promise<WhoDecides> {
-    const { registers, timeMs } = this.#session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
+    const { registers, state, timeMs } = this.#session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
     return {
       shortestWaitMs: shortestWaitMs(registers, at),
       rules: rulesAsked(registers, held, at).map(({ id, at, may, ways, fixed }) => ({
         id, at, may, ...(fixed === undefined ? {} : { fixed }),
         ways: ways.map(way => {
           if (typeof way !== 'object') return { way }
-          const people = votersOf(registers, { at }, way.agree, timeMs, this.#parts.identity.id)
+          const people = votersOf(state, { id, at, may }, way.agree, timeMs, this.#parts.identity.id)
           return { way: 'agree' as const, agree: way.agree, people, need: fewest(decidingOf(way.agree, registers.signers.need ?? 1), people.length), waitMs: way.agree.waitMs ?? 0 }
         }),
       })),

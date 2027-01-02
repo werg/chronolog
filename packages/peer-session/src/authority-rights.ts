@@ -7,13 +7,13 @@ import {
 } from '@chronolog/authority'
 import {
   EVERYBODY, GONE, holdsAt, keyParty, NOT_HELD, ORG, packRow,
-  partyKey, personId, personParty, placeOf, Rights, rulesKey, setParty, SIGNED, topicKey, VISITORS, type Fact, type Party, type PartyRow,
+  partyKey, personParty, placeOf, Rights, rulesKey, setParty, SIGNED, topicKey, VISITORS, type Fact, type PartyRow,
   type RightsRefusal, type Source, type Subject,
 } from '@chronolog/authority/rights'
-import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
+import type { PrincipalId } from '@chronolog/canonical'
 import { isCircle } from '@chronolog/protocol'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
-import { capOf, inviteSet, knownWord, partyOf, powersOf, RegisterRows, rowsOf, SETS, targetAt, wordOf } from './authority-rows.js'
+import { capOf, inviteSet, knownWord, nameOf, partyOf, personIn, powersOf, RegisterRows, rowsOf, SETS, targetAt, wordOf } from './authority-rows.js'
 import { domainPrivacyAt, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
 import { keysChanged } from './layered-map.js'
 
@@ -88,15 +88,16 @@ function inCircleOf(state: AuthorityState, circle: string, principal: string): b
 /**
  * Until when `principal` may do what a statement takes (`Taken` of `authority-acts.ts`), by the rules in `met`, and which others that takes: `Rights.may`. `acts` are the
  * names that it is done under: who changes `registry:x` changes the registry, so a rule about either is asked. `from`: whose people are to be asked first.
+ * `proposed`: it is only to be proposed, so a rule that they meet by using a word is asked too.
  */
 export function mayTake(
-  state: AuthorityState, principal: string, { word, target, acts }: { readonly word: string; readonly target: string; readonly acts: readonly string[] }, at: number, met: readonly RowId[], from?: Place,
+  state: AuthorityState, principal: string, { word, target, acts }: { readonly word: string; readonly target: string; readonly acts: readonly string[] }, at: number, met: readonly RowId[], from?: Place, proposed = false,
 ): { readonly until: number; readonly asks: readonly RowId[] } {
   // Who waits to come in, and what works for somebody at a key group, have less than their rows say (`rightUntil`), and nobody's agreement gives them more
   const less = (state.guest?.device === principal && state.guest.waits !== undefined) || (targetKind(target) === 'keys' && bossOf(state, principal) !== undefined)
   if (less && rightUntil(state, principal, word, target) === NOT_HELD) return { until: NOT_HELD, asks: [] }
   const names = new Set(acts.flatMap(act => (act.includes(':') ? [act.slice(0, act.indexOf(':')), act] : [act])))
-  return state.rights.may(subjectOf(state, principal), wordOf(word), placeOf(target), at, met, from, [...names].map(act => wordOf(`act:${act}`)))
+  return state.rights.may(subjectOf(state, principal), wordOf(word), placeOf(target), at, met, from, [...names].map(act => wordOf(`act:${act}`)), proposed)
 }
 
 export const can = (state: AuthorityState, principal: string, cap: string, target: string, at: number): boolean => { const until = rightUntil(state, principal, cap, target); return until !== NOT_HELD && at <= until }
@@ -140,7 +141,7 @@ export function subjectsOf(state: AuthorityState, principal: string, at: number)
 export function holdersOf(state: AuthorityState, cap: string, target: string, at: number): readonly string[] {
   const word = knownWord(cap), circle = circleAt(target)
   if (circle !== null) return [...state.regs.circles.get(circle)?.keys() ?? []].map(deviceSubjectOf).filter(who => can(state, who, cap, target, at)).sort()
-  return word === undefined ? [] : [...state.rights.holders(word, placeOf(target), at).keys()].map(party => nameOf(state.regs, state.regs, party)).sort()
+  return word === undefined ? [] : [...state.rights.holders(word, placeOf(target), at).keys()].map(nameOf).sort()
 }
 
 /**
@@ -206,11 +207,11 @@ export interface Refused { readonly why: RightsRefusal['why']; /** By the name t
 export interface ChangeJudged { readonly refused: Refused | null; readonly asks: readonly RowId[] }
 /**
  * Whether what an entry makes of the registers is its author's to do: who has what afterwards that they hadn't, or hasn't any more. `same`: nobody. `met`: the rules that
- * enough have agreed by, to all of it. `from`: the place whose people are to be asked first.
+ * enough have agreed by, to all of it. `from`: the place whose people are to be asked first. `proposed`: as in `mayTake`.
  */
 export function judgeChange(
   genesis: AuthorityGenesis, regs: AuthorityRegisters, next: AuthorityRegisters,
-  by: { readonly author: PrincipalId; readonly along: readonly PrincipalId[]; readonly at: number; readonly evidence: readonly Evidence[]; readonly met: readonly RowId[]; readonly from?: Place },
+  by: { readonly author: PrincipalId; readonly along: readonly PrincipalId[]; readonly at: number; readonly evidence: readonly Evidence[]; readonly met: readonly RowId[]; readonly from?: Place; readonly proposed?: boolean },
 ): ChangeJudged | 'same' {
   const was = rowsOf(genesis, regs), is = rowsOf(genesis, next), written: RuleRow[] = [], ended: RuleRow[] = []
   for (const id of keysChanged(regs.rules, next.rules)) {
@@ -232,40 +233,13 @@ export function judgeChange(
   const facts = by.evidence.flatMap((e): Fact[] =>
     e.kind === 'in' ? [['shown', partyOf(e.subject), SETS.of(e.set)]]
       : e.kind === 'invited' ? [['shown', partyOf(e.subject), SETS.of(inviteSet(e.inviteId))]]
-        : [[e.kind, keyParty(e.device).slice(1), personId(e.account)]])
+        : [[e.kind, keyParty(e.device).slice(1), personIn(e.account)]])
   const { refused, asks } = new Rights(rows).gained({
-    author: keyParty(by.author).slice(1), along: by.along.map(id => keyParty(id).slice(1)), at: by.at, facts, edits, met: by.met, ...(by.from === undefined ? {} : { from: by.from }),
+    author: keyParty(by.author).slice(1), along: by.along.map(id => keyParty(id).slice(1)), at: by.at, facts, edits, met: by.met, proposed: by.proposed === true, ...(by.from === undefined ? {} : { from: by.from }),
   })
   return {
-    refused: refused === null ? null : { why: refused.why, who: refused.party === null ? null : nameOf(regs, next, refused.party), cap: capOf(refused.word), target: refused.place === '' ? PAGE : targetAt(refused.place) },
+    refused: refused === null ? null : { why: refused.why, who: refused.party === null ? null : nameOf(refused.party), cap: capOf(refused.word), target: refused.place === '' ? PAGE : targetAt(refused.place) },
     asks,
   }
-}
-const PERSON_NAMES = new WeakMap<AuthorityRegisters, ReadonlyMap<string, string>>()
-function personNamesOf(regs: AuthorityRegisters): ReadonlyMap<string, string> {
-  const map = PERSON_NAMES.get(regs)
-  if (map !== undefined) return map
-  const built = new Map<string, string>()
-  const note = (who: string): void => {
-    if (who.startsWith('acct:')) {
-      const id = personId(who.slice(5))
-      if (!built.has(id)) built.set(id, who)
-    }
-  }
-  for (const account of regs.accounts.values()) note(accountSubject(account))
-  for (const who of memberIndex(regs).memberOf.keys()) note(who)
-  for (const who of regs.worksFor.keys()) note(who)
-  PERSON_NAMES.set(regs, built)
-  return built
-}
-function nameOf(regs: AuthorityRegisters, next: AuthorityRegisters, party: Party): string {
-  const id = party.slice(1)
-  if (party[0] === '\x03') {
-    const raw = new Uint8Array(id.length)
-    for (let i = 0; i < id.length; i++) raw[i] = id.charCodeAt(i)
-    return `pid:${bytesToHex(raw)}`
-  }
-  if (party[0] === '\x01') return SETS.name(id.charCodeAt(0) | id.charCodeAt(1) << 8 | id.charCodeAt(2) << 16 | id.charCodeAt(3) << 24) ?? 'a set'
-  return personNamesOf(next).get(id) ?? (next === regs ? undefined : personNamesOf(regs).get(id)) ?? 'somebody'
 }
 const NOBODYS_ORG = packRow({ flags: ORG, sets: [], may: [] })

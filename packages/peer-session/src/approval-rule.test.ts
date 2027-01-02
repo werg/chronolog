@@ -257,7 +257,7 @@ describe('what a log lets change only with an approval', () => {
     for (const d of [phone, laptop]) expect(p.join(d, 'dora').ok).toBe(true)
     p.ok(owner, [ruleStatement({ at: 'source', may: ['bind'], ways: [agree({ of: [phone, laptop].map(k => `pid:${k.id}` as const), need: 1, together: true, from: HOME })] })])
     const asks = p.regs().ruleAt.get('source')!
-    const counts = (by: LogPrincipalIdentity, askedFrom = HOME) => metByEntry(p.regs(), asks, { by: by.id, says: [], along: [], approved: true, askedFrom }).length
+    const counts = (by: LogPrincipalIdentity, askedFrom = HOME) => metByEntry(p.state(), asks, { by: by.id, says: [], along: [], approved: true, askedFrom }).length
     expect([phone, laptop].map(d => counts(d))).toEqual([0, 0])
     // The owner confirms one of the two devices
     p.ok(owner, admitAs(phone.publicKeyHex, null, 'dora'))

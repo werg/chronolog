@@ -14,8 +14,9 @@
     "rust/core/rights/src/may.rs",
     "rust/core/rights/src/rows.rs",
     "rust/core/rights/src/state.rs",
+    "rust/core/rights/src/voters.rs",
     "rust/core/rights/src/wasm.rs"
   ],
-  "sourceSha256": "b570f8e5d5b7ee6ae956e236eb35cf37487552a59393513b04c374a6b64ff7f1",
-  "wasmSha256": "2ad988685b259c1a70ca99e17c66a5f9bca165bd9a23bbfeeff4dc63d2932aff"
+  "sourceSha256": "8367297d0b33f3f202ac8ba9679282345ec216b67cb320a69dba6cd7fa604d2e",
+  "wasmSha256": "3a59a5fcd7b86b89456fcbe1525f2a332fab0b2900abe43e480590fb9cc6381a"
 }

@@ -19,6 +19,7 @@ use crate::index::{self, empty, go_through, on_the_way, signs_in, untaken, IN};
 use crate::may::{named, reads, Asking, Counting, Given, Has, Question, Reach, Seat};
 use crate::rows::*;
 use crate::state::{Edits, Side, State};
+use crate::voters::{uses, voice, Seen};
 use alloc::{collections::BTreeSet, vec, vec::Vec};
 use chronolog_grants as grants;
 use core::cell::RefCell;
@@ -45,6 +46,8 @@ pub struct Change {
     pub met: Vec<Id>,
     /// The place whose people are to be asked first.
     pub from: Option<Vec<u8>>,
+    /// `Given::proposed`.
+    pub proposed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,8 +183,9 @@ impl Judge<'_> {
         }
     }
 
-    fn is_met(&self, id: &Id) -> bool {
-        self.met.borrow().contains(id)
+    /// Whether enough agreed by this rule, or the author meets it by using the word that it asks for.
+    fn is_met(&self, place: &[u8], rule: &Rule) -> bool {
+        self.met.borrow().contains(&rule.id) || (!self.c.proposed && uses(&self.before, &self.me, place, rule, self.c.at))
     }
     fn ask(&self, seat: Seat) {
         self.met.borrow_mut().push(seat.id);
@@ -190,7 +194,7 @@ impl Judge<'_> {
     fn find(&self, q: &Question) -> (i64, BTreeSet<Seat>) {
         let mut q = q.clone();
         q.but.extend(self.lifted.borrow().iter());
-        self.before.find(&self.me, &q, &Given { met: &self.met.borrow(), from: self.c.from.as_deref() })
+        self.before.find(&self.me, &q, &Given { met: &self.met.borrow(), from: self.c.from.as_deref(), proposed: self.c.proposed }, self.c.at)
     }
     /// Whether the author has one of these now, by the rules that are met.
     fn surely(&self, any: &[Question]) -> bool {
@@ -240,7 +244,7 @@ impl Judge<'_> {
     /// or with this word at `at` by another of its ways.
     fn takes(&self, w: Word, at: &[u8], place: &[u8], rule: &Rule) -> bool {
         let any = [Question { too: Some((place, rule)), ..Question::of(w, at, self.c.at) }];
-        if self.is_met(&rule.id) || self.surely(&any) {
+        if self.is_met(place, rule) || self.surely(&any) {
             return true;
         }
         let above = self.c.from.as_deref().is_some_and(|from| from != place && above(from, place)) && rule.ways.contains(&Way::Above);
@@ -326,10 +330,10 @@ impl Judge<'_> {
 
     /// Whether somebody else agreed too, whose word a rule of the page about who is let in asks for, or has to agree first.
     fn others(&self) -> bool {
-        let several = |w: &Way| matches!(w, Way::Agree { need, of, .. } if *need > 1 || *of > 0);
+        let several = |w: &Way| matches!(w, Way::Agree(a) if a.need > 1 || a.of > 0);
         let rules = self.before.rules(ROOT);
         let them: Vec<&Rule> = rules.iter().filter(|r| (r.about(ADMIT) || r.about(GOVERN)) && r.counts() && r.ways.iter().all(several)).collect();
-        if them.iter().any(|r| self.is_met(&r.id)) {
+        if them.iter().any(|r| self.is_met(ROOT, r)) {
             return true;
         }
         let Some(first) = them.first() else { return false };
@@ -488,7 +492,7 @@ impl Judge<'_> {
         }
 
         // Whether the author may touch it at all
-        let changed = old.flags ^ new.flags;
+        let changed = (old.flags ^ new.flags) & !KINDS;
         if !own && !evidence {
             if changed & BANNED != 0 {
                 self.door(&[ADMIT, MODERATE], ROOT, Some(who))?
@@ -600,7 +604,7 @@ impl Judge<'_> {
         }
         // The founder's rights are theirs: by the key that made the log, and once that is gone by any other of theirs
         let made = |k: &[u8; 32]| self.before.row(&Who::Key(*k)).flags & (FOUNDER | GONE) == FOUNDER;
-        let heir = || made(&self.c.author) || (Some(who) == self.me.person.as_ref() && matches!(who, Who::Person(p) if confirmed && !crate::index::keys_of(&self.before, p).iter().any(made)));
+        let heir = || made(&self.c.author) || (Some(who) == self.me.person.as_ref() && matches!(who, Who::Person(p) if confirmed && !index::theirs(&self.before, p).iter().any(|k| matches!(k, Who::Key(k) if made(k)))));
         let founder = old.flags & FOUNDER != 0 && !heir();
         // Also where everybody governs, and it would lose nothing: another's key is no longer the founder's
         if key && founder && old.whose != new.whose {
@@ -690,7 +694,7 @@ impl Judge<'_> {
                 let shown = self.c.facts.iter().any(|f| matches!(f, Fact::Shown { who: w, set } if (w == who || Some(w) == person.as_ref()) && reads(&self.before, *set, self.c.at)));
                 shown || ((signed_in || is.lent.is_some()) && person.is_some_and(|p| self.named(&p)))
             };
-            if self.is_met(&rule.id) || (rule.ways.contains(&Way::Named) && named()) {
+            if self.is_met(ROOT, rule) || (rule.ways.contains(&Way::Named) && named()) {
                 continue;
             }
             if !rule.counts() {
@@ -916,11 +920,19 @@ impl Judge<'_> {
     }
 
     /// The places of the rules in which somebody may have got a voice by this change, or lost one.
-    fn heard(&self, was: &Reach, is: &Reach, other: bool) -> BTreeSet<Vec<u8>> {
+    fn heard(&self, who: &Who, was: &Seen, is: &Seen, other: bool) -> BTreeSet<Vec<u8>> {
         if self.everywhere {
             return self.before.ruled(ROOT).into_iter().collect();
         }
         let mut places = BTreeSet::new();
+        for set in was.own().chain(is.own()) {
+            places.extend(index::counting_set(&self.before, set))
+        }
+        // Whoever has another key has no other voice, but for the one that this key had or has alone
+        if was.voice == is.voice && is.voice != *who {
+            return places;
+        }
+        let (was, is) = (&was.reach, &is.reach);
         for (set, _) in was.sets.iter().chain(&is.sets).filter(|s| other || !was.sets.contains(s) || !is.sets.contains(s)) {
             places.extend(index::counting_set(&self.before, *set))
         }
@@ -955,31 +967,46 @@ impl Judge<'_> {
                 Fact::Asked { key, .. } => sure && *who == Who::Key(*key),
                 Fact::Shown { who: w, .. } => w == who,
             });
-            let (was, is) = (self.before.reach(who), self.after.reach(who));
-            // A person counts once, whichever key speaks: a key that goes takes no voice away, and one that is made theirs has one
-            let same = matches!(who, Who::Key(_)) && was.person == is.person;
-            // Everybody may leave, and take back their own keyring, which counts as they do (`voter`); so may the keyring itself. Whether
-            // there are enough without them is looked at at the end
-            let row = self.before.row(who);
-            let ring = row.flags & KEYRING != 0 && (*who == Who::Key(self.c.author) || (self.me.flags & UNCONFIRMED == 0 && self.is_mine(row.whose)));
-            let leaves = self.me.person.as_ref() == Some(who) || ring;
-            if evidence || (leaves && is.gone) || (same && !matches!(was.person, Some(Who::Key(_)))) || (is.gone && is.flags & ACTS != 0) {
+            let (old, new) = (self.before.row(who), self.after.row(who));
+            // What kind of account it is changes nobody: one that is new here has been of that kind before
+            let kind = (old.flags | new.flags) & HOSTED;
+            let (was, is) = (Seen::known(&self.before, who, kind), Seen::known(&self.after, who, kind));
+            // A person counts once, whichever key speaks: a key that goes takes no voice away but the one by which a rule names it, and one that is made theirs
+            // has one. A keyring that they make themselves is no more than they are, and one that only brings them back says nothing anywhere
+            let passed = matches!(who, Who::Key(_)) && was.voice != is.voice;
+            let keyring = new.flags & KEYRING != 0 && new.whose.is_some();
+            let confirmed = self.me.flags & UNCONFIRMED == 0;
+            // Everybody may leave, and take back a key or a keyring of their own; so may that key itself. Whether there are enough without them is looked at
+            // at the end
+            let theirs = old.flags & (ACTS | KEYRING) != 0 && (*who == Who::Key(self.c.author) || (confirmed && self.is_mine(old.whose)));
+            let leaves = self.me.person.as_ref() == Some(who) || theirs;
+            if evidence || (leaves && is.reach.gone) || (passed && keyring && confirmed && old.whose.is_none() && voice(&self.before, &Who::Key(self.c.author)) == is.voice) {
                 continue;
             }
             // Nobody has a voice by an invitation before they take it, so whoever may take it back asks nobody
             let untaken = matches!(who, Who::Set(n) if untaken(&self.before, *n));
             // A key that is somebody else's now takes one voice and gives another
-            let passed = matches!(who, Who::Key(_)) && was.person != is.person;
-            let other = passed || was.gone != is.gone || was.lacks != is.lacks || was.lent.is_some() || is.lent.is_some();
-            for place in self.heard(&was, &is, other) {
+            let (a, b) = (&was.reach, &is.reach);
+            let other = passed || a.gone != b.gone || a.lacks != b.lacks || a.lent.is_some() || b.lent.is_some();
+            // The person whose key it was and is
+            let person = (!passed && is.voice != *who).then(|| Seen::of(&self.before, &is.voice));
+            for place in self.heard(who, &was, &is, other) {
                 for rule in self.before.rules(&place).iter().filter(|r| r.counts()) {
                     // (by the rules as they stand: a change of them is judged by itself)
-                    let moves = |whom: &[Whom]| {
-                        let (a, b) = (index::counted(&self.before, &was, whom, &place), index::counted(&self.before, &is, whom, &place));
+                    let moves = |way: &Way, whom: &[Whom]| {
+                        let Way::Agree(agree) = way else { return false };
+                        let until = |seen: &Seen| match &person {
+                            // By the signatures of one entry each key that is named is one
+                            Some(_) if agree.is(TOGETHER) => seen.named(whom),
+                            Some(person) => person.counted(&self.before, whom, &place).max(seen.named(whom)),
+                            None => seen.counted(&self.before, whom, &place),
+                        };
+                        let (a, b) = (until(&was), until(&is));
+                        let silent = passed && keyring && (new.flags & KEPT != 0 || (new.flags & PASSKEY == 0 && agree.keys & BY_CODE == 0 && is.named(whom) < at));
                         // In or out: one voice less is a majority for others, and one that is missing blocks a vote
-                        !(untaken && b <= a) && (b >= at || a >= at) && (a != b || passed) && !(leaves && b < a)
+                        !(silent || untaken && b <= a) && (b >= at || a >= at) && (a != b || passed) && !(leaves && b < a)
                     };
-                    if rule.ways.iter().flat_map(|w| w.voices()).any(moves) && !nobody(who) && !self.takes(GOVERN, &place, &place, rule) {
+                    if rule.ways.iter().any(|way| way.voices().iter().any(|whom| moves(way, whom))) && !nobody(who) && !self.takes(GOVERN, &place, &place, rule) {
                         return no(Why::Voice, Some(who), rule.first(), &place);
                     }
                 }
@@ -1060,7 +1087,9 @@ impl Judge<'_> {
     }
     /// Whether what `who` gets is given to those whom a rule names: to them, to a set that they are in, or (`itself`) to one of them by name.
     fn meant(&self, to: u32, who: &Who, is: &Reach, itself: bool) -> bool {
-        let among = itself && to > INVITED && is.sets.iter().any(|s| s.0 == to);
+        // (a rule may mean somebody by one of their keys)
+        let by_key = |p: &[u8; 32]| index::theirs(&self.after, p).iter().map(|k| self.after.row(k)).any(|k| k.flags & ACTS != 0 && k.sets.iter().any(|s| s.0 == to));
+        let among = itself && to > INVITED && (is.sets.iter().any(|s| s.0 == to) || matches!(who, Who::Person(p) if by_key(p)));
         match who {
             Who::Set(n) => {
                 let in_it = |s: u32| s == *n || self.after.reach(&Who::Set(s)).sets.iter().any(|o| o.0 == *n);

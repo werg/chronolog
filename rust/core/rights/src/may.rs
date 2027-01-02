@@ -1,6 +1,7 @@
 //! What somebody may do: their rows and those of all sets they are in, however deep, under the rules on the way to a place.
 use crate::rows::*;
 use crate::state::Side;
+use crate::voters::uses;
 use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, rc::Rc, vec::Vec};
 use chronolog_grants::{self as grants, is_above, Asked};
 use core::cmp::Reverse;
@@ -69,6 +70,8 @@ pub struct Asking {
 pub struct Given<'a> {
     pub met: &'a [Id],
     pub from: Option<&'a [u8]>,
+    /// It is only to be proposed: a rule that whoever acts meets by using a word is asked like any other, so that there is a ballot in which they say yes.
+    pub proposed: bool,
 }
 
 /// A rule that somebody still has to meet, in the order of `asks`: by place from `/` down, and then by id. Of places that are as far down the name decides.
@@ -149,6 +152,17 @@ impl Asking {
     }
 }
 
+/// These rules, and those on the way that whoever acts meets by using the word that they have.
+pub fn with_used(side: &Side, r: &Reach, asking: &Asking, met: &[Id], now: i64) -> Vec<Id> {
+    let mut all = met.to_vec();
+    for (place, rule) in asking.rules.iter().chain(&asking.heads) {
+        if !all.contains(&rule.id) && uses(side, r, place, rule, now) {
+            all.push(rule.id)
+        }
+    }
+    all
+}
+
 /// Whom a question is about: somebody of the log, or somebody as a row would make them that is not there. So whoever is about to come in is judged by the
 /// same rules, and so is all that one role gives, whoever has it.
 pub enum Subject {
@@ -189,10 +203,10 @@ impl Side<'_> {
                 if row.flags & ACTS != 0 {
                     let mut p = self.reach(&Who::Person(row.whose.unwrap_or_default()));
                     p.flags |= row.flags;
-                    p.lacks = if row.flags & UNCONFIRMED != 0 { UNCONFIRMED_LACKS } else { 0 };
+                    p.lacks = lacks(row.flags);
                     return p;
                 }
-                r.lacks = if row.flags & KEPT != 0 { KEPT_LACKS } else { 0 };
+                r.lacks = lacks(row.flags);
                 self.own(&mut r, who, &row)
             }
             Who::Person(_) => {
@@ -205,22 +219,24 @@ impl Side<'_> {
                 self.own(&mut r, who, &row)
             }
         }
-        // Everything these sets are in. A set found again with a later end is gone through again
-        let mut i = 0;
-        while i < r.sets.len() {
-            let (set, until) = r.sets[i];
-            i += 1;
-            let row = self.row(&Who::Set(set));
-            for (above, end) in row.sets.iter() {
-                put_in(&mut r.sets, &mut i, *above, until.min(*end))
-            }
-        }
+        self.go_up(&mut r.sets);
         for (set, until) in &r.sets {
             for p in &self.row(&Who::Set(*set)).may {
                 r.has.push(Has { row_until: p.until, via: *set, power: Power { until: p.until.min(*until), ..p.clone() } })
             }
         }
         r
+    }
+    /// Everything that these sets are in, too. A set found again with a later end is gone through again.
+    pub fn go_up(&self, sets: &mut Vec<(u32, i64)>) {
+        let mut i = 0;
+        while i < sets.len() {
+            let (set, until) = sets[i];
+            i += 1;
+            for (above, end) in self.row(&Who::Set(set)).sets.iter() {
+                put_in(sets, &mut i, *above, until.min(*end))
+            }
+        }
     }
     fn own(&self, r: &mut Reach, who: &Who, row: &Row) {
         r.person = Some(who.clone());
@@ -288,13 +304,13 @@ impl Side<'_> {
     /// The same for acts that are done by a word: whoever has the word may, or whom a rule about one of these acts lets.
     pub fn may_act(&self, r: &Reach, w: Word, acts: &[Word], at: &[u8], g: &Given, now: i64) -> (i64, Vec<Id>) {
         let words = core::iter::once(w).chain(acts.iter().copied()).collect();
-        let (until, asks) = self.find(r, &Question { words, ..Question::of(w, at, now) }, g);
+        let (until, asks) = self.find(r, &Question { words, ..Question::of(w, at, now) }, g, now);
         (until, asks.into_iter().map(|s| s.id).collect())
     }
     /// What a rule decides is a power of its own beside those that somebody has: its words, at its place, without end. It adds nothing to theirs, and has to
     /// pass what is asked as any other. If nothing is enough, each rule that could agree is tried as if it had: those at `g.from` first, then the lowest,
-    /// then by id. So the answer is the same on all devices.
-    pub fn find(&self, r: &Reach, q: &Question, g: &Given) -> Found {
+    /// then by id. So the answer is the same on all devices. A rule that asks for one who has a word is met by whoever acts and has it at `now` (`voters::uses`), unless it is only to be proposed.
+    pub fn find(&self, r: &Reach, q: &Question, g: &Given, now: i64) -> Found {
         let mut asking = self.asked_for(&q.words, q.at);
         asking.rules.retain(|(_, rule)| !q.but.contains(&rule.id));
         if let Some((place, rule)) = q.too {
@@ -302,11 +318,13 @@ impl Side<'_> {
                 asking.rules.push((place.to_vec(), rule.clone()))
             }
         }
+        let met = if g.proposed { g.met.to_vec() } else { with_used(self, r, &asking, g.met, now) };
+        let g = &Given { met: &met, from: g.from, proposed: g.proposed };
         let mut ways = self.rows(r, q, &asking, g);
         for (place, rule) in asking.rules.iter().filter(|(place, rule)| rule.counts() && q.words.iter().any(|w| rule.about(*w)) && q.reaches(depth(place))) {
             let (mut met, new) = (g.met.to_vec(), !g.met.contains(&rule.id));
             met.push(rule.id);
-            if let Some(mut needs) = asking.needs(depth(place), rule.about(GOVERN), &Given { met: &met, from: g.from }) {
+            if let Some(mut needs) = asking.needs(depth(place), rule.about(GOVERN), &Given { met: &met, from: g.from, proposed: g.proposed }) {
                 if new {
                     needs.insert(Seat::of(place, rule));
                 }
@@ -336,7 +354,7 @@ impl Side<'_> {
             let mut until = p.until;
             if let Some(boss) = &r.lent {
                 let met: Vec<Id> = g.met.iter().copied().chain(needs.iter().map(|s| s.id)).collect();
-                let Some((theirs, more)) = best(self.rows(boss, q, asking, &Given { met: &met, from: g.from }), q.least) else { continue };
+                let Some((theirs, more)) = best(self.rows(boss, q, asking, &Given { met: &met, from: g.from, proposed: g.proposed }), q.least) else { continue };
                 until = until.min(theirs);
                 needs.extend(more)
             }
@@ -401,9 +419,13 @@ pub fn governs(r: &Reach) -> i64 {
     }
     r.has.iter().filter(|h| governs_page(&h.power)).map(|h| h.power.until).max().unwrap_or(NOT_HELD)
 }
-/// Until when somebody is in a set.
-pub fn within(r: &Reach, set: u32) -> i64 {
-    if r.gone { NOT_HELD } else { r.sets.iter().find(|s| s.0 == set).map_or(NOT_HELD, |s| s.1) }
+/// What a key with these flags lacks, whatever its person has.
+pub fn lacks(flags: u16) -> u32 {
+    match flags & (ACTS | UNCONFIRMED | KEPT) {
+        f if f & ACTS != 0 => if f & UNCONFIRMED != 0 { UNCONFIRMED_LACKS } else { 0 },
+        f if f & KEPT != 0 => KEPT_LACKS,
+        _ => 0,
+    }
 }
 fn put_in(sets: &mut Vec<(u32, i64)>, i: &mut usize, set: u32, until: i64) {
     match sets.iter().position(|s| s.0 == set) {

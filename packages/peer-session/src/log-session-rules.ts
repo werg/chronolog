@@ -3,7 +3,7 @@
  * and how long it takes at least before something is different. It reads and writes rules and judges nothing: whether an act passes say the rights
  * module (`authority-rights.ts`) and whoever counts (`authority-decides.ts`).
  */
-import { ACTS, agreesOf, ENTERS, governsItself, ruleProblem, sealed, wayTo, type Enough, type Held, type Place, type RowId, type Rule, type RuleRow, type Way } from '@chronolog/authority'
+import { ACTS, agreesOf, decidingOf, ENTERS, fewest, governsItself, ruleProblem, sealed, wayTo, type Enough, type Held, type Place, type RowId, type Rule, type RuleRow, type Way } from '@chronolog/authority'
 import { rulesOnTheWay, type RuleRegisters } from './authority-acts.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
 
@@ -90,11 +90,17 @@ export function ruleStatement({ instead, ...given }: RuleParams): Extract<Author
   return { relation: 'rule', ...rule, ...(instead === undefined ? {} : { instead }) }
 }
 
-/** What somebody should know before they write `rule`, since it can't be taken back or may shut them out. It is theirs to write all the same. */
-export function ruleWarnings(rule: Rule): readonly string[] {
+/** Who is there for a rule: how many count by each of its ways, and how many of the log's signers it takes for a step. */
+export interface PeopleThere { readonly voters: (enough: Enough) => number; readonly signers: number }
+/** What somebody should know before they write `rule`, since it can't be taken back or may shut them out, or too few are there to meet it. It is theirs to write all the same. */
+export function ruleWarnings(rule: Rule, there?: PeopleThere): readonly string[] {
   const out: string[] = [], root = rule.at === TOP, people = agreesOf(rule)
   if (sealed(rule)) out.push(root ? 'Nobody can ever lift this.' : 'Only whoever governs above can lift this.')
   else if (rule.fixed === true) out.push(root ? 'Nobody can ever change or end this rule.' : 'Only whoever governs above can change or end this rule.')
+  if (there !== undefined) for (const enough of people) {
+    const count = there.voters(enough), need = fewest(decidingOf(enough, there.signers), count)
+    if (need > count) out.push(`As things are nobody can agree by it: it takes ${need}, and ${count === 0 ? 'nobody counts' : count === 1 ? 'one person counts' : `${count} count`} there.`)
+  }
   if (!governsItself(rule) || rule.ways.length !== people.length || people.length === 0) return out
   if (people.every(({ of, need }) => need === 1 && of.length === 1 && /^(?:acct|pid):/u.test(of[0]!))) out.push('One person alone decides about all rules there.')
   return out

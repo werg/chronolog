@@ -1853,6 +1853,8 @@ function claimsOf(b: BindRegister): string[] {
 
 /** What an agent's account looks like: its issuer names it `agent:` or `mcp:` (a hosted connection). */
 const AGENT_ACCOUNT = /^(?:agent|mcp):/u
+/** Whether an account is that of an agent which a host runs, as its name says. */
+export const isHostedAccount = (account: string): boolean => AGENT_ACCOUNT.test(account)
 
 const MEMBERS = new WeakMap<MemberRegisters, { readonly of: readonly unknown[]; readonly members: ReturnType<typeof nextMembers> }>()
 const memberSources = (r: MemberRegisters): readonly (ReadonlyMap<string, unknown> | ReadonlySet<string>)[] =>
@@ -3269,6 +3271,8 @@ interface Decided {
   readonly met: readonly RowId[]
   /** Whose people are to be asked first, where several could be. */
   readonly from?: Place
+  /** It is being opened: a rule that whoever makes it meets by using a word gets its ballot too, in which their voice counts. So an app that proposes does it whatever a rule asks for. */
+  readonly opens?: true
   /** The keyring of the person whom it lets in again, where that one agreed. */
   readonly keyring?: PrincipalId
 }
@@ -3287,7 +3291,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, en
   if (!applied.ok) return applied
   const next = applied.registers
   if (applied.asks.length > 0) {
-    const met = decidesOf(check).metByEntry(regs, applied.asks, entry), left = applied.asks.filter(id => !met.includes(id))
+    const met = decidesOf(check).metByEntry(authorityStateOf(genesis, regs), applied.asks, entry), left = applied.asks.filter(id => !met.includes(id))
     if (left.length > 0 && !decidesAlone(genesis, regs, entry, left, assertions, nowMs, check)) return asksFor(regs, left, assertions)
     decidedBy(regs, next, applied.made, applied.asks)
   }
@@ -3304,12 +3308,12 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, en
 /** A proposal as it is opened, with the voice of whoever makes it where that counts. */
 function proposed(genesis: AuthorityGenesis, regs: AuthorityRegisters, by: PrincipalId, ballots: readonly ProposalBallot[], of: Pick<ProposalRegister, 'assertions' | 'nonce' | 'expiresAtMs' | 'fallback'>, nowMs: number, check: AuthorityCheck | undefined): ProposalRegister {
   const who = approverKey(regs, by), p: ProposalRegister = { ...of, proposer: by, proposerKey: who, at: lowestAbove(ballots.map(ballot => ballot.at)), proposedAtMs: nowMs, ballots, voices: {} }
-  const guest = decidesOf(check).isGuest(genesis, regs, p, by), says = decidesOf(check).voiceRefused(genesis, regs, p, by, nowMs) === null
+  const state = authorityStateOf(genesis, regs), guest = decidesOf(check).isGuest(state, p, by), says = decidesOf(check).voiceRefused(state, p, by, nowMs) === null
   return { ...p, ...(guest ? { guest: true } : {}), voices: says ? { [who]: { by: [by], says: 'yes' } } : {} }
 }
 /** Whether the author's own voice is enough for these rules, at once: then there is nothing to propose. So somebody with `admit` lets people in where a rule asks one such voice. */
 function decidesAlone(genesis: AuthorityGenesis, regs: AuthorityRegisters, { id, by }: Stated, rules: readonly RowId[], assertions: readonly Said[], nowMs: number, check: AuthorityCheck | undefined): boolean {
-  const ballots = decidesOf(check).ballotsOf(genesis, regs, id, rules, by)
+  const ballots = decidesOf(check).ballotsOf(authorityStateOf(genesis, regs), id, rules, by)
   if ('code' in ballots) return false
   const now = countedNow(genesis, regs, proposed(genesis, regs, by, ballots, { assertions, nonce: id, expiresAtMs: nowMs }, nowMs, check), nowMs, check)
   return now !== null && now.dueMs !== null && now.dueMs <= nowMs
@@ -3342,7 +3346,7 @@ function countAnew(genesis: AuthorityGenesis, next: AuthorityRegisters, nowMs: n
 const open = ({ passed: _, ...p }: ProposalRegister): ProposalRegister => p
 /** A proposal as its voices count now, and when it is due; null where a ballot hasn't passed, and altogether where one was refused. */
 function countedNow(genesis: AuthorityGenesis, regs: AuthorityRegisters, was: ProposalRegister, nowMs: number, check: AuthorityCheck | undefined): { readonly p: ProposalRegister; readonly dueMs: number | null } | null {
-  const p = decidesOf(check).counted(genesis, regs, was, nowMs)
+  const p = decidesOf(check).counted(authorityStateOf(genesis, regs), was, nowMs)
   return p === null ? null : { p, dueMs: decidesOf(check).dueMs(regs, p) }
 }
 
@@ -3357,7 +3361,7 @@ function goOn(genesis: AuthorityGenesis, next: AuthorityRegisters, id: string, e
     if (!made.ok) return failed(made)
     if (made.asks.length > 0) {
       // Another rule holds it back by now: those whom that one names are asked too, and what they said already counts
-      const more = decidesOf(check).alsoAsked(genesis, next, id, now.p, made.asks)
+      const more = decidesOf(check).alsoAsked(authorityStateOf(genesis, next), id, now.p, made.asks)
       if ('code' in more) return failed(reject(more.code, more.reason))
       if (more === now.p) return failed(asksFor(next, made.asks, now.p.assertions))
       next.proposals.set(id, { ...more, at: lowestAbove(more.ballots.map(ballot => ballot.at)) })
@@ -3392,7 +3396,7 @@ function goOn(genesis: AuthorityGenesis, next: AuthorityRegisters, id: string, e
  * voice made it pass, or of all who said yes the one with the lowest id.
  */
 function carried(genesis: AuthorityGenesis, regs: AuthorityRegisters, id: string, p: ProposalRegister, entry: Stated, nowMs: number, check: AuthorityCheck | undefined): Applied {
-  const counts = (key: PrincipalId): boolean => mayAgree(regs, key) && !decidesOf(check).isGuest(genesis, regs, p, key)
+  const state = authorityStateOf(genesis, regs), counts = (key: PrincipalId): boolean => mayAgree(regs, key) && !decidesOf(check).isGuest(state, p, key)
   const yes = Object.values(p.voices).flatMap(({ by, says }) => (says === 'yes' ? by.filter(counts) : [])).sort(), proposer = isJoined(regs, p.proposer) ? [p.proposer] : []
   const by = p.assertions.every(a => a.relation === 'approve_join') ? [...new Set([...yes, ...proposer])] : [...proposer, ...(yes.includes(entry.by) ? [entry.by] : []), ...yes].slice(0, 1)
   // A device that its person's own keyring let in comes back through that
@@ -3704,7 +3708,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   const allowed = (taken: Taken): { readonly until: number; readonly asks: readonly RowId[] } => {
     const { word, target } = taken, group = target.startsWith('keys:') ? target.slice('keys:'.length) : null
     if (group !== null && (isCircle(group) || bossOf(before, me) !== undefined) && !can(before, me, word, target, at)) return { until: NOT_HELD, asks: [] }
-    return group !== null && isCircle(group) ? { until: NEVER, asks: [] } : mayTake(before, me, taken, at, agreed, decided?.from)
+    return group !== null && isCircle(group) ? { until: NEVER, asks: [] } : mayTake(before, me, taken, at, agreed, decided?.from, decided?.opens)
   }
   /** Whether the author has this without anybody else. */
   const holds = (word: string, target: string = PAGE): boolean => { const { until, asks } = allowed({ word, target, acts: [] }); return asks.length === 0 && until !== NOT_HELD && at <= until }
@@ -4500,17 +4504,17 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           const id = proposalIdOf(genesis.logId, a.nonce, a.assertions)
           if (next.proposals.has(id)) return reject('AUTHORITY_MALFORMED', 'this proposal is already pending')
           // Anybody who is let in may propose. What it takes follows from who does it: its maker if they can, else one who counts and can
-          const judge = (key: PrincipalId) => judgeProposed(genesis, regs, key, a.assertions, { proposal: id, met: [], ...(a.at === undefined ? {} : { from: a.at }) }, entry, nowMs, check)
+          const judge = (key: PrincipalId) => judgeProposed(genesis, regs, key, a.assertions, { proposal: id, met: [], opens: true, ...(a.at === undefined ? {} : { from: a.at }) }, entry, nowMs, check)
           let tried = judge(author)
           if (!tried.ok && tried.code === 'AUTHORITY_UNAUTHORIZED') {
-            for (const key of decides().standIns(regs)) {
+            for (const key of decides().standIns(before)) {
               const as = judge(key)
               if (as.ok && as.asks.length > 0) { tried = as; break }
             }
           }
           if (!tried.ok) return reject(tried.code, `what is proposed: ${tried.reason}`)
           if (tried.asks.length === 0) return reject('AUTHORITY_NOTHING_ASKED', 'this takes nobody else: do it')
-          const ballots = a.fallback === true ? decides().fallbackBallots(regs, id, a.assertions, author) : decides().ballotsOf(genesis, regs, id, tried.asks, author)
+          const ballots = a.fallback === true ? decides().fallbackBallots(before, id, a.assertions, author) : decides().ballotsOf(before, id, tried.asks, author)
           if ('code' in ballots) return reject(ballots.code, ballots.reason)
           // Those who stand by take the place of the people of one rule, and of no other
           const other = a.fallback === true ? tried.asks.filter(rule => rule !== ballots[0]!.rule) : []
@@ -4527,14 +4531,14 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (nowMs > lapsesMs(p)) return reject('AUTHORITY_PROPOSAL_EXPIRED', 'the proposal lapsed')
           if (a.says === 'stop') {
             if (p.passed === undefined) return reject('AUTHORITY_PROPOSAL_WAITS', 'nothing is decided yet that could be stopped: say no')
-            const stops = decides().stopsOf(regs, p, author, nowMs)
+            const stops = decides().stopsOf(before, p, author, nowMs)
             if ('code' in stops) return reject(stops.code, stops.reason)
             for (const [key, { atMs }] of [...next.stops]) if (nowMs > atMs + decides().STOPS_MS) next.stops.delete(key)
             for (const { key, who } of stops) next.stops.set(key, { who: [...new Set([...next.stops.get(key)?.who ?? [], who])].sort(), atMs: nowMs })
             next.proposals.delete(a.proposalId)
             break
           }
-          const refused = decides().counted(genesis, regs, p, nowMs) === null ? { code: 'AUTHORITY_PROPOSAL_EXPIRED' as const, reason: 'no voice on it counts any more' } : decides().voiceRefused(genesis, regs, p, author, nowMs)
+          const refused = decides().counted(before, p, nowMs) === null ? { code: 'AUTHORITY_PROPOSAL_EXPIRED' as const, reason: 'no voice on it counts any more' } : decides().voiceRefused(before, p, author, nowMs)
           if (refused !== null) return reject(refused.code, refused.reason)
           const said = Object.hasOwn(p.voices, who) ? p.voices[who] : undefined
           const also = said !== undefined && sameValue(said.says, a.says) ? said.by.filter(d => d !== author).slice(-7) : []
@@ -5262,7 +5266,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     if (fromOf(m.group) !== null) evidence.push({ kind: 'in', subject: m.member, set: m.group })
   }
   for (const [was, is] of parts) {
-    const judged = judgeChange(genesis, was, is, { author, along: entry.along.map(id => bytesToHex(id) as PrincipalId), at, evidence, met: agreed, ...(decided?.from === undefined ? {} : { from: decided.from }) })
+    const judged = judgeChange(genesis, was, is, { author, along: entry.along.map(id => bytesToHex(id) as PrincipalId), at, evidence, met: agreed, proposed: decided?.opens === true, ...(decided?.from === undefined ? {} : { from: decided.from }) })
     if (judged === 'same') {
       // What is so already may be said again, and by nobody whom the log doesn't know
       if (isJoined(regs, author) || isJoined(next, author) || !ruled.some(a => BY_EFFECT.has(a.relation))) continue

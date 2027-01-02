@@ -11,7 +11,7 @@ import type { AuthorityCheck } from './authority-sources.js'
 import { speaksFor } from './authority-voters.js'
 import {
   AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, replayAuthority, signJoinAttestation,
-  type AuthorityAssertion, type AuthorityGenesis, type KeyLimit,
+  type AuthorityAssertion, type AuthorityGenesis, type AuthorityState, type KeyLimit,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
@@ -44,8 +44,8 @@ export const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
 export const quorumRule = (need: number, { of = ['has:govern'], may = ['govern'], ...more }: { readonly of?: readonly Who[]; readonly may?: readonly Held[] } & Partial<Omit<Enough, 'of' | 'need'>> = {}): RuleParams =>
   ({ at: '/', may, ways: [agree({ of, need, ...more })] })
 /** For whom a key speaks where several decide together who governs the log: its person, or itself. Null: for nobody, or nobody has to agree. */
-export const speaksAs = (regs: AuthorityRegisters, keyOrId: string): string | null =>
-  [...regs.rules.values()].filter(rule => rule.at === '/' && rule.may.includes('govern')).flatMap(rule => agreesOf(rule).flatMap(enough => speaksFor(regs, rule, enough, principalOf(keyOrId), [], regs.timeMs) ?? []))[0] ?? null
+export const speaksAs = (state: AuthorityState, keyOrId: string): string | null =>
+  [...state.regs.rules.values()].filter(rule => rule.at === '/' && rule.may.includes('govern')).flatMap(rule => agreesOf(rule).flatMap(enough => speaksFor(state, rule, enough, principalOf(keyOrId), [], state.regs.timeMs) ?? []))[0] ?? null
 
 /** All the code that a fold of the rules can ask for, as a service has it. */
 export const wholeCheck: AuthorityCheck = { ...shownCheck(() => null), decides: Decides }

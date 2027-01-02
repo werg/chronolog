@@ -33,7 +33,7 @@ import {
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import { quorumRule, speaksAs, wholeCheck } from '../../peer-session/src/authority-page.fixture.js'
-import { approverKey } from '../../peer-session/src/datalog-authority.js'
+import { approverKey, authorityStateOf } from '../../peer-session/src/datalog-authority.js'
 
 const LOG = 'e'.repeat(64)
 /** What a device doesn't have yet that only signed in as somebody, until more than the host's word says it is theirs. */
@@ -405,7 +405,7 @@ describe('governing by agreement (Layer 3)', () => {
           expect(res.ok).toBe(member.has(s.by) && !gated)
           if (res.ok) guests.add(5 + s.spare)
           if (member.has(s.by) && gated) expect(res).toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
-          expect(speaksAs(regs, spare.id)).toBe(null)
+          expect(speaksAs(authorityStateOf(genesis, regs), spare.id)).toBe(null)
         } else {
           const i = s.device + 1
           if (!member.has(i)) continue
@@ -423,10 +423,10 @@ describe('governing by agreement (Layer 3)', () => {
 
       // The approver view agrees with the evaluator (`admit`, for a member), and with the model
       for (const [i, d] of actors.entries()) {
-        expect(speaksAs(regs, d.id) !== null, `actor ${i}`).toBe(capable(genesis, regs, d.id, 'admit', 'page', t))
-        expect(speaksAs(regs, d.id) !== null).toBe(member.has(i))
+        expect(speaksAs(authorityStateOf(genesis, regs), d.id) !== null, `actor ${i}`).toBe(capable(genesis, regs, d.id, 'admit', 'page', t))
+        expect(speaksAs(authorityStateOf(genesis, regs), d.id) !== null).toBe(member.has(i))
       }
-      expect(new Set(actors.flatMap(d => speaksAs(regs, d.id) ?? [])).size).toBe(accounts(member))
+      expect(new Set(actors.flatMap(d => speaksAs(authorityStateOf(genesis, regs), d.id) ?? [])).size).toBe(accounts(member))
       const replayed = replayAuthority(genesis, history, wholeCheck)
       expect(replayed.rejected).toBe(0)
       expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(regs.toRecord()))
@@ -445,7 +445,7 @@ describe('governing by agreement (Layer 3)', () => {
       }
       expect(submit(owner, [...admitAs(admin.id, 'admin', 'acct:x'), ruleStatement(quorumRule(threshold, { of: ['has:admit'] }))])).toBe('ok')
       expect(submit(admin, admitAs(spare.publicKeyHex, 'admin', 'acct:fresh'))).toBe(threshold === 1 ? 'ok' : 'AUTHORITY_RULE_ASKS')
-      expect(speaksAs(regs, spare.id)).toBe(threshold === 1 ? 'acct:acct:fresh' : null)
+      expect(speaksAs(authorityStateOf(genesis, regs), spare.id)).toBe(threshold === 1 ? 'acct:acct:fresh' : null)
     }
   })
 })

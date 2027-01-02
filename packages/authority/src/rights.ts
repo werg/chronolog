@@ -12,8 +12,10 @@ export { NOT_HELD }
 
 // What a key, a person or a set is (`rows.rs`)
 export const GONE = 1, BANNED = 2, ACTS = 8, LENT = 16, UNCONFIRMED = 32, KEPT = 64, KEYRING = 128, FOUNDER = 256, JOINED = 512, INVITATION = 1024, ORG = 2048, ELSEWHERE = 4096
-/** Sets that every log has: everybody, whoever is signed in, whoever is and was given nothing on the page themselves, every organization, and whoever takes an invitation. */
-export const EVERYBODY = 1, SIGNED = 2, VISITORS = 3, ORGS = 4, INVITEES = 5
+/** What kind of key or account it is: a passkey, a code of the owner's, and the account of an agent that a host runs. */
+export const PASSKEY = 4, CODE = 8192, HOSTED = 16384
+/** Sets that every log has: everybody, whoever is signed in, whoever is and was given nothing on the page themselves, every organization, whoever takes an invitation, and who signs for the log. */
+export const EVERYBODY = 1, SIGNED = 2, VISITORS = 3, ORGS = 4, INVITEES = 5, SIGNING = 6
 /** The first number of a set, and of a word, that a log has a name for itself. */
 export const FIRST_SET = 16, FIRST_WORD = 32
 /** Words of the runtime that no role gives: to say who somebody is, to come in by oneself, and to put a keyring of one's own in the place of another, like for like. */
@@ -105,7 +107,11 @@ export type RowWhom = readonly [kind: 0 | 1, of: number]
  * `here` (0), `above` (1), `named` (4), or so many who agree (2): `need` of `counted`, each once, or with `parts` more than `need` in so many of them all.
  * `guarded`: whoever may stop it, or takes the place of voters that are gone. They don't count, and who is one of them is for the rule to decide, too.
  */
-export type RowWay = readonly [kind: 0 | 1 | 4] | readonly [kind: 2, need: number, parts: number, counted: readonly RowWhom[], guarded: readonly RowWhom[]]
+export type RowWay = readonly [kind: 0 | 1 | 4] | readonly [kind: 2, need: number, parts: number, counted: readonly RowWhom[], guarded: readonly RowWhom[], more: RowMore]
+/** What else an `agree` says, as `read_rules` has it: how many have to say something (of so many parts of them all), by which kinds of keys (`BY_KIND`, 0: any), and bits of `SAYS`. */
+export interface RowMore { readonly least: number; readonly leastParts: number; readonly keys: number; readonly says: number }
+export const BY_KIND = Object.freeze({ code: 1, device: 2, passkey: 4 })
+export const SAYS = Object.freeze({ eachAgent: 1, notAuthor: 2, together: 4, noRules: 8, more: 16, ofVoices: 32 })
 /** A rule as rows have it (`read_rules` in `rows.rs`). */
 export interface RowRule {
   readonly id: RowId
@@ -130,7 +136,7 @@ export function packRow(row: PartyRow): string {
   for (const p of may) out.u32(p.words).u32(p.app).u64(p.until).u8(0).name(p.place)
   return out.text()
 }
-/** The module counts nobody, it only looks whether enough are left: a number that doesn't fit is the highest. */
+/** The module counts no voices, it only looks whether there could be enough: a number that doesn't fit is the highest. */
 const most = (n: number): number => Math.min(n, 0xffff)
 export function packRules(rules: readonly RowRule[]): string {
   const out = new Pack().u8(rules.length)
@@ -143,7 +149,7 @@ export function packRules(rules: readonly RowRule[]): string {
     for (const w of r.ways) {
       out.u8(w[0])
       if (w[0] !== 2) continue
-      out.u16(most(w[1])).u16(most(w[2]))
+      out.u16(most(w[1])).u16(most(w[2])).u16(most(w[5].least)).u16(most(w[5].leastParts)).u8(w[5].keys).u8(w[5].says)
       for (const some of [w[3], w[4]]) {
         if (some.length > 255) throw new RangeError(`rule ${r.id} names more than a row holds`)
         out.u8(some.length)
@@ -193,6 +199,8 @@ export interface RightsChange {
   readonly met: readonly RowId[]
   /** The place whose people are to be asked first. */
   readonly from?: Place
+  /** It is only to be proposed: a rule that its author meets by using a word is asked like any other, so that there is a ballot in which they say yes. */
+  readonly proposed?: boolean
 }
 const WHY = ['ok', 'door', 'gives', 'takes', 'rule', 'voice', 'limit', 'theirs', 'enter', 'nobody', 'few', 'above'] as const
 /** Why a change is refused, of whom, for which word and where (`Why` in `gained.rs`). */
@@ -210,7 +218,7 @@ function packChange(change: RightsChange, make: boolean): Uint8Array {
   }
   out.u32(change.edits.length)
   for (const [key, row] of change.edits) { out.name(key).u8(row === undefined ? 0 : 1); if (row !== undefined) out.u32(row.length).raw(row) }
-  return out.ids(change.met).from(change.from).bytes()
+  return out.ids(change.met).from(change.from).u8(change.proposed === true ? 1 : 0).bytes()
 }
 function judged(said: Uint8Array): Judged {
   const r = new Unpack(said), why = WHY[r.u8()]!
@@ -226,6 +234,10 @@ const sources = (said: Unpack): readonly Source[] => {
   while (said.more) { const set = said.u32(), until = said.i64(); out.push({ set, until, place: said.raw(said.u16()) }) }
   return out
 }
+
+/** An `agree` of a rule at a time: the rule with its place, and which of its ways it is. It need not be in force, but whom it names have to be in its sets. */
+export interface Poll { readonly place: string; readonly rule: RowRule; readonly way: number; readonly at: number }
+const packPoll = (out: Pack, { place, rule, way, at }: Poll): Pack => { const row = packRules([rule]); return out.name(place).u64(at).u8(way).u32(row.length).raw(row) }
 
 export class Rights {
   /** Answers to come by again. They are ends, not whether somebody may now, so they hold at every time. */
@@ -271,12 +283,21 @@ export class Rights {
   /**
    * Until when somebody may do this there by the rules that are met, and which others that takes (by place from `/` down, and then by id). With any `until` is
    * `NOT_HELD`; with none it is the end, which may be over, or `NOT_HELD` where nobody's agreement helps. `from`: whose people are to be asked first. `acts`:
-   * names that it is done under at once: whoever has the word may, or whom a rule about one of them lets, and the rules about each are asked.
+   * names that it is done under at once: whoever has the word may, or whom a rule about one of them lets, and the rules about each are asked. `proposed`: as in `RightsChange`.
    */
-  may(who: Subject, word: number, place: string, at: number, met: readonly RowId[], from?: Place, acts: readonly number[] = []): { readonly until: number; readonly asks: readonly RowId[] } {
+  may(who: Subject, word: number, place: string, at: number, met: readonly RowId[], from?: Place, acts: readonly number[] = [], proposed = false): { readonly until: number; readonly asks: readonly RowId[] } {
     const question = packSubject(new Pack().u8(10), who).u32(word).u8(acts.length)
     for (const act of acts) question.u32(act)
-    return this.#ask(question.name(place).u64(at).ids(met).from(from), said => ({ until: said.i64(), asks: said.ids() }))
+    return this.#ask(question.name(place).u64(at).ids(met).from(from).u8(proposed ? 1 : 0), said => ({ until: said.i64(), asks: said.ids() }))
+  }
+  /** Everybody who counts where enough have to agree, each once: people, and agents that the rule names or counts by the head. `author`: the key that asks for it. */
+  voters(poll: Poll, author?: string): readonly Party[] {
+    const question = packPoll(new Pack().u8(11), poll)
+    return this.#ask(author === undefined ? question.u8(0) : question.u8(1).raw(author), said => { const out: Party[] = []; while (said.more) out.push(said.party()); return out })
+  }
+  /** For whom a key speaks there: itself or its person, if they count. Null: for nobody. `back`: what is said only lets a device of that person back in. */
+  speaks(poll: Poll, key: string, back: boolean): Party | null {
+    return this.#ask(packPoll(new Pack().u8(12), poll).raw(key).u8(back ? 1 : 0), said => (said.more ? said.party() : null))
   }
   /** Whether a change is its author's to make, and which rules it takes. */
   gained(change: RightsChange): Judged { return judged(askRights(this.rows, packChange(change, false)).said) }

@@ -689,7 +689,7 @@ export class LogAuthorityView {
         const standing = this.standing(entry, topic, domain, place)
         if (standing === null) return null
         if (standing.guest?.account != null) session.signedIn(entry)
-        const approved = this.#approved(entry, topic, regs), ballot = this.#ballot(entry.by, topic, at)
+        const approved = this.#approved(entry, topic, at.state), ballot = this.#ballot(entry.by, topic, at)
         return { ...standing, ...(approved === undefined ? {} : { approved }), ...(ballot === undefined ? {} : { ballot }) }
       },
       standsAs: entry => this.#standsAs(entry, regs, dateMs),
@@ -712,15 +712,16 @@ export class LogAuthorityView {
   }
 
   /** Whether whoever signed `entry` was asked about it by the page that the rules for `topic` name, in an approval window. Undefined where none asks for that. */
-  #approved(entry: LogEntry, topic: string, regs: AuthorityRegisters): boolean | undefined {
+  #approved(entry: LogEntry, topic: string, state: AuthorityState): boolean | undefined {
+    const { regs } = state
     if (regs.rules.size === 0) return undefined
     // A second key is asked for by a rule beside that of the window (`AskedFirst.need`)
     const rules = rulesAsked(regs, 'bind', topic).filter(rule => agreesOf(rule).some(({ together }) => together === true)), asks = rules.map(({ id }) => id)
-    return !rules.some(rule => agreesOf(rule).some(({ from }) => from !== undefined)) ? undefined : entry.approved === true && this.#decides().metByEntry(regs, asks, entry).length === asks.length
+    return !rules.some(rule => agreesOf(rule).some(({ from }) => from !== undefined)) ? undefined : entry.approved === true && this.#decides().metByEntry(state, asks, entry).length === asks.length
   }
 
   /** Which ballot of an open proposal of this log `topic` is of, where voices stand in a domain of their own (`<votes>/<vote>`), and who `author` is in it. */
-  #ballot(author: PrincipalId, topic: string, { registers, timeMs }: AuthorityAt): Ballot | undefined {
+  #ballot(author: PrincipalId, topic: string, { registers, state, timeMs }: AuthorityAt): Ballot | undefined {
     if (registers.proposals.size === 0 || !topic.includes('/')) return undefined
     for (const p of registers.proposals.values()) for (const ballot of p.ballots) {
       const { vote, rule, at, rolls } = ballot, row = registers.rules.get(rule)
@@ -728,7 +729,7 @@ export class LogAuthorityView {
       const way = agreesOf(row).findIndex(({ votes }) => votes !== undefined && `${topic}/`.startsWith(`${decisionTopic(votes, vote)}/`)), people = rolls[way]
       if (typeof people !== 'number') continue
       if (ballot.passed !== undefined || timeMs > p.expiresAtMs) return undefined
-      const { openedAt, voterIn } = this.#decides(), voter = voterIn(registers, p, ballot, way, author)
+      const { openedAt, voterIn } = this.#decides(), voter = voterIn(state, p, ballot, way, author)
       return {
         vote, at, people, kinds: [...new Set(p.assertions.flatMap(kindsOf))].sort(), openedMs: openedAt(p, row), expiresMs: p.expiresAtMs,
         voter: voter === null ? null : voterName(this.#genesis.logId, at, voter),

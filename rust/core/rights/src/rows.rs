@@ -34,6 +34,8 @@ pub const VISITORS: u32 = 3;
 /// Every organization, and whoever takes an invitation: only conditions name them.
 pub const ORGS: u32 = 4;
 pub const INVITED: u32 = 5;
+/// Who signs for the log, by their keys. A rule that names them names whoever is here of them, and nobody one by one.
+pub const SIGNERS: u32 = 6;
 
 /// A number: below 32 one of the words that the runtime knows (a bit in `Power::words`), from 32 on an app's, or the name of an act (`settings.order`).
 pub type Word = u32;
@@ -94,6 +96,14 @@ pub const INVITATION: u16 = 1024;
 pub const ORG: u16 = 2048;
 /// Who is in it another log says.
 pub const ELSEWHERE: u16 = 4096;
+// What kind of key or account it is, as whoever writes the rows knows it. It is no right: nobody is asked for it
+/// A passkey. A keyring that is none is a code.
+pub const PASSKEY: u16 = 4;
+/// A code of the owner's that is no keyring.
+pub const CODE: u16 = 8192;
+/// The account of an agent that a host runs. Like what works for somebody it is none of a crowd, and counts only where it is named.
+pub const HOSTED: u16 = 16384;
+pub const KINDS: u16 = PASSKEY | CODE | HOSTED;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Limit {
@@ -146,16 +156,59 @@ pub enum Whom {
     Word(Word),
 }
 
+// By which keys somebody agrees (`Agree::keys`)
+pub const BY_CODE: u8 = 1;
+pub const BY_DEVICE: u8 = 2;
+pub const BY_PASSKEY: u8 = 4;
+// What else an `agree` says (`Agree::says`)
+/// What works for somebody counts by the head.
+pub const EACH_AGENT: u8 = 1;
+/// Whoever asks for it counts as none, nor does what works for them.
+pub const NOT_AUTHOR: u8 = 2;
+/// By the signatures of one entry: there each key that is named itself is one.
+pub const TOGETHER: u8 = 4;
+/// It is for some statements, and writing or ending a rule is none of them.
+pub const NO_RULES: u8 = 8;
+/// It says more that the module has no use for: a time, some statements, a page, or where the voices stand.
+pub const MORE: u8 = 16;
+/// `need` in `of` is a part of those who say yes or no, and not of all.
+pub const OF_VOICES: u8 = 32;
+
+/// So many of all in `counted` agree, each once however many of these they are. With `of`: more than `need` in `of` parts of them. Who counts the voices
+/// tells the ids of the rules that are met; who has one says `voters.rs`.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Agree {
+    pub need: u16,
+    pub of: u16,
+    /// So many, or so many in `least_of` parts, have to say something at least.
+    pub least: u16,
+    pub least_of: u16,
+    /// 0: by any.
+    pub keys: u8,
+    pub says: u8,
+    pub counted: Vec<Whom>,
+    /// Who may stop what was agreed, or takes the place of voters that are gone. They don't count, and who comes in among them or leaves is as much for the
+    /// rule to decide.
+    pub guarded: Vec<Whom>,
+}
+impl Agree {
+    pub fn is(&self, says: u8) -> bool {
+        self.says & says != 0
+    }
+    /// Whether it asks no more than that one who has a word does it: then whoever uses the word meets it (`voters::uses`).
+    pub fn is_use(&self) -> bool {
+        (self.need, self.of, self.least, self.keys) == (1, 0, 0, 0) && !self.is(NOT_AUTHOR | TOGETHER | NO_RULES | MORE) && self.counted.iter().all(|w| matches!(w, Whom::Word(_)))
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Way {
     /// The power is given at this place or below it.
     Here,
     /// The power gives `govern` too, and is given strictly above this place.
     Above,
-    /// So many of all in `counted` agree, each once however many of these they are. With `of`: more than `need` in `of` parts of them. Who counts them tells
-    /// the ids of the rules that are met. `guarded`: who may stop what was agreed, or takes the place of voters that are gone. They don't count, and who
-    /// comes in among them or leaves is as much for the rule to decide.
-    Agree { need: u16, of: u16, counted: Vec<Whom>, guarded: Vec<Whom> },
+    /// Enough of these people agree.
+    Agree(Agree),
     /// Whoever comes in was given `read` somewhere, by themselves or in a set that doesn't take in everybody.
     Named,
 }
@@ -167,14 +220,14 @@ impl Way {
         match self {
             Way::Here => grants::Way::Here,
             Way::Above => grants::Way::Above,
-            Way::Agree { .. } => grants::Way::Agree,
+            Way::Agree(_) => grants::Way::Agree,
             Way::Named => grants::Way::Named,
         }
     }
     /// Who counts, and who is guarded without counting.
     pub fn voices(&self) -> [&[Whom]; 2] {
         match self {
-            Way::Agree { counted, guarded, .. } => [counted, guarded],
+            Way::Agree(a) => [&a.counted, &a.guarded],
             _ => [&[], &[]],
         }
     }
@@ -419,12 +472,18 @@ impl Row {
 ///         n u8, n ways
 /// way   = 0                                         here
 ///       | 1                                         above
-///       | 2   need u16   of u16   whom   whom       so many agree: of whom they count, and who is guarded and doesn't count
+///       | 2   need u16   of u16   least u16   least_of u16   keys u8   says u8   whom   whom
+///                                                   so many agree: of whom they count, and who is guarded and doesn't count
 ///       | 4                                         named
 /// whom  = n u8, then n of: kind u8, u32             0: the number of a set, 1: a word, for whoever was given it
+/// keys  = 1: a code, 2: a device, 4: a passkey; 0: any
+/// says  = 1: agents count by the head, 2: whoever asks for it doesn't count, 4: by the signatures of one entry, 8: not for writing or ending rules,
+///         16: more that isn't said here (`voteMs`, `waitMs`, `votes`, `from`, `acts`), 32: `need` in `of` is of
+///         those who say yes or no
 /// ```
 ///
-/// All numbers are little-endian. `of` is 0 where `need` is a number of people, else more than `need` in `of` parts have to agree. A number that doesn't fit
+/// All numbers are little-endian. `of` is 0 where `need` is a number of people, else more than `need` in `of` parts have to agree; `least` and `least_of` are the
+/// same for how many have to say something, and both 0 where the rule doesn't ask for that. A number that doesn't fit
 /// is written as the highest: the module doesn't count who agreed, it only looks whether enough are left. Those whom an `agree` names one by one are
 /// in a set of its own, and those of its `stop` and `fallback` in another. A place without rules has no row.
 pub fn read_rules(b: &[u8]) -> Option<Vec<Rule>> {
@@ -440,10 +499,10 @@ pub fn read_rules(b: &[u8]) -> Option<Vec<Rule>> {
                 0 => Way::Here,
                 1 => Way::Above,
                 2 => {
-                    let (need, of) = (r.u16(), r.u16());
+                    let (need, of, least, least_of, keys, says) = (r.u16(), r.u16(), r.u16(), r.u16(), r.u8(), r.u8());
                     let [counted, guarded] = [read_whom(&mut r), read_whom(&mut r)];
-                    known &= counted.is_some() && guarded.is_some();
-                    Way::Agree { need, of, counted: counted.unwrap_or_default(), guarded: guarded.unwrap_or_default() }
+                    known &= counted.is_some() && guarded.is_some() && keys < 8 && says < 64;
+                    Way::Agree(Agree { need, of, least, least_of, keys, says, counted: counted.unwrap_or_default(), guarded: guarded.unwrap_or_default() })
                 }
                 kind => {
                     known &= kind == 4;
@@ -482,10 +541,12 @@ pub fn write_rules(rules: &[Rule]) -> Vec<u8> {
                 Way::Here => o.push(0),
                 Way::Above => o.push(1),
                 Way::Named => o.push(4),
-                Way::Agree { need, of, .. } => {
+                Way::Agree(a) => {
                     o.push(2);
-                    o.extend(need.to_le_bytes());
-                    o.extend(of.to_le_bytes());
+                    for n in [a.need, a.of, a.least, a.least_of] {
+                        o.extend(n.to_le_bytes())
+                    }
+                    o.extend([a.keys, a.says]);
                     for some in way.voices() {
                         o.push(some.len() as u8);
                         for whom in some {
