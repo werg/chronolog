@@ -463,7 +463,7 @@ export class LogCheckpointStarts {
         await this.#parts.hosts.choose_()
         if (this.#parts.hosts.hasOther_()) {
           const firstReason = res.badHost.values().next().value!
-          if (await this.#parts.hosts.wentOn_(bootHost, new Error(firstReason))) deferDomains = new Set(res.badHost.keys())
+          if (await this.#parts.hosts.wentOn_(bootHost, new Error(firstReason))) deferDomains = new Set(this.#session.peerDomains().map(s => s.domain))
         } else if (this.#session.checkpointPeers().length > 0) {
           const badSet = new Set(res.badHost.keys())
           for (const d of badSet) this.#peerFallbackDomains.add(d)

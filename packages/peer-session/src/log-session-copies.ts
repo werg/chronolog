@@ -30,7 +30,7 @@ export interface SessionCopiesParts extends Pick<SessionBase, 'entries' | 'genes
   readonly keyring: Pick<SessionKeyring, 'groupKeys_' | 'pseudonymSeeds_' | 'storeLockboxes'>
   readonly outbox: Pick<SessionOutbox, 'handOut_'>
   readonly authority: Pick<SessionAuthority, 'view_'>
-  readonly bases: Pick<SessionBases, 'checkpointBases_' | 'finishCheckpoints' | 'keepBundle_' | 'madeCheckpoints_'>
+  readonly bases: Pick<SessionBases, 'awaited_' | 'checkpointBases_' | 'finishCheckpoints' | 'keepBundle_' | 'madeCheckpoints_'>
   readonly judging: Pick<SessionJudging, 'contentGone' | 'takeEntries_' | 'takeVotes_'>
   readonly lanes: Pick<SessionBatchLanes, 'pullCertificatesOf_'>
   readonly decisions: Pick<SessionDecisions, 'decide_'>
@@ -162,6 +162,7 @@ export class SessionCopies {
       unrestorable: (...args) => this.#unrestorable(...args),
       mayRestore: () => this.mayRestore_(),
       since: domain => this.#since(domain),
+      heldForCheckpoint: domain => parts.bases.awaited_.has(domain),
       reaches: (domain, since) => this.reaches_(domain, since),
       publishedBase: domain => parts.earlier.publishedBase_(domain),
       startless: domain => parts.host.at_.startless.has(domain),

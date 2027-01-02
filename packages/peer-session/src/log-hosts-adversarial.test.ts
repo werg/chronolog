@@ -262,6 +262,8 @@ describe('adversarial multi-host defenses (U-5)', () => {
     const cold2 = await p.openAt(p.writer, new MemoryBytesStore(), { hosts: { also: [p.two.listed.address], patienceMs: 60 } })
     await cold2.caughtUp()
     expect(cold2.status.activeHost).toBe(p.two.listed.address)
+    expect(cold2.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
+    expect(cold2.session.checkpointBaseOf('/')).toBeDefined()
     expect(cold2.status.hostFaults).toEqual(expect.arrayContaining([
       expect.objectContaining({ address: p.one.listed.address, kind: 'wrong-root', domain: AUTHORITY_DOMAIN }),
     ]))
@@ -440,12 +442,18 @@ describe('adversarial multi-host defenses (U-5)', () => {
     ]))
 
     // 5b: Stalled pull page (`more: true`, unchanged cursor) -> 1-strike failover to Host 2
-    mode = 'stalled-page'
+    mode = 'none'
     const c1 = await p.openAt(p.writer, new MemoryBytesStore(), { hosts: { also: [p.two.listed.address], patienceMs: 60 } })
+    await c1.caughtUp()
+    expect(c1.status.activeHost).toBe(p.one.listed.address)
+    await p.ada.write('a', 'add', 'after-stall')
+    await p.ada.sync()
+    await copyHost(p, p.one, p.two)
+    mode = 'stalled-page'
     await expect.poll(async () => {
       await c1.sync().catch(() => undefined)
       return [c1.status.activeHost, read(c1, 'a')]
-    }, SOON).toEqual([p.two.listed.address, ['before', 'honest']])
+    }, SOON).toEqual([p.two.listed.address, ['before', 'honest', 'after-stall']])
     expect(c1.status.hostFaults).toEqual(expect.arrayContaining([
       expect.objectContaining({ address: p.one.listed.address, kind: 'invalid-response' }),
     ]))

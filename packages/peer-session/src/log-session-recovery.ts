@@ -44,6 +44,8 @@ export interface LogSessionRecoveryAccess {
   owed(): HostLacks | null
   /** From when on this device has all of `domain`: later than this (-1: from the beginning). Null where it can't say. */
   since(domain: string): number | null
+  /** Whether `domain` is still held waiting to start from a checkpoint: never pull it from genesis before boot offers one. */
+  heldForCheckpoint(domain: string): boolean
   /** The host has a domain only from there on. Whether this device can go on with that. */
   reaches(domain: string, since: number): boolean
   /** `BootResponse.startless` of the host in use. */
@@ -256,7 +258,14 @@ export async function meetHost(session: LogSessionRecoveryAccess): Promise<boole
   await store.flush()
   const loaded = await wholeLog(session, store)
   if (loaded === null) return false
-  const domains = [AUTHORITY_DOMAIN, ...[...session.domainSpecs.keys()].filter(domain => domain !== AUTHORITY_DOMAIN)]
+  // Do not bypass checkpoint-first boot for domains that have not started yet (held for their
+  // checkpoint, or authority before any authority entries or checkpoint base exist locally).
+  const hasAuthority = loaded.entries.some(e => e.domain === AUTHORITY_DOMAIN) || session.publishedBase(AUTHORITY_DOMAIN) !== undefined
+  const domains = [
+    ...(hasAuthority ? [AUTHORITY_DOMAIN] : []),
+    ...[...session.domainSpecs.keys()].filter(domain => domain !== AUTHORITY_DOMAIN && !session.heldForCheckpoint(domain)),
+  ]
+  if (domains.length === 0) return false
   const { lacked, missing, next, since } = await compareWithHost(session, copiesHere(session, genesis, loaded, domains, true))
   for (const domain of domains) {
     if (since[domain] !== undefined && !session.reaches(domain, since[domain])) continue
@@ -291,7 +300,7 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
   let owed = missing === null ? session.owed() : null
   const compared = async (domains: readonly string[]): Promise<void> => {
     owed ??= await compareWithHost(session, copiesHere(session, genesis, loaded, [AUTHORITY_DOMAIN, ...others], mayGive))
-    for (const domain of domains) lacks.set(domain, held(domain).filter(e => owed!.lacked.get(domain)!.has(e.copy)))
+    for (const domain of domains) lacks.set(domain, held(domain).filter(e => owed!.lacked.get(domain)?.has(e.copy) === true))
   }
   // One the log doesn't know yet can compare nothing: its authority entries go whole, and show who it is
   if (!knowsMe) session.noteOnlyHere(loaded.entries.length)
