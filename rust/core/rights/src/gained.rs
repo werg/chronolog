@@ -279,6 +279,7 @@ impl Judge<'_> {
 
     /// What `is` has and `was` hadn't, or not for as long, under these rules: `(word, place, until, below)` without a limit, and the rows with one. `below`:
     /// the row was given further up. `least`: how long the author has to have what somebody has until then. `shown`: who has it too.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)] // what changed and what to do with it, for one caller's two sides
     fn more(
         &self, rules: &Side, was: &Reach, is: &Reach, shown: &[Reach], least: &dyn Fn(i64) -> i64,
         free: &mut dyn FnMut(Word, &[u8], i64, bool) -> Result<(), Refusal>, limited: &mut dyn FnMut(&Has) -> Result<(), Refusal>,

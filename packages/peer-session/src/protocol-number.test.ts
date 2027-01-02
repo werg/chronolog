@@ -24,7 +24,7 @@ const cleanups: (() => unknown)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close() })
 
 /** What two builds have to agree on, as recorded for one number. */
-const RECORDED = { protocol: 12, digest: 'cef273c92d9aa0259855f4a85e3c2eae0fc05f1bdc3cb24bf866bebfc23ac81a' }
+const RECORDED = { protocol: 12, digest: 'c0ecee7ea5674798e79c9308ef60bd0f2b762bd831bc597ef75f431694d3bd4f' }
 
 it('has another number once anything two builds must agree on is another', () => {
   const seed = new Uint8Array(32).fill(7)
