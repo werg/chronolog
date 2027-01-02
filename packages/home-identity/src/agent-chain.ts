@@ -8,7 +8,11 @@
  *     Chronolog `Power[]` (`who: '@guest'`, `from: 'me'`, validated with `powerProblem(p, 'lends')`),
  *     plus append-only offline self-rotations (`rekeys`).
  *   - `SignedAgentRekey`: dual-signed self-rekey (`chronolog/agent-rekey/v1:` + `chronolog/agent-rekey-accept/v1:`)
- *     preserving `agentAccountId` and pre-existing helpers while retiring the old key.
+ *     preserving `agentAccountId` while retiring the old key. It names the helpers of the old key that go on (`keeps`):
+ *     a link says itself when it was signed, so no date tells one that was made before the rotation from one made after it.
+ *
+ * An agent's account is that of the key its link was signed for (`markToUuid` of its key id): nobody names another's. Only the
+ * first link under a vouched parent has the account that its trusted issuer says.
  *   - `SignedPowerRevocation`: domain-separated (`chronolog/power-revocation/v1:`) instant revocation of a
  *     key or power by an ancestor key, the target key itself, or a trusted vouch issuer.
  *
@@ -17,9 +21,10 @@
  * by `evaluatePowers` (`@chronolog/authority/chain-rights` -> `rights.wasm`).
  */
 import {
+  isSignatureHex,
+  isSigningPublicKeyHex,
   MAX_LOANS,
   MLDSA65_PUBLIC_KEY_BYTES,
-  MLDSA65_SIGNATURE_BYTES,
   powerProblem,
   type Place,
   type Power,
@@ -45,7 +50,6 @@ import { signBytes, verifyBytes, type MlDsaKeyPair } from './device-keys.js'
 import {
   canonicalPowerCbor,
   CLOCK_SKEW_MS,
-  DEFAULT_FACET_POWERS,
   type ZkFacetCredential,
 } from './home-facets.js'
 
@@ -54,10 +58,13 @@ const AGENT_POWER_LINK_DOMAIN = 'chronolog/agent-power-link/v1:'
 const AGENT_REKEY_DOMAIN = 'chronolog/agent-rekey/v1:'
 const AGENT_REKEY_ACCEPT_DOMAIN = 'chronolog/agent-rekey-accept/v1:'
 const POWER_REVOCATION_DOMAIN = 'chronolog/power-revocation/v1:'
+const AGENT_CHAIN_DOMAIN = 'chronolog/agent-chain/v1:'
 const HEX64 = /^[0-9a-f]{64}$/u
 
 /** Maximum number of self-rekeys allowed on a single link (bounds verification work). */
 export const MAX_AGENT_REKEYS = 64
+/** Maximum number of helper links that one rekey keeps. */
+export const MAX_KEPT_HELPERS = 1024
 const MAX_LINK_POWERS = 64
 
 /** Human standing parent whose device is verified live against the Membership Roll (human may be offline). */
@@ -87,13 +94,17 @@ export type StandingParent =
   | ZkPseudonymStandingParent
   | VouchedStandingParent
 
-/** Strictly self-rekey: both old and new agent keys sign, preserving `agentAccountId` and helpers. */
+/** Strictly self-rekey: both old and new agent keys sign, preserving `agentAccountId`. */
 export interface SignedAgentRekey {
   readonly version: 1
   readonly agentAccountId: string
   readonly fromPublicKeyHex: string
   readonly toPublicKeyHex: string
   readonly rotatedAtMs: number
+  /** `powerIdHex` of each link that `fromPublicKeyHex` signed and that goes on, ascending. Any other of that key ends with it. */
+  readonly keeps: readonly RowId[]
+  /** Hash (`agentRekeyHashHex`) of the immediately preceding rekey on this link (omitted on the first rekey). */
+  readonly prevRekeyHashHex?: RowId
   readonly signatureHex: string
   readonly acceptSignatureHex: string
 }
@@ -157,6 +168,8 @@ export type RevocationQuery =
       readonly role: 'device' | 'agent' | 'superseded_rekey'
       /** For `role: 'superseded_rekey'`: the next key id that replaced `targetIdHex` in `link.rekeys`. */
       readonly rekeyToKeyIdHex?: string
+      /** For `role: 'superseded_rekey'`: canonical hash (`agentRekeyHashHex`) of that rekey. */
+      readonly rekeyDigestHex?: RowId
       readonly responsibleId: string
       readonly markHex: string | null
       readonly endedBy: readonly string[]
@@ -177,15 +190,6 @@ export type RevocationQuery =
       readonly markHex: string | null
     }
 
-function tryHexToBytes(hex: unknown): Uint8Array | null {
-  if (typeof hex !== 'string') return null
-  try {
-    return hexToBytes(hex)
-  } catch {
-    return null
-  }
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -201,11 +205,10 @@ function isTrustedIssuer(
 }
 
 function requireValidPublicKeyBytes(hex: string, label: string): Uint8Array {
-  const bytes = tryHexToBytes(hex)
-  if (bytes === null || bytes.length !== MLDSA65_PUBLIC_KEY_BYTES) {
+  if (!isSigningPublicKeyHex(hex)) {
     throw new Error(`${label}: invalid ML-DSA-65 public key`)
   }
-  return bytes
+  return hexToBytes(hex)
 }
 
 function parentPublicKeyHex(parent: StandingParent): string {
@@ -220,6 +223,12 @@ function parentPublicKeyHex(parent: StandingParent): string {
 export function standingParentIdHex(parent: StandingParent): string {
   switch (parent.kind) {
     case 'named': {
+      if (
+        typeof parent.rollLogId !== 'string' || !parent.rollLogId.isWellFormed()
+        || typeof parent.accountId !== 'string' || parent.accountId.length === 0 || !parent.accountId.isWellFormed()
+      ) {
+        throw new Error('AGENT_CHAIN: invalid named standing parent')
+      }
       const keyIdHex = bytesToHex(principalIdSync(requireValidPublicKeyBytes(parent.devicePublicKeyHex, 'AGENT_CHAIN')))
       return bytesToHex(
         sha256Sync(
@@ -232,16 +241,44 @@ export function standingParentIdHex(parent: StandingParent): string {
     }
     case 'zk_pseudonym': {
       const cred = parent.credential
+      if (
+        typeof cred.rollPoint.rollLogId !== 'string' || !cred.rollPoint.rollLogId.isWellFormed()
+        || typeof cred.place !== 'string' || !cred.place.isWellFormed()
+        || typeof cred.audience !== 'string' || !cred.audience.isWellFormed()
+        || !Number.isSafeInteger(cred.facetSlot) || cred.facetSlot < 0
+        || !Number.isSafeInteger(cred.seasonEndMs) || cred.seasonEndMs < 0
+        || typeof cred.markHex !== 'string' || !HEX64.test(cred.markHex)
+        || typeof cred.deviceFacetKeyIdHex !== 'string' || !HEX64.test(cred.deviceFacetKeyIdHex)
+        || typeof cred.powersHash !== 'string' || !HEX64.test(cred.powersHash)
+      ) {
+        throw new Error('AGENT_CHAIN: invalid zk_pseudonym standing parent')
+      }
       return bytesToHex(
         sha256Sync(
           concatBytes(
             utf8(STANDING_PARENT_DOMAIN),
-            encodeCanonicalCbor(['zk_pseudonym', cred.rollPoint.rollLogId, cred.place, cred.markHex, cred.deviceFacetKeyIdHex]),
+            encodeCanonicalCbor([
+              'zk_pseudonym',
+              cred.rollPoint.rollLogId,
+              cred.place,
+              cred.audience,
+              BigInt(cred.facetSlot),
+              cred.markHex,
+              cred.deviceFacetKeyIdHex,
+              cred.powersHash,
+              BigInt(cred.seasonEndMs),
+            ]),
           ),
         ),
       )
     }
     case 'vouched': {
+      if (
+        typeof parent.accountId !== 'string' || parent.accountId.length === 0 || !parent.accountId.isWellFormed()
+        || !Number.isSafeInteger(parent.issuedAtMs) || parent.issuedAtMs < 0
+      ) {
+        throw new Error('AGENT_CHAIN: invalid vouched standing parent')
+      }
       const keyIdHex = bytesToHex(principalIdSync(requireValidPublicKeyBytes(parent.issuerPublicKeyHex, 'AGENT_CHAIN')))
       return bytesToHex(
         sha256Sync(
@@ -302,6 +339,28 @@ export function chainPowerIds(chain: StandingAgentChain): readonly RowId[] {
   return out
 }
 
+/**
+ * Digest of all that a chain is presented with, which the agent signs with each challenge: the parent, and the signature of every
+ * link and rekey (a credential's by its proof). So nothing can be taken out or put in the place of another on the way.
+ */
+export function chainDigestHex(chain: StandingAgentChain): string {
+  const credential = chain.parent.kind === 'zk_pseudonym' ? chain.parent.credential : null
+  return bytesToHex(
+    sha256Sync(
+      concatBytes(
+        utf8(AGENT_CHAIN_DOMAIN),
+        encodeCanonicalCbor([
+          standingParentIdHex(chain.parent),
+          credential === null
+            ? null
+            : [credential.powersHash, credential.season, credential.rollPoint.signatureHex, credential.proofHex],
+          chain.links.map(link => [link.signatureHex, link.rekeys.map(r => [r.signatureHex, r.acceptSignatureHex])]),
+        ]),
+      ),
+    ),
+  )
+}
+
 /** Current active ML-DSA-65 public key & keyId of `link` (after applying `link.rekeys`). */
 export function activeKeyOfLink(link: SignedAgentPowerLink): { readonly publicKeyHex: string; readonly keyIdHex: string } {
   const publicKeyHex = link.rekeys.length > 0
@@ -318,7 +377,23 @@ function agentRekeyUnsignedBytes(r: Omit<SignedAgentRekey, 'signatureHex' | 'acc
     r.fromPublicKeyHex,
     r.toPublicKeyHex,
     BigInt(r.rotatedAtMs),
+    [...r.keeps],
+    r.prevRekeyHashHex ?? null,
   ])
+}
+
+/** Canonical 64-hex hash of a `SignedAgentRekey` (hash-chains consecutive rekeys and pins `keeps` against equivocation). */
+export function agentRekeyHashHex(rekey: Omit<SignedAgentRekey, 'signatureHex' | 'acceptSignatureHex'>): RowId {
+  return bytesToHex(
+    sha256Sync(concatBytes(utf8(AGENT_REKEY_DOMAIN), agentRekeyUnsignedBytes(rekey))),
+  )
+}
+
+/** Ascending `powerIdHex` values, each once. */
+function isKeptList(keeps: unknown): keeps is readonly RowId[] {
+  return Array.isArray(keeps)
+    && keeps.length <= MAX_KEPT_HELPERS
+    && (keeps as unknown[]).every((id, i, all) => typeof id === 'string' && HEX64.test(id) && (i === 0 || (all[i - 1] as string) < id))
 }
 
 /** Sign a dual-signed self-rekey rotating an agent's key from `fromKey` to `toKey` without changing `agentAccountId`. */
@@ -326,9 +401,18 @@ export function signAgentRekey(params: {
   readonly agentAccountId: string
   readonly fromKey: MlDsaKeyPair
   readonly toKey: MlDsaKeyPair
+  /** The links that `fromKey` signed and that shall go on (`linkPowerIdHex`). */
+  readonly keeps: readonly RowId[]
+  /** Hash (`agentRekeyHashHex`) of the immediately preceding rekey on this link (omit on the first rekey). */
+  readonly prevRekeyHashHex?: RowId
   readonly rotatedAtMs?: number
 }): SignedAgentRekey {
-  if (typeof params.agentAccountId !== 'string' || params.agentAccountId.length === 0 || params.agentAccountId.length > 256) {
+  if (
+    typeof params.agentAccountId !== 'string'
+    || params.agentAccountId.length === 0
+    || params.agentAccountId.length > 256
+    || !params.agentAccountId.isWellFormed()
+  ) {
     throw new Error('AGENT_REKEY: agentAccountId must be 1..256 chars')
   }
   if (params.fromKey.keyIdHex === params.toKey.keyIdHex) {
@@ -338,12 +422,21 @@ export function signAgentRekey(params: {
   if (!Number.isSafeInteger(rotatedAtMs) || rotatedAtMs < 0) {
     throw new Error('AGENT_REKEY: rotatedAtMs must be a non-negative safe integer')
   }
+  const keeps = [...new Set(params.keeps)].sort()
+  if (!isKeptList(keeps)) {
+    throw new Error(`AGENT_REKEY: keeps must be up to ${MAX_KEPT_HELPERS} ids of links`)
+  }
+  if (params.prevRekeyHashHex !== undefined && (typeof params.prevRekeyHashHex !== 'string' || !HEX64.test(params.prevRekeyHashHex))) {
+    throw new Error('AGENT_REKEY: prevRekeyHashHex must be 64 lowercase hex')
+  }
   const unsigned: Omit<SignedAgentRekey, 'signatureHex' | 'acceptSignatureHex'> = {
     version: 1,
     agentAccountId: params.agentAccountId,
     fromPublicKeyHex: bytesToHex(params.fromKey.publicKey),
     toPublicKeyHex: bytesToHex(params.toKey.publicKey),
     rotatedAtMs,
+    keeps,
+    ...(params.prevRekeyHashHex !== undefined ? { prevRekeyHashHex: params.prevRekeyHashHex } : {}),
   }
   const payload = agentRekeyUnsignedBytes(unsigned)
   return {
@@ -356,23 +449,32 @@ export function signAgentRekey(params: {
 /** Verify a standalone `SignedAgentRekey` (both old-key and new-key domain-separated ML-DSA-65 signatures). */
 export function verifyAgentRekey(rekey: SignedAgentRekey, nowMs?: number): boolean {
   if (!isRecord(rekey) || rekey.version !== 1) return false
-  if (typeof rekey.agentAccountId !== 'string' || rekey.agentAccountId.length === 0 || rekey.agentAccountId.length > 256) {
-    return false
-  }
-  if (!Number.isSafeInteger(rekey.rotatedAtMs) || rekey.rotatedAtMs < 0) return false
-  if (nowMs !== undefined && rekey.rotatedAtMs > nowMs + CLOCK_SKEW_MS) return false
-  const fromPub = tryHexToBytes(rekey.fromPublicKeyHex)
-  const toPub = tryHexToBytes(rekey.toPublicKeyHex)
-  const sig = tryHexToBytes(rekey.signatureHex)
-  const acceptSig = tryHexToBytes(rekey.acceptSignatureHex)
   if (
-    fromPub === null || fromPub.length !== MLDSA65_PUBLIC_KEY_BYTES
-    || toPub === null || toPub.length !== MLDSA65_PUBLIC_KEY_BYTES
-    || sig === null || sig.length !== MLDSA65_SIGNATURE_BYTES
-    || acceptSig === null || acceptSig.length !== MLDSA65_SIGNATURE_BYTES
+    typeof rekey.agentAccountId !== 'string'
+    || rekey.agentAccountId.length === 0
+    || rekey.agentAccountId.length > 256
+    || !rekey.agentAccountId.isWellFormed()
   ) {
     return false
   }
+  if (!Number.isSafeInteger(rekey.rotatedAtMs) || rekey.rotatedAtMs < 0) return false
+  if (!isKeptList(rekey.keeps)) return false
+  if (rekey.prevRekeyHashHex !== undefined && (typeof rekey.prevRekeyHashHex !== 'string' || !HEX64.test(rekey.prevRekeyHashHex))) {
+    return false
+  }
+  if (nowMs !== undefined && (!Number.isSafeInteger(nowMs) || rekey.rotatedAtMs > nowMs + CLOCK_SKEW_MS)) return false
+  if (
+    !isSigningPublicKeyHex(rekey.fromPublicKeyHex)
+    || !isSigningPublicKeyHex(rekey.toPublicKeyHex)
+    || !isSignatureHex(rekey.signatureHex)
+    || !isSignatureHex(rekey.acceptSignatureHex)
+  ) {
+    return false
+  }
+  const fromPub = hexToBytes(rekey.fromPublicKeyHex)
+  const toPub = hexToBytes(rekey.toPublicKeyHex)
+  const sig = hexToBytes(rekey.signatureHex)
+  const acceptSig = hexToBytes(rekey.acceptSignatureHex)
   if (bytesToHex(principalIdSync(fromPub)) === bytesToHex(principalIdSync(toPub))) return false
   const payload = agentRekeyUnsignedBytes({
     version: rekey.version,
@@ -380,6 +482,8 @@ export function verifyAgentRekey(rekey: SignedAgentRekey, nowMs?: number): boole
     fromPublicKeyHex: rekey.fromPublicKeyHex,
     toPublicKeyHex: rekey.toPublicKeyHex,
     rotatedAtMs: rekey.rotatedAtMs,
+    keeps: rekey.keeps,
+    ...(rekey.prevRekeyHashHex !== undefined ? { prevRekeyHashHex: rekey.prevRekeyHashHex } : {}),
   })
   return verifyBytes(fromPub, AGENT_REKEY_DOMAIN, payload, sig)
     && verifyBytes(toPub, AGENT_REKEY_ACCEPT_DOMAIN, payload, acceptSig)
@@ -392,6 +496,7 @@ export function verifyAgentRekey(rekey: SignedAgentRekey, nowMs?: number): boole
 export function signAgentPowerLink(params: {
   readonly issuerKey: MlDsaKeyPair
   readonly parent: StandingParent | { readonly powerIdHex: RowId }
+  /** Only under a vouched parent: any other link's account is that of `agentPublicKey`. */
   readonly agentAccountId?: string
   readonly agentPublicKey: Uint8Array
   readonly label: string
@@ -402,7 +507,7 @@ export function signAgentPowerLink(params: {
   if (!Number.isSafeInteger(issuedAtMs) || issuedAtMs < 0) {
     throw new Error('AGENT_LINK: issuedAtMs must be a non-negative safe integer')
   }
-  if (typeof params.label !== 'string' || params.label.length === 0 || params.label.length > 256) {
+  if (typeof params.label !== 'string' || params.label.length === 0 || params.label.length > 256 || !params.label.isWellFormed()) {
     throw new Error('AGENT_LINK: label must be 1..256 chars')
   }
   if (!(params.agentPublicKey instanceof Uint8Array) || params.agentPublicKey.length !== MLDSA65_PUBLIC_KEY_BYTES) {
@@ -422,12 +527,19 @@ export function signAgentPowerLink(params: {
 
   const issuerPublicKeyHex = bytesToHex(params.issuerKey.publicKey)
   let parentContextHex: string
+  let responsibleId: string | null = null
   if ('kind' in params.parent) {
     const expectedPubHex = parentPublicKeyHex(params.parent)
     if (expectedPubHex !== issuerPublicKeyHex) {
       throw new Error('AGENT_LINK: issuerKey does not match StandingParent public key')
     }
+    if (params.parent.kind === 'vouched' && issuedAtMs < params.parent.issuedAtMs) {
+      throw new Error('AGENT_LINK: issuedAtMs cannot precede vouched parent issuedAtMs')
+    }
     parentContextHex = standingParentIdHex(params.parent)
+    responsibleId = params.parent.kind === 'zk_pseudonym'
+      ? params.parent.credential.pseudonymUuid
+      : params.parent.accountId
   } else {
     if (!HEX64.test(params.parent.powerIdHex)) {
       throw new Error('AGENT_LINK: parent.powerIdHex must be 64 lowercase hex')
@@ -435,9 +547,16 @@ export function signAgentPowerLink(params: {
     parentContextHex = params.parent.powerIdHex
   }
 
-  const agentAccountId = params.agentAccountId ?? markToUuid(principalIdSync(params.agentPublicKey))
-  if (typeof agentAccountId !== 'string' || agentAccountId.length === 0 || agentAccountId.length > 256) {
+  const ownAccountId = markToUuid(principalIdSync(params.agentPublicKey))
+  const agentAccountId = params.agentAccountId ?? ownAccountId
+  if (typeof agentAccountId !== 'string' || agentAccountId.length === 0 || agentAccountId.length > 256 || !agentAccountId.isWellFormed()) {
     throw new Error('AGENT_LINK: agentAccountId must be 1..256 chars')
+  }
+  if (agentAccountId !== ownAccountId && !('kind' in params.parent && params.parent.kind === 'vouched')) {
+    throw new Error('AGENT_LINK: only a vouched parent names an account other than that of agentPublicKey')
+  }
+  if (responsibleId !== null && agentAccountId === responsibleId) {
+    throw new Error('AGENT_LINK: agentAccountId cannot equal responsible accountId')
   }
 
   const unsigned: Omit<SignedAgentPowerLink, 'rekeys' | 'signatureHex'> = {
@@ -486,10 +605,27 @@ export function appendAgentRekey(
     throw new Error('AGENT_REKEY: invalid rekey signature')
   }
   const toKeyIdHex = bytesToHex(principalIdSync(hexToBytes(rekey.toPublicKeyHex)))
-  const seen = new Set<string>([bytesToHex(principalIdSync(hexToBytes(link.agentPublicKeyHex)))])
-  for (const prev of link.rekeys) seen.add(bytesToHex(principalIdSync(hexToBytes(prev.toPublicKeyHex))))
+  const seen = new Set<string>([
+    bytesToHex(principalIdSync(requireValidPublicKeyBytes(parentPublicKeyHex(chain.parent), 'AGENT_REKEY'))),
+  ])
+  for (const l of chain.links) {
+    seen.add(bytesToHex(principalIdSync(requireValidPublicKeyBytes(l.agentPublicKeyHex, 'AGENT_REKEY'))))
+    for (const prev of l.rekeys) {
+      seen.add(bytesToHex(principalIdSync(requireValidPublicKeyBytes(prev.toPublicKeyHex, 'AGENT_REKEY'))))
+    }
+  }
   if (seen.has(toKeyIdHex)) {
     throw new Error('AGENT_REKEY: cannot reuse a prior key')
+  }
+  if (link.rekeys.length === 0) {
+    if (rekey.prevRekeyHashHex !== undefined) {
+      throw new Error('AGENT_REKEY: first rekey must not set prevRekeyHashHex')
+    }
+  } else {
+    const expectedPrevHash = agentRekeyHashHex(link.rekeys[link.rekeys.length - 1]!)
+    if (rekey.prevRekeyHashHex !== expectedPrevHash) {
+      throw new Error('AGENT_REKEY: prevRekeyHashHex does not match previous rekey')
+    }
   }
   return {
     ...chain,
@@ -507,7 +643,13 @@ export function verifyAgentPowerLinkSignature(
   }
   if (
     typeof link.agentAccountId !== 'string'
+    || link.agentAccountId.length === 0
+    || link.agentAccountId.length > 256
+    || !link.agentAccountId.isWellFormed()
     || typeof link.label !== 'string'
+    || link.label.length === 0
+    || link.label.length > 256
+    || !link.label.isWellFormed()
     || !Number.isSafeInteger(link.issuedAtMs)
     || link.issuedAtMs < 0
     || !Array.isArray(link.powers)
@@ -519,16 +661,16 @@ export function verifyAgentPowerLinkSignature(
   for (const p of link.powers) {
     if (powerProblem(p, 'lends') !== null) return { ok: false, reason: 'invalid_power' }
   }
-  const issuerPub = tryHexToBytes(link.issuerPublicKeyHex)
-  const agentPub = tryHexToBytes(link.agentPublicKeyHex)
-  const sig = tryHexToBytes(link.signatureHex)
   if (
-    issuerPub === null || issuerPub.length !== MLDSA65_PUBLIC_KEY_BYTES
-    || agentPub === null || agentPub.length !== MLDSA65_PUBLIC_KEY_BYTES
-    || sig === null || sig.length !== MLDSA65_SIGNATURE_BYTES
+    !isSigningPublicKeyHex(link.issuerPublicKeyHex)
+    || !isSigningPublicKeyHex(link.agentPublicKeyHex)
+    || !isSignatureHex(link.signatureHex)
   ) {
     return { ok: false, reason: 'malformed_hex' }
   }
+  const issuerPub = hexToBytes(link.issuerPublicKeyHex)
+  const agentPub = hexToBytes(link.agentPublicKeyHex)
+  const sig = hexToBytes(link.signatureHex)
   const unsignedBytes = agentPowerLinkUnsignedBytes(link, parentContextHex)
   if (!verifyBytes(issuerPub, AGENT_POWER_LINK_DOMAIN, unsignedBytes, sig)) {
     return { ok: false, reason: 'agent_delegation_invalid' }
@@ -581,13 +723,13 @@ export function signPowerRevocation(params: {
 }
 
 /**
- * Verify a `SignedPowerRevocation`. If `options.endedBy` or `options.trustedVouchIssuers` is provided,
- * also checks that the signer is authorized to end the target. Never throws on malformed inputs.
+ * Verify a `SignedPowerRevocation`: its signature, and that the signer may end the target (`endedBy` of the `RevocationQuery`, or a
+ * trusted vouch issuer). Never throws on malformed inputs.
  */
 export function verifyPowerRevocation(
   revocation: SignedPowerRevocation,
-  options?: {
-    readonly endedBy?: readonly string[]
+  options: {
+    readonly endedBy: readonly string[]
     readonly trustedVouchIssuers?: ReadonlySet<string> | readonly string[]
   },
 ): { readonly ok: true; readonly issuerKeyIdHex: string } | { readonly ok: false; readonly reason: string } {
@@ -601,14 +743,17 @@ export function verifyPowerRevocation(
   if (!Number.isSafeInteger(revocation.revokedAtMs) || revocation.revokedAtMs < 0) {
     return { ok: false, reason: 'malformed_revocation' }
   }
-  const issuerPub = tryHexToBytes(revocation.issuerPublicKeyHex)
-  const sig = tryHexToBytes(revocation.signatureHex)
+  if (!isRecord(options) || !Array.isArray(options.endedBy)) {
+    return { ok: false, reason: 'unauthorized_revocation_issuer' }
+  }
   if (
-    issuerPub === null || issuerPub.length !== MLDSA65_PUBLIC_KEY_BYTES
-    || sig === null || sig.length !== MLDSA65_SIGNATURE_BYTES
+    !isSigningPublicKeyHex(revocation.issuerPublicKeyHex)
+    || !isSignatureHex(revocation.signatureHex)
   ) {
     return { ok: false, reason: 'malformed_hex' }
   }
+  const issuerPub = hexToBytes(revocation.issuerPublicKeyHex)
+  const sig = hexToBytes(revocation.signatureHex)
   const payload = powerRevocationUnsignedBytes({
     version: revocation.version,
     targetKind: revocation.targetKind,
@@ -620,28 +765,24 @@ export function verifyPowerRevocation(
     return { ok: false, reason: 'invalid_revocation_signature' }
   }
   const issuerKeyIdHex = bytesToHex(principalIdSync(issuerPub))
-  if (options?.endedBy !== undefined || options?.trustedVouchIssuers !== undefined) {
-    const allowedByChain = options.endedBy?.includes(issuerKeyIdHex) === true
-    const allowedByVouch = isTrustedIssuer(options.trustedVouchIssuers, revocation.issuerPublicKeyHex, issuerKeyIdHex)
-    if (!allowedByChain && !allowedByVouch) {
-      return { ok: false, reason: 'unauthorized_revocation_issuer' }
-    }
+  if (!options.endedBy.includes(issuerKeyIdHex) && !isTrustedIssuer(options.trustedVouchIssuers, revocation.issuerPublicKeyHex, issuerKeyIdHex)) {
+    return { ok: false, reason: 'unauthorized_revocation_issuer' }
   }
   return { ok: true, issuerKeyIdHex }
 }
 
 /**
- * Evaluate the live effective rights of a verified `StandingAgentChain` through `@chronolog/authority/chain-rights`
- * (`rights.wasm`). Callers must ensure `preloadRights()` or `installRights()` has run when using a lazy WASM bundle.
+ * The rights of a chain that `verifySignInWithHome` has accepted, evaluated anew through `@chronolog/authority/chain-rights`
+ * (`rights.wasm`), such as to ask again after a revocation. It verifies nothing. `rootPowers`: what the parent has now. Callers must
+ * ensure `preloadRights()` or `installRights()` has run when using a lazy WASM bundle.
  */
 export function evaluateStandingAgentChain(
   chain: StandingAgentChain,
-  options?: {
-    readonly rootPowers?: readonly Power[]
+  options: {
+    readonly rootPowers: readonly Power[]
     readonly declaredWords?: DeclaredWords
     readonly revokedPowers?: ReadonlySet<RowId>
     readonly revokedParties?: ReadonlySet<string>
-    readonly atMs?: number
   },
 ): ChainRights {
   if (chain.version !== 1 || chain.links.length === 0 || chain.links.length > MAX_LOANS) {
@@ -650,26 +791,13 @@ export function evaluateStandingAgentChain(
   const rootWho = chain.parent.kind === 'zk_pseudonym'
     ? chain.parent.credential.pseudonymUuid
     : chain.parent.accountId
-  const rootPowers = options?.rootPowers ?? (
-    chain.parent.kind === 'zk_pseudonym'
-      ? chain.parent.credential.powers
-      : DEFAULT_FACET_POWERS
-  )
   const powerIds = chainPowerIds(chain)
   const links: ChainPowerLink[] = chain.links.map((link, i) => ({
     who: link.agentAccountId,
     id: powerIds[i]!,
     powers: link.powers,
   }))
-  return evaluatePowers({
-    rootWho,
-    rootPowers,
-    links,
-    ...(options?.declaredWords !== undefined ? { declaredWords: options.declaredWords } : {}),
-    ...(options?.revokedPowers !== undefined ? { revokedPowers: options.revokedPowers } : {}),
-    ...(options?.revokedParties !== undefined ? { revokedParties: options.revokedParties } : {}),
-    ...(options?.atMs !== undefined ? { atMs: options.atMs } : {}),
-  })
+  return evaluatePowers({ rootWho, links, ...options })
 }
 
 export { isTrustedIssuer }

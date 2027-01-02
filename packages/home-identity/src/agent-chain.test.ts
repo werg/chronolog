@@ -7,6 +7,7 @@ import {
   chainPowerIds,
   createDeviceIdentity,
   createSignInChallenge,
+  DEFAULT_FACET_POWERS,
   deriveFacetDeviceKey,
   evaluateStandingAgentChain,
   GUEST,
@@ -456,6 +457,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       agentAccountId: link0.agentAccountId,
       fromKey: agentK0.homeSigning,
       toKey: agentK1.homeSigning,
+      keeps: [linkPowerIdHex(link1, powerId0)],
       rotatedAtMs: now - 30 * 60_000,
     })
     expect(verifyAgentRekey(rekey01, now)).toBe(true)
@@ -466,6 +468,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       agentAccountId: link0.agentAccountId,
       fromKey: evilKey.homeSigning,
       toKey: agentK1.homeSigning,
+      keeps: [],
       rotatedAtMs: now - 30 * 60_000,
     })
 
@@ -483,6 +486,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       agentAccountId: link0.agentAccountId,
       fromKey: agentK1.homeSigning,
       toKey: agentK0.homeSigning,
+      keeps: [],
       rotatedAtMs: now - 10 * 60_000,
     })
     expect(() => appendAgentRekey(rekeyedAgentOnly, reuseRekey, 0)).toThrow(/cannot reuse a prior key/)
@@ -552,6 +556,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       agentAccountId: link0.agentAccountId,
       fromKey: agentK0.homeSigning,
       toKey: evilKey.homeSigning,
+      keeps: [],
       rotatedAtMs: now - 20 * 60_000,
     })
     const forkedChain = appendAgentRekey(strippedChain, forkRekey, 0)
@@ -701,7 +706,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
     // Sibling, stranger, and child helper CANNOT revoke Agent A's power!
     for (const unauthorized of [siblingB, stranger, helper]) {
       const rev = signPowerRevocation({ issuerKey: unauthorized.homeSigning, targetKind: 'power', targetIdHex: powerIdA, revokedAtMs: now })
-      expect(verifyPowerRevocation(rev).ok).toBe(true)
+      expect(verifyPowerRevocation(rev, { endedBy: [unauthorized.homeSigning.keyIdHex] }).ok).toBe(true)
       expect(verifyPowerRevocation(rev, { endedBy: [laptop.homeSigning.keyIdHex, agentA.homeSigning.keyIdHex] })).toEqual({
         ok: false,
         reason: 'unauthorized_revocation_issuer',
@@ -754,7 +759,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       parent,
       links: [{ ...linkA, powers: [powerWithOnly] }],
     }
-    expect(() => evaluateStandingAgentChain(wireWithOnly, { declaredWords: NAMLU_WORDS, atMs: now })).toThrow(/CHAIN_POWER_INVALID.*only/u)
+    expect(() => evaluateStandingAgentChain(wireWithOnly, { rootPowers: DEFAULT_FACET_POWERS, declaredWords: NAMLU_WORDS })).toThrow(/CHAIN_POWER_INVALID.*only/u)
     const wireOnlyRes = await verifySignInWithHome(
       ch,
       {

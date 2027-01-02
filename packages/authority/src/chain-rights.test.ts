@@ -377,13 +377,12 @@ describe('ChainRights over rights.wasm', () => {
         ],
       }],
       declaredWords: NAMLU_WORDS,
-      atMs: t0,
     })
 
-    expect(rights.can('space.select', 'gämes/board')).toBe(true)
-    expect(rights.can('cas.read', 'gämes/board/cas/blob')).toBe(true)
-    expect(rights.can('cas.read', 'gämes/board')).toBe(false)
-    expect(rights.via('space.select', 'gämes/board')[0]!.first).toBe('/')
+    expect(rights.can('space.select', 'gämes/board', t0)).toBe(true)
+    expect(rights.can('cas.read', 'gämes/board/cas/blob', t0)).toBe(true)
+    expect(rights.can('cas.read', 'gämes/board', t0)).toBe(false)
+    expect(rights.via('space.select', 'gämes/board', t0)[0]!.first).toBe('/')
 
     // Revoking the multi-power link by its `link.id` kills every power in that link
     const revoked = evaluatePowers({
@@ -399,9 +398,70 @@ describe('ChainRights over rights.wasm', () => {
       }],
       declaredWords: NAMLU_WORDS,
       revokedPowers: new Set([linkId]),
-      atMs: t0,
     })
-    expect(revoked.can('space.select', 'gämes/board')).toBe(false)
-    expect(revoked.can('cas.read', 'gämes/board/cas/blob')).toBe(false)
+    expect(revoked.can('space.select', 'gämes/board', t0)).toBe(false)
+    expect(revoked.can('cas.read', 'gämes/board/cas/blob', t0)).toBe(false)
+  })
+
+  it('refuses page-only words and device under *, clamps raised lends, stays immutable on queries, and computes maxUntil from rights.wasm', () => {
+    const rootWildcard = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['*'], '/')],
+      links: [],
+      declaredWords: NAMLU_WORDS,
+    })
+    for (const forbidden of ['vouch', 'enter', 'host', 'device']) {
+      expect(rootWildcard.mayLend([lend([forbidden], '/')], t0)).toBe(false)
+    }
+
+    // Child cannot raise `lends` past parent's remaining loan budget
+    const capped = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['space.select'], 'space/a', { lends: 1 })],
+      links: [{ who: 'agent-0', powers: [lend(['space.select'], 'space/a', { lends: MAX_LOANS })] }],
+      declaredWords: NAMLU_WORDS,
+    })
+    expect(capped.can('space.select', 'space/a', t0)).toBe(true)
+    expect(capped.mayLend([lend(['space.select'], 'space/a')], t0)).toBe(false)
+
+    // `maxUntil` reads the clamped line expiry from rights.wasm, never overstated by an un-forwarded sibling power
+    const mixed = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['*'], '/', { until: t0 + 100_000 })],
+      links: [
+        {
+          who: 'agent-0',
+          powers: [
+            lend(['space.select'], 'space/a', { until: t0 + 1_000 }),
+            lend(['cas.read'], 'space/b', { until: t0 + 50_000 }),
+          ],
+        },
+        {
+          who: 'helper-1',
+          powers: [lend(['space.select'], 'space/a', { until: t0 + 50_000 })],
+        },
+      ],
+      declaredWords: NAMLU_WORDS,
+    })
+    expect(mixed.maxUntil([lend(['space.select'], 'space/a', { until: t0 + 50_000 })])).toBe(t0 + 1_000)
+
+    // Querying arbitrary undeclared app words does not mutate `words()` output or internal state
+    const beforeWords = rootWildcard.words('space/a', t0)
+    expect(rootWildcard.can('unknown.one', 'space/a', t0)).toBe(true)
+    expect(rootWildcard.can('unknown.two', 'space/a', t0)).toBe(true)
+    expect(rootWildcard.mayLend([lend(['unknown.three'], 'space/a')], t0)).toBe(true)
+    expect(rootWildcard.words('space/a', t0)).toEqual(beforeWords)
+
+    // Duplicate `link.id` across links is refused even when links hold different numbers of powers
+    const dupId = hash(0x80)
+    expect(() => evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['*'], '/')],
+      links: [
+        { who: 'a0', id: dupId, powers: [lend(['space.select'], 'space/a')] },
+        { who: 'a1', id: dupId, powers: [lend(['space.select'], 'space/a'), lend(['cas.read'], 'space/a/cas')] },
+      ],
+      declaredWords: NAMLU_WORDS,
+    })).toThrow(/CHAIN_POWER_INVALID.*duplicate link id/u)
   })
 })

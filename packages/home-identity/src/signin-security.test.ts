@@ -776,9 +776,11 @@ describe('Sign in with Home security regressions', () => {
     }
     const endKey = (issuerKey: MlDsaKeyPair, target: MlDsaKeyPair): void => {
       const revocation = signPowerRevocation({ issuerKey, targetKind: 'key', targetIdHex: target.keyIdHex, revokedAtMs: now })
-      expect(verifyPowerRevocation(revocation).ok).toBe(true)
-      expect(verifyPowerRevocation({ ...revocation, targetIdHex: stranger.keyIdHex }).ok).toBe(false)
-      expect(verifyPowerRevocation({ ...revocation, issuerPublicKeyHex: bytesToHex((issuerKey === stranger ? laptop : stranger).publicKey) }).ok).toBe(false)
+      const other = issuerKey === stranger ? laptop : stranger
+      const own = { endedBy: [issuerKey.keyIdHex, other.keyIdHex] }
+      expect(verifyPowerRevocation(revocation, own).ok).toBe(true)
+      expect(verifyPowerRevocation({ ...revocation, targetIdHex: stranger.keyIdHex }, own).ok).toBe(false)
+      expect(verifyPowerRevocation({ ...revocation, issuerPublicKeyHex: bytesToHex(other.publicKey) }, own).ok).toBe(false)
       kept.push(revocation)
     }
 

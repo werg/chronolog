@@ -10,11 +10,10 @@
  *      evaluated directly by `evaluatePowers` (`rights.wasm`) + live agent ML-DSA-65 signature.
  */
 import {
-  isAtOrBelow,
   isPlace,
+  isSignatureHex,
+  isSigningPublicKeyHex,
   MAX_LOANS,
-  MLDSA65_PUBLIC_KEY_BYTES,
-  MLDSA65_SIGNATURE_BYTES,
   NEVER,
   powerProblem,
   type Place,
@@ -43,6 +42,8 @@ import {
 } from '@chronolog/zk-seat'
 import {
   activeKeyOfLink,
+  agentRekeyHashHex,
+  chainDigestHex,
   chainPowerIds,
   isTrustedIssuer,
   MAX_AGENT_REKEYS,
@@ -52,6 +53,7 @@ import {
   verifyAgentRekey,
   type NamedDeviceCheck,
   type RevocationQuery,
+  type SignedAgentRekey,
   type StandingAgentChain,
   type VerifiedNamedDevice,
 } from './agent-chain.js'
@@ -84,6 +86,8 @@ export const DEFAULT_MAX_AGENT_DELEGATION_MS = 31 * 86_400_000
 
 const LOOPBACK_IPV4_RE = /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u
 const URL_PLACE_RE = /^https?:/iu
+const HEX64 = /^[0-9a-f]{64}$/u
+const LOWER_HEX = /^(?:[0-9a-f]{2})*$/u
 
 /**
  * Whether `rp` is a canonical normalized relying-party origin (`https://...`, or `http://` loopback only).
@@ -136,13 +140,8 @@ function assertValidChallengeRp(rp: string, place: string): void {
   }
 }
 
-function tryHexToBytes(hex: unknown): Uint8Array | null {
-  if (typeof hex !== 'string') return null
-  try {
-    return hexToBytes(hex)
-  } catch {
-    return null
-  }
+function isWellFormedText(value: unknown, maxLen: number, minLen = 1): value is string {
+  return typeof value === 'string' && value.length >= minLen && value.length <= maxLen && value.isWellFormed()
 }
 
 function isU32Minute(value: unknown): value is number {
@@ -238,8 +237,6 @@ export interface VerifiedHomeIdentity {
   readonly agentKeyIdHex: string | null
   /** 0 for humans and root agents (`links.length === 1`), `links.length - 1` (0..7) for helpers. */
   readonly spawnDepth: number
-  /** Powers carried by the verified credential or terminal agent link. */
-  readonly powers: readonly Power[]
   /** Terminal link's 64-hex `powerIdHex` (for agents); null for humans. */
   readonly powerIdHex: RowId | null
   /** Terminal link's deterministic UUIDv8 (`powerIdToUuid(powerIdHex)`) (for agents); null for humans. */
@@ -248,7 +245,9 @@ export interface VerifiedHomeIdentity {
   readonly ancestorPowerIds: readonly RowId[]
   /** All keyIds along the chain (parent key + all link genesis & rekey keys; empty for humans). */
   readonly ancestorKeyIds: readonly string[]
-  /** Live `ChainRights` (`rights.wasm`) evaluated for this verified identity. */
+  /**
+   * What this identity may do, by `rights.wasm`: the only answer to that. What a credential or a link says about itself is more than it comes to.
+   */
   readonly rights: ChainRights
   readonly membershipValidUntilMs: number
   readonly rollEpoch: number | null
@@ -342,8 +341,9 @@ function zkChallengeBytes(
   markHex: string,
   deviceKeyIdHex: string,
   powersHash: string,
+  displayLabel: string | null,
 ): Uint8Array {
-  return encodeCanonicalCbor(['zk_pseudonym', ['rp', rp], place, audience, nonce, markHex, deviceKeyIdHex, powersHash])
+  return encodeCanonicalCbor(['zk_pseudonym', ['rp', rp], place, audience, nonce, markHex, deviceKeyIdHex, powersHash, displayLabel])
 }
 
 function agentChallengeBytes(
@@ -353,20 +353,9 @@ function agentChallengeBytes(
   nonce: string,
   agentKeyIdHex: string,
   terminalPowerIdHex: RowId,
-  lastLinkSigHex: string,
-  lastRekeySigHex: string | null,
+  chainDigest: string,
 ): Uint8Array {
-  return encodeCanonicalCbor([
-    'agent',
-    ['rp', rp],
-    place,
-    audience,
-    nonce,
-    agentKeyIdHex,
-    terminalPowerIdHex,
-    lastLinkSigHex,
-    lastRekeySigHex,
-  ])
+  return encodeCanonicalCbor(['agent', ['rp', rp], place, audience, nonce, agentKeyIdHex, terminalPowerIdHex, chainDigest])
 }
 
 /** Sign a Named "Sign in with Home" assertion using a Home device key + compact ~1.5 KB seat proof. */
@@ -437,6 +426,7 @@ export function signZkPseudonymSignIn(params: {
     params.credential.markHex,
     params.deviceFacetKey.keyIdHex,
     params.credential.powersHash,
+    params.displayLabel ?? null,
   )
   const sig = signBytes(params.deviceFacetKey, CHALLENGE_SIGN_DOMAIN, payload)
   return {
@@ -467,7 +457,6 @@ export function signAgentSignIn(params: {
   }
   const powerIds = chainPowerIds(params.chain)
   const terminalPowerIdHex = powerIds[powerIds.length - 1]!
-  const lastRekeySigHex = lastLink.rekeys.length > 0 ? lastLink.rekeys[lastLink.rekeys.length - 1]!.signatureHex : null
   const payload = agentChallengeBytes(
     params.challenge.rp,
     params.challenge.place,
@@ -475,8 +464,7 @@ export function signAgentSignIn(params: {
     params.challenge.nonce,
     params.agentKey.keyIdHex,
     terminalPowerIdHex,
-    lastLink.signatureHex,
-    lastRekeySigHex,
+    chainDigestHex(params.chain),
   )
   const sig = signBytes(params.agentKey, CHALLENGE_SIGN_DOMAIN, payload)
   return {
@@ -533,6 +521,7 @@ function verifyRollAndProofWindow(
     readonly maxSeasonDurationMs: number | undefined
   },
 ): VerifiedRollProofWindow | { readonly ok: false; readonly reason: string } {
+  if (!Number.isSafeInteger(expected.nowMs) || expected.nowMs < 0) return { ok: false, reason: 'invalid_time' }
   if (proof.version !== 1) return { ok: false, reason: 'unsupported_version' }
   if (!isPlace(proof.place) || proof.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
   if (proof.audience !== expected.audience) return { ok: false, reason: 'audience_mismatch' }
@@ -545,13 +534,19 @@ function verifyRollAndProofWindow(
     return { ok: false, reason: 'unknown_audience' }
   }
   if (proof.rollPoint.rollLogId !== expected.rollLogId) return { ok: false, reason: 'roll_mismatch' }
-  if (expected.minRollEpoch !== undefined && proof.rollPoint.epoch < expected.minRollEpoch) {
+  if (
+    expected.minRollEpoch !== undefined
+    && (!Number.isSafeInteger(expected.minRollEpoch) || expected.minRollEpoch < 0 || !Number.isSafeInteger(proof.rollPoint.epoch) || proof.rollPoint.epoch < expected.minRollEpoch)
+  ) {
     return { ok: false, reason: 'roll_epoch_too_old' }
   }
   if (
     !Number.isInteger(proof.facetSlot)
     || proof.facetSlot < 0
-    || (expected.maxFacetSlotExclusive !== undefined && proof.facetSlot >= expected.maxFacetSlotExclusive)
+    || (
+      expected.maxFacetSlotExclusive !== undefined
+      && (!Number.isSafeInteger(expected.maxFacetSlotExclusive) || expected.maxFacetSlotExclusive <= 0 || proof.facetSlot >= expected.maxFacetSlotExclusive)
+    )
   ) {
     return { ok: false, reason: 'facet_slot_out_of_bounds' }
   }
@@ -559,14 +554,28 @@ function verifyRollAndProofWindow(
     return { ok: false, reason: 'season_expired' }
   }
   const maxSeasonDurationMs = expected.maxSeasonDurationMs ?? DEFAULT_MAX_SEASON_DURATION_MS
+  if (!Number.isSafeInteger(maxSeasonDurationMs) || maxSeasonDurationMs <= 0) {
+    return { ok: false, reason: 'invalid_challenge' }
+  }
   if (proof.seasonEndMs - expected.nowMs > maxSeasonDurationMs) {
     return { ok: false, reason: 'season_duration_exceeded' }
+  }
+  if (
+    typeof proof.rollPoint.seatsRootHex !== 'string' || !HEX64.test(proof.rollPoint.seatsRootHex)
+    || !isSignatureHex(proof.rollPoint.signatureHex)
+    || typeof proof.markHex !== 'string' || !HEX64.test(proof.markHex)
+    || typeof proof.proofHex !== 'string' || !LOWER_HEX.test(proof.proofHex)
+  ) {
+    return { ok: false, reason: 'malformed_hex' }
   }
   if (!verifyRollPoint(proof.rollPoint, expected.trustedRollSignerPublicKeyHex)) {
     return { ok: false, reason: 'invalid_roll_signature' }
   }
   const maxRollAgeMs = expected.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS
-  if (!Number.isFinite(proof.rollPoint.atMs) || proof.rollPoint.atMs > expected.nowMs + CLOCK_SKEW_MS) {
+  if (!Number.isSafeInteger(maxRollAgeMs) || maxRollAgeMs <= 0) {
+    return { ok: false, reason: 'invalid_challenge' }
+  }
+  if (!Number.isSafeInteger(proof.rollPoint.atMs) || proof.rollPoint.atMs < 0 || proof.rollPoint.atMs > expected.nowMs + CLOCK_SKEW_MS) {
     return { ok: false, reason: 'roll_point_in_future' }
   }
   if (expected.nowMs - proof.rollPoint.atMs > maxRollAgeMs) {
@@ -579,12 +588,9 @@ function verifyRollAndProofWindow(
   if (proof.validAtMinute < Math.floor((proof.rollPoint.atMs - CLOCK_SKEW_MS) / MINUTE)) {
     return { ok: false, reason: 'membership_proof_stale' }
   }
-  const seatsRootBytes = tryHexToBytes(proof.rollPoint.seatsRootHex)
-  const markBytes = tryHexToBytes(proof.markHex)
-  const proofBytes = tryHexToBytes(proof.proofHex)
-  if (!seatsRootBytes || seatsRootBytes.length !== 32 || !markBytes || markBytes.length !== 32 || !proofBytes) {
-    return { ok: false, reason: 'malformed_hex' }
-  }
+  const seatsRootBytes = hexToBytes(proof.rollPoint.seatsRootHex)
+  const markBytes = hexToBytes(proof.markHex)
+  const proofBytes = hexToBytes(proof.proofHex)
   return { ok: true, cohortsMask, forbiddenCohortsMask, seatsRootBytes, markBytes, proofBytes }
 }
 
@@ -608,6 +614,7 @@ export async function verifyZkFacetCredential(
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
   await preloadStateTree()
   if (!isRecord(credential) || !isRecord(credential.rollPoint)) return { ok: false, reason: 'malformed_credential' }
+  if (!isWellFormedText(credential.season, 256)) return { ok: false, reason: 'malformed_credential' }
   if (!isU32Minute(credential.secretBeforeMinute) || !isU32Minute(credential.memberSinceMaxMinute)) {
     return { ok: false, reason: 'malformed_credential' }
   }
@@ -639,8 +646,10 @@ export async function verifyZkFacetCredential(
   }
   if (credential.powersHash !== hashPowers(credential.powers)) return { ok: false, reason: 'powers_hash_mismatch' }
 
-  const pubBytes = tryHexToBytes(credential.deviceFacetPublicKeyHex)
-  if (!pubBytes || pubBytes.length !== MLDSA65_PUBLIC_KEY_BYTES) return { ok: false, reason: 'malformed_hex' }
+  if (!isSigningPublicKeyHex(credential.deviceFacetPublicKeyHex) || typeof credential.deviceFacetKeyIdHex !== 'string' || !HEX64.test(credential.deviceFacetKeyIdHex)) {
+    return { ok: false, reason: 'malformed_hex' }
+  }
+  const pubBytes = hexToBytes(credential.deviceFacetPublicKeyHex)
   if (bytesToHex(principalIdSync(pubBytes)) !== credential.deviceFacetKeyIdHex) {
     return { ok: false, reason: 'device_key_id_mismatch' }
   }
@@ -718,6 +727,9 @@ export async function verifyZkDeviceRevocation(
     maxSeasonDurationMs: expected.maxSeasonDurationMs,
   })
   if (!checked.ok) return checked
+  if (typeof revocation.targetDeviceKeyIdHex !== 'string' || !HEX64.test(revocation.targetDeviceKeyIdHex)) {
+    return { ok: false, reason: 'malformed_hex' }
+  }
   const scope = facetScopeHash(expected.rollLogId, expected.place, revocation.facetSlot)
   const purpose = facetPurposeHash({
     action: 'revoke_device',
@@ -766,18 +778,27 @@ function clampPowersUntil(powers: readonly Power[], untilMs: number): Power[] {
   }))
 }
 
+/** The proof shows membership as of both its roll and its proven minute: past `maxRollAgeMs` from the earlier of the two it has to be proven again. */
+function credentialValidUntilMs(cred: ZkFacetCredential, challenge: HomeSignInChallenge): number {
+  const maxRollAgeMs = challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS
+  return Math.min(
+    cred.seasonEndMs,
+    Math.min(NEVER, Math.min(cred.rollPoint.atMs, cred.validAtMinute * MINUTE) + maxRollAgeMs),
+  )
+}
+
 function isWellFormedParent(parent: unknown): boolean {
   if (!isRecord(parent)) return false
   switch (parent['kind']) {
     case 'named':
-      return typeof parent['rollLogId'] === 'string'
-        && typeof parent['accountId'] === 'string' && parent['accountId'].length > 0
+      return isWellFormedText(parent['rollLogId'], 256)
+        && isWellFormedText(parent['accountId'], 256)
         && typeof parent['devicePublicKeyHex'] === 'string'
     case 'zk_pseudonym':
       return isRecord(parent['credential'])
     case 'vouched':
       return typeof parent['issuerPublicKeyHex'] === 'string'
-        && typeof parent['accountId'] === 'string' && parent['accountId'].length > 0
+        && isWellFormedText(parent['accountId'], 256)
         && typeof parent['issuedAtMs'] === 'number'
     default:
       return false
@@ -786,15 +807,23 @@ function isWellFormedParent(parent: unknown): boolean {
 
 /** Whether what came over the wire has the parts that the checks read. Never throws on malformed input. */
 function isWellFormed(assertion: unknown): boolean {
-  if (!isRecord(assertion) || typeof assertion['rp'] !== 'string') return false
+  if (!isRecord(assertion) || typeof assertion['rp'] !== 'string' || typeof assertion['challengeNonce'] !== 'string') return false
   switch (assertion['kind']) {
     case 'named':
       return isRecord(assertion['rollPoint'])
         && isRecord(assertion['seatProof'])
         && Array.isArray(assertion['powers'])
-        && (assertion['handle'] === null || typeof assertion['handle'] === 'string')
+        && isWellFormedText(assertion['accountId'], 256)
+        && (assertion['handle'] === null || isWellFormedText(assertion['handle'], 256))
+        && typeof assertion['place'] === 'string' && assertion['place'].isWellFormed()
+        && typeof assertion['audience'] === 'string' && assertion['audience'].isWellFormed()
+        && typeof assertion['devicePublicKeyHex'] === 'string'
+        && typeof assertion['deviceKeyIdHex'] === 'string'
+        && typeof assertion['signatureHex'] === 'string'
     case 'zk_pseudonym':
       return isRecord(assertion['credential'])
+        && (assertion['displayLabel'] === undefined || isWellFormedText(assertion['displayLabel'], 256, 0))
+        && typeof assertion['signatureHex'] === 'string'
     case 'agent': {
       const chain = assertion['chain']
       if (!isRecord(chain) || chain['version'] !== 1 || !isWellFormedParent(chain['parent'])) return false
@@ -806,9 +835,9 @@ function isWellFormed(assertion: unknown): boolean {
           isRecord(link)
           && link['version'] === 1
           && typeof link['issuerPublicKeyHex'] === 'string'
-          && typeof link['agentAccountId'] === 'string'
+          && typeof link['agentAccountId'] === 'string' && link['agentAccountId'].isWellFormed()
           && typeof link['agentPublicKeyHex'] === 'string'
-          && typeof link['label'] === 'string'
+          && typeof link['label'] === 'string' && link['label'].isWellFormed()
           && Array.isArray(link['powers'])
           && typeof link['issuedAtMs'] === 'number'
           && Array.isArray(link['rekeys'])
@@ -818,6 +847,16 @@ function isWellFormed(assertion: unknown): boolean {
     default:
       return false
   }
+}
+
+function unverifiedSecretAgeOrTenure(challenge: HomeSignInChallenge): { readonly ok: false; readonly reason: string } | null {
+  if (challenge.secretBeforeMinute !== undefined && (!isU32Minute(challenge.secretBeforeMinute) || challenge.secretBeforeMinute < NOT_ASKED)) {
+    return { ok: false, reason: 'secret_age_requirement_not_met' }
+  }
+  if (challenge.memberSinceMaxMinute !== undefined && (!isU32Minute(challenge.memberSinceMaxMinute) || challenge.memberSinceMaxMinute < NOT_ASKED)) {
+    return { ok: false, reason: 'tenure_requirement_not_met' }
+  }
+  return null
 }
 
 interface KeyWindow {
@@ -838,9 +877,11 @@ export async function verifySignInWithHome(
   options: VerifySignInOptions,
 ): Promise<SignInVerdict> {
   if (!isWellFormed(assertion)) return { ok: false, reason: 'malformed_assertion' }
+  if (!isRecord(options)) return { ok: false, reason: 'rp_mismatch' }
   await Promise.all([preloadStateTree(), preloadTreeCheck(), preloadRights()])
 
   const nowMs = options.nowMs ?? Date.now()
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) return { ok: false, reason: 'invalid_time' }
   if (!isRecord(challenge) || typeof challenge.rp !== 'string' || !isValidRelyingOrigin(challenge.rp)) {
     return { ok: false, reason: 'invalid_rp' }
   }
@@ -850,34 +891,60 @@ export async function verifySignInWithHome(
   if (!placeMatchesRelyingOrigin(challenge.place, challenge.rp)) {
     return { ok: false, reason: 'place_rp_mismatch' }
   }
-  if (!Number.isFinite(challenge.expiresAtMs) || challenge.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' }
+  if (
+    challenge.protocol !== SIGNIN_PROTOCOL
+    || !isWellFormedText(challenge.nonce, 256)
+    || !isWellFormedText(challenge.audience, 256)
+    || !isWellFormedText(challenge.rollLogId, 256)
+  ) {
+    return { ok: false, reason: 'invalid_challenge' }
+  }
+  if (!Number.isSafeInteger(challenge.expiresAtMs) || challenge.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' }
   if (assertion.protocol !== SIGNIN_PROTOCOL) return { ok: false, reason: 'unsupported_protocol' }
   if (assertion.challengeNonce !== challenge.nonce) return { ok: false, reason: 'nonce_mismatch' }
   if (assertion.rp !== challenge.rp) return { ok: false, reason: 'rp_mismatch' }
 
+  const isRevokedFn = typeof options.isRevoked === 'function' ? options.isRevoked : null
+  const hasRevocationCheck = isRevokedFn !== null
   const checkRevoked = async (query: RevocationQuery): Promise<boolean> =>
-    (await options.isRevoked?.(query)) === true
+    isRevokedFn !== null && (await isRevokedFn(query)) === true
 
   if (assertion.kind === 'named') {
     if (!challenge.allowNamed) return { ok: false, reason: 'named_not_allowed' }
     if (assertion.place !== challenge.place || assertion.audience !== challenge.audience) {
       return { ok: false, reason: 'challenge_mismatch' }
     }
+    const reqFailure = unverifiedSecretAgeOrTenure(challenge)
+    if (reqFailure !== null) return reqFailure
     if (givenPowersProblem(assertion.powers) !== null) return { ok: false, reason: 'invalid_power' }
     if (assertion.rollPoint.rollLogId !== challenge.rollLogId) return { ok: false, reason: 'roll_mismatch' }
-    if (challenge.minRollEpoch !== undefined && assertion.rollPoint.epoch < challenge.minRollEpoch) {
+    if (
+      challenge.minRollEpoch !== undefined
+      && (!Number.isSafeInteger(challenge.minRollEpoch) || challenge.minRollEpoch < 0 || !Number.isSafeInteger(assertion.rollPoint.epoch) || assertion.rollPoint.epoch < challenge.minRollEpoch)
+    ) {
       return { ok: false, reason: 'roll_epoch_too_old' }
     }
     const maxRollAgeMs = challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS
-    if (!Number.isFinite(assertion.rollPoint.atMs) || assertion.rollPoint.atMs > nowMs + CLOCK_SKEW_MS) {
+    if (!Number.isSafeInteger(maxRollAgeMs) || maxRollAgeMs <= 0) {
+      return { ok: false, reason: 'invalid_challenge' }
+    }
+    if (!Number.isSafeInteger(assertion.rollPoint.atMs) || assertion.rollPoint.atMs < 0 || assertion.rollPoint.atMs > nowMs + CLOCK_SKEW_MS) {
       return { ok: false, reason: 'roll_point_in_future' }
     }
     if (nowMs - assertion.rollPoint.atMs > maxRollAgeMs) {
       return { ok: false, reason: 'roll_point_stale' }
     }
-    const pub = tryHexToBytes(assertion.devicePublicKeyHex)
-    const sig = tryHexToBytes(assertion.signatureHex)
-    if (!pub || !sig) return { ok: false, reason: 'malformed_hex' }
+    if (
+      !isSigningPublicKeyHex(assertion.devicePublicKeyHex)
+      || !isSignatureHex(assertion.signatureHex)
+      || !isSignatureHex(assertion.rollPoint.signatureHex)
+      || typeof assertion.rollPoint.authorityRootHex !== 'string' || !HEX64.test(assertion.rollPoint.authorityRootHex)
+      || typeof assertion.deviceKeyIdHex !== 'string' || !HEX64.test(assertion.deviceKeyIdHex)
+    ) {
+      return { ok: false, reason: 'malformed_hex' }
+    }
+    const pub = hexToBytes(assertion.devicePublicKeyHex)
+    const sig = hexToBytes(assertion.signatureHex)
     if (bytesToHex(principalIdSync(pub)) !== assertion.deviceKeyIdHex) return { ok: false, reason: 'device_key_id_mismatch' }
     if (assertion.seatProof.accountId !== assertion.accountId) {
       return { ok: false, reason: 'named_account_binding_invalid' }
@@ -923,12 +990,13 @@ export async function verifySignInWithHome(
     })) {
       return { ok: false, reason: 'facet_device_revoked' }
     }
+    const membershipValidUntilMs = Math.min(held.until, Math.min(NEVER, assertion.rollPoint.atMs + maxRollAgeMs))
+    if (membershipValidUntilMs < nowMs) return { ok: false, reason: 'roll_point_stale' }
     const rights = evaluatePowers({
       rootWho: assertion.accountId,
-      rootPowers: clampPowersUntil(assertion.powers, held.until),
+      rootPowers: clampPowersUntil(assertion.powers, membershipValidUntilMs),
       links: [],
       ...(options.declaredWords !== undefined ? { declaredWords: options.declaredWords } : {}),
-      atMs: nowMs,
     })
     return {
       ok: true,
@@ -947,13 +1015,12 @@ export async function verifySignInWithHome(
         deviceKeyIdHex: assertion.deviceKeyIdHex,
         agentKeyIdHex: null,
         spawnDepth: 0,
-        powers: assertion.powers,
         powerIdHex: null,
         powerUuid: null,
         ancestorPowerIds: [],
         ancestorKeyIds: [],
         rights,
-        membershipValidUntilMs: held.until,
+        membershipValidUntilMs,
         rollEpoch: assertion.rollPoint.epoch,
         rollRootHex: assertion.rollPoint.authorityRootHex,
       },
@@ -979,10 +1046,10 @@ export async function verifySignInWithHome(
     })
     if (!check.ok) return check
 
-    if (options.isMarkBarred && await options.isMarkBarred(challenge.place, cred.markHex)) {
-      return { ok: false, reason: 'pseudonym_barred' }
-    }
+    const membershipValidUntilMs = credentialValidUntilMs(cred, challenge)
+    if (membershipValidUntilMs < nowMs) return { ok: false, reason: 'membership_proof_stale' }
 
+    if (!isSignatureHex(assertion.signatureHex)) return { ok: false, reason: 'malformed_hex' }
     const payload = zkChallengeBytes(
       challenge.rp,
       challenge.place,
@@ -991,12 +1058,15 @@ export async function verifySignInWithHome(
       cred.markHex,
       cred.deviceFacetKeyIdHex,
       cred.powersHash,
+      assertion.displayLabel ?? null,
     )
-    const devicePub = tryHexToBytes(cred.deviceFacetPublicKeyHex)
-    const sig = tryHexToBytes(assertion.signatureHex)
-    if (!devicePub || !sig) return { ok: false, reason: 'malformed_hex' }
+    const devicePub = hexToBytes(cred.deviceFacetPublicKeyHex)
+    const sig = hexToBytes(assertion.signatureHex)
     if (!verifyBytes(devicePub, CHALLENGE_SIGN_DOMAIN, payload, sig)) {
       return { ok: false, reason: 'invalid_device_signature' }
+    }
+    if (typeof options.isMarkBarred === 'function' && await options.isMarkBarred(challenge.place, cred.markHex)) {
+      return { ok: false, reason: 'pseudonym_barred' }
     }
     if (await checkRevoked({
       targetKind: 'key',
@@ -1012,10 +1082,9 @@ export async function verifySignInWithHome(
 
     const rights = evaluatePowers({
       rootWho: cred.pseudonymUuid,
-      rootPowers: clampPowersUntil(cred.powers, cred.seasonEndMs),
+      rootPowers: clampPowersUntil(cred.powers, membershipValidUntilMs),
       links: [],
       ...(options.declaredWords !== undefined ? { declaredWords: options.declaredWords } : {}),
-      atMs: nowMs,
     })
 
     return {
@@ -1035,17 +1104,12 @@ export async function verifySignInWithHome(
         deviceKeyIdHex: cred.deviceFacetKeyIdHex,
         agentKeyIdHex: null,
         spawnDepth: 0,
-        powers: cred.powers,
         powerIdHex: null,
         powerUuid: null,
         ancestorPowerIds: [],
         ancestorKeyIds: [],
         rights,
-        // The proof shows membership as of both its roll and its proven minute: past maxRollAgeMs from the earlier of the two it has to be proven again
-        membershipValidUntilMs: Math.min(
-          cred.seasonEndMs,
-          Math.min(cred.rollPoint.atMs, cred.validAtMinute * MINUTE) + (challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS),
-        ),
+        membershipValidUntilMs,
         rollEpoch: cred.rollPoint.epoch,
         rollRootHex: cred.rollPoint.seatsRootHex,
       },
@@ -1059,9 +1123,14 @@ export async function verifySignInWithHome(
   }
 
   const standingAllowed = challenge.maxAgentDelegationMs === null
-  const maxDelegationMs = standingAllowed ? null : (challenge.maxAgentDelegationMs ?? DEFAULT_MAX_AGENT_DELEGATION_MS)
+  let maxDelegationMs = standingAllowed ? null : (challenge.maxAgentDelegationMs ?? DEFAULT_MAX_AGENT_DELEGATION_MS)
   if (maxDelegationMs !== null && (!Number.isSafeInteger(maxDelegationMs) || maxDelegationMs <= 0)) {
     return { ok: false, reason: 'invalid_challenge' }
+  }
+  // Without word of what is revoked nothing ends early: no chain without end, and none for longer than the default
+  if (!hasRevocationCheck) {
+    if (maxDelegationMs === null) return { ok: false, reason: 'standing_chain_requires_revocation_check' }
+    maxDelegationMs = Math.min(maxDelegationMs, DEFAULT_MAX_AGENT_DELEGATION_MS)
   }
 
   // 1. Verify standing parent
@@ -1080,12 +1149,19 @@ export async function verifySignInWithHome(
 
   if (parent.kind === 'named') {
     if (!challenge.allowNamed) return { ok: false, reason: 'named_not_allowed' }
+    try {
+      audienceCohortMask(challenge.audience)
+    } catch {
+      return { ok: false, reason: 'unknown_audience' }
+    }
+    const reqFailure = unverifiedSecretAgeOrTenure(challenge)
+    if (reqFailure !== null) return reqFailure
     if (parent.rollLogId !== challenge.rollLogId) return { ok: false, reason: 'roll_mismatch' }
-    const pub = tryHexToBytes(parent.devicePublicKeyHex)
-    if (!pub || pub.length !== MLDSA65_PUBLIC_KEY_BYTES) return { ok: false, reason: 'malformed_hex' }
+    if (!isSigningPublicKeyHex(parent.devicePublicKeyHex)) return { ok: false, reason: 'malformed_hex' }
+    const pub = hexToBytes(parent.devicePublicKeyHex)
     parentPublicKeyHex = parent.devicePublicKeyHex
     parentKeyIdHex = bytesToHex(principalIdSync(pub))
-    if (!options.verifyNamedDevice) return { ok: false, reason: 'named_device_verifier_required' }
+    if (typeof options.verifyNamedDevice !== 'function') return { ok: false, reason: 'named_device_verifier_required' }
     const verified = await options.verifyNamedDevice({
       rollLogId: parent.rollLogId,
       accountId: parent.accountId,
@@ -1094,6 +1170,12 @@ export async function verifySignInWithHome(
       atMs: nowMs,
     })
     if (!verified) return { ok: false, reason: 'named_device_not_valid' }
+    if (
+      challenge.minRollEpoch !== undefined
+      && (!Number.isSafeInteger(challenge.minRollEpoch) || challenge.minRollEpoch < 0 || typeof verified.rollEpoch !== 'number' || !Number.isSafeInteger(verified.rollEpoch) || verified.rollEpoch < challenge.minRollEpoch)
+    ) {
+      return { ok: false, reason: 'roll_epoch_too_old' }
+    }
     if (!Number.isSafeInteger(verified.validUntilMs) || verified.validUntilMs <= nowMs) {
       return { ok: false, reason: 'named_membership_expired' }
     }
@@ -1112,13 +1194,14 @@ export async function verifySignInWithHome(
   } else if (parent.kind === 'zk_pseudonym') {
     if (!challenge.allowZkPseudonym) return { ok: false, reason: 'zk_pseudonym_not_allowed' }
     const cred = parent.credential
-    if (!isPlace(cred.place) || !isPlace(challenge.place) || !isAtOrBelow(challenge.place, cred.place)) {
+    // Exact place match preserves per-place Sybil bounds (`maxPseudonymsPerHuman`) and Space bar isolation
+    if (!isPlace(cred.place) || cred.place !== challenge.place) {
       return { ok: false, reason: 'place_mismatch' }
     }
     const check = await verifyZkFacetCredential(cred, {
       rollLogId: challenge.rollLogId,
       trustedRollSignerPublicKeyHex: challenge.trustedRollSignerPublicKeyHex,
-      place: cred.place,
+      place: challenge.place,
       audience: challenge.audience,
       maxPseudonymsPerHuman: challenge.maxPseudonymsPerHuman,
       nowMs,
@@ -1130,12 +1213,6 @@ export async function verifySignInWithHome(
       ...(options.runtime !== undefined ? { runtime: options.runtime } : {}),
     })
     if (!check.ok) return { ok: false, reason: `parent_${check.reason}` }
-    if (options.isMarkBarred) {
-      if (await options.isMarkBarred(cred.place, cred.markHex)) return { ok: false, reason: 'pseudonym_barred' }
-      if (challenge.place !== cred.place && await options.isMarkBarred(challenge.place, cred.markHex)) {
-        return { ok: false, reason: 'pseudonym_barred' }
-      }
-    }
     parentPublicKeyHex = cred.deviceFacetPublicKeyHex
     parentKeyIdHex = cred.deviceFacetKeyIdHex
     responsibleId = cred.pseudonymUuid
@@ -1144,18 +1221,21 @@ export async function verifySignInWithHome(
     facetSlot = cred.facetSlot
     rollEpoch = cred.rollPoint.epoch
     rollRootHex = cred.rollPoint.seatsRootHex
-    rootPowers = clampPowersUntil(cred.powers, cred.seasonEndMs)
-    parentValidUntilMs = Math.min(
-      cred.seasonEndMs,
-      Math.min(cred.rollPoint.atMs, cred.validAtMinute * MINUTE) + (challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS),
-    )
+    parentValidUntilMs = credentialValidUntilMs(cred, challenge)
+    if (parentValidUntilMs < nowMs) return { ok: false, reason: 'parent_membership_proof_stale' }
+    rootPowers = clampPowersUntil(cred.powers, parentValidUntilMs)
   } else {
     if (!challenge.allowNamed) return { ok: false, reason: 'named_not_allowed' }
+    // A vouch says whose the agent is, and nothing about which cohort, Roll epoch, secret age, or tenure they hold
+    if (challenge.audience !== AUDIENCE_CURRENT_MEMBER) return { ok: false, reason: 'vouched_audience_not_proven' }
+    if (challenge.minRollEpoch !== undefined) return { ok: false, reason: 'roll_epoch_too_old' }
+    const reqFailure = unverifiedSecretAgeOrTenure(challenge)
+    if (reqFailure !== null) return reqFailure
     if (!Number.isSafeInteger(parent.issuedAtMs) || parent.issuedAtMs < 0 || parent.issuedAtMs > nowMs + CLOCK_SKEW_MS) {
       return { ok: false, reason: 'vouched_parent_invalid' }
     }
-    const pub = tryHexToBytes(parent.issuerPublicKeyHex)
-    if (!pub || pub.length !== MLDSA65_PUBLIC_KEY_BYTES) return { ok: false, reason: 'malformed_hex' }
+    if (!isSigningPublicKeyHex(parent.issuerPublicKeyHex)) return { ok: false, reason: 'malformed_hex' }
+    const pub = hexToBytes(parent.issuerPublicKeyHex)
     parentPublicKeyHex = parent.issuerPublicKeyHex
     parentKeyIdHex = bytesToHex(principalIdSync(pub))
     if (!isTrustedIssuer(options.trustedVouchIssuers, parentPublicKeyHex, parentKeyIdHex)) {
@@ -1167,17 +1247,19 @@ export async function verifySignInWithHome(
     parentValidUntilMs = NEVER
   }
 
-  if (await checkRevoked({
-    targetKind: 'key',
-    targetIdHex: parentKeyIdHex,
-    place: challenge.place,
-    role: 'device',
-    responsibleId,
-    markHex,
-    endedBy: [parentKeyIdHex],
-  })) {
-    return { ok: false, reason: 'parent_device_revoked' }
-  }
+  // Defer `isRevoked` / `isMarkBarred` queries until ALL chain signatures, `rights.wasm`, and live agent signature pass
+  const revocationChecks: Array<{ readonly query: RevocationQuery; readonly reason: string }> = [{
+    query: {
+      targetKind: 'key',
+      targetIdHex: parentKeyIdHex,
+      place: challenge.place,
+      role: 'device',
+      responsibleId,
+      markHex,
+      endedBy: [parentKeyIdHex],
+    },
+    reason: 'parent_device_revoked',
+  }]
 
   // 2. Walk links: verify signatures, rekeys, revocations, duration limits, and `rights.wasm` attenuation
   let prevContextHex: string
@@ -1190,7 +1272,7 @@ export async function verifySignInWithHome(
   let prevTimeline: KeyWindow[] = [{
     publicKeyHex: parentPublicKeyHex,
     keyIdHex: parentKeyIdHex,
-    validFromMs: 0,
+    validFromMs: parent.kind === 'vouched' ? parent.issuedAtMs : 0,
     validUntilMs: Number.POSITIVE_INFINITY,
   }]
   let prevRights: ChainRights = evaluatePowers({
@@ -1198,16 +1280,17 @@ export async function verifySignInWithHome(
     rootPowers,
     links: [],
     ...(options.declaredWords !== undefined ? { declaredWords: options.declaredWords } : {}),
-    atMs: nowMs,
   })
 
   const evaluatedLinks: ChainPowerLink[] = []
   const ancestorPowerIds: RowId[] = []
   const ancestorKeyIds: string[] = [parentKeyIdHex]
   const ancestorEndedBy: string[] = [parentKeyIdHex]
-  let minValidUntilMs = parentValidUntilMs
+  const seenChainKeyIds = new Set<string>([parentKeyIdHex])
+  // The rekeys of the link before: the one at a window's index retired that window's key
+  let prevRekeys: readonly SignedAgentRekey[] = []
 
-  for (const link of chain.links) {
+  for (const [depth, link] of chain.links.entries()) {
     if (link.label.length === 0 || link.label.length > 256 || link.agentAccountId.length === 0 || link.agentAccountId.length > 256) {
       return { ok: false, reason: 'malformed_assertion' }
     }
@@ -1226,14 +1309,15 @@ export async function verifySignInWithHome(
       }
       if (p.until === undefined) {
         if (!standingAllowed) return { ok: false, reason: 'agent_delegation_standing_not_allowed' }
-        if (!options.isRevoked) return { ok: false, reason: 'standing_chain_requires_revocation_check' }
+        if (!hasRevocationCheck) return { ok: false, reason: 'standing_chain_requires_revocation_check' }
       } else if (maxDelegationMs !== null && p.until - link.issuedAtMs > maxDelegationMs) {
         return { ok: false, reason: 'agent_delegation_too_long' }
       }
     }
 
     // Issuer key must match a valid key window of the parent link at `link.issuedAtMs`
-    const issuerWindow = prevTimeline.find(w => w.publicKeyHex === link.issuerPublicKeyHex)
+    const issuerIndex = prevTimeline.findIndex(w => w.publicKeyHex === link.issuerPublicKeyHex)
+    const issuerWindow = prevTimeline[issuerIndex]
     if (!issuerWindow) return { ok: false, reason: 'agent_chain_broken' }
     if (link.issuedAtMs < issuerWindow.validFromMs || link.issuedAtMs > issuerWindow.validUntilMs) {
       return { ok: false, reason: 'agent_issuer_key_window_invalid' }
@@ -1242,17 +1326,33 @@ export async function verifySignInWithHome(
     const sigCheck = verifyAgentPowerLinkSignature(link, prevContextHex)
     if (!sigCheck.ok) return sigCheck
     const { powerIdHex, genesisKeyIdHex } = sigCheck
+    if (link.agentAccountId === responsibleId) {
+      return { ok: false, reason: 'agent_account_invalid' }
+    }
+    if (!(depth === 0 && parent.kind === 'vouched') && link.agentAccountId !== markToUuid(hexToBytes(genesisKeyIdHex))) {
+      return { ok: false, reason: 'agent_account_invalid' }
+    }
+    if (seenChainKeyIds.has(genesisKeyIdHex)) {
+      return { ok: false, reason: 'agent_key_reused' }
+    }
+    // A link says itself when it was signed: after a rekey the old key's links are those that the rekey names
+    const retired = prevRekeys[issuerIndex]
+    if (retired !== undefined && !retired.keeps.includes(powerIdHex)) {
+      return { ok: false, reason: 'agent_helper_not_kept' }
+    }
 
-    // Verify rekey sequence on this link (strictly monotonic timestamps, no key reuse, dual signatures)
+    // Verify rekey sequence on this link (monotonic timestamps, chain-wide key uniqueness, hash-chaining, dual signatures)
     const currentTimeline: KeyWindow[] = [{
       publicKeyHex: link.agentPublicKeyHex,
       keyIdHex: genesisKeyIdHex,
       validFromMs: link.issuedAtMs,
       validUntilMs: Number.POSITIVE_INFINITY,
     }]
-    const seenLinkKeyIds = new Set<string>([genesisKeyIdHex])
+    seenChainKeyIds.add(genesisKeyIdHex)
+    const rekeyHashes: RowId[] = []
     let prevRekeyMs = link.issuedAtMs
-    for (const rekey of link.rekeys) {
+    let prevRekeyHash: RowId | undefined
+    for (const [rIdx, rekey] of link.rekeys.entries()) {
       if (!isRecord(rekey) || rekey.agentAccountId !== link.agentAccountId) {
         return { ok: false, reason: 'agent_rekey_invalid' }
       }
@@ -1267,9 +1367,15 @@ export async function verifySignInWithHome(
         return { ok: false, reason: 'agent_rekey_invalid' }
       }
       const toKeyIdHex = bytesToHex(principalIdSync(hexToBytes(rekey.toPublicKeyHex)))
-      if (seenLinkKeyIds.has(toKeyIdHex)) {
+      if (seenChainKeyIds.has(toKeyIdHex)) {
         return { ok: false, reason: 'agent_rekey_key_reused' }
       }
+      if (rIdx === 0 ? rekey.prevRekeyHashHex !== undefined : rekey.prevRekeyHashHex !== prevRekeyHash) {
+        return { ok: false, reason: 'agent_rekey_invalid' }
+      }
+      const thisRekeyHash = agentRekeyHashHex(rekey)
+      rekeyHashes.push(thisRekeyHash)
+      prevRekeyHash = thisRekeyHash
       prevEntry.validUntilMs = rekey.rotatedAtMs
       currentTimeline.push({
         publicKeyHex: rekey.toPublicKeyHex,
@@ -1277,48 +1383,53 @@ export async function verifySignInWithHome(
         validFromMs: rekey.rotatedAtMs,
         validUntilMs: Number.POSITIVE_INFINITY,
       })
-      seenLinkKeyIds.add(toKeyIdHex)
+      seenChainKeyIds.add(toKeyIdHex)
       prevRekeyMs = rekey.rotatedAtMs
     }
 
+    // A link is ended by who stands above it and by itself; a key also by those that came after it, never by one that it replaced
     const linkKeyIds = currentTimeline.map(w => w.keyIdHex)
-    const endedByHere = [...ancestorEndedBy, ...linkKeyIds]
+    const linkActiveKeyId = linkKeyIds[linkKeyIds.length - 1]!
+    const endedByHere = [...new Set([...ancestorEndedBy, linkActiveKeyId])]
 
-    // Revocation checks: `made_by`, `power`, and every key (superseded rekey keys + active key)
-    if (await checkRevoked({
-      targetKind: 'made_by',
-      responsibleId,
-      issuedAtMs: link.issuedAtMs,
-      place: challenge.place,
-      markHex,
-    })) {
-      return { ok: false, reason: 'agent_revoked' }
-    }
-    if (await checkRevoked({
-      targetKind: 'power',
-      targetIdHex: powerIdHex,
-      place: challenge.place,
-      responsibleId,
-      markHex,
-      endedBy: endedByHere,
-    })) {
-      return { ok: false, reason: 'agent_revoked' }
-    }
-    for (let k = 0; k < currentTimeline.length; k++) {
-      const entry = currentTimeline[k]!
-      const isActive = k === currentTimeline.length - 1
-      if (await checkRevoked({
-        targetKind: 'key',
-        targetIdHex: entry.keyIdHex,
+    // Queue revocation checks: `made_by`, `power`, and every key (superseded rekey keys + active key)
+    revocationChecks.push({
+      query: {
+        targetKind: 'made_by',
+        responsibleId,
+        issuedAtMs: link.issuedAtMs,
         place: challenge.place,
-        role: isActive ? 'agent' : 'superseded_rekey',
-        ...(isActive ? {} : { rekeyToKeyIdHex: currentTimeline[k + 1]!.keyIdHex }),
+        markHex,
+      },
+      reason: 'agent_revoked',
+    })
+    revocationChecks.push({
+      query: {
+        targetKind: 'power',
+        targetIdHex: powerIdHex,
+        place: challenge.place,
         responsibleId,
         markHex,
         endedBy: endedByHere,
-      })) {
-        return { ok: false, reason: 'agent_revoked' }
-      }
+      },
+      reason: 'agent_revoked',
+    })
+    for (let k = 0; k < currentTimeline.length; k++) {
+      const entry = currentTimeline[k]!
+      const isActive = k === currentTimeline.length - 1
+      revocationChecks.push({
+        query: {
+          targetKind: 'key',
+          targetIdHex: entry.keyIdHex,
+          place: challenge.place,
+          role: isActive ? 'agent' : 'superseded_rekey',
+          ...(isActive ? {} : { rekeyToKeyIdHex: currentTimeline[k + 1]!.keyIdHex, rekeyDigestHex: rekeyHashes[k]! }),
+          responsibleId,
+          markHex,
+          endedBy: [...new Set([...ancestorEndedBy, ...linkKeyIds.slice(k)])],
+        },
+        reason: 'agent_revoked',
+      })
     }
 
     // Check liveness & attenuation directly in `rights.wasm` (`ChainRights.mayLend`)
@@ -1332,22 +1443,16 @@ export async function verifySignInWithHome(
       rootPowers,
       links: evaluatedLinks,
       ...(options.declaredWords !== undefined ? { declaredWords: options.declaredWords } : {}),
-      atMs: nowMs,
     })
-
-    const linkMaxUntil = link.powers.some(p => p.until === undefined)
-      ? NEVER
-      : Math.max(...link.powers.map(p => p.until!))
-    minValidUntilMs = Math.min(minValidUntilMs, linkMaxUntil)
 
     ancestorPowerIds.push(powerIdHex)
     for (const keyId of linkKeyIds) {
       if (!ancestorKeyIds.includes(keyId)) ancestorKeyIds.push(keyId)
     }
-    const linkActiveKeyId = currentTimeline[currentTimeline.length - 1]!.keyIdHex
     if (!ancestorEndedBy.includes(linkActiveKeyId)) ancestorEndedBy.push(linkActiveKeyId)
     prevContextHex = powerIdHex
     prevTimeline = currentTimeline
+    prevRekeys = link.rekeys
   }
 
   // 3. For a non-URL Chronolog place challenge, require at least one live right at `challenge.place`
@@ -1357,19 +1462,23 @@ export async function verifySignInWithHome(
     }
   }
 
-  // 4. Verify live challenge signature by the terminal link's current active key
+  // Derive effective expiry directly from `rights.wasm` (zero TypeScript `until` arithmetic)
   const lastLink = chain.links[chain.links.length - 1]!
+  const rightsUntilMs = prevRights.maxUntil(lastLink.powers)
+  if (rightsUntilMs < nowMs) return { ok: false, reason: 'agent_delegation_expired' }
+  const effectiveValidUntilMs = Math.min(parentValidUntilMs, rightsUntilMs)
+
+  // 4. Verify live challenge signature by the terminal link's current active key
   const activeKey = prevTimeline[prevTimeline.length - 1]!
-  const agentPub = tryHexToBytes(assertion.agentPublicKeyHex)
-  const agentSig = tryHexToBytes(assertion.signatureHex)
-  if (!agentPub || !agentSig || agentPub.length !== MLDSA65_PUBLIC_KEY_BYTES || agentSig.length !== MLDSA65_SIGNATURE_BYTES) {
+  if (!isSigningPublicKeyHex(assertion.agentPublicKeyHex) || !isSignatureHex(assertion.signatureHex)) {
     return { ok: false, reason: 'malformed_hex' }
   }
+  const agentPub = hexToBytes(assertion.agentPublicKeyHex)
+  const agentSig = hexToBytes(assertion.signatureHex)
   if (assertion.agentPublicKeyHex !== activeKey.publicKeyHex) {
     return { ok: false, reason: 'agent_key_mismatch' }
   }
   const terminalPowerIdHex = ancestorPowerIds[ancestorPowerIds.length - 1]!
-  const lastRekeySigHex = lastLink.rekeys.length > 0 ? lastLink.rekeys[lastLink.rekeys.length - 1]!.signatureHex : null
   const agentPayload = agentChallengeBytes(
     challenge.rp,
     challenge.place,
@@ -1377,11 +1486,22 @@ export async function verifySignInWithHome(
     challenge.nonce,
     activeKey.keyIdHex,
     terminalPowerIdHex,
-    lastLink.signatureHex,
-    lastRekeySigHex,
+    chainDigestHex(chain),
   )
   if (!verifyBytes(agentPub, CHALLENGE_SIGN_DOMAIN, agentPayload, agentSig)) {
     return { ok: false, reason: 'invalid_agent_signature' }
+  }
+
+  // 5. Run barring and revocation checks only after the entire chain and live agent signature have verified
+  if (parent.kind === 'zk_pseudonym' && typeof options.isMarkBarred === 'function') {
+    if (await options.isMarkBarred(challenge.place, parent.credential.markHex)) {
+      return { ok: false, reason: 'pseudonym_barred' }
+    }
+  }
+  for (const check of revocationChecks) {
+    if (await checkRevoked(check.query)) {
+      return { ok: false, reason: check.reason }
+    }
   }
 
   return {
@@ -1401,13 +1521,12 @@ export async function verifySignInWithHome(
       deviceKeyIdHex: parentKeyIdHex,
       agentKeyIdHex: activeKey.keyIdHex,
       spawnDepth: chain.links.length - 1,
-      powers: lastLink.powers,
       powerIdHex: terminalPowerIdHex,
       powerUuid: powerIdToUuid(terminalPowerIdHex),
       ancestorPowerIds,
       ancestorKeyIds,
       rights: prevRights,
-      membershipValidUntilMs: minValidUntilMs,
+      membershipValidUntilMs: effectiveValidUntilMs,
       rollEpoch,
       rollRootHex,
     },

@@ -38,9 +38,9 @@ External consumers import it directly via `@chronolog/peer-session/home-identity
 ### Standing Agent Power Chains (`agent-chain.ts`)
 
 - `StandingParent`: `NamedStandingParent` (`named`, verified live against the Roll via `verifyNamedDevice` while the human is offline), `ZkPseudonymStandingParent` (`zk_pseudonym`, backed by a `ZkFacetCredential` confined to its `place`), or `VouchedStandingParent` (`vouched`, issued by a trusted ML-DSA-65 vouch key).
-- `SignedAgentPowerLink` (`chronolog/agent-power-link/v1:`): carries `@chronolog/authority` `Power[]` (`who: '@guest'`, `from: 'me'`, validated with `powerProblem(p, 'lends')`), stable `agentAccountId`, and append-only `rekeys`. Helpers: `signAgentPowerLink`, `standingParentIdHex`, `linkPowerIdHex`, `chainPowerIds`, `powerIdToUuid`, `activeKeyOfLink`, `evaluateStandingAgentChain`.
-- `SignedAgentRekey` (`chronolog/agent-rekey/v1:` + `chronolog/agent-rekey-accept/v1:`): dual-signed offline self-rekey preserving `agentAccountId` and pre-existing helpers while retiring the old key. Helpers: `signAgentRekey`, `verifyAgentRekey`, `appendAgentRekey`.
-- `SignedPowerRevocation` (`chronolog/power-revocation/v1:`): instant revocation of a `key` or `power` signed by an ancestor key, the target key itself, or a trusted vouch issuer. Helpers: `signPowerRevocation`, `verifyPowerRevocation`.
+- `SignedAgentPowerLink` (`chronolog/agent-power-link/v1:`): carries `@chronolog/authority` `Power[]` (`who: '@guest'`, `from: 'me'`, validated with `powerProblem(p, 'lends')`), `agentAccountId`, and append-only `rekeys`. The account is that of the key the link was signed for (`markToUuid` of its key id), so nobody names another's; only the first link under a vouched parent has the account its issuer says. Helpers: `signAgentPowerLink`, `standingParentIdHex`, `linkPowerIdHex`, `chainPowerIds`, `powerIdToUuid`, `activeKeyOfLink`, `evaluateStandingAgentChain`.
+- `SignedAgentRekey` (`chronolog/agent-rekey/v1:` + `chronolog/agent-rekey-accept/v1:`): dual-signed offline self-rekey preserving `agentAccountId` while retiring the old key. `keeps` names the links that the old key signed and that go on; any other of that key ends, since a link says itself when it was signed. Consecutive rekeys hash-chain via `prevRekeyHashHex` (`agentRekeyHashHex`) so retired keys cannot rewrite earlier `keeps` behind a live key's back. Helpers: `signAgentRekey`, `verifyAgentRekey`, `appendAgentRekey`, `agentRekeyHashHex`.
+- `SignedPowerRevocation` (`chronolog/power-revocation/v1:`): instant revocation of a `key` or `power` signed by an ancestor key, the target key itself, a key that replaced it, or a trusted vouch issuer. `verifyPowerRevocation` asks for the `endedBy` of the target. Helpers: `signPowerRevocation`, `verifyPowerRevocation`.
 
 ### Adding and removing a holder of the vault
 
@@ -52,15 +52,20 @@ The secrets of a seat (`RollSecrets`) live in a `HomeVaultState`. The package do
 
 ### Ending a key or power at a relying party
 
-`verifySignInWithHome` asks `isRevoked(query: RevocationQuery)` across the parent device key, every link's `made_by` cutoff, every link's `powerIdHex`, and every key (including superseded rekey keys). Revoking any ancestor key or power immediately terminates everything below it.
+`verifySignInWithHome` asks `isRevoked(query: RevocationQuery)` across the parent device key, every link's `made_by` cutoff, every link's `powerIdHex`, and every key (including superseded rekey keys). Revoking an ancestor's power ends everything below it. Revoking a key ends the chains that show it: whoever was lent to before a rekey can leave the rekey out, so to end an agent with its helpers revoke its power, or keep the rekeys (a key that was rotated out is then refused, as `role: 'agent'` says nothing else of it).
+
+A rekey travels with the chain, so the relying party has to keep what it has seen: `role: 'superseded_rekey'` names the key, what it was rotated to (`rekeyToKeyIdHex`), and the canonical rekey hash (`rekeyDigestHex`; refuse any second successor or altered `keeps`), and any other role of that key is refused from then on. A key that was revoked is refused in every role. `issuedAtMs` is the signer's word: a `made_by` cutoff does not catch what a stolen key dates before it, so revoke that key too.
 
 ### Sign in with Home (`signin-with-home.ts`)
 
 - `SIGNIN_PROTOCOL` (`'chronolog/home-signin/v1'`), `MAX_AGENT_DEPTH` (`8`, equal to `MAX_LOANS`), `DEFAULT_MAX_ROLL_AGE_MS`, `DEFAULT_MAX_SEASON_DURATION_MS`, `DEFAULT_MAX_AGENT_DELEGATION_MS`.
 - Relying-origin binding: every challenge, assertion (`named`, `zk_pseudonym`, `agent`), signed payload (`['rp', rp]`), and `VerifiedHomeIdentity` carries the normalized relying-party origin `rp` (`isValidRelyingOrigin`: `https://...` or loopback `http://...`). For `http:`/`https:` URL places, `placeMatchesRelyingOrigin` requires `new URL(place).origin === rp`. `VerifySignInOptions.expectedRp` is required so verifiers always pin their own origin explicitly.
-- Standing (`Power.until` omitted) agent chains are accepted ONLY when `challenge.maxAgentDelegationMs === null` AND `options.isRevoked` is supplied (fail-closed otherwise).
+- Standing (`Power.until` omitted) agent chains are accepted ONLY when `challenge.maxAgentDelegationMs === null` AND `options.isRevoked` is supplied. Without `isRevoked` no chain lasts longer than `DEFAULT_MAX_AGENT_DELEGATION_MS`, whatever the challenge says.
+- The agent signs the challenge with a digest of the whole chain (`chainDigestHex`), so no rekey or credential can be left out or swapped on the way.
+- A vouched parent is accepted for `AUDIENCE_CURRENT_MEMBER` alone (and refuses `minRollEpoch`, `memberSinceMaxMinute`, and `secretBeforeMinute`): a vouch proves no cohort or tenure. A named parent is held to `minRollEpoch` and valid `audience`, and named sign-ins refuse unverified `memberSinceMaxMinute`/`secretBeforeMinute` requirements. A `zk_pseudonym` standing parent requires exact `credential.place === challenge.place` equality so per-place Sybil bounds and Space bars hold.
+- At a URL place no right is asked: signing in says who the agent is and for whom, and `rights` says what it may do. A chain lent for one Space can so be shown to any origin.
 - Challenge & assertion builders: `createSignInChallenge`, `signNamedSignIn`, `signZkPseudonymSignIn`, `signAgentSignIn`.
-- Verifiers: `verifySignInWithHome` (returns `VerifiedHomeIdentity` with `authMode: 'named' | 'zk_pseudonym' | 'agent'`, `powers`, `powerIdHex`, `powerUuid`, `ancestorPowerIds`, `ancestorKeyIds`, and evaluated `rights: ChainRights`), `verifyZkFacetCredential`, `verifyZkDeviceRevocation`.
+- Verifiers: `verifySignInWithHome` (returns `VerifiedHomeIdentity` with `authMode: 'named' | 'zk_pseudonym' | 'agent'`, `powerIdHex`, `powerUuid`, `ancestorPowerIds`, `ancestorKeyIds`, and evaluated `rights: ChainRights`, the only answer to what the identity may do; every question names its time), `verifyZkFacetCredential`, `verifyZkDeviceRevocation`.
 
 ### Re-exported helpers
 

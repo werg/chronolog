@@ -100,9 +100,13 @@ export function hashPowers(powers: readonly Power[]): string {
   )
 }
 
+const MAX_FACET_POWERS = 64
+
 /** Validate a non-empty list of `'gives'` powers (words only — no roles; rejects unknown fields such as `only`). */
 export function givenPowersProblem(powers: unknown, confinedToPlace?: Place): string | null {
-  if (!Array.isArray(powers) || powers.length === 0) return 'powers must be a non-empty array'
+  if (!Array.isArray(powers) || powers.length === 0 || powers.length > MAX_FACET_POWERS) {
+    return `powers must contain 1..${MAX_FACET_POWERS} entries`
+  }
   const list = powers as readonly unknown[]
   for (let i = 0; i < list.length; i++) {
     const p: unknown = list[i]

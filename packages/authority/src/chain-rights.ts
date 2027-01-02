@@ -77,8 +77,6 @@ export interface EvaluatePowersInput {
   readonly revokedPowers?: ReadonlySet<RowId>
   /** Party identifiers revoked (`rootWho` or any `link.who`, marked `GONE` in rows). */
   readonly revokedParties?: ReadonlySet<string>
-  /** Optional default evaluation time (ms) when callers omit `atMs` on query methods. */
-  readonly atMs?: number
 }
 
 /** One active line of powers from `rights.wasm` (`Via`) with decoded `Place` and `head` principal id. */
@@ -130,6 +128,11 @@ function isValidAtMs(atMs: number): boolean {
   return Number.isSafeInteger(atMs) && atMs >= 0
 }
 
+function requireAtMs(atMs: number | undefined): number {
+  if (atMs === undefined) throw new Error('CHAIN_RIGHTS: atMs is required')
+  return atMs
+}
+
 function requireRowId(id: string, label: string): RowId {
   if (!HEX64.test(id)) throw new Error(`CHAIN_POWER_INVALID: ${label} must be 64 lowercase hex characters`)
   return id
@@ -178,22 +181,17 @@ export class ChainRights {
   readonly #knownAppWords: Set<string>
   readonly #hasAppExcept: boolean
   readonly #usedPowerIds: ReadonlySet<RowId>
-  readonly #defaultAtMs: number | undefined
   #nextWord: number
 
   constructor(input: EvaluatePowersInput) {
     if (typeof input.rootWho !== 'string' || input.rootWho.length === 0) {
       throw new Error('CHAIN_POWER_INVALID: rootWho must be a non-empty string')
     }
-    if (input.atMs !== undefined && !isValidAtMs(input.atMs)) {
-      throw new Error('CHAIN_POWER_INVALID: atMs must be a non-negative safe integer')
-    }
     if (input.rootPowerIds !== undefined && input.rootPowerIds.length !== input.rootPowers.length) {
       throw new Error('CHAIN_POWER_INVALID: rootPowerIds length must match rootPowers length')
     }
 
     this.depth = input.links.length
-    this.#defaultAtMs = input.atMs
     this.#wordNumbers = new Map()
     this.#wordNames = new Map()
     this.#knownAppWords = new Set()
@@ -203,6 +201,7 @@ export class ChainRights {
     const keysIndex = new Map<string, readonly string[]>()
     const partyNames = new Map<Party, string>()
     const usedPowerIds = new Set<RowId>()
+    const usedLinkIds = new Set<RowId>()
     let hasAppExcept = false
 
     const claimPowerId = (id: RowId, label: string): RowId => {
@@ -287,7 +286,11 @@ export class ChainRights {
       if (typeof link.who !== 'string' || link.who.length === 0) {
         throw new Error(`CHAIN_POWER_INVALID: links[${i}].who must be a non-empty string`)
       }
-      if (link.id !== undefined) requireRowId(link.id, `links[${i}].id`)
+      if (link.id !== undefined) {
+        requireRowId(link.id, `links[${i}].id`)
+        if (usedLinkIds.has(link.id)) throw new Error(`CHAIN_POWER_INVALID: duplicate link id ${link.id}`)
+        usedLinkIds.add(link.id)
+      }
       if (link.powerIds !== undefined && link.powerIds.length !== link.powers.length) {
         throw new Error(`CHAIN_POWER_INVALID: links[${i}].powerIds length must match powers length`)
       }
@@ -354,15 +357,16 @@ export class ChainRights {
     return num
   }
 
+  /** Read-only word lookup for queries: unknown app words share one unused sentinel without mutating this `ChainRights`. */
+  #queryWord(word: string): number {
+    const rt = runtimeWord(word)
+    if (rt !== undefined) return rt
+    return this.#wordNumbers.get(word) ?? this.#nextWord
+  }
+
   #capOf(word: number): string | undefined {
     if (word < RUNTIME_CAPABILITIES.length) return RUNTIME_CAPABILITIES[word]
     return this.#wordNames.get(word)
-  }
-
-  #resolveAtMs(atMs: number | undefined): number {
-    const resolved = atMs ?? this.#defaultAtMs
-    if (resolved === undefined) throw new Error('CHAIN_RIGHTS: atMs is required')
-    return resolved
   }
 
   #decodeVia(v: Via): ChainVia {
@@ -381,26 +385,52 @@ export class ChainRights {
   /** Until when the terminal party holds `word` at `place` (`NEVER`: unbounded; `NOT_HELD`: not held). */
   until(word: string, place: Place): number {
     if (!isWord(word) || !isPlace(place)) return NOT_HELD
-    return this.#rights.until(this.#terminalParty, this.#wordOf(word), placeKey(place))
+    return this.#rights.until(this.#terminalParty, this.#queryWord(word), placeKey(place))
   }
 
+  /**
+   * Latest time (`NEVER`: unbounded; `NOT_HELD`: none held) until which the terminal party holds at
+   * least one word named by `powers` at its place, answered directly by `rights.wasm`.
+   */
+  maxUntil(powers: readonly Power[]): number {
+    let best = NOT_HELD
+    for (const power of powers) {
+      if (!isPlace(power.at)) continue
+      const place = placeKey(power.at)
+      for (const word of power.may) {
+        if (word === '*') {
+          const held = this.#rights.words(this.#terminalParty, place)
+          for (const [, until] of held) {
+            if (until > best) best = until
+          }
+        } else {
+          const until = this.until(word, power.at)
+          if (until > best) best = until
+        }
+      }
+    }
+    return best
+  }
+
+  // Every question names its time: whoever keeps a `ChainRights` for a session would else go on asking as of when it was made
+
   /** Active lines by which the terminal party holds `word` at `place` at `atMs`, in `rights.wasm` rank order. */
-  via(word: string, place: Place, atMs?: number): readonly ChainVia[] {
-    const at = this.#resolveAtMs(atMs)
+  via(word: string, place: Place, atMs: number): readonly ChainVia[] {
+    const at = requireAtMs(atMs)
     if (!isValidAtMs(at) || !isWord(word) || !isPlace(place)) return []
-    return this.#rights.via(this.#terminalParty, this.#wordOf(word), placeKey(place), at).map(v => this.#decodeVia(v))
+    return this.#rights.via(this.#terminalParty, this.#queryWord(word), placeKey(place), at).map(v => this.#decodeVia(v))
   }
 
   /** Whether the terminal party holds `word` at `place` at `atMs`. */
-  can(word: string, place: Place, atMs?: number): boolean {
-    const at = this.#resolveAtMs(atMs)
+  can(word: string, place: Place, atMs: number): boolean {
+    const at = requireAtMs(atMs)
     if (!isValidAtMs(at)) return false
     return holdsAt(this.until(word, place), at)
   }
 
   /** Sorted words held by the terminal party at `place` at `atMs`. */
-  words(place: Place, atMs?: number): readonly string[] {
-    const at = this.#resolveAtMs(atMs)
+  words(place: Place, atMs: number): readonly string[] {
+    const at = requireAtMs(atMs)
     if (!isValidAtMs(at) || !isPlace(place)) return []
     const held = this.#rights.words(this.#terminalParty, placeKey(place))
     const out = new Set<string>()
@@ -421,11 +451,26 @@ export class ChainRights {
    * Whether the terminal party may lend every power in `childPowers` at `atMs`, checked directly
    * against `rights.wasm` by extending the chain by one hypothetical hop for each power.
    */
-  mayLend(childPowers: readonly Power[], atMs?: number): boolean {
-    const at = this.#resolveAtMs(atMs)
+  mayLend(childPowers: readonly Power[], atMs: number): boolean {
+    const at = requireAtMs(atMs)
     if (!isValidAtMs(at) || !Array.isArray(childPowers) || childPowers.length === 0) return false
     for (const power of childPowers) {
       if (powerProblem(power, 'lends') !== null) return false
+    }
+
+    const extraWords = new Map<string, number>()
+    let nextExtra = this.#nextWord
+    const wordFor = (word: string): number => {
+      const rt = runtimeWord(word)
+      if (rt !== undefined) return rt
+      const known = this.#wordNumbers.get(word)
+      if (known !== undefined) return known
+      let extra = extraWords.get(word)
+      if (extra === undefined) {
+        extra = nextExtra++
+        extraWords.set(word, extra)
+      }
+      return extra
     }
 
     for (let j = 0; j < childPowers.length; j++) {
@@ -443,7 +488,7 @@ export class ChainRights {
       }
 
       const overlay = new Map<string, Uint8Array>([
-        [powerKey(childPowerId), cborBytes(packPower(packChainPower(power, childParty, this.#terminalParty, w => this.#wordOf(w))))],
+        [powerKey(childPowerId), cborBytes(packPower(packChainPower(power, childParty, this.#terminalParty, wordFor)))],
         [partyKey(childParty), cborBytes(packRow({ ...NO_ROW, flags: AGENT | JOINED, may: [childPowerId] }))],
         [partyKey(childKeyParty), cborBytes(packRow({ ...NO_ROW, flags: ACTS | JOINED, whose: childPerson32 }))],
       ])
@@ -457,7 +502,7 @@ export class ChainRights {
 
       for (const word of power.may) {
         if (word === '*') continue
-        if (extended.via(childParty, this.#wordOf(word), place, at).length === 0) return false
+        if (extended.via(childParty, wordFor(word), place, at).length === 0) return false
       }
       if (power.may.includes('*')) {
         const held = extended.words(childParty, place)
