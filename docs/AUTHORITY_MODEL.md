@@ -276,7 +276,7 @@ the entry does helps its author along. What it holds to:
   at its place and below, and adds nothing to what its author may do anyway.
 - Who counts where several must agree changes only by their own decision.
 - Nobody but the founder takes what the founder has.
-- Somebody governs the page for good, and enough remain to decide about `govern` at `/` (`AUTHORITY_UNGOVERNABLE`, `AUTHORITY_QUORUM_LOCKOUT`).
+- Somebody governs the page for good, and enough remain to decide about `govern` at `/` (`AUTHORITY_UNGOVERNABLE`, `AUTHORITY_TOO_FEW_DECIDE`).
 
 A person may always give up what is their own: a device, a key that works for them, their keyring. What a key or a person shows for themselves (a sign-in,
 an invitation, a seat in another log) counts as far as it goes. A right that a rule holds back from its author until others agree is none that they can give (`AUTHORITY_RULE_ASKS`).
@@ -334,22 +334,22 @@ at `/` by nobody, ever. `app.rule` returns `warnings` that say so, and where a r
 - `words:<name>` at `/` freezes a role's definition.
 - `admit` freezes who has what there: no grant there changes. Use it for a contract's fixed arbiter, or a sealed sovereign domain.
 - `govern` and `admit` at `/` freeze the whole authority.
-- `signers` or `govern` at `/` keeps how the signers' steps are made (§2.11), and not who they are.
+- `signers`, `govern` or `*` at `/` keeps how the signers' steps are made (§2.11), and not who they are.
 - `settings.order`, `settings.readers`, `settings.limits` and `settings.allows` keep what holds in the domain, also where it came from a topic above, which can go on changing ([sovereign domains](SOVEREIGN_DOMAINS.md) §1).
 - `rebind`, `release`, `registry:<name>`. A topic's binding is sealed by a rule at any place on its way, so one at `/` about `rebind` seals all. A rule about the word `bind` stops that and every other use of `bind` there, also by a program that asks for it.
 
 **Renewing one's own keyring** is the one act that no other rule holds back. A person may do it without asking, also where a group decides or changes wait, unless a rule at `/` is about `renew` (§2.8).
 
-A sealed binding never changes. A rebind is refused even
-when it would be a no-op, because the seal check comes first. A sealed registry entry never
-rotates. A binding has a revision: 0 when bound, and up by one on every accepted change. A
+While a seal stands, the binding doesn't change. A rebind is refused even
+when it would be a no-op, because the seal check comes first. Nor does a sealed registry
+entry. A binding has a revision: 0 when bound, and up by one on every accepted change. A
 rebind's `from` must name the current program hash and revision. A stale or replayed rebind is
 then refused, even after an A → B → A round trip has made its program hash current again. The
 program hash includes the ref the binding's interpreter name resolves to, so a rebind that changes
 only the interpreter also moves the revision. Where the binding follows a release line of another log, whoever may
 `write` there puts in what that line has out, shown with a proof ([SHOWN](SHOWN.md) §3); every other change takes `bind`. A binding that names several topics has one revision, and
 a seal on any of its names holds for all of it ([sovereign domains](SOVEREIGN_DOMAINS.md) §4). `SealRatchet.tla` models these rules over bind, rebind,
-registry entries and seals, as they are at `/`. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
+registry entries and seals that nobody lifts, as at `/`, and `PowersProposals.tla` where a seal holds and who lifts it. The seal-ratchet theorems in `ChronologCore.lean` §3 prove them over
 any fact sequence.
 
 ### 2.8 Admission, invites and recovery as data
@@ -410,7 +410,7 @@ needs only the person's own word, where all of this holds (the rights law judges
 - one for one: each keyring that goes makes room for one that comes.
 
 Anything else in the entry is judged as ever. A greater role, somebody else's keyring, a keyring beside the others, and an unconfirmed device take what the rules ask for. The person counts
-once before and after, so nothing is gained by renewing often, and a renewal that would leave too few who decide about `govern` at `/` is refused (`AUTHORITY_QUORUM_LOCKOUT`).
+once before and after, so nothing is gained by renewing often, and a renewal that would leave too few who decide about `govern` at `/` is refused (`AUTHORITY_TOO_FEW_DECIDE`).
 
 **What it costs, and how to lock it.** Whoever holds a person's confirmed device, or their keyring, puts a keyring of their own
 in its place without anybody else agreeing: it stays when that device is removed, and holds that person's one voice until it is taken back, as any keyring of theirs is. A log that doesn't want that writes a rule at `/`:
@@ -482,7 +482,7 @@ and to those who decide about any device. A proposal is carried out in the name 
 |---|---|---|
 | `APPROVAL_BY_PROPOSAL` | A device waits, and its person would have a voice where every one waits, or a rule at `/` about `enter` or `admit` asks several | `accountId`, `proposalId` (null: nobody proposed it yet), `endorsements` (the yeses that count now), `threshold` and `missing` (null where the voices stand elsewhere) |
 | `AUTHORITY_RULE_ASKS` | Somebody does alone what a rule asks others about. `app.decided(how => …)` proposes it in place of that | `rules` (their ids), `assertions`, and `together` where signatures of one entry would do |
-| `AUTHORITY_QUORUM_LOCKOUT` | Too few would be left to decide about `govern` at `/`: who count by a rule there and have a key that it takes. A person counts once, with all their devices and keyrings | |
+| `AUTHORITY_TOO_FEW_DECIDE` | Too few would be left to decide about `govern` at `/`: who count by a rule there and have a key that it takes. A person counts once, with all their devices and keyrings | |
 | `AUTHORITY_DEVICE_RETURNED` | An older device acts against one that came in through a keyring | The reason names the keyring's scope; `LogMember.returned` the keyring |
 
 ### 2.9 Several agree, and changes that wait
@@ -565,7 +565,7 @@ write themselves, on one genesis (`log-governance.test.ts`).
 **What a place relies on is changed with its agreement.** That is the topic where its votes are counted, a topic of this log that it takes a source from, and one whose releases it follows. Another program or setting there also asks the rule
 about `govern` of whoever relies on it, and so does whatever takes from its voters that they can write there. Everything else there asks nobody more. Otherwise whoever has the topic of the root's votes could forbid the root to vote.
 
-**It can't lock itself out by accident, and nobody can block those above.** A change that leaves too few who decide about `govern` at `/` is refused (`AUTHORITY_QUORUM_LOCKOUT`), unless the same entry asks for fewer or names others. So is a rule there that nobody could meet: one for passkeys where nobody has any, or one whose only way is for other acts than rules. The same goes for a
+**It can't lock itself out by accident, and nobody can block those above.** A change that leaves too few who decide about `govern` at `/` is refused (`AUTHORITY_TOO_FEW_DECIDE`), unless the same entry asks for fewer or names others. So is a rule there that nobody could meet: one for passkeys where nobody has any, or one whose only way is for other acts than rules. The same goes for a
 domain of its votes without a program, or one where these people may not write. At any other place a removal is done all the same: those above can name new ones. What remains at `/` is that nobody comes, or that the program is wrong. For that there is `fallback`, which a rule about `govern` at `/` with `votes` must have:
 
 - *Who holds it:* the people the rule lists there, and only the way in force changes the list.
@@ -601,7 +601,7 @@ A `Law` (`{ checker, asks: [before, after], shell: null | Id, of: "answer" | "wh
   - `by: "claims"`: carries `L + 1` strictly sorted enrolled checkers' ML-DSA-65 signed reveals matching their prior `law_commit` commitments and identical run `marks`.
   - `by: "lemma"`: derives `(program, law)` from shown `(program, from)` and shown lemma `(lemmaProgramId(from, law), law)`.
 - **`law_convict`**: `L + 1` enrolled checkers co-sign a refutation permanently convicting `{ program, law }`; it counts at the checkers' place and below, and never above. Conviction of a source law or lemma transitively invalidates any `by: "lemma"` record resting on it unless shown directly.
-- **Enforcement**: `bind` and `rebind` accept `laws?: Id[]` (kept across rebinds) and refuse any program not shown under all declared laws (`AUTHORITY_LAW_NOT_SHOWN`), and so does a release that the topic follows. A law is shown of `bindingProgramHash`, so with another import or config it is another program. **It holds as long as the topic runs:** each command is judged by what is shown at its place, and once the program is convicted it is refused (`PROGRAM_NOT_SHOWN:<topic>`). What the topic holds stays readable, and a rebind to a program that keeps all its laws goes on from there. Reducers read `ctx.lawShown(program, law)` (used by `@chronolog/ui`'s `RELEASE_REDUCER`).
+- **Enforcement**: `bind` and `rebind` accept `laws?: Id[]` (kept across rebinds) and refuse any program not shown under all declared laws (`AUTHORITY_LAW_NOT_SHOWN`), and so does a release that the topic follows. A law is shown of `bindingProgramHash`, so with another import or config it is another program. **It holds as long as the topic runs:** each command is judged by what is shown, and once the program is convicted it is refused (`PROGRAM_NOT_SHOWN:<topic>`). (*Half built:* `bind` and `rebind` go by what the checkers of the place have shown or convicted, commands and `ctx.lawShown` only by those of `/`. So a program that a tenant's own checkers alone have shown can be bound and doesn't run.) What the topic holds stays readable, and a rebind to a program that keeps all its laws goes on from there. Reducers read `ctx.lawShown(program, law)` (used by `@chronolog/ui`'s `RELEASE_REDUCER`).
 
 #### Who confirms accounts
 
@@ -1363,8 +1363,8 @@ RenamePositional (a lookup at position q answers the handle in force at q),
 PseudonymUnlinked (a pseudonym's groups ⊆ its domain's groups, and its handle never sits in the
 authority domain).
 
-**Specs.** `specs/tla/AuthorityModel.tla` models dominance, places kept apart, expiry, revocation and grant seals. `PowersRules.tla` models rules at `/` and at a place that governs itself,
-`PowersProposals.tla` proposals with their ballots, and `PowersFinality.tla` what a late change can reach ([POWERS.md](POWERS.md) §13.1).
+**Specs.** `specs/tla/AuthorityModel.tla` models dominance, expiry, revocation, and two rules at a topic: one that keeps it apart and one that seals its grants. `PowersRules.tla` models rules at `/` and at a place that governs itself,
+`PowersProposals.tla` proposals with their ballots, in whose name they are carried out, seals, and the renewal of one's own key, and `PowersFinality.tla` what a late change can reach ([POWERS.md](POWERS.md) §13.1).
 
 ## 13. Open points, decided
 

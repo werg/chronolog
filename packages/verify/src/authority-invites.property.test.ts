@@ -414,7 +414,7 @@ describe('governing by agreement (Layer 3)', () => {
           const res = submit(actors[i]!, [{ relation: 'revoke_device', principalHex: actors[i]!.id }])
           const allowed = accounts(after) >= threshold
           expect(res.ok).toBe(allowed)
-          if (!allowed) expect(res).toMatchObject({ code: 'AUTHORITY_QUORUM_LOCKOUT' })
+          if (!allowed) expect(res).toMatchObject({ code: 'AUTHORITY_TOO_FEW_DECIDE' })
           else member.delete(i)
         }
         expect(regs.routes.get('default')).toBe(route)

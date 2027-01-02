@@ -498,7 +498,7 @@ describe('nothing gets around whoever decides', () => {
 
   it('and `/` does not lock itself out', () => {
     const log = new Log()
-    for (const agree of [{ ...governors, need: 4 }, { ...governors, of: ['acct:gone', 'acct:nobody'] }]) expect(log.say(ann, [{ relation: 'rule', at: '/', may: ['*', 'govern'], ways: [{ agree }] }])).toBe('AUTHORITY_QUORUM_LOCKOUT')
+    for (const agree of [{ ...governors, need: 4 }, { ...governors, of: ['acct:gone', 'acct:nobody'] }]) expect(log.say(ann, [{ relation: 'rule', at: '/', may: ['*', 'govern'], ways: [{ agree }] }])).toBe('AUTHORITY_TOO_FEW_DECIDE')
     log.rule(governors)
   })
 })

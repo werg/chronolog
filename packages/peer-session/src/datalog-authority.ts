@@ -275,7 +275,7 @@ export const DEFAULT_HISTORY_RETENTION: Required<HistoryRetention> = Object.free
 
 /** The retention that the log says for a place, or for the nearest one above it that it says any for, with the defaults filled in; `all` on a Paranoid log. */
 export function historyRetentionOf(regs: Pick<AuthorityRegisters, 'historyRetention' | 'rules' | 'ruleAt'>, at: Place = '/'): Required<HistoryRetention> {
-  if (!trustsSignIn(regs)) return { ...DEFAULT_HISTORY_RETENTION, keep: 'all' }
+  if (!entersNamed(regs)) return { ...DEFAULT_HISTORY_RETENTION, keep: 'all' }
   return { ...DEFAULT_HISTORY_RETENTION, ...nearest(regs.historyRetention, at) }
 }
 
@@ -486,10 +486,8 @@ const acceptedBy = (job: string, person: string): string => `${job}\u0000${perso
 /** Whether whoever comes in by themselves waits for an approval: a rule about that stands at `/` alone. `named`: somebody gave them `read` by name. The registers alone say it, also to a service and for a checkpoint. */
 export const waitsToEnter = (regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt'>, named: boolean): boolean =>
   rulesAt(regs, '/').some(r => r.to === undefined && r.may.includes(ENTERS) && !(named && r.ways.includes('named')))
-/** Whether whom the log names comes in on a sign-in service's word, where not everybody does. */
+/** Whether whom the log names comes in on a sign-in service's word, where not everybody does. Where they don't, the log doesn't take that word for whose device a key is: every account waits for approval. */
 export const entersNamed = (regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt'>): boolean => !waitsToEnter(regs, true)
-/** Whether the page takes the sign-in service's word for whose device a key is: not where every account waits for approval. */
-const trustsSignIn = entersNamed
 
 /**
  * Whether a person whose devices are all removed comes in again by signing in. Where they do not (every
@@ -497,7 +495,7 @@ const trustsSignIn = entersNamed
  * the ones before it (`ReturnRegister.atMs`): nothing else would keep an old one from shutting it out.
  */
 const signsInAgain = (genesis: Pick<AuthorityGenesis, 'trustedIssuers'>, regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt' | 'issuers'>): boolean =>
-  trusting(genesis, regs).trustedIssuers.length > 0 && trustsSignIn(regs)
+  trusting(genesis, regs).trustedIssuers.length > 0 && entersNamed(regs)
 
 /** Whether a join of `device` waits for an approval, in the state `signedIn` it would have as its account. */
 const joinWaits = (regs: AuthorityRegisters, signedIn: AuthorityState, device: string, at: number): boolean =>
@@ -2911,7 +2909,7 @@ export type AuthorityRejection =
   /** A proposal of something that its author can do alone. */
   | 'AUTHORITY_NOTHING_ASKED'
   /** Too few would be left of those who decide who governs `/`. */
-  | 'AUTHORITY_QUORUM_LOCKOUT'
+  | 'AUTHORITY_TOO_FEW_DECIDE'
   /** One of a person's devices acted against another that came back with their keyring after it. */
   | 'AUTHORITY_DEVICE_RETURNED'
   | 'AUTHORITY_WORKS_FOR'
@@ -3507,7 +3505,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   /** The person whose confirmed device, or own keyring, this key is. */
   const ownerOf = (key: PrincipalId): string | undefined => ownerOfKey(next, key)
   /** The account whose devices the author is one of, as far as the page takes anybody's word for that. */
-  const accountOfAuthor = (): string | undefined => (next.revoked.has(author) ? undefined : trustsSignIn(next) ? next.accounts.get(author) : approvedAccount(next, author))
+  const accountOfAuthor = (): string | undefined => (next.revoked.has(author) ? undefined : entersNamed(next) ? next.accounts.get(author) : approvedAccount(next, author))
   /** Keys that this fact let in to work for somebody, and those that jobs took: no other way leads to either. */
   const lent = new Set<string>(), seated = new Set<PrincipalId>()
   /** Whether this log has met a key: one that is to work for somebody was never anything else here. */
@@ -3833,7 +3831,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (a.keyringScope !== undefined && a.hostHeld !== false && a.principalHex in next.signers.proofs) return reject('SIGNERS_BY_STEP', "one of the owner's proofs is no key that the service has too")
           const removed = next.revoked.has(a.principalHex)
           const requested = next.joinRequests.get(a.principalHex)?.accountId
-          const verified = (trustsSignIn(next) ? requested : undefined) ??
+          const verified = (entersNamed(next) ? requested : undefined) ??
             (removed ? undefined : next.accounts.get(a.principalHex))
           // A keyring acts for no account: it inherits nothing, so a key never is both
           const scope = next.keyringScopes.get(a.principalHex)
@@ -3917,7 +3915,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (!verifyMLDSA65Sync(hexToBytes(a.keyHex), acceptMessage(genesis.logId, a.job, person, a.keyHex), hexToBytes(a.signatureHex))) return reject('AUTHORITY_ATTESTATION_INVALID', "the job's new key did not sign this")
           if (met(principalOf(a.keyHex))) return reject('AUTHORITY_WORKS_FOR', 'a job takes a key that this log has not met before')
           // Where each device is approved, whoever may do that says so with `responsible`
-          if (next.worksFor.get(job)?.person === person && (trustsSignIn(next) || holds('admit'))) {
+          if (next.worksFor.get(job)?.person === person && (entersNamed(next) || holds('admit'))) {
             const unseated = seat(a.job, a.keyHex as KeyHex)
             if (unseated !== null) return unseated
             break
@@ -5065,7 +5063,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   const notTheirs = ({ why, who, cap, target }: Refused): AuthorityRejected => {
     const place = target === PAGE ? '' : ` on ${target}`, whom = who === null ? '' : ` of ${who}`
     if (why === 'nobody') return reject('AUTHORITY_UNGOVERNABLE', 'this would leave no one governing the page')
-    if (why === 'few') return reject('AUTHORITY_QUORUM_LOCKOUT', 'this would leave fewer who decide than a rule asks for: a person counts once, with all their devices and keyrings')
+    if (why === 'few') return reject('AUTHORITY_TOO_FEW_DECIDE', 'this would leave fewer who decide than a rule asks for: a person counts once, with all their devices and keyrings')
     if (why === 'above') return reject('AUTHORITY_RULE_ABOVE', `a rule${place} that leaves nothing to whoever governs above is theirs to write: name \`above\` among its ways`)
     if (ended.some(row => row.ways.length === 0 || row.fixed === true) && (why === 'rule' || why === 'door')) return reject('AUTHORITY_SEALED', `a rule${place} that holds fast ends by a decision above it`)
     if (rulesAsked(before, cap, placeAt(target)).some(sealed)) return reject('AUTHORITY_SEALED', `${cap}${place} is sealed`)

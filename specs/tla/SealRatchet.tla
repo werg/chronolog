@@ -1,9 +1,9 @@
 ---- MODULE SealRatchet ----
-\* Bounded model of the seal ratchet (docs/AUTHORITY_MODEL.md §2.7, docs/SOVEREIGN_DOMAINS.md §4)
-\* over topic bindings and registry entries, as the authority fold applies them. Only accepted facts
-\* are actions: a refused fact or a no-op leaves the state as it was (a stutter).
-\* - seal: freezes a topic's binding (`bind` on the topic) or a registry entry (`registry:<name>`).
-\*   Seals are only ever added. The binding that names the topic is frozen for all its topics.
+\* Bounded model of what a seal keeps (docs/AUTHORITY_MODEL.md §2.7, docs/SOVEREIGN_DOMAINS.md §4): topic bindings and registry entries,
+\* as the authority fold applies them. Only accepted facts are actions: a refused fact or a no-op leaves the state as it was (a stutter).
+\* - seal: a rule without ways about `rebind`, for one topic, or about `registry:<name>`. Here nobody ends one, as nobody does at /.
+\*   Who ends one further down, and that it holds for whoever governs below it, is in PowersProposals (`SealHolds`). A seal on
+\*   one topic of a binding holds for all its topics.
 \* - bind(ts): binds the topics `ts` together. Refused if one of them is sealed or bound
 \*   (AUTHORITY_BIND_EXISTS; an identical bind is a no-op).
 \* - rebind(ts, from, to, init?): `ts` are the topics of one binding, all of them, and any that nothing

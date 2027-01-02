@@ -714,8 +714,8 @@ export class LogAuthorityView {
   #approved(entry: LogEntry, topic: string, state: AuthorityState): boolean | undefined {
     const { regs } = state
     if (regs.rules.size === 0) return undefined
-    // A second key is asked for by a rule beside that of the window (`AskedFirst.need`)
-    const rules = rulesAsked(state, 'bind', topic).filter(rule => agreesOf(rule).some(({ together }) => together === true)), asks = rules.map(({ id }) => id)
+    // Those about what is written there, and about its program, which decides what becomes of that (`rebind` is asked for with `bind`). A second key is asked for by a rule beside that of the window (`AskedFirst.need`)
+    const rules = [...new Map((['rebind', 'write'] as const).flatMap(what => rulesAsked(state, what, topic)).map(rule => [rule.id, rule])).values()].filter(rule => agreesOf(rule).some(({ together }) => together === true)), asks = rules.map(({ id }) => id)
     return !rules.some(rule => agreesOf(rule).some(({ from }) => from !== undefined)) ? undefined : entry.approved === true && this.#decides().metByEntry(state, asks, entry).length === asks.length
   }
 

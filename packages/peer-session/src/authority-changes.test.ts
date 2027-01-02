@@ -4,7 +4,7 @@ import { PAGE } from '@chronolog/authority'
 import * as Decides from './authority-decides.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import { readSources, settleSources } from './source-rules.js'
-import { domainRules, same, type DomainRules } from './authority-changes.js'
+import { domainRules, same, type DomainRules } from './authority-changes.fixture.js'
 import {
   admitAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, inviteIdOf, signInviteRedeem, signJoinAttestation, AUTHORITY_DOMAIN, type AuthorityAssertion,
 } from './datalog-authority.js'

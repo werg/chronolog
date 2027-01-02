@@ -82,15 +82,8 @@ pub fn must_keep_enough(place: Depth, about_govern: bool) -> bool {
     place == 0 && about_govern
 }
 
-/// Whether `yes` are enough. `of` 0: at least `need`. Else strictly more than `need` in `of` parts of `among`.
-pub fn enough(need: u64, of: u64, yes: u64, among: u64) -> bool {
-    if of == 0 {
-        yes >= need
-    } else {
-        yes as u128 * of as u128 > need as u128 * among as u128
-    }
-}
-/// The least number that is `enough` of `among`.
+/// The fewest that are enough of `among`: `need` of them, or with `of` the least number that is more than `need` in `of` parts. Whether so many have agreed is counted
+/// where the voices stand (`packages/authority/src/deciding.ts`).
 pub fn fewest(need: u64, of: u64, among: u64) -> u64 {
     if of == 0 {
         return need;

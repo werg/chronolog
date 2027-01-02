@@ -17,7 +17,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   what they give back. Its protocol has had no review from outside.
 - **Breaking: who counts for a rule is worked out in one place**, by the module that decides rights. A rule's row also
   says `keys`, `each`, `notAuthor`, `together`, `least` and `acts`. What only a person's keyring was given gives the
-  person no voice. A rule that too few could ever meet is refused (`AUTHORITY_QUORUM_LOCKOUT`), also where that is
+  person no voice. A rule that too few could ever meet is refused (`AUTHORITY_TOO_FEW_DECIDE`, before `AUTHORITY_QUORUM_LOCKOUT`), also where that is
   because of the kind of key it asks for, and so is taking the last such key away. A rule met by using a word asks
   nobody who has the word, and an app may still propose it: the proposer's own voice passes it. `ruleWarnings` says
   where too few are there to agree.
@@ -27,6 +27,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: a proposal is carried out by its proposer if they may, else by the first of those who said yes who may.** Before, one could open that nobody could ever carry out: it was judged in the name of anybody who counts by some rule, and carried out in
   the proposer's alone. Now it opens only if its proposer or one of its own voters may do it. A yes lends one's own rights to what is proposed, and can always be taken back. **Security:** a keyring or guardians that
   somebody proposed who has left since are no longer set up in the name of a voter. `approvalByProposal` counts the yeses that count, also those handed on.
+- **Security: `tx.approved` also says so where a rule asks for an approval about `write` or `rebind`.** It looked at rules about `bind` alone, so a topic with another such rule seemed to ask for none, and `source` and `publications` took what nobody had approved.
 - **Breaking:** a grant or a rule may name a place with one `*`, at its end. One at `a/*/*` is refused. Binding or
   rebinding the program of a template also asks the rules of the topics below it.
 - **What became of what somebody sent** (`@chronolog/ui`): below each proved app stands whether the last command is pending, provisional, final or refused, and why, and in a fold all that was sent from this device, in the words that the Guard had on it, with time and entry id, to copy or save as a receipt. Only the log's own finality makes one final (`World.follow`, `followEntry`). `Kept` has `add` and `last` and moved with `keptHere` and `keptInProfile` to `@chronolog/ui/kept`.

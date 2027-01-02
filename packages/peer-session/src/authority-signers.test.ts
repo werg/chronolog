@@ -281,7 +281,7 @@ describe('who signs for a log', () => {
     expect((await p.regs()).signers).toMatchObject({ need: 3, by: [], proofs: {} })
     const admitted = (k: LogPrincipalIdentity, accountId: string) => ({ relation: 'admit' as const, principalHex: k.id, accountId })
     // Nobody passes a proposal while too few of them are there
-    expect(await p.submit(ann, [bySigners(['admit', 'govern'])])).toBe('AUTHORITY_QUORUM_LOCKOUT')
+    expect(await p.submit(ann, [bySigners(['admit', 'govern'])])).toBe('AUTHORITY_TOO_FEW_DECIDE')
     expect(await p.submit(ann, [admitted(ben, 'ben'), admitted(cem, 'cem'), admitted(dee, 'dee'), bySigners(['admit', 'govern'])])).toBe('ok')
     expect(await p.submit(ann, [admitted(eva, 'eva')])).toBe('AUTHORITY_RULE_ASKS')
     let nonce = 0

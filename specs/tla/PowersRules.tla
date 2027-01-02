@@ -8,6 +8,7 @@
 \*   r.dropc r.dropb  takes a person out of the log     r.name   puts b and d in the place of g's voters
 \*   r.begin          g begins to govern itself         r.set g.set  any other change
 \*   g.addm           m counts at g                     g.one    one is enough at g       g.now  g waits no more
+\*   r.more           three are needed at /             leave    b takes b out, and asks nobody
 \*
 \* Guards, each left out by one configuration that must violate the invariant beside it:
 \*   AboveStrict   -above     `above` is met by who governs the place itself                     DecidedWhereItCounts
@@ -27,6 +28,9 @@
 \*   NoLockVeto    -veto      nobody is removed if g is left with too few                        RootIsNeverHeldUp
 \*   ReliesRows    -text-shut    only the program of that topic is protected, not who writes there   RootIsNeverHeldUp
 \*   RootKeeps     -text-nobody  / refuses only what leaves nobody, and is left with too few         RootIsNeverHeldUp
+\*   OnePower      -power     `above` is met by a word from / and a `govern` of g                DecidedWhereItCounts
+\*   RuleCanBeMet  -few       / asks for more people than it has                                 RootIsNeverHeldUp
+\*   CountKeys     -keys      / counts who has no key that its rule takes as left                RootIsNeverHeldUp
 \*
 \* -reach has every guard, and must violate NeverDecided: g does decide by itself.
 \*
@@ -34,14 +38,15 @@
 \* Liveness is said as an invariant: `CanCarry` and `CanPropose` are the whole guards of these acts, but for the bounds of
 \* the model, which ENABLED would count as well.
 \*
-\* Left out: two proposals at one place at once and seals (PowersProposals), parts instead of numbers, `vote`, `least`, voices handed on, `fallback`, people who leave by themselves, and
-\* more than one clock. Nobody runs out of time within MaxTime: what needs more rounds of waiting isn't seen. MaxMade bounds
+\* Left out: two proposals at one place at once and seals (PowersProposals), parts instead of numbers, `vote`, `least`, voices handed on, `fallback`, in whose name it is
+\* carried out (PowersProposals), and more than one clock. Nobody runs out of time within MaxTime: what needs more rounds of waiting isn't seen. MaxMade bounds
 \* the proposals, Acts what they are about.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Acts, MaxMade, MaxTime, Fixed, StartSelf, Agents, NamesAgent, Stops,
+  Keyless,  \* who counts at / and has no key of the kind that its rule takes
   AboveStrict, AskAbove, OwnPlace, GoneOut, RowsBefore, StopsAtOwn, VoicesByRule, OneBody, FixedHolds, KeepNotice, FairStops,
-  ReliesProgram, OwnShare, OwnClearing, NoLockVeto, ReliesRows, RootKeeps
+  ReliesProgram, OwnShare, OwnClearing, NoLockVeto, ReliesRows, RootKeeps, OnePower, RuleCanBeMet, CountKeys
 
 VARIABLES
   voters,   \* who counts at each place
@@ -94,6 +99,7 @@ Reaches(x, p) == p = "/" => (~shut \/ Body(x, voters["/"]) \in voters["g"])
 MayVoice(x, p, roll) ==
   /\ Body(x, roll) \notin out
   /\ Body(x, roll) \in roll \cup (IF p = "g" /\ Fixed THEN Constitution ELSE {})
+  /\ p = "/" => x \notin Keyless
   /\ Reaches(x, p)
 
 Init ==
@@ -113,6 +119,7 @@ Propose(x, p, act) ==
   /\ PlaceOf(act) = p \/ (~OwnPlace /\ p = "g" /\ PlaceOf(act) = "/")
   /\ act = "r.begin" => ~self
   /\ act = "r.name" => self
+  /\ act # "leave"
   \* Only g tries this. That / could shut itself out by its own vote is left out, and nothing in the text forbids it
   /\ act = "shut" => (p = "g" /\ ~shut)
   /\ LET s == [act |-> act, voices |-> {x}, roll |-> voters[p], need |-> need[p], wait |-> WaitOf(p), agreed |-> Never]
@@ -137,9 +144,13 @@ NewVoters(act) ==
            [] act = "r.begin" -> {"c", "d"} \ out
            [] act = "g.addm" -> voters[p] \cup {"m"}
            [] OTHER -> voters[p] \ Dropped(act)]
+NewNeed(act) == IF act = "r.more" THEN 3 ELSE need["/"]
+\* Whether / has enough people with a key after it
+RootLeft(act) == Cardinality(NewVoters(act)["/"] \ Keyless) >= NewNeed(act)
 Accepted(act) ==
   /\ Dropped(act) # {} =>
-       Cardinality(NewVoters(act)["/"]) >= (IF RootKeeps THEN need["/"] ELSE 1)
+       Cardinality(NewVoters(act)["/"] \ (IF CountKeys THEN Keyless ELSE {})) >= (IF RootKeeps THEN need["/"] ELSE 1)
+  /\ (act = "r.more" /\ RuleCanBeMet) => RootLeft(act)
   /\ (~NoLockVeto /\ Dropped(act) \cap voters["g"] # {}) => Cardinality(NewVoters(act)["g"]) >= need["g"]
 \* p's slot is used up, unless it was done without one
 Do(p, act, voted) ==
@@ -150,7 +161,7 @@ Do(p, act, voted) ==
                    \cup (IF ~OwnClearing /\ act = "g.addm" THEN Places ELSE {})
   IN /\ voters' = vt
      /\ out' = ot
-     /\ need' = [need EXCEPT !["g"] = IF act = "g.one" THEN 1 ELSE IF act \in {"r.name", "r.begin"} THEN 2 ELSE @]
+     /\ need' = [need EXCEPT !["/"] = NewNeed(act), !["g"] = IF act = "g.one" THEN 1 ELSE IF act \in {"r.name", "r.begin"} THEN 2 ELSE @]
      /\ waitG' = IF act = "g.now" THEN 0 ELSE waitG
      /\ self' = (self \/ act = "r.begin")
      /\ shut' = (shut \/ act = "shut")
@@ -181,16 +192,25 @@ Carry(p) ==
              \cup (IF p = "g" /\ slot["/"] # None /\ slot'["/"] = None THEN {"held"} ELSE {})
   /\ UNCHANGED <<puppet, stopped, now, made>>
 
-\* One person alone, by a way of the rule that isn't a vote. With both guards there is none: at / nobody stands above, and
+\* One person alone, by a way of the rule that isn't a vote. With the three guards there is none: at / nobody stands above, and
 \* who was given something at / has to pass the vote of / as well
 Alone(x, p, act) ==
   /\ self /\ p = "g" /\ act \in {"g.set", "g.one"} /\ PlaceOf(act) = p
-  /\ x \in voters[IF AboveStrict THEN "/" ELSE "g"]
-  /\ ~AboveStrict \/ ~AskAbove
+  /\ \/ ~AboveStrict /\ x \in voters["g"]
+     \/ ~AskAbove /\ x \in voters["/"]
+     \* c has a word from /, and governs g by what c has there
+     \/ ~OnePower /\ x \in voters["/"] \cap voters["g"]
   /\ made < MaxMade /\ made' = made + 1
   /\ Do(p, act, FALSE)
   /\ bad' = bad \cup (IF need[p] > 1 THEN {"decided"} ELSE {})
   /\ UNCHANGED <<puppet, stopped, now>>
+
+\* Whoever leaves asks nobody, unless / would be left with too few
+Leave ==
+  /\ "leave" \in Acts /\ "b" \notin out
+  /\ Accepted("r.dropb")
+  /\ Do("/", "r.dropb", FALSE)
+  /\ UNCHANGED <<puppet, stopped, now, made, bad>>
 
 \* d governs g by a power from /, and writes g's rule with nobody in it but d
 BeginAlone ==
@@ -229,6 +249,7 @@ Next ==
   \/ \E x \in Actors : \E p \in Places : \E act \in Acts : Propose(x, p, act) \/ Alone(x, p, act)
   \/ \E x \in Actors : \E p \in Places : Voice(x, p) \/ Stop(x, p)
   \/ \E p \in Places : Carry(p)
+  \/ Leave
   \/ BeginAlone
   \/ LetInAlone
   \/ Tick
@@ -251,7 +272,7 @@ Goes(p) ==
   LET s == slot[p] IN
   (s # None /\ TrulyEnough(p, s)) =>
     /\ s.agreed # Never
-    /\ (now >= s.agreed + s.wait /\ Cardinality(voters["/"] \ Dropped(s.act)) >= need["/"]) => CanCarry(p)
+    /\ (now >= s.agreed + s.wait /\ RootLeft(s.act)) => CanCarry(p)
 SubtreeDecides == Goes("g")
 \* Whatever g did, / proposes, enough of its people can give their voice, and what they decided is done
 RootIsNeverHeldUp ==
