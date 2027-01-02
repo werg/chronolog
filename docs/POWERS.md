@@ -1,6 +1,6 @@
 # Powers: one primitive for who may do what
 
-Status: **design, 2027-01-01. Built: powers with ids, given and lent, ending and replacing them, agents, and coming in by place (§2 to §2.2, §2.4, §3.3, §6.1 but for questions); rules by place and subtrees that govern themselves (§2.3, §3 but for §3.1); words (§4 but for the one list); and enough of them (§5, where rules use it). Not built: limits (§7), who by state (§6), `mount` (§3.1), `why`, `locks`, reach and presets (§8, §11), the proofs of §12.1 but those of `grants`, and downstream (§12). §13 says what comes when.** What is built stands in [AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2 to §4, and where this text differs, that one holds. Asked for by the owner: self-governing subtrees, and one permission primitive that everything downstream rests on. Nothing is public, so there is no compatibility; every ability that goes says here where it went.
+Status: **design, 2027-01-01. Built: powers with ids, given and lent, ending and replacing them, agents, and coming in by place (§2 to §2.2, §2.4, §3.3, §6.1 but for questions); rules by place and subtrees that govern themselves (§2.3, §3 but for §3.1); words (§4 but for the one list); and enough of them (§5, where rules use it). Written and lent, but used by nothing yet: conditions that count uses (§7). Not built: who by state (§6), `mount` (§3.1), `locks`, reach and presets (§8, §11), the proofs of §12.1 but those of `grants`, and downstream (§12). §13 says what comes when.** What is built stands in [AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2 to §4, and where this text differs, that one holds. Asked for by the owner: self-governing subtrees, and one permission primitive that everything downstream rests on. Nothing is public, so there is no compatibility; every ability that goes says here where it went.
 
 ## 1. What was wrong
 
@@ -8,7 +8,7 @@ Status: **design, 2027-01-01. Built: powers with ids, given and lent, ending and
 |---|---|
 | One government for a log | **Closed:** rules, settings, registries, retention, laws, roles, groups, sources, audiences and who lets in stand at places. `guardians`, banning, `vouch` and `host` are at `/` alone |
 | Programs can't ask about a place | **Closed** ([RIGHTS_IN_PROGRAMS.md](RIGHTS_IN_PROGRAMS.md)) |
-| A limit isn't part of a right | Open: `limits` isn't built (§7) |
+| A limit isn't part of a right | Half closed: it is a condition in `only` (§7), and no command counts by it yet |
 | Nobody can be named by state | sets are lists, sign-ins and other logs' audiences |
 | "Enough agree" is written many times | In the log once now (`agree`). Downstream still, §5 |
 | Identity, rights and configuration are one switch of 70 relations | `authority-relations.ts` |
@@ -24,7 +24,7 @@ The owner, 2027-01-01: "we want a capable system first and second the documented
 | To lock | Write |
 |---|---|
 | what a loan leaves behind | `tied: true` (§2.1) |
-| how far, how long, for what | `at`, `until`, `except`, `only` (`limits` aren't built) |
+| how far, how long, for what | `at`, `until`, `except`, `only` (how often isn't counted yet, §7) |
 | passing on | `lends: 0` |
 | renewing one's own recovery keys | `rule { at: '/', may: ['renew'], ways: [agree(E)] }` (§6.1) |
 | ask me first | `rule { may, ways: [agree({ of: me, need: 1 })] }`, for anybody or `to` somebody |
@@ -48,15 +48,18 @@ invite { key, people, until, gives, account? }
 
 - **`at`**: `/`, a topic, all that begins right below one (`games/*`), or a key group or branch of a topic, which stand below it. A place has at most one `*`, at its end, so all that stands above one place is on one line. The name of a binding with more (`totals/*/*`) is no place: it is judged at its first `*` (`totals/*`). What stands at a place holds for all below, domains that begin there included. A domain that wants nothing from above begins with a rule (`here`). The plain call for a private one writes that rule, and whoever writes rows by hand is told by `app.locks` where it is missing.
 - **`may`**: words, in a given power also roles (`role:<name>`), or `*`. **`except`** takes words out of `*`.
-- **`limits`** (§7) aren't built: a power that has them is refused.
 - **`laws`**: hashes of laws that whatever is bound or begun by this power must keep.
-- **`only`**: narrowings that the topic's own program or an application reads, such as the commands, paths or hosts that are meant: `[{ of: 'path', any: ['docs'] }]`, where `of` is a kind and `any` the values of which one has to be meant. All of a line's hold together, and each line is another way to have the word. A line with one counts only for whoever declares that it reads that kind, so nobody gets more because something didn't look, and never for what the log judges itself. The log compares narrowings and doesn't know what they mean.
+- **`only`**: conditions, which are looked at where the power is used. Each is a **narrowing** `{ of: 'path', any: ['docs'] }`, where `of` is a kind and `any` the values of which one has to be meant, such as commands, paths or hosts, or a **count** `{ n: 30, per: 60_000, each: 'person' }` of uses (§7). What holds of a line with conditions holds of both:
+  - All of a line's hold together, those of its loans too, and each line is another way to have the word.
+  - It counts only for whoever reads each kind that it has, or takes the uses. So nobody gets more because something didn't look.
+  - The log's own judging reads none: by such a line nobody is let in, gives, votes, opens a key group or says anything else. It can be lent.
+  - What is given by it has the same conditions. The log only compares them and can't tell which are less. Each power counts for itself, so a count is never the same in a gift: whoever has a word only so many times lends it.
 - **`lends`**: how many links may follow. Left out: any, up to the 8 of a line.
 - Names (groups, words, sources, audiences) stand at a place. A name means the nearest one at or above the row that uses it, fixed when that row is written. Changing one takes the right to give whatever that adds, in every row that uses it.
 
 **What somebody has is the least set that follows from given powers:** each right rests on a finite line that ends in a given one and names no power twice. Two people who lend each other everything have nothing by it.
 
-*Built of this:* all but `limits`. A row also says by what it was made (`made`: the key, the time and the powers), and a loan who lent it (`lender`).
+*Built of this:* all, but no command counts by a count yet. A row also says by what it was made (`made`: the key, the time and the powers), and a loan who lent it (`lender`).
 
 ### 2.1 Given or lent
 
@@ -67,9 +70,9 @@ invite { key, people, until, gives, account? }
 | For | members, offices, a subtree's own government | agents, API keys, a helper for a week |
 
 - Whoever governs a place has, to give, all words that programs declare there.
-- **What is given carries the locks of what it is given from:** its `laws` and `only` go along (each narrowing as it is, since the log can't tell which values are fewer), and `lends: 0` keeps from giving and from making devices as it does from lending. Else each lock would be off after one gift.
-- What was lent can only be lent on. So can what has a limit. To share a limit out, whoever has the word without one gives each a part.
-- A line has the least of its links in words, place, end and `lends`, and all of their laws, limits and `only`. `here` and `above` (§2.3) look at where its **first** power was given, and every link must pass the rules. Whether a loan *lives* goes by its line alone and never by a rule, or a loan could make the rule that ends it. This is checked when it is lent, so nobody is shown more than they get, and again at each use, which is what safety rests on. 8 links is a bound on cost.
+- **What is given carries the locks of what it is given from:** its `laws` and `only` go along, and `lends: 0` keeps from giving and from making devices as it does from lending. Else each lock would be off after one gift.
+- What was lent can only be lent on. To share a count out, whoever has the word without one gives each a part.
+- A line has the least of its links in words, place, end and `lends`, and all of their laws and `only`. `here` and `above` (§2.3) look at where its **first** power was given, and every link must pass the rules. Whether a loan *lives* goes by its line alone and never by a rule, or a loan could make the rule that ends it. This is checked when it is lent, so nobody is shown more than they get, and again at each use, which is what safety rests on. 8 links is a bound on cost.
 - **`from: 'me'`** lends whatever the lender has there, now and later, as far as `may` names it: `'*'` is all of it, `except` takes out. Which agents have a power along with somebody can be read, and `lends: 0` keeps it from them.
 - Every end that follows from a line, a seat or a shown row counts for closing like one that is written.
 
@@ -186,7 +189,8 @@ ctx.via(word, { at?, who? })        // by which power: { power, head } or null
 ctx.only(word, { at?, who? })       // what each line by which they have it is narrowed to, of the kinds that the command reads
 chronolog_can(word, who, at)        // SQL, and chronolog_via_head(word, who, at)
 app.can(word, { at, who })
-app.why(word, { at, who })          // not built: by what power; or what is missing, and who could give it
+app.why(word, { at, who })          // by which powers; or what is missing, and the calls that would change it (also of an error: app.why(error))
+app.whoCan(word, { at })            // everybody who can, by which powers and until when
 ```
 
 `confirmed`, `agent` and circles are facts about somebody and no words: `tx.confirmed`, `tx.agent`, `ctx.inCircle(id, who?)`. A program that stands for more than its own topic asks with a place: a drive that asks about the machine names the machine.
@@ -264,28 +268,27 @@ The owner, 2027-01-01: an agent is its own user, with robust delegated rights, a
 - **People renew their own recovery keys,** also where a group decides, and ask nobody (the owner, 2027-01-01). A log that wants it otherwise writes `rule { at: '/', may: ['renew'], ways: [agree(E)] }`.
 - If its person leaves a place, loans there end, and what was given to it there rests until somebody else answers for it. That takes `admit`, the right to give all that it has, and a new key. What it wrote stays.
 
-## 7. Limits
+## 7. Counting uses
 
-*Being built (step 5): room, periods and what stays taken are in `grants`, proved; nothing calls them yet.*
+*Being built (step 5): such powers are written, lent and looked up, and the rights module takes a use from all counts of a line or from none, by functions of `grants` that are proved. Nothing keeps the counts yet, so these powers give nothing so far.*
 
-`limits: [{ n, per?, each?: 'key' | 'person' }]`: so many uses in so long, or in all, for each or together. A use needs room in every one. An amount is the same, with `n` counted by what the command says.
+`{ n, per?, each?: 'key' | 'person' }` in `only` (§2): so many uses in so long, or in all, for each or together. A use needs room in every one on its line. `n` counts uses and no amounts: how much money may go is for the account that holds it.
 
-- With `per` a use counts what was **tried**, as for guests, or a program that always refuses would cost nothing. Without, what was **done**: it is taken before what it guards, and given back if the command doesn't count. An amount is always given back: a payment that fails spends no money.
-- **In a command, a yes about its author takes the use,** also from `ctx.can`: else a program that only asks would never reach the limit.
+- With `per` a use counts what was **tried**, as for guests, or a program that always refuses would cost nothing. Without, what was **done**: it is taken before what it guards, and given back if the command doesn't count.
+- **`ctx.need` uses one, and `ctx.can` never does.** In a command, `can` about its author leaves out every line that counts uses, so a program that only asks gets no yes that nobody counts.
 - Periods are fixed windows, so up to twice `n` can lie close together around a boundary.
-- **A use counts on every limited power up the line, all or nothing.** Lending the same ten to ten people makes no more than ten. The count belongs to the power's id and moves only by `instead`.
-- **One history.** Domains have no common order, so no exact count over several exists. A power with a limit is counted in the history of its place, and gives nothing in a domain that begins below. Across domains or shards, give each a part.
-- **The log's own judging sees no limited line,** as it sees no narrowed one: such a power admits nobody and gives no vote, and its word isn't given on by it. It is lent, and the uses of a loan count on it.
-- Each look at a count is a recorded read, also by `can`, which spends nothing. A count whose power is gone goes when another count begins.
-- People are counted and not keys, unless it says `key`. A person's agents count with them. Keys are free to make, so for `@anyone` only a limit on all together bounds strangers.
-- A limit high up puts all uses below it in one line. Give parts where many write side by side.
+- **A use counts on every power of the line that counts, all or nothing.** Lending the same ten to ten people makes no more than ten. The count belongs to the power's id and moves only by `instead`. Of somebody's lines one that counts nothing is used first.
+- **One history.** Domains have no common order, so no exact count over several exists. Uses are counted in the history of the power's place, and the power gives nothing in a domain that begins below. Across domains or shards, give each a part.
+- Each look at a count is a recorded read. A count whose power is gone goes when another count begins.
+- People are counted and not keys, unless it says `key`. A person's agents count with them. Keys are free to make, so for `@anyone` only a count of all together bounds strangers.
+- A count high up puts all uses below it in one line. Give parts where many write side by side.
 - Entries for a batch program aren't counted (§9).
 
-Guests' limits are one power with three limits, and their own counting goes. The bound on size and those on new keys stay settings.
+Guests' limits are one power with three counts, and their own counting goes. The bound on size and those on new keys stay settings.
 
 ## 8. What can they reach?
 
-*Not built (step 8).*
+*Built:* question 1 (`app.why`, `app.whoCan`, [AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.6). The others come with step 8.
 
 The module answers, from the rows and without a solver:
 
@@ -303,7 +306,7 @@ Money: nothing leaves an account but by its own word, and **entries of a batch p
 
 ## 10. Every relation
 
-*Built:* all of this but what limits, who by state and `mount` need. `signers_rule` is how the decision at `/` says how the signers' steps are made (a step that changes that asks the rules there about `signers` and `govern`, and under one without ways it stays as it is).
+*Built:* all of this but what who by state and `mount` need. `signers_rule` is how the decision at `/` says how the signers' steps are made (a step that changes that asks the rules there about `signers` and `govern`, and under one without ways it stays as it is).
 
 | Statement | What it is |
 |---|---|
@@ -332,7 +335,7 @@ The statements are judged by four files, one each for powers and rules (`judge-p
 
 **Ledger.** `voters.ts`, the half of `notice.ts` that reads rules, and the wrappers around proposals become calls at a place. A ledger may be a subtree of a log whose governors its people accept as its root. One that others rely on is a log of its own, as is an L2 beside its home: if the L2's people can influence home's order, its watch protects nothing.
 
-- One crate `rust/core/grants` (no `alloc`, translatable by Aeneas) has votes, limits, lines, waits and rules. The rights module, `account`, `agent` and `runway` all call it, and none has a second version. *Built:* the functions of lines and of rules, called by the rights module, with tests and with laws proved over that Rust ([`proof/`](../rust/core/grants/proof/GrantsProof.lean), `pnpm verify:grants`). Votes aren't in it.
+- One crate `rust/core/grants` (translatable by Aeneas) has votes, limits, lines, waits and rules. The rights module, `account`, `agent` and `runway` all call it, and none has a second version. *Built:* the functions of lines and of rules, called by the rights module, with tests and with laws proved over that Rust ([`proof/`](../rust/core/grants/proof/GrantsProof.lean), `pnpm verify:grants`). Votes aren't in it.
 - **`agent` loses its own table of roles and its own amendments.** Its roles become powers and rules, its amendments the general waiting act (§5), and graduating replaces one bundle by another in one act. Reserves, payees and its life cycle stay: they are about money and state.
 - Members' rules may exchange the program that speaks for an account's money, after their notice (the owner, 2027-01-01). Whoever pays in sees that, and a law can forbid it.
 - The share for each person stays as Spec 28 §5 has it: counted up a line, every entry would wait for the one before.
@@ -378,10 +381,10 @@ Models before code. Each step lands whole and deletes what it replaces.
 1. `ctx.can` at a place, one vocabulary, declared needs of commands. **Built** ([RIGHTS_IN_PROGRAMS.md](RIGHTS_IN_PROGRAMS.md)).
 2. and 3., in one landing, since no second quorum may exist without its guards: rules by place with proposals, notice, reliance and seals, and `govern` at a place. The rights module isn't told that "enough agreed" but which rules were met, by their ids, and answers with those that weren't. Models: `PowersRules`, `PowersProposals`. **Built** ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.7 to §2.9).
 4. Powers with ids, given and lent; names, `admit`, `anchor` and who came in, by place; `end` for powers; the four judges. Crate `grants`, with its proofs. Model: `PowersModel`. Nothing downstream moves before this one. **Built** ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2 to §4).
-5. Limits, guests' included.
+5. Counting uses, guests' included. The functions, rows and questions are built, and what keeps the counts isn't (§7).
 6. Who by state: asked, then shown.
 7. `mount`.
-8. `why`, `locks`, reach, presets, and a guide for those who build on this, agents first: each use as a few lines that work, and beside it how to lock it; the Lean theorem of §8; AUTHORITY_MODEL in one piece again.
+8. `why` and `whoCan` (**built**), `locks`, reach, presets, and a guide for those who build on this, agents first: each use as a few lines that work, and beside it how to lock it; the Lean theorem of §8; AUTHORITY_MODEL in one piece again.
 9. Ledger, Chronolog OS, Tendriller, Namlu.
 
 ### 13.1 Models

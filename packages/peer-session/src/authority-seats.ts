@@ -6,7 +6,7 @@
  *
  * A cohort is a set that somebody is in, or everybody who was given the same: the same words at the same place under the same laws (`Gives`). A thousand people with
  * `role:writer` at one place are in one. What is lent makes none, so no other log is told that a right is a loan, or takes it for one that lasts.
- * What is narrowed (`Power.only`) makes none either: no other log reads the narrowings.
+ * What has conditions (`Power.only`) makes none either: no other log reads them.
  *
  * Where a cohort leads says `cohortUntil` of `authority-rights.ts`, by the rows that rights are judged by: there is no second rule for who may do what.
  */

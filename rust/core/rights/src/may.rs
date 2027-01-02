@@ -138,7 +138,7 @@ pub struct Question<'a> {
     pub but: Vec<Id>,
     /// A rule that is asked too, whatever it is about.
     pub too: Option<(&'a [u8], &'a Rule)>,
-    /// Which narrowed lines count too: those that go on in what is done by them.
+    /// Which lines with conditions count too: those whose conditions go on in what is done by them.
     pub only: Narrowed<'a>,
 }
 impl<'a> Question<'a> {
@@ -486,7 +486,7 @@ impl Side<'_> {
         let best = ways.into_iter().min_by(|a, b| (a.asks.len(), Reverse(a.until), &a.asks).cmp(&(b.asks.len(), Reverse(b.until), &b.asks)));
         best.map_or_else(|| here(Vec::new()), |w| Found { until: NOT_HELD, ..w })
     }
-    /// By which lines somebody may do something there at a time, in the order in which they are used. `only`: for whom narrowed ones count.
+    /// By which lines somebody may do something there at a time, in the order in which they are used. `only`: for whom those with conditions count.
     pub fn via(&self, r: &Reach, w: Word, at: &[u8], now: i64, only: Narrowed) -> Vec<Chain> {
         let asked = self.asked(w, at);
         let mut all = self.lines(r, &Sought { laws: true, only, ..Sought::of(w, at) });
@@ -519,7 +519,7 @@ pub fn reads(side: &Side, set: u32, at: i64) -> bool {
     side.reach(&Who::Set(set)).has.iter().any(|h| h.power.given() && h.power.only.is_empty() && h.power.gives(READ) && h.until >= at && !is_everybodys(h.via))
 }
 /// Every place from which on somebody has a word, until when they have it there, and where the first power of that line was given. What is lent is theirs from the lowest
-/// place on its line on, be that the loan's or one of whoever lent. What the owner of a topic has is found at the topic alone. `only`: for whom narrowed lines count.
+/// place on its line on, be that the loan's or one of whoever lent. What the owner of a topic has is found at the topic alone. `only`: for whom lines with conditions count.
 pub fn given(side: &Side, r: &Reach, w: Word, only: Narrowed) -> Vec<(Vec<u8>, i64, Vec<u8>)> {
     let at = |r: &Reach| -> Vec<Vec<u8>> { r.has.iter().filter(|h| h.power.gives(w)).map(|h| h.power.place.clone()).collect() };
     let mut places = at(r);
@@ -536,7 +536,7 @@ pub fn given(side: &Side, r: &Reach, w: Word, only: Narrowed) -> Vec<(Vec<u8>, i
     }
     all
 }
-/// Each word that somebody has at a place, and until when. `only`: for whom narrowed lines count.
+/// Each word that somebody has at a place, and until when. `only`: for whom lines with conditions count.
 pub fn words(side: &Side, r: &Reach, at: &[u8], only: Narrowed) -> Vec<(Word, i64)> {
     let mut all = Set::from(Vec::from([DEVICE]));
     let mut declared = false;

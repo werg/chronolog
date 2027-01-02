@@ -1,7 +1,7 @@
 /** Who is who: keys, accounts, keyrings, agents, people coming in and going, recovery, seats and names. One of the four judges of what an entry of the authority says (`authority-fold.ts`). */
 import {
   accountSubject, agreesOf, ANYONE, CONFIRMED_CAPABILITIES, fromOf, isAtOrBelow, MAX_GROUP_DEPTH, MAX_LOANS, nameAt, NEVER, PAGE, PAGE_WORDS, placeOfNamed, roleOf, RUNTIME_CAPABILITIES,
-  subjectKind, UNNAMED, wayTo, type Narrowing, type Place, type Power, type PowerRow, type Who,
+  subjectKind, UNNAMED, wayTo, type Condition, type Place, type Power, type PowerRow, type Who,
 } from '@chronolog/authority'
 import type { Via } from '@chronolog/authority/rights'
 import { AUTHORITY_DOMAIN, bytesToHex, hexToBytes, principalOf, type KeyHex, type PrincipalId } from '@chronolog/canonical'
@@ -95,10 +95,10 @@ type AskingAgent = NonNullable<JoinRequest['agent']>
 /** How many loans may still follow on this line. Each link says how many may come after it. */
 const leftOf = ({ next }: Acting, { links, loans }: Via): number =>
   links.reduce((left, power, i) => Math.min(left, (next.powers.get(power)?.lends ?? MAX_LOANS) - (links.length - 1 - i)), MAX_LOANS - loans)
-/** Whether the author could give this themselves now: with each word, by powers that were all given, for as long, and with the laws and narrowings that these have. */
+/** Whether the author could give this themselves now: with each word, by powers that were all given, for as long, and with the laws and conditions that these have. */
 function couldGive(act: Acting, { may, except = [], at, until = NEVER, laws = [], only = [] }: PowerRow): boolean {
   const { next } = act, target = targetAt(at)
-  const gives = (word: string, fits: (line: Via) => boolean = () => true, kept: readonly Narrowing[] = only): boolean =>
+  const gives = (word: string, fits: (line: Via) => boolean = () => true, kept: readonly Condition[] = only): boolean =>
     act.via(word, target, kept).some(line => line.loans === 0 && line.until >= until && line.laws.every(law => laws.includes(law)) && leftOf(act, line) > 0 && fits(line))
   const words = new Set(may.flatMap(one => { const role = roleOf(one); return role === null ? [one] : next.words.get(role)?.may ?? [] }))
   // All there is takes somebody who has all there is, and in it words that nobody has named yet. (`device` is no part of what is given)

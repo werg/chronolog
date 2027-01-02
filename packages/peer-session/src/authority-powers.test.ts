@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ALL_JOINED, GUEST, isMeant, PAGE, type Narrowing, type Place, type Power, type RowId } from '@chronolog/authority'
+import { ALL_JOINED, COUNTED, GUEST, isMeant, PAGE, type Condition, type Narrowing, type Place, type Power, type RowId } from '@chronolog/authority'
 import { signInviteRedeem } from './authority-credentials.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { admitAs, agent, agentOf, expectReplay, given, HOUR, inviteOf, loan, LOG, member, NO_ROW, only, openTo, page, pid, powerId, quorumRule, rekey } from './authority-page.fixture.js'
 import { AuthorityRegisters, groupMemberKey } from './authority-registers.js'
 import { madeSince } from './judge-powers.js'
-import { can, lacksOf, onlyOf } from './authority-rights.js'
+import { can, lacksOf, onlyOf, viaOf } from './authority-rights.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { approvedFirst, ruleStatement } from './log-session-rules.js'
 
@@ -319,9 +319,72 @@ describe('a narrowed power', () => {
     }
     // Whoever is asked to have all that somebody has is asked for this too
     expect(lacksOf(p.state(), 'acct:ann', p.now(), () => false)).not.toBeNull()
-    const asked: (readonly Narrowing[])[] = []
+    const asked: (readonly Condition[])[] = []
     lacksOf(p.state(), 'acct:ann', p.now(), (_cap, _target, only) => { asked.push(only); return true })
     expect(asked).toContainEqual([docs])
+  })
+})
+
+describe('a power that counts its uses', () => {
+  const ten = { n: 10 } as const
+  /** Ann lets in and writes, the latter ten times. */
+  const some = () => people({ ann: [['admit'], '/'], ben: NOBODY, cem: NOBODY })
+  const lines = (p: ReturnType<typeof page>, name: string, reads: readonly string[] = [COUNTED], word = 'write') => viaOf(p.state(), `acct:${name}`, word, PAGE, p.now(), reads)
+
+  it('is written and lent, and gives nothing yet', () => {
+    const { p, by, has } = some()
+    p.ok(p.owner, [gives('acct:ann', ['write'], '/', { only: [ten] })])
+    const [line] = lines(p, 'ann'), id = line!.id
+    expect([has('ann', 'write'), lines(p, 'ann', []), lines(p, 'ann', ['path']), line!.only]).toEqual([false, [], [], [{ ...ten, id }]])
+    p.ok(by('ann'), [loan('acct:ben', ['write'], PAGE), loan('acct:cem', ['write'], PAGE, { only: [{ n: 2, per: HOUR }] })])
+    expect([has('ben', 'write'), lines(p, 'ben').map(l => l.only)]).toEqual([false, [[{ ...ten, id }]]])
+    const [last] = lines(p, 'cem')
+    expect(last!.only).toEqual([{ ...ten, id }, { n: 2, per: HOUR, id: last!.id }])
+    expectReplay(p)
+  })
+
+  it('is never given by whoever has no more: a gift would begin a count of its own', () => {
+    const { p, by } = some()
+    p.ok(p.owner, [gives('acct:ann', ['write'], '/', { only: [ten] })])
+    for (const more of [{}, { only: [ten] }, { only: [{ n: 1 }] }]) {
+      expect(p.submit(by('ann'), [gives('acct:ben', ['write'], '/', more)])).toMatchObject(refused('AUTHORITY_ONLY_DROPPED'))
+      expect(p.submit(by('ann'), [{ relation: 'invite', publicKeyHex: createLogIdentity().publicKeyHex, people: 1, until: p.now() + HOUR, gives: [{ who: GUEST, may: ['write'], at: '/', ...more }] }])).toMatchObject(refused('AUTHORITY_ONLY_DROPPED'))
+    }
+    // Nor does somebody without it, or with less, make it more
+    expect(p.submit(by('ben'), [gives('acct:ben', ['write'], '/', { only: [ten] })])).toMatchObject({ ok: false })
+  })
+
+  it('is counted apart for each who takes an invitation', () => {
+    const { p } = some(), link = createLogIdentity(), keys = [createLogIdentity(), createLogIdentity()]
+    p.ok(p.owner, [{ relation: 'invite', publicKeyHex: link.publicKeyHex, people: 5, until: p.now() + 99 * HOUR, gives: [{ who: GUEST, may: ['write'], at: '/', only: [ten] }] }])
+    const inviteId = inviteOf(p.regs(), link.publicKeyHex)
+    for (const key of keys) p.ok(key, [{ relation: 'redeem', inviteId, signatureHex: signInviteRedeem(link.signingSeed, { logId: LOG, inviteId, deviceHex: key.publicKeyHex }) }])
+    const counts = keys.map(key => viaOf(p.state(), pid(key), 'write', PAGE, p.now(), [COUNTED]).map(({ id, only }) => [id, only]))
+    for (const [own] of counts) expect(own).toEqual([own![0], [{ ...ten, id: own![0] }]])
+    expect(new Set(counts.map(([own]) => own![0])).size).toBe(2)
+    expectReplay(p)
+  })
+
+  it('keeps its count as another takes its place', () => {
+    const { p } = some()
+    p.ok(p.owner, [gives('acct:ann', ['write'], '/', { only: [ten] })])
+    const { id } = lines(p, 'ann')[0]!, uses = (n: number, instead: RowId): AuthorityAssertion => ({ relation: 'power', who: 'acct:ann', may: ['write'], at: '/', only: [{ n }], instead })
+    p.ok(p.owner, [uses(20, id)])
+    const second = lines(p, 'ann')[0]!
+    p.ok(p.owner, [uses(5, second.id)])
+    expect([second.id === id, second.only, lines(p, 'ann').map(l => l.only)]).toEqual([false, [{ n: 20, id }], [[{ n: 5, id }]]])
+    expectReplay(p)
+  })
+
+  it('lets nobody say anything, and comes after what uses nothing up', () => {
+    const { p, by } = people({ ann: [['*'], '/', { only: [ten] }], ben: NOBODY })
+    for (const says of [gives('acct:ben', ['write']), loan('acct:ben', ['write'], PAGE), { relation: 'words', at: '/', name: 'helper', may: ['read'] }] satisfies AuthorityAssertion[]) {
+      expect(p.submit(by('ann'), [says])).toMatchObject({ ok: false })
+    }
+    const before = lacksOf(p.state(), 'acct:ann', p.now(), (_cap, _target, only) => only.length === 0)
+    expect(before).not.toBeNull()
+    p.ok(p.owner, [gives('acct:ann', ['write'], '/', { until: p.now() + HOUR })])
+    expect(lines(p, 'ann').map(l => l.only.length)).toEqual([0, 1])
   })
 })
 

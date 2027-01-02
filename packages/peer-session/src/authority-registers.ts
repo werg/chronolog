@@ -8,7 +8,7 @@ import {
   AUTHORITY_DOMAIN, bytesToHex, isTemplate, nameInKey, NO_STEP, principalOf, ROOT_TOPIC, sha256Sync, templateOf, utf8, type KeyHex, type PrincipalId,
   type StepName,
 } from '@chronolog/canonical'
-import { encodeKernelCbor, HISTORY_START } from '@chronolog/kernel'
+import { encodeKernelCbor, HISTORY_START, type Lacks } from '@chronolog/kernel'
 import type { DeclaredWords } from '@chronolog/protocol'
 import { nearest } from './authority-acts.js'
 import { nextMembers, personOf, type MemberRegisters } from './authority-members.js'
@@ -460,7 +460,7 @@ function genesisWords(genesis: Pick<AuthorityGenesis, 'words'>): typeof STANDARD
 }
 /**
  * Whether a power has a word of the log or of a program, by itself, by `*` or by a role. `words`: the roles, by full name. What its program says of it (`lend`) is no part of this. A
- * narrowed one (`Power.only`) has none for the log.
+ * power with conditions (`Power.only`) has none for the log.
  */
 export function givesWord(words: Pick<ReadonlyMap<string, Pick<WordsRegister, 'may'>>, 'get'>, { may, except = [], only }: Pick<Power, 'may' | 'except' | 'only'>, word: string): boolean {
   if (only !== undefined) return false
@@ -1456,7 +1456,7 @@ export type AuthorityRejection =
   | 'AUTHORITY_TIED'
   /** A power without the laws of the one that it is given by. */
   | 'AUTHORITY_LAWS_DROPPED'
-  /** Something is done by what its author has only narrowed (`Power.only`), and doesn't keep to that. */
+  /** Something is done by what its author has only under conditions (`Power.only`), and isn't under the same. What counts uses is lent, and never given. */
   | 'AUTHORITY_ONLY_DROPPED'
   /** A power in the place of another one that it would hang on itself. */
   | 'AUTHORITY_LOOP'
@@ -1558,10 +1558,12 @@ export type AuthorityApplyResult =
     readonly together?: true
     /** What to propose for the same. */
     readonly assertions?: readonly AuthorityAssertion[]
+    /** Of whoever is refused for want of a right: which, and on what target. */
+    readonly lacks?: Pick<Lacks, 'word' | 'at'>
   }
 
 export type AuthorityRejected = Extract<AuthorityApplyResult, { readonly ok: false }>
-export const reject = (code: AuthorityRejection, reason: string): AuthorityRejected => ({ ok: false, code, reason })
+export const reject = (code: AuthorityRejection, reason: string, lacks?: Pick<Lacks, 'word' | 'at'>): AuthorityRejected => ({ ok: false, code, reason, ...(lacks === undefined ? {} : { lacks }) })
 
 /**
  * Bring the seats, cohorts and audiences of `next` up to date with a fact, once its rights are worked out

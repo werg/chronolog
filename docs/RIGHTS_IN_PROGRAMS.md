@@ -13,7 +13,7 @@ in [One authority model](AUTHORITY_MODEL.md).
 | to let somebody do it for some things only | `reads: ['path']`, and `isMeant(ctx.only('wiki.edit'), { path })` |
 | to know who is in a circle | `ctx.inCircle(id)`, `chronolog_in_circle(id)` |
 | a button that works when it is pressed | `app.can('write', { at: 'crm' })`, `await app.needOf('crm', 'retire')` |
-| to say why something was refused | `lacks` of the outcome |
+| to say why something was refused | `lacks` of the outcome, and `app.why(said)` for who can change that |
 | a right of your own | declare `crm.sales` in the program, and give it |
 
 ## What works without doing anything
@@ -201,7 +201,8 @@ if (said.outcome === 'rejected' && said.lacks) {
 
 | | |
 |---|---|
-| a person | say what is missing, and whom to ask: `app.members()` has who may `admit` |
+| anybody | `const { text, fixes } = await app.why(said)`: the same in a sentence, and the calls that would change it, each with who can make it ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.6) |
+| a person | say what is missing, and whom to ask: `by` of the first of `fixes` |
 | an agent | ask its person to lend the word at that place, and no more than that: `app.lend({ to: agent, may: [lacks.word], at: lacks.at })`. `give` and `lend` take `at` as `lacks` names it (`topic:crm`, `branch:main`) or as a place (`crm`, `/`); a statement written by hand has the place |
 | a screen | `app.can(word, { at })` turns true once it was given. Send the command again then |
 

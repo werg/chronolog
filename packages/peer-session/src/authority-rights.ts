@@ -3,8 +3,8 @@
  * follows from them the module alone says. Here people, words and places get the names that a log has for them.
  */
 import {
-  accountSubject, ALL_JOINED, ANYONE, isAtOrBelow, isSomebody, keyringSubject, nameAt, narrowingOrder, NEVER, orgSubject, PAGE, placeOfNamed, sealed, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, UNNAMED, wayTo,
-  type Held, type Narrowing, type OnlyLines, type Place, type PowerRow, type RowId, type RuleRow,
+  accountSubject, ALL_JOINED, ANYONE, conditionOrder, isAtOrBelow, isSomebody, keyringSubject, kindOf, nameAt, narrowingsOf, NEVER, orgSubject, PAGE, placeOfNamed, sealed, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, UNNAMED, wayTo,
+  type Condition, type Held, type OnlyLines, type Place, type PowerRow, type RowId, type RuleRow,
 } from '@chronolog/authority'
 import {
   EVERY, GONE, holdsAt, keyParty, NO_ROW, NOT_HELD, ORG, partyKey, personParty, placeKey, placeOf, powerKey, Rights, rulesKey, setParty, topicKey, type Fact, type Party, type PartyRow,
@@ -104,11 +104,11 @@ export function viaOf(state: AuthorityState, principal: string, cap: string, tar
   const word = wordOf(cap)
   return circleAt(target) !== null || targetKind(target) === null ? [] : askedOf(state, principal, cap).flatMap(([who, by]) => state.rights.via(who, word, placeOf(target), at, by, reads))
 }
-/** Whether a line has no other narrowings than these. */
-export const keepsTo = (line: Via, only: readonly Narrowing[]): boolean => line.only.every(n => only.some(o => narrowingOrder(n, o) === 0))
+/** Whether a line has no other conditions than these. Uses are the same only if they are counted under the same id, which no statement says. */
+export const keepsTo = (line: Via, only: readonly Condition[]): boolean => line.only.every(c => only.some(o => conditionOrder(c, o) === 0))
 /** The narrowings of each line by which somebody may do this there: what they may mean by it is for whoever reads these kinds to say. No line: they may not. */
 export function onlyOf(state: AuthorityState, principal: string, cap: string, target: string, at: number, reads: readonly string[]): OnlyLines {
-  const lines = viaOf(state, principal, cap, target, at, reads).map(({ only }) => only)
+  const lines = viaOf(state, principal, cap, target, at, reads).map(({ only }) => narrowingsOf(only))
   // What is no line's, like being in a circle or a rule that gives it, narrows nothing
   return lines.some(only => only.length === 0) || !can(state, principal, cap, target, at) ? lines : [[], ...lines]
 }
@@ -264,10 +264,10 @@ export function waitingState(state: AuthorityState, device: string, account: str
 export const namesSubject = (state: AuthorityState, principal: string, at: number): boolean => state.rights.named(subjectOf(state, principal), at, byOf(state, principal))
 
 const NARROWED = new WeakMap<AuthorityRegisters, readonly string[]>()
-/** Every kind that a power here is narrowed by. */
+/** Every kind of condition that a power here has. */
 export function narrowedIn(regs: AuthorityRegisters): readonly string[] {
   let known = NARROWED.get(regs)
-  if (known === undefined) NARROWED.set(regs, known = [...new Set([...regs.powers.values()].flatMap(({ only = [] }) => only.map(({ of }) => of)))])
+  if (known === undefined) NARROWED.set(regs, known = [...new Set([...regs.powers.values()].flatMap(({ only = [] }) => only.map(kindOf)))])
   return known
 }
 /** So many lines that end in one power are kept apart (`MAX_LINES` of the rights module). */
@@ -293,9 +293,9 @@ function canonicalUnknown(rows: RegisterRows, who: Subject): Subject {
 
 /**
  * The first thing that somebody has at `at` and that `has` doesn't, or null: wherever they were given something, and where something is kept back below that. What they have only
- * narrowed `has` is asked about with the narrowings of the line (`only`), which are none for what they have in full.
+ * under conditions `has` is asked about with those of the line (`only`), which are none for what they have in full.
  */
-export function lacksOf(state: AuthorityState, subject: string, at: number, has: (cap: string, target: string, only: readonly Narrowing[]) => boolean): { readonly cap: string; readonly target: string } | null {
+export function lacksOf(state: AuthorityState, subject: string, at: number, has: (cap: string, target: string, only: readonly Condition[]) => boolean): { readonly cap: string; readonly target: string } | null {
   const { rights, rows } = state, who = canonicalUnknown(rows, isSomebody(subject) ? subjectOf(state, subject) : setParty(SETS.of(subject))), seen = new Set<string>(), kinds = narrowedIn(state.regs)
   for (const [cap, word] of [...rows.words].map(word => [capOf(word), word] as const).sort(([a], [b]) => (a < b ? -1 : 1))) {
     const given = new Set(rights.given(who, word, [], kinds).map(s => s.place))
@@ -310,7 +310,7 @@ export function lacksOf(state: AuthorityState, subject: string, at: number, has:
       const via = inFull || kinds.length === 0 || !wayTo(place).some(above => given.has(above)) ? [] : rights.via(who, word, place, at, [], kinds)
       // (where there are as many lines of one power as are kept apart, some may be missing, and nobody is known to have all of it)
       if (via.some(({ id }) => via.filter(line => line.id === id).length >= MAX_LINES)) return { cap, target }
-      const lines: OnlyLines = inFull ? [[]] : via.map(({ only }) => only)
+      const lines: readonly (readonly Condition[])[] = inFull ? [[]] : via.map(({ only }) => only)
       if (!lines.every(only => has(cap, target, only))) return { cap, target }
     }
   }

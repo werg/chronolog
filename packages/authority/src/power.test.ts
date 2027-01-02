@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { fromOf, fromSubject, GUEST, STANDARD_WORDS, subjectKind } from './model.js'
-import { isMeant, nameAt, nearestName, placeOfNamed, powerProblem, readPower, wordsProblem, type Power } from './power.js'
+import { chainPowerProblem, conditionOrder, isMeant, MAX_USES_MS, nameAt, narrowingsOf, nearestName, placeOfNamed, powerProblem, readPower, wordsProblem, type Power } from './power.js'
 
 const id = 'a1'.repeat(32), law = 'b2'.repeat(32), to: Power = { who: 'acct:ann', may: ['write'], at: 'crm' }, lent: Power = { ...to, from: 'me' }
 
@@ -12,6 +12,7 @@ describe('a power', () => {
       { who: `pid:${id}`, may: ['vouch'], at: '/' }, { who: 'acct:ann', may: ['*', 'host'], at: '/', except: ['govern', 'os.login'], until: 1, laws: [law], lends: 0 },
       { who: 'acct:agent:1', may: ['write'], at: 'crm', endsWithPerson: true }, lent, { ...lent, from: id, tied: true, lends: 8 }, { ...lent, who: 'grp:staff@crm', at: 'crm/eu' },
       { ...to, may: ['role:seller@crm/*'], at: 'crm/eu' }, { ...to, only: [{ of: 'command', any: ['run'] }, { of: 'path', any: ['a'] }, { of: 'path', any: ['a', 'b'] }, { of: 'path', any: ['b'] }] }, { ...lent, only: [{ of: 'host', any: ['a.example', 'Ä'] }] },
+      { ...to, only: [{ n: 0 }] }, { ...lent, only: [{ of: 'path', any: ['a'] }, { n: 9 }, { n: 1, per: 1_000 }, { n: 2, per: 1_000, each: 'key' }, { n: 3, per: MAX_USES_MS, each: 'person' }] },
     ]) expect(powerProblem(power), JSON.stringify(power)).toBeNull()
   })
 
@@ -40,6 +41,22 @@ describe('a power', () => {
     const path = { of: 'path', any: ['docs', 'site'] }, run = { of: 'command', any: ['run'] }
     expect([isMeant([], {}), isMeant([[]], {}), isMeant([[path]], { path: 'docs' }), isMeant([[path]], { path: 'apps' }), isMeant([[path]], { command: 'run' })]).toEqual([false, true, true, false, false])
     expect([isMeant([[path, run]], { path: 'docs', command: 'run' }), isMeant([[path, run]], { path: 'docs' }), isMeant([[path], [run]], { command: 'run' }), isMeant([[path, { of: 'path', any: ['site'] }]], { path: 'docs' })]).toEqual([true, false, true, false])
+  })
+
+  it('has its conditions in one order, and counts its uses once for each period and whom they are counted for', () => {
+    const inOrder = [{ of: 'host', any: ['b'] }, { of: 'path', any: ['a'] }, { n: 9 }, { n: 1, each: 'key' }, { n: 5, each: 'person' }, { n: 1, per: 1_000 }] as const
+    expect([...inOrder].reverse().sort(conditionOrder)).toEqual(inOrder)
+    expect(() => narrowingsOf(inOrder)).toThrow(RangeError)
+    for (const only of [
+      [{ n: -1 }], [{ n: 1.5 }], [{ n: 1, per: 999 }], [{ n: 1, per: MAX_USES_MS + 1 }], [{ n: 1, per: undefined }], [{ n: 1, each: 'device' }], [{ n: 1, id: 'f'.repeat(64) }], [{ n: 1 }, { n: 2 }],
+      [{ n: 1, per: 1_000 }, { n: 1 }], [{ n: 1, each: 'person' }, { n: 1, each: 'key' }], [{ n: 1 }, { of: 'path', any: ['a'] }], [{ n: 1, of: 'path', any: ['a'] }], Array.from({ length: 9 }, (_, k) => ({ n: 1, per: 1_000 + k })),
+    ]) expect(powerProblem({ ...to, only }), JSON.stringify(only)).toContain('`only`')
+  })
+
+  it('counts its uses in a log, and not in a chain outside of one', () => {
+    const gift = { ...to, who: GUEST }, loan = { ...gift, from: 'me' }, docs = { of: 'path', any: ['docs'] }
+    expect([chainPowerProblem({ ...gift, only: [docs] }, 'gives'), chainPowerProblem(loan, 'lends'), chainPowerProblem(to, 'gives')]).toEqual([null, null, expect.stringContaining('`who`')])
+    expect([chainPowerProblem({ ...gift, only: [docs, { n: 1 }] }, 'gives'), chainPowerProblem({ ...loan, only: [{ n: 1 }] }, 'lends')]).toEqual([expect.stringContaining('`only`'), expect.stringContaining('`only`')])
   })
 
   it('names nobody where it isn\'t known yet who comes', () => {

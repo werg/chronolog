@@ -259,7 +259,7 @@ pub fn given(side: &Side, w: Word, places: &[Vec<u8>]) -> (Vec<u32>, Vec<Who>) {
 }
 
 /// By what somebody may have a word that was given on the way to a place, and still holds: where that was, whether each power on the line gives `govern` too, and until
-/// when. A narrowed one is there as any other: whoever reads its kind asks the same rules. Each once, whoever it is. It looks at every power there, so only somebody who hasn't got a word themselves makes a change of rules ask.
+/// when. One with conditions is there as any other: whoever reads them asks the same rules. Each once, whoever it is. It looks at every power there, so only somebody who hasn't got a word themselves makes a change of rules ask.
 pub fn on_the_way(side: &Side, w: Word, place: &[u8], now: i64) -> Set<(Depth, bool, i64)> {
     let mut all = Vec::new();
     for (id, p) in powers_at(side, w, &way(place)) {

@@ -1,10 +1,11 @@
 /** What is said to the module of rights and what it answers, byte for byte, and that what is worked out beside it here is what it works out itself. */
 import { describe, expect, it } from 'vitest'
 import {
-  ACTS, BY_KIND, countedAt, EVERY, keyParty, JOINED, LEND, maskOf, NO_ROW, NOT_HELD, packPower, packRow, packRules, packTopic, partyKey, placeKey, powerKey, Rights, rulesKey, runtimeWord, SAYS, setParty,
-  type Party, type RightsRows, type RowMore, type RowPower, type RowRule,
+  ACTS, BY_KIND, countedAt, EVERY, keyParty, JOINED, LEND, maskOf, NO_ROW, NOT_HELD, packPower, packRow, packRules, packTopic, partyKey, placeKey, powerKey, Rights, rulesKey, runtimeWord, SAYS, setParty, takeUse,
+  type Counter, type Party, type RightsRows, type RowMore, type RowPower, type RowRule,
 } from './rights.js'
 import { NEVER } from './model.js'
+import { COUNTED } from './power.js'
 
 const id = (n: number): string => n.toString(16).padStart(2, '0').repeat(32), bytes = (text: string): number[] => [...text].map(c => c.charCodeAt(0))
 const WRITE = runtimeWord('write')!, GOVERN = runtimeWord('govern')!, ENTER = runtimeWord('enter')!
@@ -62,6 +63,10 @@ describe('the other rows', () => {
     const { from: _, ...mine } = lent
     expect(bytes(packPower(mine))).toEqual([...head, 10, 3, 9, 0, 0, 0, 0, 0, 0, 0, ...words, 3, ...Array<number>(32).fill(2), 0, 0, 0, 0])
     expect(() => packPower({ ...power('a', ['write']), from: id(4) })).toThrow(RangeError)
+    // What counts uses has no kind, and stands after the narrowings, with the id under which they are counted
+    const counted = packPower({ ...power('a', ['write'], 9), only: [{ n: 3, per: 60_000, each: 'person', id: id(6) }, { of: 'path', any: ['a'] }] })
+    const u64 = (n: number): number[] => [n & 255, n >>> 8, 0, 0, 0, 0, 0, 0]
+    expect(bytes(counted).slice(-(2 + 11 + 53))).toEqual([2, 0, 4, 0, ...bytes('path'), 3, 0, 1, 0, 97, 0, 0, 49, 0, ...u64(3), ...u64(60_000), 2, ...Array<number>(32).fill(6)])
   })
   it('of topics have one form', () => {
     expect(bytes(packTopic({ own: true, sets: false, owner: key, words: [[41, LEND.never], [40, LEND.any]] }))).toEqual([9, 3, ...Array<number>(32).fill(1), 2, 0, 40, 0, 0, 0, 0, 41, 0, 0, 0, 2])
@@ -147,6 +152,31 @@ describe('a narrowed power', () => {
   it('is told with the whole line', () => {
     expect([r.via(other, WRITE, 'a', 5), r.via(other, WRITE, 'a', 5, [], ['path', 'command']).map(({ only }) => only)]).toEqual([[], [[run, path]]])
     expect(rights([power('/', ['write'], 90, { only: [path] }), power('/', ['write'], 90, { only: [run] })]).via(key, WRITE, 'a', 5, [], ['path', 'command']).map(({ only }) => only)).toEqual([[path], [run]])
+  })
+})
+
+describe('a power that counts its uses', () => {
+  const other = keyParty(id(2)), all = { n: 10, id: id(7) }, few = { n: 2, id: nth(1) }, minute = { n: 3, per: 60_000, each: 'person', id: nth(1) } as const
+  const r = rights([power('/', ['write'], 90, { only: [all] }), power('games', ['write'], 80, { who: other, lender: key, only: [few, minute] })])
+  it('counts for whoever takes them, and for nobody else', () => {
+    expect([r.until(key, WRITE, 'a'), r.may(key, WRITE, 'a', 5, []).until, r.holders(WRITE, 'a', 5).size, r.via(key, WRITE, 'a', 5, [], ['path']), r.given(key, WRITE), r.words(key, 'a').has(WRITE)]).toEqual([NOT_HELD, NOT_HELD, 0, [], [], false])
+    expect(r.given(other, WRITE, [], [COUNTED]).map(({ place, until }) => [place, until])).toEqual([['games', 80]])
+  })
+  it('is told with every count of its line, and under which id each is kept', () => {
+    const [line] = r.via(other, WRITE, 'games/a', 5, [], [COUNTED])
+    expect(line!.only).toHaveLength(3)
+    expect(line!.only).toEqual(expect.arrayContaining([all, few, minute]))
+  })
+  it('comes after one that uses nothing up, however soon that ends', () => {
+    const both = rights([power('/', ['write'], NEVER, { only: [all] }), power('/', ['write'], 6)])
+    expect(both.via(key, WRITE, 'a', 5, [], [COUNTED]).map(({ id: last }) => last)).toEqual([nth(1), nth(0)])
+  })
+  it('is used once from every counter, or from none', () => {
+    const line = (a: Counter, b: Counter) => [{ uses: few, counter: a }, { uses: minute, counter: b }]
+    expect(takeUse(line({ period: 0, used: 1 }, { period: 4, used: 3 }), 5 * 60_000)).toEqual({ counters: [{ period: 0, used: 2 }, { period: 5, used: 1 }] })
+    expect(takeUse(line({ period: 0, used: 1 }, { period: 5, used: 3 }), 5 * 60_000)).toEqual({ again: 6 * 60_000 })
+    expect(takeUse(line({ period: 0, used: 2 }, { period: 5, used: 3 }), 5 * 60_000)).toEqual({ again: null })
+    expect(takeUse([], 5)).toEqual({ counters: [] })
   })
 })
 

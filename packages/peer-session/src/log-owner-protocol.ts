@@ -124,7 +124,7 @@ export const approverPort = () => import(/*! @chronolog-lazy */ './approver-port
 /** What a client calls of the session as it is, and what it needs for that. Whoever gives the session a method for clients too writes it here, and nowhere else. */
 export const PLAIN = {
   queryFinal: 'read', queryOptional: 'read', hasTopic: 'read', caughtUp: 'read', results: 'read', keepPastCheckpoints: 'read', refusals: 'read', givenUp: 'read', leftOut: 'read', ordererToFollow: 'read',
-  members: 'read', only: 'read', rights: 'read', needOf: 'read', powers: 'read', words: 'read', groupMembers: 'read', agents: 'read', audiences: 'read', circles: 'read', openSealed: 'read', invites: 'read', releases: 'read', history: 'read', routes: 'read', rules: 'read', whoDecides: 'read', proposals: 'read', voterOf: 'read',
+  members: 'read', only: 'read', rights: 'read', needOf: 'read', powers: 'read', words: 'read', groupMembers: 'read', agents: 'read', audiences: 'read', circles: 'read', openSealed: 'read', invites: 'read', releases: 'read', history: 'read', routes: 'read', rules: 'read', whoDecides: 'read', why: 'read', whoCan: 'read', proposals: 'read', voterOf: 'read',
   approvalObject: 'read', signersWaiting: 'read', takenOver: 'read', sync: 'read', listPersistedBranches: 'read', warmCompute: 'read', setFirstQueries: 'read',
   acknowledgeRefusal: 'write', acknowledgeGivenUp: 'write', followOrderer: 'write', sealFor: 'write', join: 'write', setDisplayName: 'write', setOnline: 'write',
   startCircle: 'admin', changeCircle: 'admin', shareCircleHistory: 'admin', createInvite: 'admin', joinRequests: 'admin', answerJoin: 'admin', admit: 'admin',

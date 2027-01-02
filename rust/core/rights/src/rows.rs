@@ -140,9 +140,15 @@ pub struct Loan {
     /// Nothing stays that is made by it.
     pub tied: bool,
 }
-/// So many bytes the narrowings of one power have at most, as its row has them (`MAX_ONLY_BYTES` of `power.ts`).
+/// So many bytes the conditions of one power have at most, as its row has them (`MAX_ONLY_BYTES` of `power.ts`).
 pub const MAX_ONLY_BYTES: usize = 4096;
-/// What is done has to be one of some things of a kind (`Power.only`, docs/POWERS.md §2.1). What they mean is for whoever reads that kind: here they are only compared.
+/// The kind of a condition that counts uses, which no narrowing has as its name (`COUNTED` of `power.ts`): whoever takes the uses reads it. Its value is `COUNT` bytes: n u64, per
+/// u64 (0: in all), each u8 (0: all together, 1: each key, 2: each person), and the id (32) under which the uses are counted: of the first power in whose place its power stands, or its own.
+pub const COUNTED: &[u8] = b"";
+const LIMIT: usize = 17;
+pub const COUNT: usize = LIMIT + 32;
+/// A condition on a power (`Power.only`, docs/POWERS.md §2.1): what is done has to be one of some things of a kind, or there have to be uses left. What it means is for whoever reads
+/// that kind: here they are only compared. So a count is the same as another only under the same id.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Narrowing {
     /// The name of the kind.
@@ -189,7 +195,7 @@ impl Power {
     pub fn gives(&self, w: Word) -> bool {
         self.names(w) || (self.all && starred(w) && self.can(w))
     }
-    /// It passes by its `govern` what stands below it. Nobody reads a kind there, so a narrowed one doesn't.
+    /// It passes by its `govern` what stands below it. Nobody reads a kind there, so one with conditions doesn't.
     pub fn governs(&self) -> bool {
         self.only.is_empty() && self.gives(GOVERN)
     }
@@ -200,7 +206,7 @@ impl Power {
     pub fn given(&self) -> bool {
         self.loan.is_none()
     }
-    /// Whether this is no more than `o` is, but for its end: nothing that `o` hasn't, nowhere else, not passed on further, and under all laws and narrowings of `o`.
+    /// Whether this is no more than `o` is, but for its end: nothing that `o` hasn't, nowhere else, not passed on further, and under all laws and conditions of `o`.
     pub fn within(&self, o: &Power) -> bool {
         self.loan == o.loan
             && above(&o.place, &self.place)
@@ -213,6 +219,12 @@ impl Power {
     /// What it says, whomever it names.
     pub fn same(&self, o: &Power) -> bool {
         *self == Power { who: self.who.clone(), ..o.clone() }
+    }
+    /// The same without the ids under which its uses are counted: what an invitation gives is counted apart for each who takes it.
+    pub fn unnumbered(&self) -> Power {
+        let any = |n: &Narrowing| n.any.iter().take(LIMIT).copied().collect();
+        let only = self.only.iter().map(|n| if n.of == COUNTED { Rc::new(Narrowing { of: Vec::new(), any: any(n) }) } else { n.clone() }).collect();
+        Power { only, ..self.clone() }
     }
 }
 
@@ -557,7 +569,8 @@ fn put_words(out: &mut Vec<u8>, words: &[Word]) {
 ///         lender party                    with flag 2 or 4
 ///         from 32                         with flag 4
 ///         n u16, n laws (32 each)
-///         n u16, n of (of, any)           what it is narrowed to: the name of a kind and its values, each with its size before it (u16), and so has `any` as a whole
+///         n u16, n of (of, any)           on what conditions: the name of a kind and its values, each with its size before it (u16), and so has `any` as a whole;
+///                                         or no name, and what is counted (`COUNTED`)
 /// topic = has u8 (1: a history of its own, 2: says itself who orders it, 4: program, 8: owner), program 32?, owner party?,
 ///         n u16, n of (word u32, lend u8: 0 any, 1 once, 2 never)
 /// place = size u16, name
@@ -623,6 +636,7 @@ impl Power {
         let laws = r.ids();
         let only = r.narrowings();
         let known = flags < 64
+            && only.iter().all(|n| n.of != COUNTED || n.any.len() == COUNT)
             && only.iter().map(|n| 4 + n.of.len() + n.any.len()).sum::<usize>() <= MAX_ONLY_BYTES
             && (loan.is_some() || flags & 8 == 0)
             && (all || (but == 0 && but_apps.is_empty()))

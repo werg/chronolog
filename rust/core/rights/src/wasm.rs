@@ -1,7 +1,8 @@
 //! The module as the runner calls it: `alloc` for a message, `call`, and the runner's words for the state (docs/BATCH_PROGRAMS.md, "The words").
 //! Every call begins with the memory that the module was compiled with.
-use crate::{gained::*, index, lines::{Narrowed, Sought}, may::*, rows::*, state::*, voters::Poll};
+use crate::{counts::take, gained::*, index, lines::{Narrowed, Sought}, may::*, rows::*, state::*, voters::Poll};
 use alloc::{vec, vec::Vec};
+use chronolog_grants::{Count, Limit};
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 
@@ -180,7 +181,8 @@ fn asker(r: &mut Reader, side: &Side) -> Reach {
     let who = subject(r);
     side.reach_of(&who).limited(&r.ids())
 }
-/// The kinds of narrowings that whoever asks reads: how many (u16, none: a narrowed line doesn't count), and the name of each (size u16, name).
+/// The kinds of narrowings that whoever asks reads: how many (u16, none: a line with conditions doesn't count), and the name of each (size u16, name).
+/// Whoever takes uses names `COUNTED`, which is empty.
 fn kinds(r: &mut Reader) -> Vec<Vec<u8>> {
     (0..r.u16()).map_while(|_| r.1.then(|| r.bytes().to_vec())).collect()
 }
@@ -243,10 +245,10 @@ fn poll(r: &mut Reader) -> (Vec<u8>, i64, Rule, usize) {
 /// 10: until when somebody may do this there by the rules that are met, and which others it takes.
 /// 11: everybody who counts where enough have to agree (`poll`, then 0, or 1 and the key that asks for it; each as in 2, without an end). 12: for whom a key speaks
 /// there (`poll`, the key, and 1 if what is said only lets a device of its person back in; somebody, or nothing).
-/// 13: which rules are asked there, whoever acts.
+/// 13: which rules are asked there, whoever acts. 14: takes one use from the counters of a line, or from none. It looks at no row.
 ///
-/// Whoever is asked about (1, 5 to 10) is followed by the powers that they go by (`asker`). 1, 5, 6 and 8 end with the kinds of narrowings that are
-/// read (`kinds`). Everywhere else a narrowed line doesn't count.
+/// Whoever is asked about (1, 5 to 10) is followed by the powers that they go by (`asker`). 1, 5, 6 and 8 end with the kinds of conditions that are
+/// read (`kinds`). Everywhere else a line with conditions doesn't count.
 ///
 /// ```text
 /// 3, 4   asks      the change (`change`)
@@ -257,13 +259,16 @@ fn poll(r: &mut Reader) -> (Vec<u8>, i64, Rule, usize) {
 ///        answers   n u16, then n lines in the order in which they are used: id 32 (what hangs on it: the last power, or the tied loan by which they are in
 ///                  where everybody has that one), until i64, the place of the first power (size u16, name),
 ///                  loans u8, tied u8, 0 or 1 and who lent first, n u16 and n ids (all powers, from the first), n u16 and n laws (32 each, ascending),
-///                  n u16 and n narrowings (as in the row of a power, ascending)
+///                  n u16 and n conditions (as in the row of a power)
 /// 10     asks      who (as in 1), word u32, n u8, n acts (u32 each), place (size u16, name), at i64,
 ///                  met (n u16, n ids), from (0, or 1 and a place), proposed u8 (as in a change),
 ///                  and nothing more, or n u16 and the n ids of one line (`links` of 6): by that one alone
 ///        answers   until i64, n u16, n ids (32 each)     with ids `until` is -1. With none it is the end, which may be over, or -1: nobody's agreement helps
 /// 13     asks      word u32, n u8, n acts (u32 each), place (size u16, name), the place on the way to it where the power was given (size u16, name)
 ///        answers   n u16, n ids (32 each)     one without ways among them is a seal: nobody meets it
+/// 14     asks      at u64, n u16, n of (n u64 and per u64 as in `COUNTED`, period u64, used u64), to the end: each limit, and what its counter stands at
+///        answers   1, n of (period u64, used u64)     taken: what they stand at now
+///                  0, again i64                       some are used up: from when on there is room, or -1 if waiting doesn't help
 /// ```
 ///
 /// The ids stand by place from `/` down, and then by id. `acts` are names that the word is done under at once (`registry` and `registry:x`, `settings.order`):
@@ -382,6 +387,26 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
             }
             let (place, given) = (r.bytes(), r.bytes());
             put_ids(&mut out, &Side::new(&state, None).asks(&words, place, depth(given)))
+        }
+        14 => {
+            let (at, mut limits, mut counts) = (r.u64(), Vec::new(), Vec::new());
+            for _ in 0..r.u16() {
+                limits.push(Limit { n: r.u64(), per: r.u64() });
+                counts.push(Count { period: r.u64(), used: r.u64() })
+            }
+            match take(&limits, &mut counts, at) {
+                Ok(()) => {
+                    out.push(1);
+                    for c in counts {
+                        out.extend_from_slice(&c.period.to_le_bytes());
+                        out.extend_from_slice(&c.used.to_le_bytes())
+                    }
+                }
+                Err(again) => {
+                    out.push(0);
+                    out.extend_from_slice(&again.to_le_bytes())
+                }
+            }
         }
         3 | 4 => {
             let c = change(&mut r);

@@ -8,6 +8,7 @@
     "rust/core/places/Cargo.toml",
     "rust/core/places/src/lib.rs",
     "rust/core/rights/Cargo.toml",
+    "rust/core/rights/src/counts.rs",
     "rust/core/rights/src/gained.rs",
     "rust/core/rights/src/index.rs",
     "rust/core/rights/src/lib.rs",
@@ -19,6 +20,6 @@
     "rust/core/rights/src/voters.rs",
     "rust/core/rights/src/wasm.rs"
   ],
-  "sourceSha256": "b31f32e7cdee7056fc3de8afba98a55b398248a604dc55cf8a89b92dab594390",
-  "wasmSha256": "77e2f5066ba5259dc9df3450db07b79b68a3ea60852eb33958ef7cdaf40f3e5e"
+  "sourceSha256": "6a80751a9dd6450479197b56d5401ae27872932eb2f773e3d48741ac4f694b91",
+  "wasmSha256": "d3e8ee911800dd74f3a2b9d6ab7e11416ca2f9b383651fc765e0e1cfb140459f"
 }

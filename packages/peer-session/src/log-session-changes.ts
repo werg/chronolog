@@ -290,8 +290,8 @@ export class SessionChanges {
     await this.#parts.laws.readyFor_([said], before.registers)
     const applied = applyAuthorityEntry(authorityGenesisOf(genesis), before.registers, said, t, this.#parts.laws.shownCheck_ ?? undefined)
     if (applied.ok) return null
-    const { code, reason, rules, together } = applied
-    return { ok: false, code, reason, ...(rules === undefined ? {} : { rules }), ...(together === undefined ? {} : { together }) }
+    const { code, reason, rules, together, lacks } = applied
+    return { ok: false, code, reason, ...(lacks === undefined ? {} : { lacks }), ...(rules === undefined ? {} : { rules }), ...(together === undefined ? {} : { together }) }
   }
 
   /** The changes on their way to the service, whoever sends them. A service that is slow to answer is asked once. */

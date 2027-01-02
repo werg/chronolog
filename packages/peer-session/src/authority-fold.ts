@@ -124,10 +124,19 @@ export function createAuthorityEntry(params: {
 /** Whether an entry by `authorHex` at `at` may remove `principalHex` (`revoke_device`, `revoke_keyring`). */
 export function mayRemove(genesis: AuthorityGenesis, regs: AuthorityRegisters, authorHex: string, principalHex: PrincipalId, at: number): boolean {
   const assertion: AuthorityAssertion = regs.keyringScopes.has(principalHex) ? { relation: 'revoke_keyring', principalHex, keeps: [] } : { relation: 'revoke_device', principalHex }
-  // A question only, about whoever signed the request: nothing is written, so it has no id
-  const asked = { id: '0'.repeat(64), by: principalOf(authorHex), says: [said(assertion)], shown: [], along: [] }
-  const made = applyAs(genesis, regs, asked, [assertion as Said], Math.max(at, regs.timeMs), undefined)
+  const made = triedAs(genesis, regs, principalOf(authorHex), [assertion], at)
   return made.ok && made.asks.length === 0
+}
+/**
+ * What would come of it if `author` said this at `at`, as the log judges it: a question only, so nothing is written and it has no id. Where it takes the agreement of others (`asks`), the
+ * registers are those after they agreed. `decides`: who counts, where a rule in force or one of these takes the word of several (`needsMore`, `setsMore`).
+ */
+export function triedAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, author: PrincipalId, assertions: readonly AuthorityAssertion[], at: number, decides?: AuthorityCheck['decides']): Applied {
+  const asked: Stated = { id: '0'.repeat(64), by: author, says: assertions.map(said), shown: [], along: [] }, now = Math.max(at, regs.timeMs)
+  const check = decides === undefined ? undefined : { decides } as AuthorityCheck, made = applyAs(genesis, regs, asked, assertions as readonly Said[], now, check)
+  if (!made.ok || made.asks.length === 0 || check === undefined) return made
+  const met = decides!.metByEntry(authorityStateOf(genesis, regs), made.asks, asked), asks = made.asks.filter(id => !met.includes(id))
+  return { ...made, asks: asks.length > 0 && decidesAlone(genesis, regs, asked, asks, assertions as readonly Said[], now, check) ? [] : asks }
 }
 
 /** Statements that are judged by nothing but what they make of people's rights: where that is nothing, only somebody of the log says them. */
@@ -347,16 +356,16 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   const { before, ended, at, next, me, evidence, given, seated, enrolled, agreed, rotated, parts, asks, offered, secrets, anew, again, declared } = act
   /** What is refused because of who has which right, as whoever reads it knows it. */
   const notTheirs = ({ why, who, cap, target }: Refused): AuthorityRejected => {
-    const place = target === PAGE ? '' : ` on ${target}`, whom = who === null ? '' : ` of ${who}`
+    const place = target === PAGE ? '' : ` on ${target}`, whom = who === null ? '' : ` of ${who}`, lacks = { word: cap, at: target }
     if (why === 'nobody') return reject('AUTHORITY_UNGOVERNABLE', 'this would leave no one governing the page')
     if (why === 'few') return reject('AUTHORITY_TOO_FEW_DECIDE', 'this would leave fewer who decide than a rule asks for: a person counts once, with all their devices and keyrings')
-    if (why === 'lent') return reject('AUTHORITY_LENT', `${cap}${place}${whom} is there by a loan, or is not to be passed on: what is lent is given to nobody, makes no device, and goes on only as far as its \`lends\` lets it`)
-    if (why === 'tied') return reject('AUTHORITY_TIED', `by a tied loan nobody and nothing stays, and nobody is named who decides (${cap}${place}${whom}): let the person do it whose power it is`)
-    if (why === 'laws') return reject('AUTHORITY_LAWS_DROPPED', `${cap}${place} is there under laws that this leaves out: name them in \`laws\``)
-    if (why === 'only') return reject('AUTHORITY_ONLY_DROPPED', `${cap}${place} is there only narrowed: what is given by it has the same narrowings in \`only\`, and nothing else is done by it`)
+    if (why === 'lent') return reject('AUTHORITY_LENT', `${cap}${place}${whom} is there by a loan, or is not to be passed on: what is lent is given to nobody, makes no device, and goes on only as far as its \`lends\` lets it`, lacks)
+    if (why === 'tied') return reject('AUTHORITY_TIED', `by a tied loan nobody and nothing stays, and nobody is named who decides (${cap}${place}${whom}): let the person do it whose power it is`, lacks)
+    if (why === 'laws') return reject('AUTHORITY_LAWS_DROPPED', `${cap}${place} is there under laws that this leaves out: name them in \`laws\``, lacks)
+    if (why === 'only') return reject('AUTHORITY_ONLY_DROPPED', `${cap}${place} is there only under conditions (\`only\`): what is given by it has the same narrowings, what counts uses can only be lent, and nothing else is done by it`, lacks)
     if (why === 'above') return reject('AUTHORITY_RULE_ABOVE', `a rule${place} that leaves nothing to whoever governs above is theirs to write: name \`above\` among its ways`)
     if (ended.some(row => row.ways.length === 0 || row.fixed === true) && (why === 'rule' || why === 'door')) return reject('AUTHORITY_SEALED', `a rule${place} that holds fast ends by a decision above it`)
-    if (rulesAsked(before, cap, placeAt(target)).some(sealed)) return reject('AUTHORITY_SEALED', `${cap}${place} is sealed`)
+    if (rulesAsked(before, cap, placeAt(target)).some(sealed)) return reject('AUTHORITY_SEALED', `${cap}${place} is sealed`, lacks)
     const key = who?.startsWith('pid:') === true ? principalOfSubject(who) : undefined
     const via = key === undefined ? undefined : regs.returned.get(key)
     if (why === 'theirs' && (via?.atMs ?? -1) > (regs.returned.get(author)?.atMs ?? -1)) {
@@ -364,7 +373,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
       return reject('AUTHORITY_DEVICE_RETURNED', `this key came in through its person's keyring${scope !== undefined ? ` (${scope})` : ''} after the acting device: only that keyring, or a device that came in through it as late, removes it`)
     }
     const longer = why === 'gives' && (act.holds(cap, target) || (!isRuntimeCapability(cap) && act.holds('govern'))) ? ' for as long as it is given' : ''
-    return reject(act.refusal(author, cap, target), `it takes ${cap}${place}${longer}${whom}`)
+    return reject(act.refusal(author, cap, target), `it takes ${cap}${place}${longer}${whom}`, lacks)
   }
   // Apply what is said. Whether what it makes of people's rights is its author's to do is judged once all of it is said (`judgeChange`)
   for (const [index, a] of ruled.entries()) {

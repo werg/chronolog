@@ -1,7 +1,7 @@
 /** One entry of the authority while it is judged: what the judges (`judge-*.ts`) and the fold (`authority-fold.ts`) share. */
 import {
-  accountSubject, agreesOf, ALL_JOINED, ANYONE, fromOf, fromSubject, isUnboundedSubject, lowestAbove, MAX_MADE, MORE_ROWS, nameAt, nearestName, NEVER, orgSubject, OWNER, PAGE, placeOfNamed, roleMay,
-  roleOf, rowIdOf, sealed, SIGNED_IN, subjectKind, UNNAMED, type Made, type Narrowing, type Place, type Power, type PowerRow, type RowId, type RuleRow, type Who,
+  accountSubject, agreesOf, ALL_JOINED, ANYONE, fromOf, fromSubject, isUnboundedSubject, kindOf, lowestAbove, MAX_MADE, MORE_ROWS, nameAt, nearestName, NEVER, orgSubject, OWNER, PAGE, placeOfNamed, roleMay,
+  roleOf, rowIdOf, sealed, SIGNED_IN, subjectKind, UNNAMED, type Condition, type Made, type Place, type Power, type PowerRow, type RowId, type RuleRow, type Who,
 } from '@chronolog/authority'
 import { NOT_HELD, type Via } from '@chronolog/authority/rights'
 import { bytesToHex, hexToBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
@@ -209,8 +209,8 @@ export class Acting {
   nextRow(): RowId { return rowIdOf(this.decided?.proposal ?? this.entry.id, this.#more++) }
   /** Note by which powers all of this was done, as the rights module says: the whole line of each. */
   madeBy(used: Iterable<RowId>): void { this.#by.splice(0, this.#by.length, ...[...new Set([...this.#by, ...used])].sort().slice(0, MAX_MADE)) }
-  /** By which lines of powers the author may do this there, best first. None: they have the word by a rule alone, or not at all. `only`: lines with these narrowings count too, and with no others. */
-  via(word: string, target: string, only: readonly Narrowing[] = []): readonly Via[] { return viaOf(this.before, this.me, word, target, this.at, only.map(n => n.of)).filter(line => keepsTo(line, only)) }
+  /** By which lines of powers the author may do this there, best first. None: they have the word by a rule alone, or not at all. `only`: lines with these conditions count too, and with no others. */
+  via(word: string, target: string, only: readonly Condition[] = []): readonly Via[] { return viaOf(this.before, this.me, word, target, this.at, only.map(kindOf)).filter(line => keepsTo(line, only)) }
 
   // Names
 
@@ -451,7 +451,7 @@ export class Acting {
     if (takes.length > 0 || (until !== NOT_HELD && this.at <= until)) return null
     const sealing = rulesFor(this.before, { word, target, acts }).find(sealed)
     return sealing !== undefined ? reject('AUTHORITY_SEALED', `${what}: ${[word, ...acts].find(name => sealing.may.includes(name)) ?? word} at ${sealing.at} is sealed`)
-      : reject(this.refusal(this.author, word, target), `${what} needs ${word}${target === PAGE ? '' : ` on ${target}`}`)
+      : reject(this.refusal(this.author, word, target), `${what} needs ${word}${target === PAGE ? '' : ` on ${target}`}`, { word, at: target })
   }
   /** The same for all that a statement takes by the one table (`authority-acts.ts`). */
   takes(a: Said, what: string): AuthorityRejected | null {

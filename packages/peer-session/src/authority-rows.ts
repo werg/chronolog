@@ -3,7 +3,7 @@
  * each person and key was let in and what sets they are in, the rules of each place, the topics that began, and where to look all of these up. They follow the registers: an entry changes the rows of whomever it is about, however many others there are.
  */
 import {
-  accountSubject, ACTS as RULE_ACTS, agreesOf, ALL_JOINED, ANYONE, fromOf, isRuntimeCapability, isSomebody, keyringSubject, MAX_LOANS, NEVER, orgSubject, OWNER, PAGE, PAGE_WORDS, placeOfNamed,
+  accountSubject, ACTS as RULE_ACTS, agreesOf, ALL_JOINED, ANYONE, fromOf, isRuntimeCapability, isSomebody, isUses, keyringSubject, MAX_LOANS, NEVER, orgSubject, OWNER, PAGE, PAGE_WORDS, placeOfNamed,
   roleOf, rowIdOf, RUNTIME_CAPABILITIES, SIGNED_IN, SIGNERS, subjectKind, targetKind, topicTarget, UNNAMED, type Enough, type Held, type May, type Place, type Power, type RowId, type RuleRow,
 } from '@chronolog/authority'
 import {
@@ -92,15 +92,16 @@ function cbor(major: number, n: number, more = ''): Uint8Array {
 }
 const wordsIn = (may: readonly May[]): { readonly words: number; readonly apps: readonly number[] } =>
   ({ words: maskOf(may), apps: [...new Set(may.filter(word => word !== '*' && !isRuntimeCapability(word)).map(wordOf))] })
+const NO_COUNT: RowId = '0'.repeat(64)
 /**
  * A power with the words of its roles written out. Of a role that stands at `/` those that are given there alone mean nothing further down. `who`: whom it is for, where it
- * doesn't name them yet.
+ * doesn't name them yet. Without an `id`, as in an invitation, its uses are counted nowhere yet.
  */
-export function powerRow(regs: Pick<AuthorityRegisters, 'words' | 'powerNamed'>, p: Power & { readonly lender?: string }, who: Party = partyOf(p.who)): RowPower {
+export function powerRow(regs: Pick<AuthorityRegisters, 'words' | 'powerNamed'>, p: Power & { readonly lender?: string; readonly id?: RowId; readonly instead?: RowId }, who: Party = partyOf(p.who)): RowPower {
   const may = p.may.flatMap(one => { const role = roleOf(one); return role === null ? [one] : regs.words.get(role)?.may ?? [] }).filter(word => p.at === '/' || !PAGE_WORDS.has(word))
   return {
     who, all: may.includes('*'), role: p.may.some(one => roleOf(one) !== null), ...wordsIn(may), except: wordsIn(p.except ?? []), place: placeKey(p.at), until: p.until ?? NEVER,
-    lends: p.lends ?? MAX_LOANS, ends: p.endsWithPerson === true, tied: p.tied === true, laws: p.laws ?? [], only: p.only ?? [],
+    lends: p.lends ?? MAX_LOANS, ends: p.endsWithPerson === true, tied: p.tied === true, laws: p.laws ?? [], only: (p.only ?? []).map(c => (isUses(c) ? { ...c, id: p.instead ?? p.id ?? NO_COUNT } : c)),
     ...(p.lender === undefined ? {} : { lender: partyOf(p.lender) }), ...(p.from === undefined || p.from === 'me' ? {} : { from: regs.powerNamed(p.from)?.id ?? p.from }),
   }
 }

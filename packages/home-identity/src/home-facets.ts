@@ -18,7 +18,8 @@ import {
   isAtOrBelow,
   isPlace,
   PAGE_WORDS,
-  powerProblem,
+  chainPowerProblem,
+  narrowingsOf,
   roleOf,
   type Place,
   type Power,
@@ -82,7 +83,7 @@ export function canonicalPowerCbor(p: Power): readonly CborValue[] {
     p.except !== undefined ? [...p.except] : null,
     p.lends !== undefined ? BigInt(p.lends) : null,
     p.laws !== undefined ? [...p.laws] : null,
-    p.only !== undefined ? p.only.map(n => [n.of, [...n.any]]) : null,
+    p.only !== undefined ? narrowingsOf(p.only).map(n => [n.of, [...n.any]]) : null,
     p.endsWithPerson === true,
     p.from ?? null,
     p.tied === true,
@@ -111,7 +112,7 @@ export function givenPowersProblem(powers: unknown, confinedToPlace?: Place): st
   const list = powers as readonly unknown[]
   for (let i = 0; i < list.length; i++) {
     const p: unknown = list[i]
-    const problem = powerProblem(p, 'gives')
+    const problem = chainPowerProblem(p, 'gives')
     if (problem !== null) return `powers[${i}]: ${problem}`
     const power = p as Power
     if (power.may.some(w => roleOf(w) !== null)) return `powers[${i}]: roles are not allowed in facet powers`
@@ -133,7 +134,7 @@ function clonePowers(powers: readonly Power[]): Power[] {
     may: [...p.may],
     ...(p.except !== undefined ? { except: [...p.except] } : {}),
     ...(p.laws !== undefined ? { laws: [...p.laws] } : {}),
-    ...(p.only !== undefined ? { only: p.only.map(n => ({ of: n.of, any: [...n.any] })) } : {}),
+    ...(p.only !== undefined ? { only: narrowingsOf(p.only).map(n => ({ of: n.of, any: [...n.any] })) } : {}),
   }))
 }
 
@@ -158,7 +159,7 @@ function narrowPowersToPlace(powers: readonly Power[], place: Place): Power[] {
         at: place,
         ...(except !== undefined && except.length > 0 ? { except } : {}),
         ...(p.laws !== undefined ? { laws: [...p.laws] } : {}),
-        ...(p.only !== undefined ? { only: p.only.map(n => ({ of: n.of, any: [...n.any] })) } : {}),
+        ...(p.only !== undefined ? { only: narrowingsOf(p.only).map(n => ({ of: n.of, any: [...n.any] })) } : {}),
       })
     }
   }

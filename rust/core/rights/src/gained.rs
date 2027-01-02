@@ -88,7 +88,7 @@ pub enum Why {
     Tied,
     /// The author has it under laws that the gift leaves out.
     Laws,
-    /// The author has it narrowed alone, and what they do by it isn't.
+    /// The author has it under conditions alone, and what they do by it isn't under the same. What is given counts its uses under an id of its own, so that is never the same.
     Only,
 }
 #[derive(Clone, PartialEq, Debug)]
@@ -272,7 +272,7 @@ impl Judge<'_> {
     }
     /// What it takes to give a word at a place, or to lend it. An app's words, and what acts are called, are for whoever governs there to give, who need not have
     /// them: nobody has a new one yet. Who somebody is, who keeps the log and who comes in, is said for the whole log. `apps`: what is left out of `EVERY`.
-    /// `only`: the narrowings that go along with the word. To have another one in its place, they don't.
+    /// `only`: the conditions that go along with the word. To have another one in its place, they don't.
     fn to_give<'q>(&self, w: Word, at: &'q [u8], least: i64, by: Use<'q>, apps: &'q [Word], only: Narrowed<'q>) -> Vec<Question<'q>> {
         let of = |w: Word, at: &'q [u8]| Question { by, apps, ..Question::of(w, at, least) };
         let itself = Question { only, ..of(w, at) };
@@ -347,7 +347,7 @@ impl Judge<'_> {
         any.push(Question { also: vec![w], ..Question::of(GOVERN, at, self.c.at) });
         any
     }
-    /// Until when somebody has a word, or an app's power `EVERY`, as it is had by this power or more freely: by it, and by every line with no narrowing that it hasn't.
+    /// Until when somebody has a word, or an app's power `EVERY`, as it is had by this power or more freely: by it, and by every line with no condition that it hasn't.
     fn until(rules: &Side, r: &Reach, w: Word, at: &[u8], h: &Has, counting: &Counting) -> i64 {
         let mut lines = rules.lines(r, &Sought { but: &h.power.but_apps, only: Narrowed::Any, ..Sought::of(w, at) });
         lines.retain(|c| c.links.last() == Some(&h.id) || c.only.iter().all(|n| h.power.only.contains(n)));
@@ -536,10 +536,11 @@ impl Judge<'_> {
             Fact::Vouched { key, person } if *who == Who::Person(*person) => Some(list(self.before.powers_of(&Who::Key(*key)).into_iter().filter(|(id, _)| self.after.power(id).is_none()))),
             _ => None,
         });
-        let mut left = list(taken.flatten().chain(moved.flatten()).map(|(_, p)| p));
+        let mut left = list(taken.flatten().chain(moved.flatten()).map(|(_, p)| Rc::new(p.unnumbered())));
         let brought = |h: &Has, left: &mut Vec<Rc<Power>>| {
-            let fits = |o: &Rc<Power>| h.power.within(o) && o.until >= h.until;
-            left.iter().position(|o| h.power.same(o)).or_else(|| left.iter().position(fits)).map(|i| left.swap_remove(i)).is_some()
+            let power = h.power.unnumbered();
+            let fits = |o: &Rc<Power>| power.within(o) && o.until >= h.until;
+            left.iter().position(|o| power.same(o)).or_else(|| left.iter().position(fits)).map(|i| left.swap_remove(i)).is_some()
         };
         list(come.iter().filter(|h| h.power.given() && !brought(h, &mut left)).cloned())
     }
@@ -633,7 +634,7 @@ impl Judge<'_> {
         along || (grants::may_end_power(itself, above, false, false) && !self.is_frozen(&p.place))
     }
 
-    /// A power that is lent (docs/POWERS.md §2.2): whoever lends it has each word that it names, and may pass it on. Its end, its laws, its narrowings and the rules are looked at
+    /// A power that is lent (docs/POWERS.md §2.2): whoever lends it has each word that it names, and may pass it on. Its end, its laws, its conditions and the rules are looked at
     /// whenever it is used, since the line of its lender goes with it.
     fn lend(&self, who: &Who, h: &Has) -> Result<(), Refusal> {
         let (p, at) = (&h.power, self.c.at);
@@ -1516,7 +1517,7 @@ impl Judge<'_> {
                         all.iter().flat_map(|r| s.lines(r, &sought)).filter(|c| asked.passes(c.line.first, c.line.governs, &Counting::Below)).collect()
                     };
                     let words = Set::from(list(is.iter().flat_map(|r| &r.has).filter(|h| above(&h.power.place, place)).flat_map(|h| h.power.each())));
-                    // Each line by itself: one with other narrowings that lasts as long is another thing that they get
+                    // Each line by itself: one with other conditions that lasts as long is another thing that they get
                     let gets = |w: Word| {
                         let (had, has) = (lines(&self.before, &was, w), lines(&self.after, &is, w));
                         // (where some lines may be missing, what they get is taken to be more)

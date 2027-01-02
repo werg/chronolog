@@ -3,7 +3,7 @@
  * via `Rights` in `rights.ts`), with zero mirrored evaluator logic.
  *
  * Used by standalone power-chain consumers (such as `@chronolog/home-identity` standing agent chains
- * and relying parties) so chains share identical `Power` validation (`powerProblem`), place hierarchy
+ * and relying parties) so chains share identical `Power` validation (`chainPowerProblem`), place hierarchy
  * (`place.ts` / `rust/core/places`), loan-depth bounds (`MAX_LOANS = 8`), `lends` limits, `until`
  * clamping, `except` exclusions, `laws` accumulation, `only` narrowing, `tied` propagation, and
  * `DeclaredWord.lend` (`'never' | 'once'`) enforcement with Chronolog logs.
@@ -15,9 +15,11 @@ import { isPlace, type Place } from './place.js'
 import {
   isKind,
   isMeant,
+  kindOf,
   MAX_LOANS,
-  narrowingOrder,
-  powerProblem,
+  conditionOrder,
+  chainPowerProblem,
+  narrowingsOf,
   roleOf,
   type May,
   type Narrowing,
@@ -59,7 +61,7 @@ export {
   installRights,
   isKind,
   isMeant,
-  narrowingOrder,
+  conditionOrder,
   preloadRights,
   type DeclaredWord,
   type DeclaredWords,
@@ -77,7 +79,7 @@ export interface ChainPowerLink {
   readonly who: string
   /** Optional 64-hex link identifier (matched against `revokedPowers`; used as power id for single-power links). */
   readonly id?: RowId
-  /** Powers lent at this hop (each validated with `powerProblem(p, 'lends')`). */
+  /** Powers lent at this hop (each validated with `chainPowerProblem(p, 'lends')`). */
   readonly powers: readonly Power[]
   /** Optional per-power 64-hex ids matching `powers` (each matched against `revokedPowers`). */
   readonly powerIds?: readonly RowId[]
@@ -87,7 +89,7 @@ export interface ChainPowerLink {
 export interface EvaluatePowersInput {
   /** Stable identifier of the root principal (matched against `revokedParties`). */
   readonly rootWho: string
-  /** Given powers held by the root principal (validated with `powerProblem(p, 'gives')`, words only — no roles). */
+  /** Given powers held by the root principal (validated with `chainPowerProblem(p, 'gives')`, words only — no roles). */
   readonly rootPowers: readonly Power[]
   /** Optional per-power 64-hex ids matching `rootPowers` (each matched against `revokedPowers`). */
   readonly rootPowerIds?: readonly RowId[]
@@ -119,7 +121,7 @@ export interface ChainVia {
   readonly head: string | null
   /** Union of all `laws` hashes on the line, ascending. */
   readonly laws: readonly string[]
-  /** All narrowings on the line, each once, in `narrowingOrder` (empty when un-narrowed). */
+  /** All narrowings on the line, each once, in `conditionOrder` (empty when un-narrowed). */
   readonly only: readonly Narrowing[]
 }
 
@@ -185,7 +187,7 @@ function packChainPower(
     ends: power.endsWithPerson === true,
     tied: power.tied === true,
     laws: power.laws ?? [],
-    only: power.only ?? [],
+    only: narrowingsOf(power.only ?? []),
     ...(lender === undefined ? {} : { lender }),
     ...(lender === undefined || power.from === undefined || power.from === 'me' ? {} : { from: power.from }),
   }
@@ -255,7 +257,7 @@ export class ChainRights {
         }
       }
       if (power.only !== undefined) {
-        for (const n of power.only) knownKinds.add(n.of)
+        for (const c of power.only) knownKinds.add(kindOf(c))
       }
     }
 
@@ -287,7 +289,7 @@ export class ChainRights {
 
     for (let j = 0; j < input.rootPowers.length; j++) {
       const power = input.rootPowers[j]!
-      const problem = powerProblem(power, 'gives')
+      const problem = chainPowerProblem(power, 'gives')
       if (problem !== null) throw new Error(`CHAIN_POWER_INVALID: rootPowers[${j}]: ${problem}`)
       if (power.may.some(w => roleOf(w) !== null)) {
         throw new Error(`CHAIN_POWER_INVALID: rootPowers[${j}]: roles are not supported in power chains`)
@@ -338,7 +340,7 @@ export class ChainRights {
 
       for (let j = 0; j < link.powers.length; j++) {
         const power = link.powers[j]!
-        const problem = powerProblem(power, 'lends')
+        const problem = chainPowerProblem(power, 'lends')
         if (problem !== null) throw new Error(`CHAIN_POWER_INVALID: links[${i}].powers[${j}]: ${problem}`)
         const defaultId = link.powers.length === 1 && link.id !== undefined
           ? link.id
@@ -410,7 +412,7 @@ export class ChainRights {
       tied: v.tied,
       head: v.head === null ? null : (this.#partyNames.get(v.head) ?? null),
       laws: v.laws,
-      only: v.only,
+      only: narrowingsOf(v.only),
     }
   }
 
@@ -471,7 +473,7 @@ export class ChainRights {
       throw new Error('CHAIN_RIGHTS: reads must name valid narrowing kinds')
     }
     if (!isValidAtMs(at) || !isWord(word) || !isPlace(place)) return []
-    return this.#rights.via(this.#terminalParty, this.#queryWord(word), placeKey(place), at, [], reads).map(v => v.only)
+    return this.#rights.via(this.#terminalParty, this.#queryWord(word), placeKey(place), at, [], reads).map(v => narrowingsOf(v.only))
   }
 
   /** Whether the terminal party holds `word` in full at `place` at `atMs`. Narrowed powers do not count. */
@@ -527,7 +529,7 @@ export class ChainRights {
     const at = requireAtMs(atMs)
     if (!isValidAtMs(at) || !isArray(childPowers) || childPowers.length === 0) return false
     for (const power of childPowers) {
-      if (powerProblem(power, 'lends') !== null) return false
+      if (chainPowerProblem(power, 'lends') !== null) return false
     }
 
     const extraWords = new Map<string, number>()
@@ -573,7 +575,7 @@ export class ChainRights {
       const place = placeKey(power.at)
       const reads = power.only === undefined
         ? this.#allKinds
-        : [...new Set([...this.#allKinds, ...power.only.map(n => n.of)])]
+        : [...new Set([...this.#allKinds, ...power.only.map(kindOf)])]
 
       for (const word of power.may) {
         if (word === '*') continue

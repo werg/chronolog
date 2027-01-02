@@ -1,5 +1,5 @@
 /** What is said to let a key in and give it something in the same entry (docs/POWERS.md §3), and the token of an invitation. */
-import { accountSubject, narrowingOrder, type Narrowing, type Place, type Power, type RowId, placeOfTarget } from '@chronolog/authority'
+import { accountSubject, conditionOrder, isUses, type Condition, type Place, type Power, type RowId, placeOfTarget } from '@chronolog/authority'
 import { bytesToHex, hexToBytes, principalOf } from '@chronolog/canonical'
 import type { AdmittedAs, AuthorityAssertion } from './authority-statements.js'
 import { deviceSubjectOf } from './authority-values.js'
@@ -9,9 +9,9 @@ export type Gift = Omit<Power, 'who'>
 
 /** What the log takes as a set: in order, each once. */
 export const sorted = (of: readonly string[]): readonly string[] => [...new Set(of)].sort()
-/** The same of narrowings, and of the values of each. */
-const sortedOnly = (only: readonly Narrowing[]): readonly Narrowing[] =>
-  only.map(({ of, any }) => ({ of, any: sorted(any) })).sort(narrowingOrder).filter((n, i, all) => i === 0 || narrowingOrder(all[i - 1]!, n) !== 0)
+/** The same of conditions, and of the values of each narrowing. */
+const sortedOnly = (only: readonly Condition[]): readonly Condition[] =>
+  only.map(c => (isUses(c) ? c : { of: c.of, any: sorted(c.any) })).sort(conditionOrder).filter((c, i, all) => i === 0 || conditionOrder(all[i - 1]!, c) !== 0)
 /** A power as the log takes it, whatever order its words come in. */
 export const powerSaid = <P extends Gift>(power: P): P =>
   // `at` may be given as `lacks` and `can` name it (`topic:crm`, `branch:main`), so that what was missing is given as it was said

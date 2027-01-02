@@ -6,6 +6,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+Protocol 19.
+
+- **Breaking:** `Power.only` is a list of conditions: narrowings `{ of, any }`, and counts of uses `{ n, per?, each?: 'key' | 'person' }`. A power with a count can be written, lent and replaced. Nothing counts uses yet, so it gives nothing so far. What one has only under a count can be lent and not given (`AUTHORITY_ONLY_DROPPED`). `narrowingOrder` is `conditionOrder`. Chains of powers outside a log, such as sign-ins with a home, refuse counts (`chainPowerProblem`).
+- `app.why(word | error, { at, who })` says by which powers somebody can do something, or what is missing and which calls would change it, with who can make them. `app.whoCan(word, { at })` lists everybody who can. Both only read, work through a client, and load with their first use.
+- A refused change of the authority says which right was missing (`error.lacks`), as refused writes do.
+
+## 0.28.0
+
 ### Fixes
 
 - A newcomer whose clock is more than 30 s behind a member already on the page now hears of it: the member announces itself instead of finding nobody to answer. Before, the two never linked, not even after a reload.

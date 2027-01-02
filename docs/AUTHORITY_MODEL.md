@@ -197,7 +197,7 @@ A **power** lets somebody do something:
 | `until` | through this time of the log; left out: without end |
 | `lends` | how many loans may follow, 0 to 8. 0 also keeps from giving and from making devices |
 | `laws` | laws that whatever is bound or begun by it must keep |
-| `only` | what is done by it has to be one of these things: 1 to 8 narrowings `{ of, any }`, by kind and then by values (below) |
+| `only` | 1 to 8 conditions (below): first narrowings `{ of, any }`, by kind and then by values, then counts of uses `{ n, per?, each? }`, by `per` and then `each` |
 | `from`, `tied` | lent, and not given (§2.13) |
 | `endsWithPerson` | for an agent (§2.13) |
 | `instead` | the power in whose place it stands |
@@ -212,19 +212,21 @@ above it lives and its lender has what it lends. Two people who lend each other 
 **Who writes a power.** Nobody gives what they don't have: to give takes `admit` at the place and each word there, for at least as
 long as it is given. A program's words, and what acts are called, are for whoever governs there to give; `vouch` is for whoever has
 it or governs the page. A gift has to carry the `laws` under which its author has the
-word (`AUTHORITY_LAWS_DROPPED`), and its narrowings (`AUTHORITY_ONLY_DROPPED`), and what they have only as a loan can't be given (`AUTHORITY_LENT`). To lend: §2.13.
+word (`AUTHORITY_LAWS_DROPPED`), and its conditions (`AUTHORITY_ONLY_DROPPED`), and what they have only as a loan can't be given (`AUTHORITY_LENT`). To lend: §2.13.
 
-**Narrowed powers.** `only: [{ of: 'path', any: ['docs'] }]` says what is meant: `of` is a kind (small letters, digits, `-`), and `any` has 1 to 64
-values of up to 256 characters, and all of it is 4096 bytes at most. The log compares narrowings and doesn't know what they mean.
+**Powers with conditions.** A narrowing `{ of: 'path', any: ['docs'] }` in `only` says what is meant: `of` is a kind (small letters, digits, `-`), and `any` has 1 to 64
+values of up to 256 characters, and all of it is 4096 bytes at most. The log compares narrowings and doesn't know what they mean. A count `{ n: 30, per: 60000, each: 'person' }`
+says how often: `n` uses, in all or in each `per` (1 second to 366 days, in ms), together or for each `key` or `person`. *Nothing counts uses yet, so such a power gives nothing* ([design](POWERS.md#7-counting-uses)).
+The same holds of both:
 
-- All narrowings of a line hold together, those of its loans too. Each line is another way to have the word: somebody may do what any one of theirs lets them.
-- A line counts only for whoever reads every kind that it has: a program for a command or a query that declares `reads`
+- All conditions of a line hold together, those of its loans too. Each line is another way to have the word: somebody may do what any one of theirs lets them.
+- A line counts only for whoever reads every kind that it has (and takes the uses): a program for a command or a query that declares `reads`
   ([how](RIGHTS_IN_PROGRAMS.md#a-right-for-some-things-only)), or an application that asks `app.only(word, { at, who, reads })`. `app.can` and `app.rights` read none.
-- **The log reads none.** By a narrowed power nobody writes, gives, lends, lets in, votes, opens a key group or says anything else, and no rule is met by it. So `write` is given in full
+- **The log reads none.** By such a power nobody writes, gives, lends, lets in, votes, opens a key group or says anything else, and no rule is met by it. So `write` is given in full
   beside a narrowed word of a program.
-- What is given by a narrowed line, by an invitation or an answer too, has each narrowing of it exactly as it is. The log can't tell that fewer values are less, so more narrowings are added beside: the same kind may
+- What is given by such a line, by an invitation or an answer too, has each condition of it exactly as it is. Each power counts its own uses, so that can't be with a count: what has one is only lent. The log can't tell that fewer values are less, so more narrowings are added beside: the same kind may
   stand there twice. A loan has those of its line by itself, and adds its own.
-- It makes no cohort that another log is shown (§2.10), and whoever must hold all that somebody has (to ban, say) is asked for it with its narrowings.
+- It makes no cohort that another log is shown (§2.10), and whoever must hold all that somebody has (to ban, say) is asked for it with its conditions.
 
 **Ending.** `end { id }` ends a power, a rule or an invitation, and with a power all that was lent from it. It is for whom the power
 names (itself, alone: a group or `@joined` names nobody), whoever has one above it on its line, whoever governs its place, and
@@ -321,6 +323,22 @@ that name them give and those that name a set they are in, however deep, each un
 `can(P, C, T, at)` asks for the end: `P` is not removed or banned, a line of powers gives `C` at `T` or above, every rule that is asked
 about `C` there is met, and `at` is not past the end. A check reads the rows of the person and of their sets and the rules on the way, so it
 takes no longer for more members.
+
+**Why, and what would change it.** `app.why(word, { at, who })` answers with the lines of powers by which somebody has a word and when they end, or with what is missing, and
+`app.why(error)` does so for anything that the log refused. `fixes` are calls that can be made as they stand, each with whoever can make it (`by`) and the rules that ask others then (`asks`):
+
+```ts
+const { can, missing, fixes, text } = await app.why('bind', { at: 'crm', who: 'acct:agent:helper' })
+// missing: { kind: 'word' }, text: 'helper has no `bind` at crm. ann can lend it.'
+// fixes: [{ do: 'lend', with: { to: 'acct:agent:helper', may: ['bind'], at: 'crm' }, by: ['acct:ann'], asks: [] }]
+if (fixes[0]?.do === 'lend') await app.lend(fixes[0].with)      // on a device of Ann
+```
+
+`missing` is the first thing in the way, in this order: they are out (`out`), only a sign-in says whose device it is (`unconfirmed`), the agent has no key or nobody who answers (`rests`), a rule
+without ways (`sealed`), a rule that asks for more (`rule`), conditions that whoever asks doesn't read (`narrowed`), a word that isn't lent (`notLent`), an end that has passed (`over`), or no
+power (`word`). A refusal about something else is `refused`, with what to do about its code in `text`. Giving, lending, ending a rule, lifting a ban and naming who answers for an agent are tried
+beforehand by the fold itself (`triedAs`) as up to eight people who could, and left out where it would refuse them. Confirming a device and giving an agent a key take a signature that nobody has yet, so these aren't.
+`app.whoCan(word, { at })` lists everybody who can, sets like `@anyone` as one, and last those who can if others agree. Both only read, and load with their first use.
 
 **A change of rights is judged once, at the end of the entry, by its effect**, whatever statements made it. The module compares who has something afterwards
 that they hadn't, or hasn't any more, by the rows before and after, both at the entry's own time. The author is judged by the rows from before, so nothing
@@ -690,7 +708,7 @@ there is one rule for what somebody may do, not two.
 - **`audience/<name>`** is one row for each question: who was given all of these words there?
 
 Between the two stand **cohorts**, numbered groups of people who come to their rights in the same way: a group, a sign-in, what a list gives, or everybody who was given the
-same (the same words at the same place, with the same `except` and `laws`). Agents have cohorts of their own, and loans and narrowed powers make none: what was lent shows nothing to another log.
+same (the same words at the same place, with the same `except` and `laws`). Agents have cohorts of their own, and loans and powers with conditions make none: what was lent shows nothing to another log.
 Cohorts 0 to 3 are everybody signed in, the agents, `@unnamed` and `@joined`. A seat says which cohorts its person is in, a row which cohorts are enough. So a power for a group of
 100,000 writes the rows it touches and no seat.
 
@@ -893,7 +911,7 @@ await app.delegate('acct:agent:helper', { at: 'crm' })                          
 ```
 
 - **It lives** while what it is lent from lives and its lender has it. A line is a given power and at most 8 loans. It has the least
-  of its links in words, place, end and `lends`, all of their laws and narrowings, and is tied if any link is. Whether a loan lives goes by powers
+  of its links in words, place, end and `lends`, all of their laws and conditions, and is tied if any link is. Whether a loan lives goes by powers
   alone, never by a rule; the rules are asked at each use, about the place where the line's first power was given.
 - **Lending** takes each word, the right to pass it on (`lends`), and `admit`, except to an agent that one answers for. The lender is
   the author's person, or the key itself where it isn't one of a person's confirmed devices. It goes to somebody or to a group.
@@ -1067,7 +1085,7 @@ and nothing else: each call begins with the memory that the module was compiled 
 | `capsOf(state, p, target, at)` | every word they have there |
 | `subjectsOf(state, p, at)` | whom they act as, and every set they are in |
 | `holdersOf(state, cap, target, at)` | who has a word: people, keys that act for nobody, sets that nobody lists |
-| `viaOf(state, p, cap, target, at)` | by which lines of powers, in the order in which they are used |
+| `viaOf(state, p, cap, target, at, reads)` | by which lines of powers, in the order in which they are used: those that count uses last, and only for whoever reads `COUNTED` |
 | `cohortsOf`, `cohortUntil` | what seats and audiences are made from ([§2.10](#210-rights-that-others-can-check)) |
 | `judgeChange(genesis, before, after, by)` | whether an entry's change of rights is its author's to make (§2.6) |
 

@@ -2022,11 +2022,15 @@ fn lapsed_lines_hide_no_live_one() {
     let lines = side.via(&side.reach(&person(BEN)), WRITE, b"/", 5000, Narrowed::Any);
     assert_eq!(lines.len(), 1);
 }
-/// What the log judges itself reads no kind.
+/// What the log judges itself reads no kind, and takes no uses.
 #[test]
-fn nothing_is_said_by_a_narrowed_power() {
+fn nothing_is_said_by_a_power_with_conditions() {
+    for n in [narrowing("path", "docs"), uses(10, 1)] {
+        says_nothing(narrowed(&[&n], gives(ALL, "/", NEVER)))
+    }
+}
+fn says_nothing(p: Power) {
     let mut m = page();
-    let p = narrowed(&[&narrowing("path", "docs")], gives(ALL, "/", NEVER));
     m.put(to(vec![(person(ANN), has(&[], vec![p.clone()]))]));
     let mine = || narrowed(&[&p.only[0]], gives(EDIT, "/", NEVER));
     assert_eq!(m.change(ANN, vec![], to(vec![(person(33), has(&[], vec![mine()]))])), Err(Why::Only));
@@ -2034,6 +2038,67 @@ fn nothing_is_said_by_a_narrowed_power() {
     assert!(m.change(ANN, vec![], topic("shop", Some(Topic { own: true, ..Topic::default() }))).is_err());
     assert!(m.change(ANN, vec![], rule("g", vec![cut(1)])).is_err());
     assert!(m.change(ANN, vec![], to(vec![(person(BEN), has(&[], vec![]))])).is_err());
+    let side = Side::new(&m, None);
+    assert_eq!(Seen::of(&side, &key(ANN)).counted(&side, &[Whom::Word(GOVERN)], b"/"), NOT_HELD);
+    assert!([READ, WRITE, GOVERN].iter().all(|w| index::holders(&side, *w, b"/", NOW).iter().all(|(who, _)| *who != person(ANN))));
+    assert!(!crate::may::named(&side, &side.row(&person(ANN)), NOW));
+}
+
+/// So many uses in all, counted under this number.
+fn uses(n: u64, count: u8) -> Rc<Narrowing> {
+    Rc::new(Narrowing { of: COUNTED.to_vec(), any: [&n.to_le_bytes()[..], &[0; 9], &[count; 32]].concat() })
+}
+/// A power that counts uses counts for whoever takes them, as any with conditions does for whoever reads them. A use is taken from every such power on the line.
+#[test]
+fn a_counted_power_counts_where_its_uses_are_taken() {
+    let mut m = page();
+    let counted = |m: &Map, who: Who| m.only(who, WRITE, "g", &[""]).iter().map(|only| only.iter().map(|n| n.any[COUNT - 1]).collect::<Vec<_>>()).collect::<Vec<_>>();
+    m.put(to(vec![(person(ANN), has(&[], vec![]))]));
+    m.put(with(&m, 1, person(ANN), narrowed(&[&uses(10, 1)], gives(LETS | 1 << GOVERN, "/", NEVER))));
+    assert_eq!([WRITE, ADMIT, GOVERN].map(|w| m.until(key(ANN), w, "/")), [NOT_HELD; 3]);
+    assert_eq!(m.only(key(ANN), WRITE, "g", &["path"]), Vec::<Vec<Rc<Narrowing>>>::new());
+    assert_eq!(counted(&m, key(ANN)), vec![vec![1]]);
+    // A loan of it counts on both, and one that adds none on the first alone
+    m.put(with(&m, 2, person(BEN), narrowed(&[&uses(3, 2)], lends(person(ANN), Some(1), gives(EDIT, "/", NEVER)))));
+    m.put(to(vec![(person(33), has(&[], vec![lends(person(BEN), Some(2), gives(EDIT, "/", NEVER))])), (person(34), has(&[], vec![lends(person(ANN), None, gives(EDIT, "/", NEVER))]))]));
+    let mut both = counted(&m, person(33));
+    both[0].sort();
+    assert_eq!((both, counted(&m, person(34)), m.until(person(33), WRITE, "/")), (vec![vec![1, 2]], vec![vec![1]], NOT_HELD));
+    // The one that uses nothing up comes first, though it was lent and ends sooner
+    m.put(with(&m, 3, person(ANN), lends(person(OWNER), None, gives(EDIT, "/", 5000))));
+    assert_eq!(counted(&m, key(ANN)), vec![vec![], vec![1]]);
+    assert_eq!(m.until(key(ANN), WRITE, "/"), 5000);
+}
+/// A gift would begin a count of its own. A loan stays on the line and is counted there.
+#[test]
+fn what_is_counted_is_lent_and_not_given() {
+    let mut m = page();
+    let edit = || gives(EDIT, "/", NEVER);
+    m.put(to(vec![(person(ANN), has(&[], vec![narrowed(&[&uses(10, 1)], edit()), gives(1 << ADMIT, "/", NEVER)])), (person(BEN), has(&[], vec![gives(1 << ADMIT, "/", NEVER)]))]));
+    let gift = |p: Power| m.change(ANN, vec![], to(vec![(person(33), has(&[], vec![p]))]));
+    assert_eq!([gift(edit()), gift(narrowed(&[&uses(10, 9)], edit())), gift(narrowed(&[&uses(1, 9)], edit()))], [Err(Why::Only), Err(Why::Only), Err(Why::Only)]);
+    assert_eq!([gift(lends(person(ANN), None, edit())), gift(narrowed(&[&uses(20, 9)], lends(person(ANN), None, edit())))], [OK, OK]);
+    // Once more the same is twice as much, and so is a higher number
+    m.put(with(&m, 9, person(33), narrowed(&[&uses(10, 9)], edit())));
+    let more = |by: u8, n: u8, most: u64| m.change(by, vec![], with(&m, n, person(33), narrowed(&[&uses(most, n)], edit())));
+    assert!([more(BEN, 8, 10), more(BEN, 9, 11), more(ANN, 8, 10), more(ANN, 9, 11)].iter().all(|v| v.is_err()));
+    assert_eq!([more(OWNER, 8, 10), more(OWNER, 9, 11)], [OK, OK]);
+}
+#[test]
+fn a_use_is_taken_from_every_counter_or_from_none() {
+    use chronolog_grants::{Count, Limit};
+    let limit = |n, per| Limit { n, per };
+    let (limits, mut counts) = ([limit(2, 0), limit(1, 100)], [Count { period: 0, used: 0 }; 2]);
+    let mut take = |at: u64| {
+        let took = crate::counts::take(&limits, &mut counts, at);
+        (took, counts.map(|c| (c.period, c.used)))
+    };
+    assert_eq!(take(250), (Ok(()), [(0, 1), (2, 1)]));
+    // There is room again when the period ends. An earlier date gets no fresh count
+    assert_eq!([take(299), take(100)], [(Err(300), [(0, 1), (2, 1)]); 2]);
+    assert_eq!(take(300), (Ok(()), [(0, 2), (3, 1)]));
+    assert_eq!([take(301), take(900)], [(Err(-1), [(0, 2), (3, 1)]); 2]);
+    assert_eq!(crate::counts::take(&[limit(0, 100)], &mut counts[..1], 250), Err(-1));
 }
 
 /// All lines of somebody by a search that leaves nothing out, each with the last power. `once`: none that names a power twice.
@@ -2605,6 +2670,9 @@ fn rows_have_one_form() {
     };
     let bytes = [&[1u8, 18, 0, 0, 0, 33, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 40, 0, 0, 0, 41, 0, 0, 0, 2, 0, 0, 0, 1, 0, 50, 0, 0, 0, 1, 0, 47][..], &ids(&[7, 8]), &[1, 0, 4, 0], b"path", &[3, 0, 1, 0, 97]].concat();
     assert_eq!((given.write(), Power::read(&bytes)), (bytes, Some(given)));
+    // What counts uses has one size
+    let counts = |any: usize| Power::read(&narrowed(&[&Rc::new(Narrowing { of: vec![], any: vec![1; any] })], gives(1, "/", 9)).write()).is_some();
+    assert_eq!([counts(COUNT), counts(COUNT - 1), counts(0)], [true, false, false]);
     // Narrowings have a bound: every line that is told carries them
     let wide = |n: usize| Power::read(&narrowed(&[&narrowing("path", &"a".repeat(n))], gives(1, "/", 9)).write()).is_some();
     assert_eq!([wide(MAX_ONLY_BYTES - 8), wide(MAX_ONLY_BYTES - 7)], [true, false]);

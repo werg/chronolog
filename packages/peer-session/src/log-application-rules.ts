@@ -11,6 +11,7 @@ import type { LogShowing } from './log-application-showing.js'
 import type { LogViews } from './log-application-views.js'
 import type { LogWrites } from './log-application-writes.js'
 import type { LogApplicationSession } from './log-application.js'
+import type { AskingWhy, WhoCan, Why, WhyDesk } from './log-application-why.js'
 import type { Approver } from './log-approver.js'
 import { ruleStatement, ruleWarnings, type RuleParams, type WhoDecides } from './log-session-rules.js'
 import type { ShownWithKeys, TopicOptions } from './log-session-types.js'
@@ -147,19 +148,34 @@ export class LogRules {
    * `shortestWaitMs` is how soon anybody at all, from `/` down, can change who governs there or what runs there: what whoever joins is promised.
    */
   async whoDecides(held: Held, at: Place = '/'): Promise<WhoDecides> {
-    const { registers, state, timeMs } = this.#session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
-    return {
-      shortestWaitMs: shortestWaitMs(state, at),
-      rules: rulesAsked(state, held, at).map(({ id, at, may, ways, fixed }) => ({
-        id, at, may, ...(fixed === undefined ? {} : { fixed }),
-        ways: ways.map(way => {
-          if (typeof way !== 'object') return { way }
-          const people = votersOf(state, { id, at, may }, way.agree, timeMs, this.#parts.identity.id)
-          return { way: 'agree' as const, agree: way.agree, people, need: fewest(decidingOf(way.agree, registers.signers.need ?? 1), people.length), waitMs: way.agree.waitMs ?? 0 }
-        }),
-      })),
-    }
+    const { state } = this.#session.authority!.latest()
+    return { shortestWaitMs: shortestWaitMs(state, at), rules: await this.told_(rulesAsked(state, held, at)) }
   }
+  /** These rules with who counts in each way of them, and how many it takes. */
+  async told_(rules: readonly RuleRow[]): Promise<WhoDecides['rules']> {
+    const { registers, state, timeMs } = this.#session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
+    return rules.map(({ id, at, may, ways, fixed }) => ({
+      id, at, may, ...(fixed === undefined ? {} : { fixed }),
+      ways: ways.map(way => {
+        if (typeof way !== 'object') return { way }
+        const people = votersOf(state, { id, at, may }, way.agree, timeMs, this.#parts.identity.id)
+        return { way: 'agree' as const, agree: way.agree, people, need: fewest(decidingOf(way.agree, registers.signers.need ?? 1), people.length), waitMs: way.agree.waitMs ?? 0 }
+      }),
+    }))
+  }
+
+  /**
+   * Why somebody (by default this device) can do `about` at a place, by which powers and until when. Or why not: what is missing, and the calls that would change it, each tried beforehand as
+   * the log judges it, with whoever can make them. `about` is a word or an act, or an error or an outcome of this log. It reads alone.
+   *
+   *     const { text, fixes } = await app.why('bind', { at: 'crm', who: 'acct:agent:helper' })
+   *     // fixes[0]: { do: 'lend', with: { to: 'acct:agent:helper', may: ['bind'], at: 'crm' }, by: ['acct:ann'], asks: [] }, and on Ann's device: await app.lend(fixes[0].with)
+   */
+  async why(about: unknown, asking?: AskingWhy): Promise<Why> { return (await import(/*! @chronolog-lazy */ './log-application-why.js')).why(this.#desk, about, asking) }
+
+  /** Everybody who can do `held` (a word or an act) at a place, by which powers and until when, and last those who can if others agree (`asks`). Sets like `@anyone` stand for whoever is in them. */
+  async whoCan(held: string, asking?: Pick<AskingWhy, 'at'>): Promise<readonly WhoCan[]> { return (await import(/*! @chronolog-lazy */ './log-application-why.js')).whoCan(this.#desk, held, asking) }
+  get #desk(): WhyDesk { return { session: this.#session, rules: this, me: this.#parts.identity.id } }
 
   /**
    * Begin a domain at a name that has no topic yet, with what it says for all below it (needs `govern`, or `introduce` where `game/*` says all of it). One with `readers` of its own is private to
@@ -327,4 +343,4 @@ export class LogRules {
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */
-export type LogRulesCalls = Pick<LogRules, 'rule' | 'endRule' | 'rules' | 'whoDecides' | 'begin' | 'decided' | 'proposals' | 'propose' | 'voice' | 'stop' | 'voterOf' | 'carryOut' | 'withdrawProposal'>
+export type LogRulesCalls = Pick<LogRules, 'rule' | 'endRule' | 'rules' | 'whoDecides' | 'why' | 'whoCan' | 'begin' | 'decided' | 'proposals' | 'propose' | 'voice' | 'stop' | 'voterOf' | 'carryOut' | 'withdrawProposal'>

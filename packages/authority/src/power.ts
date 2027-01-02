@@ -10,8 +10,10 @@ import type { RowId, Who } from './rule.js'
 
 /** Loans that a line can have after the power that was given, and how much one row names. `MAX_MADE`: the powers that something was made by. */
 export const MAX_LOANS = 8, MAX_POWER_WORDS = 64, MAX_POWER_LAWS = 8, MAX_MADE = 64
-/** Narrowings of one power, the values of one, the signs of one value, and the bytes of them all as a row has them (`packPower`): every line that is told carries them. */
+/** Conditions of one power, the values of one narrowing, the signs of one value, and the bytes of them all as a row has them (`packPower`): every line that is told carries them. */
 export const MAX_POWER_ONLY = 8, MAX_ONLY_VALUES = 64, MAX_ONLY_LENGTH = 256, MAX_ONLY_BYTES = 4096
+/** The shortest and the longest period in which uses are counted (ms). */
+export const MIN_USES_MS = 1_000, MAX_USES_MS = 366 * 24 * 3_600_000
 
 /**
  * A word of the log, `<ns>.<name>`, `do:<command>`, a role (`role:<name>`, `role:<name>@<place>`), or `*`: every word but `enter`, `vouch`, `host` (`PAGE_WORDS`) and
@@ -35,17 +37,44 @@ export interface Narrowing {
   /** The values, ascending, each once. */
   readonly any: readonly string[]
 }
+/**
+ * There have to be uses left (docs/POWERS.md §7): `{ n: 30, per: 60_000, each: 'person' }` is thirty times a minute for each person. Each power counts its own, and a use counts on every
+ * one of a line, so lending ten uses to ten people makes no more than ten. Without `per` it is so many in all, and without `each` all who use it have them together. 0: none for now.
+ */
+export interface Uses {
+  readonly n: number
+  /** In each period of so many ms, counted from the epoch. */
+  readonly per?: number
+  /** Counted apart for each key or each person. */
+  readonly each?: 'key' | 'person'
+}
+/** What a line of powers says of its uses: under which id they are counted. It is that of the power, or of the first one in whose place that stands. */
+export interface CountedUses extends Uses { readonly id: RowId }
+/** What has to hold where a power is used (`Power.only`). */
+export type Condition = Narrowing | Uses
+/** The kind of conditions that count uses, for whoever says what they read: whoever takes the uses. No narrowing has it as its name. */
+export const COUNTED = ''
+export const isUses = (c: Condition): c is Uses => 'n' in c
+export const kindOf = (c: Condition): string => (isUses(c) ? COUNTED : c.of)
+/** Conditions that are narrowings, as they are where nobody said that they read `COUNTED`. It throws at any other, so that none is overlooked. */
+export const narrowingsOf = (only: readonly Condition[]): readonly Narrowing[] =>
+  only.map(c => { if (isUses(c)) throw new RangeError('uses are not counted here'); return c })
 /** Of each line by which somebody has a word all its narrowings. One that is empty is a line without any, and no line at all is no right. */
 export type OnlyLines = readonly (readonly Narrowing[])[]
 /** Whether one of these lines lets somebody mean this, which names a value of each kind that is meant: `isMeant(lines, { command: 'deploy', path: 'docs' })`. A kind that it doesn't name is not meant. */
 export const isMeant = (lines: OnlyLines, what: Readonly<Record<string, string>>): boolean =>
   lines.some(line => line.every(({ of, any }) => Object.hasOwn(what, of) && any.includes(what[of]!)))
-/** The order of narrowings on a power: by their kind, and then by their values. */
-export function narrowingOrder(a: Narrowing, b: Narrowing): number {
+/** The order of conditions on a power: narrowings by their kind and then by their values, and then uses by their period and for whom they are counted. 0: they are the same. */
+export function conditionOrder(a: Condition, b: Condition): number {
+  if (isUses(a) || isUses(b)) return !isUses(a) ? -1 : !isUses(b) ? 1 : usesOrder(a, b) || a.n - b.n || text((a as Partial<CountedUses>).id, (b as Partial<CountedUses>).id)
   if (a.of !== b.of) return a.of < b.of ? -1 : 1
   const i = a.any.findIndex((value, n) => value !== b.any[n])
   return i < 0 ? a.any.length - b.any.length : b.any[i] === undefined || a.any[i]! > b.any[i] ? 1 : -1
 }
+
+const text = (a = '', b = ''): number => (a < b ? -1 : a > b ? 1 : 0)
+/** 0: they are counted alike, and only one of them can stand on a power. */
+const usesOrder = (a: Uses, b: Uses): number => (a.per ?? 0) - (b.per ?? 0) || text(a.each, b.each)
 
 /** What somebody gives or lends. Without `from` it is given and lives by itself, with it it is lent. Lists are ascending and name each once. */
 export interface Power {
@@ -66,10 +95,11 @@ export interface Power {
   /** Hashes of the laws that whatever is bound or begun by it must keep. */
   readonly laws?: readonly string[]
   /**
-   * All of these hold, and those of the powers that it hangs on. It counts only for whoever reads each kind: never for what the log judges itself, so nobody says anything by it. What is
-   * given by it has to have them too. The same kind may stand here more than once: then both hold.
+   * Conditions: all of these hold where it is used, and those of the powers that it hangs on. It counts only for whoever reads each kind (and takes the uses): never for what the log
+   * judges itself, so nobody says anything by it. What is given by it has to have the same ones. Uses are never the same, since each power counts its own: that can only be lent.
+   * The same kind may stand here more than once: then both hold.
    */
-  readonly only?: readonly Narrowing[]
+  readonly only?: readonly Condition[]
   /** It ends when who answers for the agent is removed, instead of resting until somebody else does. Only for an agent's account; that it is one is judged as it is written. */
   readonly endsWithPerson?: true
   /** The power that it is lent from, or `me`: whatever the lender has there, now and later, as far as `may` names it. */
@@ -121,9 +151,18 @@ const isNarrowing = (v: unknown): v is Narrowing => {
   const { of, any } = v as { readonly [K in keyof Narrowing]: unknown }
   return isKind(of) && isSet(any, value => typeof value === 'string' && value.length >= 1 && value.length <= MAX_ONLY_LENGTH && value.isWellFormed(), 1, MAX_ONLY_VALUES)
 }
-const onlyBytes = (only: readonly Narrowing[]): number => only.reduce((all, { of, any }) => all + 4 + of.length + any.reduce((n, value) => n + 2 + utf8(value).length, 0), 0)
-const isOnly = (v: unknown): v is readonly Narrowing[] =>
-  Array.isArray(v) && v.length >= 1 && v.length <= MAX_POWER_ONLY && (v as unknown[]).every(isNarrowing) && (v as Narrowing[]).every((n, i, all) => i === 0 || narrowingOrder(all[i - 1]!, n) < 0) && onlyBytes(v as Narrowing[]) <= MAX_ONLY_BYTES
+const isUsesProper = (v: unknown): v is Uses => {
+  if (v === null || typeof v !== 'object' || Object.entries(v).some(([name, value]) => !['n', 'per', 'each'].includes(name) || value === undefined)) return false
+  const { n, per, each } = v as { readonly [K in keyof Uses]?: unknown }
+  return Number.isSafeInteger(n) && (n as number) >= 0 && (per === undefined || (Number.isSafeInteger(per) && (per as number) >= MIN_USES_MS && (per as number) <= MAX_USES_MS)) &&
+    (each === undefined || each === 'key' || each === 'person')
+}
+/** So many bytes uses have in a row. */
+const USES_BYTES = 4 + 49
+const onlyBytes = (only: readonly Condition[]): number => only.reduce((all, c) => all + (isUses(c) ? USES_BYTES : 4 + c.of.length + c.any.reduce((n, value) => n + 2 + utf8(value).length, 0)), 0)
+const follows = (a: Condition, b: Condition): boolean => conditionOrder(a, b) < 0 && !(isUses(a) && isUses(b) && usesOrder(a, b) === 0)
+const isOnly = (v: unknown): v is readonly Condition[] =>
+  Array.isArray(v) && v.length >= 1 && v.length <= MAX_POWER_ONLY && (v as unknown[]).every(c => isNarrowing(c) || isUsesProper(c)) && (v as Condition[]).every((c, i, all) => i === 0 || follows(all[i - 1]!, c)) && onlyBytes(v as Condition[]) <= MAX_ONLY_BYTES
 /** The word of these that is given at `/` alone, if `at` is another place. */
 const pageWord = (may: readonly May[], at: Place): May | undefined => (at === '/' ? undefined : may.find(w => PAGE_WORDS.has(w)))
 
@@ -141,7 +180,7 @@ export function powerProblem(v: unknown, as: PowerIn = 'row'): string | null {
   if (except !== undefined && !(may.includes('*') && isSet(except, x => typeof x === 'string' && isWord(x), 1, MAX_POWER_WORDS))) return '`except` names words, in ascending order, and goes with `*`'
   if (lends !== undefined && !(Number.isSafeInteger(lends) && (lends as number) >= 0 && (lends as number) <= MAX_LOANS)) return `\`lends\` is 0 to ${MAX_LOANS}`
   if (laws !== undefined && !isSet(laws, isHash, 1, MAX_POWER_LAWS)) return `\`laws\` are 1 to ${MAX_POWER_LAWS} hashes, in ascending order`
-  if (only !== undefined && !isOnly(only)) return `\`only\` has 1 to ${MAX_POWER_ONLY} narrowings \`{ of, any }\`, in ascending order: a kind in small letters, and 1 to ${MAX_ONLY_VALUES} values of it, in ascending order, of ${MAX_ONLY_LENGTH} signs at most, and all of it ${MAX_ONLY_BYTES} bytes`
+  if (only !== undefined && !isOnly(only)) return `\`only\` has 1 to ${MAX_POWER_ONLY} conditions. First narrowings \`{ of, any }\`, in ascending order: a kind in small letters, and 1 to ${MAX_ONLY_VALUES} values of it, in ascending order, of ${MAX_ONLY_LENGTH} signs at most, and all of it ${MAX_ONLY_BYTES} bytes. Then uses \`{ n, per?, each? }\`, by \`per\` (${MIN_USES_MS} to ${MAX_USES_MS} ms) and then \`each\` (\`key\` or \`person\`), no two for the same`
   if (endsWithPerson !== undefined && !(endsWithPerson === true && kind === 'account')) return '`endsWithPerson` is true or left out, and for the account of an agent'
   if (from !== undefined && from !== 'me' && !isHash(from)) return '`from` is the id of a power or `me`'
   if (tied !== undefined && !(tied === true && from !== undefined)) return '`tied` is true or left out, and goes with `from`'
@@ -157,6 +196,9 @@ export function powerProblem(v: unknown, as: PowerIn = 'row'): string | null {
   const low = [...(kind === 'group' ? [whereNamed(who as string)] : []), ...may.map(w => placeOfNamed(roleOf(w) ?? '').at)].find(place => place !== '/' && !isAtOrBelow(at, place))
   return low === undefined ? null : `a name of \`${low}\` means nothing at \`${at}\``
 }
+/** The same of one in a chain of powers outside of a log (`chain-rights.ts`, sign-ins with a home). Uses are counted in the history of a log, and a chain has none. */
+export const chainPowerProblem = (v: unknown, as: 'gives' | 'lends'): string | null =>
+  powerProblem(v, as) ?? ((v as Power).only?.some(isUses) === true ? '`only` counts uses in a log, and here is none' : null)
 /** A power from outside in the only form it has, or null. */
 export const readPower = (v: unknown, as: PowerIn = 'row'): Power | null => (powerProblem(v, as) === null ? v as Power : null)
 

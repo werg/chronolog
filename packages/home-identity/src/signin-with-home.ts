@@ -15,7 +15,8 @@ import {
   isSigningPublicKeyHex,
   MAX_LOANS,
   NEVER,
-  powerProblem,
+  chainPowerProblem,
+  narrowingsOf,
   type Place,
   type Power,
   type RowId,
@@ -402,7 +403,7 @@ export function signNamedSignIn(params: {
       may: [...p.may],
       ...(p.except !== undefined ? { except: [...p.except] } : {}),
       ...(p.laws !== undefined ? { laws: [...p.laws] } : {}),
-      ...(p.only !== undefined ? { only: p.only.map(n => ({ of: n.of, any: [...n.any] })) } : {}),
+      ...(p.only !== undefined ? { only: narrowingsOf(p.only).map(n => ({ of: n.of, any: [...n.any] })) } : {}),
     })),
     signatureHex: bytesToHex(sig),
   }
@@ -1302,9 +1303,9 @@ export async function verifySignInWithHome(
       return { ok: false, reason: 'agent_delegation_invalid' }
     }
 
-    // Validate every power via `powerProblem(p, 'lends')` (validates `only`, refuses `modes`, roles, wrong `who`/`from`, etc.)
+    // Validate every power via `chainPowerProblem(p, 'lends')` (validates `only`, refuses `modes`, roles, wrong `who`/`from`, etc.)
     for (const p of link.powers) {
-      if (powerProblem(p, 'lends') !== null) return { ok: false, reason: 'invalid_power' }
+      if (chainPowerProblem(p, 'lends') !== null) return { ok: false, reason: 'invalid_power' }
       if (p.until !== undefined && p.until <= link.issuedAtMs) {
         return { ok: false, reason: 'agent_delegation_invalid' }
       }

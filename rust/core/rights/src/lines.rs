@@ -14,7 +14,7 @@ use alloc::{rc::Rc, vec::Vec};
 use chronolog_grants::{self as grants, Line, Link, MAX_LOANS};
 use core::cmp::Reverse;
 
-/// So many lines are kept of one power and number of loans, and of one lender for a loan of all that they have, where lines differ by their laws (`Sought::laws`) or narrowings.
+/// So many lines are kept of one power and number of loans, and of one lender for a loan of all that they have, where lines differ by their laws (`Sought::laws`) or conditions.
 pub const MAX_LINES: usize = 64;
 #[cfg(test)]
 std::thread_local! {
@@ -24,10 +24,10 @@ std::thread_local! {
 /// In place of a power's id: what everybody has for themselves.
 const NO_POWER: Id = [0; 32];
 
-/// Which narrowings a line may have to count (`Power::only`).
+/// Which conditions a line may have to count (`Power::only`), narrowings and counts of uses alike.
 #[derive(Clone, Copy)]
 pub enum Narrowed<'a> {
-    /// Those of the kinds that whoever asks reads.
+    /// Those of the kinds that whoever asks reads. Whoever takes the uses reads `COUNTED`.
     Read(&'a [Vec<u8>]),
     /// Those that what is given has too.
     Kept(&'a [Rc<Narrowing>]),
@@ -35,7 +35,7 @@ pub enum Narrowed<'a> {
     Any,
 }
 impl Narrowed<'_> {
-    /// Nobody reads any kind: a narrowed line doesn't count.
+    /// Nobody reads any kind: a line with conditions doesn't count.
     pub const NONE: Self = Narrowed::Read(&[]);
     fn takes(&self, p: &Power) -> bool {
         p.only.iter().all(|n| match self {
@@ -84,7 +84,7 @@ pub struct Chain {
     /// Who lent, the first of them in front.
     pub lenders: Vec<Who>,
     pub laws: Vec<Id>,
-    /// The narrowings of all its powers, each once: it lets do what all of them let.
+    /// The conditions of all its powers, each once: it lets do what all of them let.
     pub only: Vec<Rc<Narrowing>>,
     /// Its last power says the word itself, and not only by `*`.
     named: bool,
@@ -101,11 +101,15 @@ impl Chain {
     pub fn tie(&self) -> Id {
         if self.line.loans == 0 && self.line.tied { self.tie } else { self.last() }
     }
-    /// Which one is used if several do: given before lent, untied before tied, with fewer loans, for longer, then by the ids.
+    /// Whether something is used up by it.
+    fn is_counted(&self) -> bool {
+        self.only.iter().any(|n| n.of == COUNTED)
+    }
+    /// Which one is used if several do: those that count no uses first, given before lent, untied before tied, with fewer loans, for longer, then by the ids.
     #[allow(clippy::type_complexity)] // an order, field by field
-    pub fn rank(&self) -> (bool, bool, u8, Reverse<i64>, Reverse<u8>, bool, Depth, &[Id]) {
+    pub fn rank(&self) -> (bool, bool, bool, u8, Reverse<i64>, Reverse<u8>, bool, Depth, &[Id]) {
         let l = &self.line;
-        (l.loans > 0, l.tied, l.loans, Reverse(l.until), Reverse(l.left), !l.governs, l.first, &self.links[..])
+        (self.is_counted(), l.loans > 0, l.tied, l.loans, Reverse(l.until), Reverse(l.left), !l.governs, l.first, &self.links[..])
     }
     fn link(h: &Has) -> Link {
         let p = &h.power;
@@ -155,11 +159,11 @@ impl Chain {
     }
     /// By which those come first that are left out last, where there are too many.
     #[allow(clippy::type_complexity)] // an order, field by field
-    fn order(&self) -> (Reverse<i64>, usize, usize, (bool, bool, u8, Reverse<i64>, Reverse<u8>, bool, Depth, &[Id])) {
+    fn order(&self) -> (Reverse<i64>, usize, usize, (bool, bool, bool, u8, Reverse<i64>, Reverse<u8>, bool, Depth, &[Id])) {
         // Those that last longest first, or lines that have lapsed would crowd out one that hasn't
         (Reverse(self.line.until), self.only.len(), self.laws.len(), self.rank())
     }
-    /// Whether there may be no end of such lines: laws or narrowings keep them apart.
+    /// Whether there may be no end of such lines: laws or conditions keep them apart.
     fn is_apart(&self, s: &Sought) -> bool {
         s.laws || !self.only.is_empty()
     }
@@ -176,7 +180,7 @@ pub fn is_full(lines: &[Chain]) -> bool {
 
 /// Of somebody's lines those that say something where all of them are followed by one loan, in whatever powers they end: then that loan is the last of each, and what a line
 /// can't do that another can it can't do after it either (`grants::at_least`). So somebody with a thousand powers who lent a thousand times by all that they have makes no
-/// million lines: what is left differs by where it was given, its end, and how far it goes. At most `MAX_LINES` where laws or narrowings keep them apart. By the same order as in `best`.
+/// million lines: what is left differs by where it was given, its end, and how far it goes. At most `MAX_LINES` where laws or conditions keep them apart. By the same order as in `best`.
 fn of_all<'c>(lines: &'c [Chain], s: &Sought) -> Vec<&'c Chain> {
     let mut all: Vec<&Chain> = lines.iter().collect();
     sort_by(&mut all, |a, b| a.order().cmp(&b.order()));

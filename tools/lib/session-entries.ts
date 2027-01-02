@@ -146,6 +146,11 @@ const later = [
     inputs: /^packages\/peer-session\/src\/(?:log-session-(?:member-code|closings|places|presence|tags)|pair-keys|vote-spread|vote-closings?|place-(?:histories|voter)|topic-histories|voting-periods|member-(?:groups|call)|agreement|vote-agreements)\.ts$/u,
   },
   {
+    // Why something is refused: asked for now and then
+    entries: ['index', 'browser', 'worker', 'log-service', 'log-client'],
+    inputs: /^packages\/peer-session\/src\/(?:log-application-why|authority-(?:refusals|trials))\.ts$/u,
+  },
+  {
     // A page's tab takes no part in the log by itself
     entries: ['browser'],
     inputs: /^packages\/peer-session\/src\/(?:log-service-(?!client\.|handler\.|requests\.)[a-z-]+|log-application(?:-[a-z-]+)?)\.ts$/u,

@@ -70,7 +70,7 @@ export function endsIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, doma
     for (const [cap, target] of asked) {
       const until = rightUntil(state, who, cap, target)
       if (until !== NEVER && until !== NOT_HELD) ends.add(until)
-      // Of what they have narrowed each line: one that lasts longer may be for something else
+      // Of what they have under conditions each line: one that lasts longer may be for something else
       if (kinds.length > 0) for (const line of viaOf(state, who, cap, target, 0, kinds)) if (line.until > until && line.until !== NEVER) ends.add(line.until)
     }
   }

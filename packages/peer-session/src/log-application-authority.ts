@@ -9,15 +9,21 @@ import { onlyHere, ruleStatement } from './log-session-rules.js'
 import type { TopicOptions } from './log-session-types.js'
 import type { AuthorityFactResult, LogSession, RuleAsks, SetReducerParams, SubmitAuthorityOptions } from './log-session.js'
 import type { OwnersKey } from './signer-steps.js'
+import type { Lacks } from '@chronolog/kernel'
 
 /** The rules of the log don't take a change of its authority. */
 export class ChangeRefused extends Error {
-  constructor(readonly code: string, readonly reason: string) { super(`${code}: ${reason}`) }
+  /** The right that its author lacks, where it is refused for that. `app.why(error)` says who could give it. */
+  readonly lacks?: Pick<Lacks, 'word' | 'at'>
+  constructor(readonly code: string, readonly reason: string, lacks?: Pick<Lacks, 'word' | 'at'>) {
+    super(`${code}: ${reason}`)
+    if (lacks !== undefined) this.lacks = lacks
+  }
 }
 
 /** The same of an answer, with whose agreement it takes (`RuleAsksError`). */
-function refusalOf(res: { readonly code: string; readonly reason?: unknown } & RuleAsks): ChangeRefused {
-  const { rules, together, assertions } = res, err = new ChangeRefused(res.code, typeof res.reason === 'string' ? res.reason : '')
+function refusalOf(res: { readonly code: string; readonly reason?: unknown; readonly lacks?: Pick<Lacks, 'word' | 'at'> } & RuleAsks): ChangeRefused {
+  const { rules, together, assertions } = res, err = new ChangeRefused(res.code, typeof res.reason === 'string' ? res.reason : '', res.lacks)
   return res.code !== 'AUTHORITY_RULE_ASKS' ? err : Object.assign(err, { rules: rules ?? [], assertions: assertions ?? [], ...(together === undefined ? {} : { together }) })
 }
 

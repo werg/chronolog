@@ -1,11 +1,11 @@
 /**
- * Standing Agent Power Chains over `@chronolog/authority` (`Power`, `powerProblem`, `ChainRights` / `rights.wasm`).
+ * Standing Agent Power Chains over `@chronolog/authority` (`Power`, `chainPowerProblem`, `ChainRights` / `rights.wasm`).
  *
  * One delegation model shared with Chronolog logs:
  *   - `StandingParent`: `named` (verified live against the Roll — human may be offline), `zk_pseudonym`
  *     (keyless STARK `ZkFacetCredential`), or `vouched` (trusted ML-DSA-65 vouch issuer).
  *   - `SignedAgentPowerLink`: domain-separated (`chronolog/agent-power-link/v1:`) loan link carrying
- *     Chronolog `Power[]` (`who: '@guest'`, `from: 'me'`, validated with `powerProblem(p, 'lends')`),
+ *     Chronolog `Power[]` (`who: '@guest'`, `from: 'me'`, validated with `chainPowerProblem(p, 'lends')`),
  *     plus append-only offline self-rotations (`rekeys`).
  *   - `SignedAgentRekey`: dual-signed self-rekey (`chronolog/agent-rekey/v1:` + `chronolog/agent-rekey-accept/v1:`)
  *     preserving `agentAccountId` while retiring the old key. It names the helpers of the old key that go on (`keeps`):
@@ -25,7 +25,8 @@ import {
   isSigningPublicKeyHex,
   MAX_LOANS,
   MLDSA65_PUBLIC_KEY_BYTES,
-  powerProblem,
+  chainPowerProblem,
+  narrowingsOf,
   type Place,
   type Power,
   type RowId,
@@ -493,7 +494,7 @@ export function verifyAgentRekey(rekey: SignedAgentRekey, nowMs?: number): boole
 
 /**
  * Sign one link of a `StandingAgentChain` (Link 0 from a `StandingParent`, or Link 1..7 from `{ powerIdHex }`).
- * Every power is validated with `powerProblem(p, 'lends')` (`who: '@guest'`, `from: 'me'`, supports `only` narrowings, no `modes`, no roles).
+ * Every power is validated with `chainPowerProblem(p, 'lends')` (`who: '@guest'`, `from: 'me'`, supports `only` narrowings, no `modes`, no roles).
  */
 export function signAgentPowerLink(params: {
   readonly issuerKey: MlDsaKeyPair
@@ -520,7 +521,7 @@ export function signAgentPowerLink(params: {
   }
   for (let i = 0; i < params.powers.length; i++) {
     const p = params.powers[i]!
-    const problem = powerProblem(p, 'lends')
+    const problem = chainPowerProblem(p, 'lends')
     if (problem !== null) throw new Error(`AGENT_LINK: powers[${i}]: ${problem}`)
     if (p.until !== undefined && p.until <= issuedAtMs) {
       throw new Error(`AGENT_LINK: powers[${i}].until must be after issuedAtMs`)
@@ -572,7 +573,7 @@ export function signAgentPowerLink(params: {
       may: [...p.may],
       ...(p.except !== undefined ? { except: [...p.except] } : {}),
       ...(p.laws !== undefined ? { laws: [...p.laws] } : {}),
-      ...(p.only !== undefined ? { only: p.only.map(n => ({ of: n.of, any: [...n.any] })) } : {}),
+      ...(p.only !== undefined ? { only: narrowingsOf(p.only).map(n => ({ of: n.of, any: [...n.any] })) } : {}),
     })),
     issuedAtMs,
   }
@@ -662,7 +663,7 @@ export function verifyAgentPowerLinkSignature(
     return { ok: false, reason: 'agent_delegation_invalid' }
   }
   for (const p of link.powers) {
-    if (powerProblem(p, 'lends') !== null) return { ok: false, reason: 'invalid_power' }
+    if (chainPowerProblem(p, 'lends') !== null) return { ok: false, reason: 'invalid_power' }
   }
   if (
     !isSigningPublicKeyHex(link.issuerPublicKeyHex)
@@ -797,7 +798,7 @@ export function evaluateStandingAgentChain(
   // The ids encode the powers, so their shapes are checked first
   for (const [i, link] of chain.links.entries()) {
     for (const [j, p] of link.powers.entries()) {
-      const problem = powerProblem(p, 'lends')
+      const problem = chainPowerProblem(p, 'lends')
       if (problem !== null) throw new Error(`CHAIN_POWER_INVALID: links[${i}].powers[${j}]: ${problem}`)
     }
   }

@@ -6,7 +6,7 @@ import { blake3Sync, bytesToHex, hexToBytes, takeOldest, utf8 } from '@chronolog
 import { accountSubject, NOT_HELD, PAGE, RUNTIME_CAPABILITIES } from './model.js'
 import { askRights, latin, type RightsEdits, type RightsRows } from './rights-module.js'
 import { wayTo, type Place } from './place.js'
-import { narrowingOrder, type Narrowing } from './power.js'
+import { conditionOrder, COUNTED, isUses, type CountedUses, type Narrowing, type Uses } from './power.js'
 import type { RowId } from './rule.js'
 
 export { NOT_HELD }
@@ -59,6 +59,8 @@ export function placeOf(target: string): string {
 /** A place of a rule as rows have it: a character for each byte. */
 export const placeKey = (place: Place): string => latin(utf8(place))
 
+/** For whom uses are counted, by its number in a row. */
+const EACH: readonly ('key' | 'person' | undefined)[] = [undefined, 'key', 'person']
 const number32 = (n: number): string => String.fromCharCode(n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24)
 
 /** Bytes that only grow, a character each. */
@@ -76,7 +78,7 @@ export class Pack {
   words(words: readonly number[]): this { this.u16(words.length); for (const word of words) this.u32(word); return this }
   /** A name of whatever signs. */
   text8(s: string): this { return this.name(latin(utf8(s))) }
-  /** The kinds of narrowings that whoever asks reads. */
+  /** The kinds of conditions that whoever asks reads. */
   reads(kinds: readonly string[]): this { this.u16(kinds.length); for (const kind of kinds) this.text8(kind); return this }
   /** Whose people are asked first. */
   from(place: Place | undefined): this { return place === undefined ? this.u8(0) : this.u8(1).name(placeKey(place)) }
@@ -102,18 +104,21 @@ class Unpack {
   id(): RowId { this.at += 32; return bytesToHex(this.bytes.subarray(this.at - 32, this.at)) }
   ids(): readonly RowId[] { return Array.from({ length: this.u16() }, () => this.id()) }
   text8(): string { const n = this.u16(); this.at += n; return TEXT.decode(this.bytes.subarray(this.at - n, this.at)) }
-  narrowings(): readonly Narrowing[] {
-    return Array.from({ length: this.u16() }, () => {
+  conditions(): readonly RowCondition[] {
+    return Array.from({ length: this.u16() }, (): RowCondition => {
       const of = this.text8(), any: string[] = [], size = this.u16(), end = this.at + size
+      if (of === COUNTED) { const n = this.i64(), per = this.i64(), each = EACH[this.u8()]; return { n, ...(per === 0 ? {} : { per }), ...(each === undefined ? {} : { each }), id: this.id() } }
       while (this.at < end) any.push(this.text8())
       return { of, any }
-    }).sort(narrowingOrder)
+    }).sort(conditionOrder)
   }
   party(): Party { const kind = this.u8(); return String.fromCharCode(kind) + this.raw(kind === 1 ? 4 : 32) }
 }
 
 // ---- rows ----
 
+/** A condition as rows have it. */
+export type RowCondition = Narrowing | CountedUses
 /** What lets somebody do something, as rows have it: names of words as numbers, and roles written out (`Power` of `power.ts` says what each part means). */
 export interface RowPower {
   readonly who: Party
@@ -134,7 +139,7 @@ export interface RowPower {
   readonly from?: RowId
   readonly tied: boolean
   readonly laws: readonly string[]
-  readonly only: readonly Narrowing[]
+  readonly only: readonly RowCondition[]
 }
 /** Somebody or a set: what they are, where they were let in, the sets they are in, and the powers that name them. */
 export interface PartyRow {
@@ -219,7 +224,8 @@ const ALL = 1, ME = 2, FROM = 4, TIED = 8, ENDS = 16, ROLE = 32
  * lender = with flag 2 or 4
  * from   = with flag 4
  * laws   = n u16, then n hashes (32 each, ascending)
- * only   = n u16, then n of: the kind (size u16, UTF-8), and the size (u16) of all its values, which are as the kind
+ * only   = n u16, then n of: the kind (size u16, UTF-8), and the size (u16) of all its values, which are as the kind. Or for uses an empty kind, and 49 (u16): n u64, per u64 (0: in all),
+ *          each u8 (0: all together, 1: each key, 2: each person), and the id under which they are counted (32)
  * ```
  */
 export function packPower(p: RowPower): string {
@@ -230,10 +236,11 @@ export function packPower(p: RowPower): string {
   out.name(p.place).raw(p.lender ?? '')
   if (p.from !== undefined) out.id(p.from)
   out.ids([...p.laws].sort()).u16(p.only.length)
-  for (const { of, any } of [...p.only].sort(narrowingOrder)) {
+  for (const c of [...p.only].sort(conditionOrder)) {
     const values = new Pack()
-    for (const value of any) values.text8(value)
-    out.text8(of).name(values.text())
+    if (isUses(c)) values.u64(c.n).u64(c.per ?? 0).u8(EACH.indexOf(c.each)).id(c.id)
+    else for (const value of c.any) values.text8(value)
+    out.text8(isUses(c) ? COUNTED : c.of).name(values.text())
   }
   return out.text()
 }
@@ -323,7 +330,7 @@ export interface RightsChange {
 const WHY = ['ok', 'door', 'gives', 'takes', 'rule', 'voice', 'theirs', 'enter', 'nobody', 'few', 'above', 'lent', 'tied', 'laws', 'only'] as const
 /**
  * Why a change is refused, of whom, for which word and where (`Why` in `gained.rs`). `lent`: its author has that only as a loan, or as what may not be passed on. `tied`: by a tied
- * loan something would stay. `laws`: what they have it by asks for laws that are left out. `only`: they have it narrowed alone, and what they do by it isn't.
+ * loan something would stay. `laws`: what they have it by asks for laws that are left out. `only`: they have it under conditions alone, and what they do by it isn't under the same.
  */
 export interface RightsRefusal { readonly why: Exclude<(typeof WHY)[number], 'ok'>; readonly party: Party | null; readonly word: number; readonly place: string }
 /** What is said of a change. `refused`: no agreement would let its author make it. Else the rules that have to be met besides those that are, by place from `/` down and then by id: without any it is theirs to make. `used`: the powers that they do it by, of each the whole line, ascending (`Made.by`). */
@@ -367,8 +374,8 @@ export interface Via {
   readonly head: Party | null
   /** All laws on the line, ascending. */
   readonly laws: readonly string[]
-  /** All narrowings on the line, each once, as on a power (`narrowingOrder`). */
-  readonly only: readonly Narrowing[]
+  /** All conditions on the line, each once, as on a power (`conditionOrder`). */
+  readonly only: readonly RowCondition[]
 }
 /** From where on somebody has a word: the lowest place of a line, until when they have it there, and the place where the line begins. */
 export interface Source { readonly place: string; readonly until: number; readonly first: string }
@@ -376,6 +383,22 @@ export interface Source { readonly place: string; readonly until: number; readon
 /** An `agree` of a rule at a time: the rule with its place, and which of its ways it is. It need not be in force, but whom it names have to be in its sets. */
 export interface Poll { readonly place: string; readonly rule: RowRule; readonly way: number; readonly at: number }
 const packPoll = (out: Pack, { place, rule, way, at }: Poll): Pack => { const row = packRules([rule]); return out.name(place).u64(at).u8(way).u32(row.length).raw(row) }
+
+/** What a counter of uses stands at: how many there were in the last period in which there were any (`period`, 0 where they are counted in all). */
+export interface Counter { readonly period: number; readonly used: number }
+const NOTHING: RightsRows = { get: () => undefined, list: () => [] }
+/**
+ * Take one use, dated `atMs`, from every counter of a line (`Via.only`), or from none: what they stand at then, or from when on there is room, null where waiting doesn't help.
+ * A date before the period of a counter counts in that period. It looks at no row.
+ */
+export function takeUse(line: readonly { readonly uses: Uses; readonly counter: Counter }[], atMs: number): { readonly counters: readonly Counter[] } | { readonly again: number | null } {
+  const question = new Pack().u8(14).u64(atMs).u16(line.length)
+  for (const { uses, counter } of line) question.u64(uses.n).u64(uses.per ?? 0).u64(counter.period).u64(counter.used)
+  const said = new Unpack(askRights(NOTHING, question.bytes()).said)
+  if (said.u8() === 1) return { counters: line.map(() => ({ period: said.i64(), used: said.i64() })) }
+  const again = said.i64()
+  return { again: again < 0 ? null : again }
+}
 
 export class Rights {
   /** Answers to come by again. They are ends, not whether somebody may now, so they hold at every time. */
@@ -391,7 +414,7 @@ export class Rights {
     return answer
   }
   // `by`, wherever somebody is asked about: the powers that they go by, and no others. None: by any
-  // `reads`: the kinds of narrowings that whoever asks reads and goes by (`Power.only`). A line with any other doesn't count, and without `reads` none that is narrowed
+  // `reads`: the kinds of conditions that whoever asks reads and goes by (`Power.only`), `COUNTED` if they take the uses. A line with any other doesn't count, and without `reads` none with conditions
 
   /** Until when somebody may do this there (`NEVER`: no end), or `NOT_HELD`. Where a rule takes the agreement of several, as if they had agreed (as all but `may`, `gained` and `change`). */
   until(who: Subject, word: number, place: string, by: readonly RowId[] = [], reads: readonly string[] = []): number {
@@ -401,11 +424,11 @@ export class Rights {
   words(who: Subject, place: string, by: readonly RowId[] = [], reads: readonly string[] = []): ReadonlyMap<number, number> {
     return this.#ask(packSubject(new Pack().u8(5), who, by).name(place).reads(reads), said => { const out = new Map<number, number>(); while (said.more) out.set(said.u32(), said.i64()); return out })
   }
-  /** By which lines somebody may do this there at a time, in the order in which they are used: given before lent, untied before tied, fewer loans, longer, then by id. */
+  /** By which lines somebody may do this there at a time, in the order in which they are used: what counts no uses first, given before lent, untied before tied, fewer loans, longer, then by id. */
   via(who: Subject, word: number, place: string, at: number, by: readonly RowId[] = [], reads: readonly string[] = []): readonly Via[] {
     return this.#ask(packSubject(new Pack().u8(6), who, by).u32(word).name(place).u64(at).reads(reads), said => Array.from({ length: said.u16() }, () => {
       const id = said.id(), until = said.i64(), first = said.name(), loans = said.u8(), tied = said.u8() === 1, head = said.u8() === 1 ? said.party() : null
-      return { id, until, first, loans, tied, head, links: said.ids(), laws: said.ids(), only: said.narrowings() }
+      return { id, until, first, loans, tied, head, links: said.ids(), laws: said.ids(), only: said.conditions() }
     }))
   }
   /** Every place from which on somebody has a word. What is lent is theirs from the lowest place on its line on, be that the loan's or one of whoever lent. */

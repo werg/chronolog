@@ -523,8 +523,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     }
   }
   const query = <T>(topic: string, input: unknown = null) => call<T>('query', topic, input)
-  // Each sends its arguments as they are
-  const plain = Object.fromEntries(Object.keys(PLAIN).map(method => [method, (...args: unknown[]) => call(method, ...args)])) as unknown as Omit<PlainCalls, 'results'> & Pick<RemoteLogApplication, 'results'>
+  // Each sends its arguments as they are. An error loses on the way what it says besides its message, which `why` goes by
+  const sent = (arg: unknown): unknown => (arg instanceof Error ? { code: (arg as { readonly code?: unknown }).code, message: arg.message, ...errorDetails(arg) } : arg)
+  const plain = Object.fromEntries(Object.keys(PLAIN).map(method => [method, (...args: unknown[]) => call(method, ...args.map(sent))])) as unknown as Omit<PlainCalls, 'results'> & Pick<RemoteLogApplication, 'results'>
 
   type OpenedRemoteBranch = Pick<LogBranch, 'domain' | 'shared' | 'persisted' | 'persistId' | 'genesis' | 'logId' | 'pending'> & { id: number }
   const wrapRemoteBranch = (opened: OpenedRemoteBranch): RemoteLogBranch => {
