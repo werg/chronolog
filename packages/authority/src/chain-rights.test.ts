@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { evaluatePowers, type ChainPowerLink, type DeclaredWords } from './chain-rights.js'
+import { evaluatePowers, isMeant, type ChainPowerLink, type DeclaredWords, type Narrowing } from './chain-rights.js'
 import { GUEST, NEVER, NOT_HELD } from './model.js'
 import { MAX_LOANS, type Power } from './power.js'
 
@@ -31,25 +31,30 @@ const NAMLU_WORDS: DeclaredWords = {
 describe('ChainRights over rights.wasm', () => {
   const t0 = 1_700_000_000_000
 
-  it('lets powerProblem refuse Power.only, Power.modes, roles, and malformed powers without workaround', () => {
-    const withOnly = { ...lend(['space.select'], 'space/1'), only: { tables: ['posts'] } } as unknown as Power
+  it('lets powerProblem refuse Power.modes, malformed Power.only, roles, and malformed powers', () => {
+    const badOnly = { ...lend(['space.select'], 'space/1'), only: { tables: ['posts'] } } as unknown as Power
+    const emptyOnly = { ...lend(['space.select'], 'space/1'), only: [] } as unknown as Power
+    const upperKindOnly = { ...lend(['space.select'], 'space/1'), only: [{ of: 'Path', any: ['docs'] }] } as unknown as Power
+    const unsortedOnly = { ...lend(['space.select'], 'space/1'), only: [{ of: 'path', any: ['b', 'a'] }] } as unknown as Power
     const withModes = { ...lend(['space.select'], 'space/1'), modes: ['supervised'] } as unknown as Power
-    const rootWithOnly = { ...give(['space.select'], 'space/1'), only: { tables: ['posts'] } } as unknown as Power
+    const rootBadOnly = { ...give(['space.select'], 'space/1'), only: { tables: ['posts'] } } as unknown as Power
     const rootWithRole = give(['role:writer'], '/')
 
     expect(() => evaluatePowers({
       rootWho: 'alice',
-      rootPowers: [rootWithOnly],
+      rootPowers: [rootBadOnly],
       links: [],
       declaredWords: NAMLU_WORDS,
     })).toThrow(/CHAIN_POWER_INVALID.*only/u)
 
-    expect(() => evaluatePowers({
-      rootWho: 'alice',
-      rootPowers: [give(['*'], '/')],
-      links: [{ who: 'agent-1', powers: [withOnly] }],
-      declaredWords: NAMLU_WORDS,
-    })).toThrow(/CHAIN_POWER_INVALID.*only/u)
+    for (const malformed of [badOnly, emptyOnly, upperKindOnly, unsortedOnly]) {
+      expect(() => evaluatePowers({
+        rootWho: 'alice',
+        rootPowers: [give(['*'], '/')],
+        links: [{ who: 'agent-1', powers: [malformed] }],
+        declaredWords: NAMLU_WORDS,
+      })).toThrow(/CHAIN_POWER_INVALID.*only/u)
+    }
 
     expect(() => evaluatePowers({
       rootWho: 'alice',
@@ -77,14 +82,16 @@ describe('ChainRights over rights.wasm', () => {
       links: [{ who: 'agent-1', powers: [give(['space.select'], 'space/1')] }],
     })).toThrow(/CHAIN_POWER_INVALID/u)
 
-    // `mayLend` refuses `only`, `modes`, empty arrays, and malformed powers
+    // `mayLend` refuses malformed `only`, `modes`, empty arrays, and malformed powers
     const root = evaluatePowers({
       rootWho: 'alice',
       rootPowers: [give(['*'], '/')],
       links: [],
       declaredWords: NAMLU_WORDS,
     })
-    expect(root.mayLend([withOnly], t0)).toBe(false)
+    expect(root.mayLend([badOnly], t0)).toBe(false)
+    expect(root.mayLend([emptyOnly], t0)).toBe(false)
+    expect(root.mayLend([upperKindOnly], t0)).toBe(false)
     expect(root.mayLend([withModes], t0)).toBe(false)
     expect(root.mayLend([], t0)).toBe(false)
   })
@@ -463,5 +470,145 @@ describe('ChainRights over rights.wasm', () => {
       ],
       declaredWords: NAMLU_WORDS,
     })).toThrow(/CHAIN_POWER_INVALID.*duplicate link id/u)
+  })
+
+  it('carries Power.only through lending without widening, counts nothing narrowed in plain queries, and reports lines from rights.wasm', () => {
+    const docs: Narrowing = { of: 'path', any: ['docs'] }
+    const docsHelp: Narrowing = { of: 'path', any: ['docs', 'help'] }
+    const docsSecret: Narrowing = { of: 'path', any: ['docs', 'secret'] }
+    const blog: Narrowing = { of: 'path', any: ['blog'] }
+    const hostA: Narrowing = { of: 'host', any: ['a.example'] }
+    const cmdRead: Narrowing = { of: 'command', any: ['read'] }
+
+    // 1. Refusals first: plain `can`, `until`, `via`, and `words` count NOTHING narrowed (including narrowed `write` and `*`)
+    const narrowedOnly = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['*'], '/', { only: [docs], until: t0 + 10_000 })],
+      links: [{ who: 'a0', powers: [lend(['write', 'space.select'], 'space/a', { until: t0 + 5_000 })] }],
+      declaredWords: NAMLU_WORDS,
+    })
+    expect(narrowedOnly.can('write', 'space/a', t0)).toBe(false)
+    expect(narrowedOnly.can('space.select', 'space/a', t0)).toBe(false)
+    expect(narrowedOnly.until('write', 'space/a')).toBe(NOT_HELD)
+    expect(narrowedOnly.until('space.select', 'space/a')).toBe(NOT_HELD)
+    expect(narrowedOnly.via('write', 'space/a', t0)).toEqual([])
+    expect(narrowedOnly.via('space.select', 'space/a', t0)).toEqual([])
+    expect(narrowedOnly.words('space/a', t0)).toEqual([])
+    // `only` refuses when any narrowing kind is unread, or when `atMs`/`reads` is invalid
+    expect(narrowedOnly.only('space.select', 'space/a', t0)).toEqual([])
+    expect(narrowedOnly.only('space.select', 'space/a', t0, [])).toEqual([])
+    expect(narrowedOnly.only('space.select', 'space/a', t0, ['host'])).toEqual([])
+    expect(() => narrowedOnly.only('space.select', 'space/a', t0, ['Path'])).toThrow(/reads/u)
+    expect(() => (narrowedOnly as unknown as { only(w: string, p: string): unknown }).only('space.select', 'space/a')).toThrow(/atMs/u)
+    // When 'path' is read, `only` reports the exact line from rights.wasm, `hasAnyAt` is true, and `maxUntil` clamps to 5_000
+    const lines0 = narrowedOnly.only('space.select', 'space/a', t0, ['path'])
+    expect(lines0).toEqual([[docs]])
+    expect(isMeant(lines0, { path: 'docs' })).toBe(true)
+    expect(isMeant(lines0, { path: 'blog' })).toBe(false)
+    expect(isMeant(lines0, {})).toBe(false)
+    expect(narrowedOnly.hasAnyAt('space/a', t0)).toBe(true)
+    expect(narrowedOnly.hasAnyAt('space/b', t0)).toBe(false)
+    expect(narrowedOnly.hasAnyAt('space/a', t0 + 5_001)).toBe(false)
+    expect(narrowedOnly.maxUntil([lend(['space.select'], 'space/a', { until: t0 + 99_000 })])).toBe(t0 + 5_000)
+
+    // 2. Lending across 4 hops NEVER widens: omitting `only`, listing extra values, or switching to disjoint values
+    const multiHop = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['space.select'], 'space/a', { only: [docsHelp] })],
+      links: [
+        { who: 'a0', powers: [lend(['space.select'], 'space/a')] }, // omits `only` — cannot drop root's narrowing
+        { who: 'a1', powers: [lend(['space.select'], 'space/a', { only: [docsSecret] })] }, // tries to add `'secret'`
+        { who: 'a2', powers: [lend(['space.select'], 'space/a', { only: [hostA] })] }, // adds second kind `'host'`
+        { who: 'a3', powers: [lend(['space.select'], 'space/a', { only: [cmdRead] })] }, // adds third kind `'command'`
+      ],
+      declaredWords: NAMLU_WORDS,
+    })
+    expect(multiHop.can('space.select', 'space/a', t0)).toBe(false)
+    // Missing any of the 3 accumulated kinds returns `[]`
+    expect(multiHop.only('space.select', 'space/a', t0, ['path'])).toEqual([])
+    expect(multiHop.only('space.select', 'space/a', t0, ['path', 'host'])).toEqual([])
+    expect(multiHop.only('space.select', 'space/a', t0, ['command', 'host'])).toEqual([])
+    const all3 = multiHop.only('space.select', 'space/a', t0, ['command', 'host', 'path'])
+    expect(all3).toHaveLength(1)
+    expect(all3[0]).toEqual([cmdRead, hostA, docsHelp, docsSecret])
+    expect(isMeant(all3, { command: 'read', host: 'a.example', path: 'docs' })).toBe(true)
+    expect(isMeant(all3, { command: 'read', host: 'a.example', path: 'secret' })).toBe(false)
+    expect(isMeant(all3, { command: 'read', host: 'a.example', path: 'help' })).toBe(false)
+    expect(isMeant(all3, { command: 'write', host: 'a.example', path: 'docs' })).toBe(false)
+    expect(isMeant(all3, { command: 'read', host: 'b.example', path: 'docs' })).toBe(false)
+
+    // Disjoint child narrowing leaves no value meant
+    const disjoint = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['space.select'], 'space/a', { only: [docs] })],
+      links: [{ who: 'a0', powers: [lend(['space.select'], 'space/a', { only: [blog] })] }],
+      declaredWords: NAMLU_WORDS,
+    })
+    const disjointLines = disjoint.only('space.select', 'space/a', t0, ['path'])
+    expect(isMeant(disjointLines, { path: 'docs' })).toBe(false)
+    expect(isMeant(disjointLines, { path: 'blog' })).toBe(false)
+
+    // 3. `mayLend` allows narrowing a plain or narrowed power, and still refuses unheld words, places, lends: 0, lend: 'once'/'never', PAGE_WORDS, device
+    const plainParent = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['*'], '/')],
+      links: [],
+      declaredWords: NAMLU_WORDS,
+    })
+    expect(plainParent.mayLend([lend(['space.select'], 'space/a', { only: [docs] })], t0)).toBe(true)
+    expect(plainParent.mayLend([lend(['catalog.publish'], 'catalog', { only: [docs] })], t0)).toBe(true)
+    expect(plainParent.mayLend([lend(['namlu.privileged'], '/', { only: [docs] })], t0)).toBe(false)
+    for (const forbidden of ['vouch', 'enter', 'host', 'device']) {
+      expect(plainParent.mayLend([lend([forbidden], '/', { only: [docs] })], t0)).toBe(false)
+    }
+
+    const narrowedParent = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['catalog.publish', 'space.select'], 'space/a', { only: [docs] })],
+      links: [{ who: 'a0', powers: [lend(['catalog.publish', 'space.select'], 'space/a', { only: [hostA] })] }],
+      declaredWords: NAMLU_WORDS,
+    })
+    expect(narrowedParent.mayLend([lend(['space.select'], 'space/a', { only: [cmdRead] })], t0)).toBe(true)
+    expect(narrowedParent.mayLend([lend(['space.select'], 'space/b', { only: [cmdRead] })], t0)).toBe(false)
+    expect(narrowedParent.mayLend([lend(['space.delete'], 'space/a', { only: [cmdRead] })], t0)).toBe(false)
+    expect(narrowedParent.mayLend([lend(['catalog.publish'], 'space/a', { only: [cmdRead] })], t0)).toBe(false) // `lend: 'once'`
+
+    // 4. Plain power yields `[[]]`, alternative narrowed lines work as disjunction, and plain expiring leaves only the narrowed line
+    const alternatives = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [
+        give(['write'], 'space/a'),
+        give(['space.select'], 'space/a', { until: t0 + 1_000 }), // plain, expires early
+        give(['space.select'], 'space/a', { until: t0 + 5_000, only: [docs] }),
+        give(['space.select'], 'space/a', { until: t0 + 5_000, only: [hostA, blog] }),
+      ],
+      links: [{ who: 'a0', powers: [lend(['write', 'space.select'], 'space/a')] }],
+      declaredWords: NAMLU_WORDS,
+    })
+    expect(alternatives.can('write', 'space/a', t0)).toBe(true)
+    expect(alternatives.only('write', 'space/a', t0, [])).toEqual([[]])
+    // Before t0 + 1_000: plain `space.select` holds
+    expect(alternatives.can('space.select', 'space/a', t0)).toBe(true)
+    expect(alternatives.only('space.select', 'space/a', t0, [])).toEqual([[]])
+    // After t0 + 1_000: plain `space.select` expired, narrowed alternatives remain!
+    expect(alternatives.can('space.select', 'space/a', t0 + 2_000)).toBe(false)
+    expect(alternatives.only('space.select', 'space/a', t0 + 2_000, [])).toEqual([])
+    expect(alternatives.only('space.select', 'space/a', t0 + 2_000, ['path'])).toEqual([[docs]])
+    const both = alternatives.only('space.select', 'space/a', t0 + 2_000, ['host', 'path'])
+    expect(both).toHaveLength(2)
+    expect(isMeant(both, { path: 'docs' })).toBe(true)
+    expect(isMeant(both, { path: 'blog' })).toBe(false)
+    expect(isMeant(both, { host: 'a.example', path: 'blog' })).toBe(true)
+    expect(isMeant(both, { host: 'b.example', path: 'blog' })).toBe(false)
+    // Querying an undeclared app word via `only` on a narrowed `*` chain succeeds without mutating `words()`
+    const narrowedStar = evaluatePowers({
+      rootWho: 'alice',
+      rootPowers: [give(['*'], '/', { only: [docs] })],
+      links: [{ who: 'a0', powers: [lend(['*'], 'space/a')] }],
+      declaredWords: NAMLU_WORDS,
+    })
+    expect(narrowedStar.can('unknown.op', 'space/a', t0)).toBe(false)
+    expect(narrowedStar.only('unknown.op', 'space/a', t0, ['path'])).toEqual([[docs]])
+    expect(narrowedStar.words('space/a', t0)).toEqual([])
   })
 })

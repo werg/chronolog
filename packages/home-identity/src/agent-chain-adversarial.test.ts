@@ -16,9 +16,11 @@ import {
   GUEST,
   hexToBytes,
   HomeIdentity,
+  isMeant,
   linkPowerIdHex,
   markToUuid,
   MembershipRoll,
+  NOT_HELD,
   rollSubjectCommitment,
   signAgentPowerLink,
   signAgentRekey,
@@ -35,6 +37,7 @@ import {
   type HomeSignInChallenge,
   type MlDsaKeyPair,
   type NamedStandingParent,
+  type Narrowing,
   type Power,
   type RevocationQuery,
   type SignedAgentPowerLink,
@@ -876,7 +879,7 @@ describe('attacks on standing agent chains', () => {
 
     // Standing chain with non-function truthy `isRevoked` is refused
     const standingLink = signAgentPowerLink({ issuerKey: issuer, parent, agentPublicKey: agent.publicKey, label: 's', issuedAtMs: now - 1, powers: [lend(['read'], PLACE)] })
-    const fakeIsRevoked = { ...options, isRevoked: true as unknown as VerifySignInOptions['isRevoked'] }
+    const fakeIsRevoked = { ...options, isRevoked: true } as unknown as VerifySignInOptions
     expect(await verify(challenge({ maxAgentDelegationMs: null }), { version: 1, parent, links: [standingLink] }, agent, fakeIsRevoked)).toEqual({ ok: false, reason: 'standing_chain_requires_revocation_check' })
 
     // Oversized powers (> 64) on NamedSignInAssertion are rejected cleanly
@@ -970,6 +973,187 @@ describe('attacks on standing agent chains', () => {
     const namedSigned = signAgentSignIn({ challenge: chOrig, chain: { version: 1, parent: namedParent, links: [namedLink] }, agentKey: a0 })
     const namedOpts: VerifySignInOptions = { ...options, verifyNamedDevice: () => ({ validUntilMs: now + DAY }) }
     expect(await verifySignInWithHome({ ...chOrig, audience: AUDIENCE_ADMITTED }, namedSigned, namedOpts)).toEqual({ ok: false, reason: 'invalid_agent_signature' })
+  })
+
+  it('carries Power.only narrowings across links, credentials, and named sign-ins without widening or stripping', async () => {
+    const { now, issuer, parent, challenge, options } = setup()
+    const a0 = key('NarrowA0'), a1 = key('NarrowA1'), a2 = key('NarrowA2')
+    const docs: Narrowing = { of: 'path', any: ['docs'] }
+    const docsHelp: Narrowing = { of: 'path', any: ['docs', 'help'] }
+    const docsSecret: Narrowing = { of: 'path', any: ['docs', 'secret'] }
+    const blog: Narrowing = { of: 'path', any: ['blog'] }
+    const hostA: Narrowing = { of: 'host', any: ['a.example'] }
+
+    // 1. Refusals first: plain `can`/`via`/`until`/`words` count NOTHING narrowed (including narrowed `write`), and stripping `only` breaks signatures
+    const link0 = signAgentPowerLink({
+      issuerKey: issuer,
+      parent,
+      agentPublicKey: a0.publicKey,
+      label: 'narrow-0',
+      issuedAtMs: now - 3,
+      powers: [lend(['write', 'wiki.edit'], PLACE, { until: now + HOUR, only: [docsHelp] })],
+    })
+    const id0 = linkPowerIdHex(link0, parent)
+    const ch = challenge()
+    const signed0 = signAgentSignIn({ challenge: ch, chain: { version: 1, parent, links: [link0] }, agentKey: a0 })
+
+    // Stripping `only` off a signed link in transit breaks its ML-DSA-65 signature
+    const strippedPower: Power = lend(['write', 'wiki.edit'], PLACE, { until: now + HOUR })
+    const strippedChain: StandingAgentChain = { version: 1, parent, links: [{ ...link0, powers: [strippedPower] }] }
+    expect(await verifySignInWithHome(ch, { ...signed0, chain: strippedChain }, options)).toEqual({ ok: false, reason: 'agent_delegation_invalid' })
+
+    // Valid narrowed link0 verifies at PLACE (`hasAnyAt`), refuses plain `can` (including `write`), and exposes exact `rights.wasm` lines via `only`
+    const res0 = await verifySignInWithHome(ch, signed0, options)
+    expect(res0.ok).toBe(true)
+    if (res0.ok) {
+      expect(res0.identity.rights.can('write', PLACE, now)).toBe(false)
+      expect(res0.identity.rights.can('wiki.edit', PLACE, now)).toBe(false)
+      expect(res0.identity.rights.until('write', PLACE)).toBe(NOT_HELD)
+      expect(res0.identity.rights.via('wiki.edit', PLACE, now)).toEqual([])
+      expect(res0.identity.rights.words(PLACE, now)).toEqual([])
+      expect(res0.identity.rights.only('wiki.edit', PLACE, now, [])).toEqual([])
+      expect(res0.identity.rights.only('wiki.edit', PLACE, now, ['host'])).toEqual([])
+      expect(res0.identity.rights.only('wiki.edit', PLACE, now, ['path'])).toEqual([[docsHelp]])
+      expect(isMeant(res0.identity.rights.only('wiki.edit', PLACE, now, ['path']), { path: 'docs' })).toBe(true)
+      expect(isMeant(res0.identity.rights.only('wiki.edit', PLACE, now, ['path']), { path: 'secret' })).toBe(false)
+      expect(res0.identity.membershipValidUntilMs).toBe(now + HOUR)
+    }
+
+    // 2. Child dropping `only` or claiming wider/disjoint `only` NEVER widens across any number of links
+    const link1DropsOnly = signAgentPowerLink({
+      issuerKey: a0,
+      parent: { powerIdHex: id0 },
+      agentPublicKey: a1.publicKey,
+      label: 'drop-only',
+      issuedAtMs: now - 2,
+      powers: [lend(['wiki.edit'], PLACE, { until: now + DAY })],
+    })
+    const id1Drops = linkPowerIdHex(link1DropsOnly, id0)
+    const link2Widens = signAgentPowerLink({
+      issuerKey: a1,
+      parent: { powerIdHex: id1Drops },
+      agentPublicKey: a2.publicKey,
+      label: 'widen-only',
+      issuedAtMs: now - 1,
+      powers: [lend(['wiki.edit'], PLACE, { until: now + DAY, only: [hostA, docsSecret] })],
+    })
+    const resDeep = await verify(ch, { version: 1, parent, links: [link0, link1DropsOnly, link2Widens] }, a2, options)
+    expect(resDeep.ok).toBe(true)
+    if (resDeep.ok) {
+      expect(resDeep.identity.rights.can('wiki.edit', PLACE, now)).toBe(false)
+      expect(resDeep.identity.rights.only('wiki.edit', PLACE, now, ['path'])).toEqual([])
+      const deepLines = resDeep.identity.rights.only('wiki.edit', PLACE, now, ['host', 'path'])
+      expect(deepLines).toEqual([[hostA, docsHelp, docsSecret]])
+      expect(isMeant(deepLines, { host: 'a.example', path: 'docs' })).toBe(true)
+      expect(isMeant(deepLines, { host: 'a.example', path: 'secret' })).toBe(false)
+      expect(isMeant(deepLines, { host: 'a.example', path: 'help' })).toBe(false)
+      expect(isMeant(deepLines, { host: 'b.example', path: 'docs' })).toBe(false)
+      expect(resDeep.identity.membershipValidUntilMs).toBe(now + HOUR)
+    }
+
+    // Disjoint narrowing leaves nothing meant
+    const link1Disjoint = signAgentPowerLink({
+      issuerKey: a0,
+      parent: { powerIdHex: id0 },
+      agentPublicKey: a1.publicKey,
+      label: 'disjoint',
+      issuedAtMs: now - 2,
+      powers: [lend(['wiki.edit'], PLACE, { until: now + HOUR, only: [blog] })],
+    })
+    const resDisjoint = await verify(ch, { version: 1, parent, links: [link0, link1Disjoint] }, a1, options)
+    expect(resDisjoint.ok).toBe(true)
+    if (resDisjoint.ok) {
+      const lines = resDisjoint.identity.rights.only('wiki.edit', PLACE, now, ['path'])
+      expect(isMeant(lines, { path: 'docs' })).toBe(false)
+      expect(isMeant(lines, { path: 'blog' })).toBe(false)
+    }
+
+    // 3. Narrowed NamedSignInAssertion, NamedStandingParent (`verifyNamedDevice.powers`), and ZkPseudonymStandingParent cannot be stripped or widened
+    const roll = MembershipRoll.create('roll-adversarial-only')
+    const laptop = createDeviceIdentity('Laptop')
+    const aliceSalt = new Uint8Array(32).fill(9)
+    const alice = HomeIdentity.create({ homeLogId: 'home', accountId: ALICE, rollLogId: roll.rollLogId, seat: 0, primaryDevice: laptop, atMs: now })
+    roll.admitMember({
+      subjectCommitment: rollSubjectCommitment(ALICE, aliceSalt),
+      deviceKeyIdHex: laptop.homeSigning.keyIdHex,
+      changingDigest: alice.changingDigest,
+      lastingDigest: alice.lastingDigest,
+      paidUntilMs: now + 30 * DAY,
+      atMs: now,
+    })
+    const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: ALICE, subjectSalt: aliceSalt })!
+    const chRoll = createSignInChallenge({ rp: RP, place: PLACE, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+
+    // Direct NamedSignInAssertion with narrowed `wiki.edit` + plain `write`: stripping `only` breaks device signature
+    const namedNarrowPowers: readonly Power[] = [give(['write'], PLACE), give(['wiki.edit'], PLACE, { only: [docs] })]
+    const namedSigned = signNamedSignIn({
+      challenge: chRoll,
+      accountId: ALICE,
+      handle: null,
+      rollPoint: opened.point,
+      seatProof: opened.shown,
+      deviceKey: laptop.homeSigning,
+      powers: namedNarrowPowers,
+    })
+    expect(await verifySignInWithHome(chRoll, { ...namedSigned, powers: [give(['write'], PLACE), give(['wiki.edit'], PLACE)] }, { nowMs: now, expectedRp: RP })).toEqual({ ok: false, reason: 'invalid_device_signature' })
+    const namedRes = await verifySignInWithHome(chRoll, namedSigned, { nowMs: now, expectedRp: RP })
+    expect(namedRes.ok).toBe(true)
+    if (namedRes.ok) {
+      expect(namedRes.identity.rights.can('write', PLACE, now)).toBe(true)
+      expect(namedRes.identity.rights.can('wiki.edit', PLACE, now)).toBe(false)
+      expect(namedRes.identity.rights.only('write', PLACE, now, [])).toEqual([[]])
+      expect(namedRes.identity.rights.only('wiki.edit', PLACE, now, ['path'])).toEqual([[docs]])
+    }
+
+    // NamedStandingParent with narrowed `verifyNamedDevice.powers` forces narrowing onto un-narrowed child link0
+    const namedParent: NamedStandingParent = { kind: 'named', rollLogId: roll.rollLogId, accountId: ALICE, devicePublicKeyHex: hex(laptop.homeSigning) }
+    const namedChild = signAgentPowerLink({ issuerKey: laptop.homeSigning, parent: namedParent, agentPublicKey: a0.publicKey, label: 'c', issuedAtMs: now - 1, powers: [lend(['wiki.edit'], PLACE, { until: now + HOUR })] })
+    const namedAgentRes = await verify(chRoll, { version: 1, parent: namedParent, links: [namedChild] }, a0, {
+      nowMs: now,
+      expectedRp: RP,
+      isRevoked: () => false,
+      verifyNamedDevice: () => ({ validUntilMs: now + DAY, powers: [give(['wiki.edit'], PLACE, { only: [docs] })] }),
+    })
+    expect(namedAgentRes.ok).toBe(true)
+    if (namedAgentRes.ok) {
+      expect(namedAgentRes.identity.rights.can('wiki.edit', PLACE, now)).toBe(false)
+      expect(namedAgentRes.identity.rights.only('wiki.edit', PLACE, now, ['path'])).toEqual([[docs]])
+    }
+
+    // ZK Facet Credential minted with `only` binds `only` into `powersHash` and carries through `ZkPseudonymStandingParent`
+    const facet = alice.home.createZkPseudonymFacet({ facetId: 'anon-only', label: 'AnonOnly', atMs: now })
+    alice.home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: 'anon-only', role: 'prover', powers: [give(['wiki.edit'], '/', { only: [docs] })], atMs: now })
+    const facetKey = deriveFacetDeviceKey(laptop.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place: PLACE, season: '2027-W01' })
+    const runtime = { statementBytes: 179, proveRaw: () => new Uint8Array([0xab]), checkRaw: () => true, memoryBytes: () => 0 }
+    const zkCred = await alice.home.mintZkFacetCredential({
+      facetId: 'anon-only',
+      targetDevice: { deviceId: laptop.deviceId, facetKeyPair: facetKey },
+      place: PLACE,
+      season: '2027-W01',
+      seasonEndMs: now + 14 * DAY,
+      publicSeatsBundle: roll.exportPublicSeatsBundle(),
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      secrets: alice.secrets,
+      validAtMs: now,
+      runtime,
+    })
+    // Stripping `only` off the ZK credential fails `powers_hash_mismatch`
+    const zkDirect = signZkPseudonymSignIn({ challenge: chRoll, credential: zkCred, deviceFacetKey: facetKey })
+    expect(await verifySignInWithHome(chRoll, { ...zkDirect, credential: { ...zkCred, powers: [give(['wiki.edit'], PLACE)] } }, { nowMs: now, expectedRp: RP, runtime })).toEqual({ ok: false, reason: 'powers_hash_mismatch' })
+
+    // ZkPseudonymStandingParent preserves credential's `only` even when link0 omits `only`
+    const zkParent: ZkPseudonymStandingParent = { kind: 'zk_pseudonym', credential: zkCred }
+    const zkLink0 = signAgentPowerLink({ issuerKey: facetKey, parent: zkParent, agentPublicKey: a1.publicKey, label: 'zk-a', issuedAtMs: now, powers: [lend(['wiki.edit'], PLACE, { until: now + HOUR })] })
+    const zkAgentRes = await verify(chRoll, { version: 1, parent: zkParent, links: [zkLink0] }, a1, { nowMs: now, expectedRp: RP, runtime, isRevoked: () => false })
+    expect(zkAgentRes.ok).toBe(true)
+    if (zkAgentRes.ok) {
+      expect(zkAgentRes.identity.rights.can('wiki.edit', PLACE, now)).toBe(false)
+      expect(zkAgentRes.identity.rights.only('wiki.edit', PLACE, now, ['path'])).toEqual([[docs]])
+      expect(isMeant(zkAgentRes.identity.rights.only('wiki.edit', PLACE, now, ['path']), { path: 'docs' })).toBe(true)
+      expect(isMeant(zkAgentRes.identity.rights.only('wiki.edit', PLACE, now, ['path']), { path: 'blog' })).toBe(false)
+    }
+
+    roll.release()
   })
 })
 

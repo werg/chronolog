@@ -402,6 +402,7 @@ export function signNamedSignIn(params: {
       may: [...p.may],
       ...(p.except !== undefined ? { except: [...p.except] } : {}),
       ...(p.laws !== undefined ? { laws: [...p.laws] } : {}),
+      ...(p.only !== undefined ? { only: p.only.map(n => ({ of: n.of, any: [...n.any] })) } : {}),
     })),
     signatureHex: bytesToHex(sig),
   }
@@ -1301,7 +1302,7 @@ export async function verifySignInWithHome(
       return { ok: false, reason: 'agent_delegation_invalid' }
     }
 
-    // Validate every power via `powerProblem(p, 'lends')` (refuses `only`, `modes`, roles, wrong `who`/`from`, etc.)
+    // Validate every power via `powerProblem(p, 'lends')` (validates `only`, refuses `modes`, roles, wrong `who`/`from`, etc.)
     for (const p of link.powers) {
       if (powerProblem(p, 'lends') !== null) return { ok: false, reason: 'invalid_power' }
       if (p.until !== undefined && p.until <= link.issuedAtMs) {
@@ -1455,9 +1456,9 @@ export async function verifySignInWithHome(
     prevRekeys = link.rekeys
   }
 
-  // 3. For a non-URL Chronolog place challenge, require at least one live right at `challenge.place`
+  // 3. For a non-URL Chronolog place challenge, require at least one live right (plain or narrowed) at `challenge.place`
   if (!URL_PLACE_RE.test(challenge.place)) {
-    if (!isPlace(challenge.place) || prevRights.words(challenge.place, nowMs).length === 0) {
+    if (!isPlace(challenge.place) || !prevRights.hasAnyAt(challenge.place, nowMs)) {
       return { ok: false, reason: 'agent_no_rights_at_place' }
     }
   }

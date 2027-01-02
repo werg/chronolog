@@ -13,6 +13,7 @@ import {
   GUEST,
   hexToBytes,
   HomeIdentity,
+  isMeant,
   linkPowerIdHex,
   MAX_LOANS,
   MembershipRoll,
@@ -28,6 +29,7 @@ import {
   type DeclaredWords,
   type NamedDeviceCheck,
   type NamedStandingParent,
+  type Narrowing,
   type Power,
   type RevocationQuery,
   type SignedAgentPowerLink,
@@ -632,7 +634,7 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
     roll.release()
   })
 
-  it('enforces SignedPowerRevocation (ancestor & self allowed, sibling/helper/stranger refused), made_by cutoffs, and Power.only refusal', async () => {
+  it('enforces SignedPowerRevocation (ancestor & self allowed, sibling/helper/stranger refused), made_by cutoffs, Power.only narrowing, and Power.modes refusal', async () => {
     const now = Date.now()
     const roll = MembershipRoll.create('roll-revoke')
     const laptop = createDeviceIdentity('Laptop')
@@ -734,15 +736,15 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
     madeBySinceMs = now - 2 * HOUR // Before linkA too -> both blocked!
     expect(await run({ version: 1, parent, links: [linkA] }, agentA.homeSigning)).toEqual({ ok: false, reason: 'agent_revoked' })
 
-    // Power with `only` or `modes` is refused by signAgentPowerLink AND by evaluateStandingAgentChain AND by verifySignInWithHome
-    const powerWithOnly = { ...lend(['space.select'], 'space/s1'), only: { tables: ['posts'] } } as unknown as Power
+    // Malformed `only` and `Power.modes` are refused by signAgentPowerLink, evaluateStandingAgentChain, and verifySignInWithHome
+    const badOnlyPower = { ...lend(['space.select'], 'space/s1'), only: { tables: ['posts'] } } as unknown as Power
     const powerWithModes = { ...lend(['space.select'], 'space/s1'), modes: ['supervised'] } as unknown as Power
     expect(() => signAgentPowerLink({
       issuerKey: laptop.homeSigning,
       parent,
       agentPublicKey: agentA.homeSigning.publicKey,
       label: 'Bad Only',
-      powers: [powerWithOnly],
+      powers: [badOnlyPower],
       issuedAtMs: now,
     })).toThrow(/AGENT_LINK.*only/u)
     expect(() => signAgentPowerLink({
@@ -754,32 +756,85 @@ describe('StandingAgentChain over @chronolog/authority (rights.wasm)', () => {
       issuedAtMs: now,
     })).toThrow(/AGENT_LINK.*modes/u)
 
-    const wireWithOnly: StandingAgentChain = {
+    const wireWithBadOnly: StandingAgentChain = {
       version: 1,
       parent,
-      links: [{ ...linkA, powers: [powerWithOnly] }],
+      links: [{ ...linkA, powers: [badOnlyPower] }],
     }
-    expect(() => evaluateStandingAgentChain(wireWithOnly, { rootPowers: DEFAULT_FACET_POWERS, declaredWords: NAMLU_WORDS })).toThrow(/CHAIN_POWER_INVALID.*only/u)
-    const wireOnlyRes = await verifySignInWithHome(
-      ch,
-      {
-        kind: 'agent',
-        protocol: ch.protocol,
-        rp: ch.rp,
-        challengeNonce: ch.nonce,
-        chain: wireWithOnly,
-        agentPublicKeyHex: bytesToHex(agentA.homeSigning.publicKey),
-        signatureHex: '00'.repeat(3309),
-      },
-      {
-        nowMs: now,
-        expectedRp: RP,
-        declaredWords: NAMLU_WORDS,
-        verifyNamedDevice: () => ({ validUntilMs: now + 30 * DAY }),
-        isRevoked: () => false,
-      },
-    )
-    expect(wireOnlyRes).toEqual({ ok: false, reason: 'invalid_power' })
+    const wireWithModes: StandingAgentChain = {
+      version: 1,
+      parent,
+      links: [{ ...linkA, powers: [powerWithModes] }],
+    }
+    expect(() => evaluateStandingAgentChain(wireWithBadOnly, { rootPowers: DEFAULT_FACET_POWERS, declaredWords: NAMLU_WORDS })).toThrow(/CHAIN_POWER_INVALID.*only/u)
+    expect(() => evaluateStandingAgentChain(wireWithModes, { rootPowers: DEFAULT_FACET_POWERS, declaredWords: NAMLU_WORDS })).toThrow(/CHAIN_POWER_INVALID.*modes/u)
+    for (const badChain of [wireWithBadOnly, wireWithModes]) {
+      const badRes = await verifySignInWithHome(
+        ch,
+        {
+          kind: 'agent',
+          protocol: ch.protocol,
+          rp: ch.rp,
+          challengeNonce: ch.nonce,
+          chain: badChain,
+          agentPublicKeyHex: bytesToHex(agentA.homeSigning.publicKey),
+          signatureHex: '00'.repeat(3309),
+        },
+        {
+          nowMs: now,
+          expectedRp: RP,
+          declaredWords: NAMLU_WORDS,
+          verifyNamedDevice: () => ({ validUntilMs: now + 30 * DAY }),
+          isRevoked: () => false,
+        },
+      )
+      expect(badRes).toEqual({ ok: false, reason: 'invalid_power' })
+    }
+
+    // Valid `Power.only` carries through links without widening; plain `can` counts nothing narrowed; `write` must be held plain
+    madeBySinceMs = null
+    const tablesAB: Narrowing = { of: 'table', any: ['comments', 'posts'] }
+    const tablePosts: Narrowing = { of: 'table', any: ['posts'] }
+    const linkNarrow0 = signAgentPowerLink({
+      issuerKey: laptop.homeSigning,
+      parent,
+      agentPublicKey: agentA.homeSigning.publicKey,
+      label: 'Narrow Agent',
+      powers: [
+        lend(['write'], 'space/s1'),
+        lend(['space.select'], 'space/s1', { only: [tablesAB] }),
+      ],
+      issuedAtMs: now - HOUR,
+    })
+    const pidNarrow0 = linkPowerIdHex(linkNarrow0, parent)
+    const linkNarrow1 = signAgentPowerLink({
+      issuerKey: agentA.homeSigning,
+      parent: { powerIdHex: pidNarrow0 },
+      agentPublicKey: helper.homeSigning.publicKey,
+      label: 'Narrow Helper',
+      powers: [lend(['space.select'], 'space/s1', { only: [tablePosts] })],
+      issuedAtMs: now - 30 * 60_000,
+    })
+    const narrowAgentRes = await run({ version: 1, parent, links: [linkNarrow0] }, agentA.homeSigning)
+    expect(narrowAgentRes.ok).toBe(true)
+    if (narrowAgentRes.ok) {
+      expect(narrowAgentRes.identity.rights.can('write', 'space/s1', now)).toBe(true)
+      expect(narrowAgentRes.identity.rights.only('write', 'space/s1', now, [])).toEqual([[]])
+      expect(narrowAgentRes.identity.rights.can('space.select', 'space/s1', now)).toBe(false)
+      expect(narrowAgentRes.identity.rights.only('space.select', 'space/s1', now, ['table'])).toEqual([[tablesAB]])
+    }
+    const narrowRes = await run({ version: 1, parent, links: [linkNarrow0, linkNarrow1] })
+    expect(narrowRes.ok).toBe(true)
+    if (narrowRes.ok) {
+      expect(narrowRes.identity.rights.can('space.select', 'space/s1', now)).toBe(false)
+      expect(narrowRes.identity.rights.can('write', 'space/s1', now)).toBe(false)
+      expect(narrowRes.identity.rights.only('space.select', 'space/s1', now, [])).toEqual([])
+      const lines = narrowRes.identity.rights.only('space.select', 'space/s1', now, ['table'])
+      expect(lines).toEqual([[tablesAB, tablePosts]])
+      expect(isMeant(lines, { table: 'posts' })).toBe(true)
+      expect(isMeant(lines, { table: 'comments' })).toBe(false)
+      expect(isMeant(lines, { table: 'users' })).toBe(false)
+    }
 
     // Depth 9 (> MAX_LOANS = 8) chain is refused
     const devs = Array.from({ length: MAX_LOANS + 1 }, (_, i) => createDeviceIdentity(`Hop${i}`))

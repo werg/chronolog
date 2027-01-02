@@ -5,14 +5,25 @@
  * Used by standalone power-chain consumers (such as `@chronolog/home-identity` standing agent chains
  * and relying parties) so chains share identical `Power` validation (`powerProblem`), place hierarchy
  * (`place.ts` / `rust/core/places`), loan-depth bounds (`MAX_LOANS = 8`), `lends` limits, `until`
- * clamping, `except` exclusions, `laws` accumulation, `tied` propagation, and `DeclaredWord.lend`
- * (`'never' | 'once'`) enforcement with Chronolog logs.
+ * clamping, `except` exclusions, `laws` accumulation, `only` narrowing, `tied` propagation, and
+ * `DeclaredWord.lend` (`'never' | 'once'`) enforcement with Chronolog logs.
  */
 import { blake3Sync, utf8 } from '@chronolog/canonical'
 import { isWord, PROGRAM_WORD, type DeclaredWord, type DeclaredWords } from '@chronolog/protocol'
 import { isRuntimeCapability, NEVER, PAGE_WORDS, RUNTIME_CAPABILITIES } from './model.js'
 import { isPlace, type Place } from './place.js'
-import { MAX_LOANS, powerProblem, roleOf, type May, type Power } from './power.js'
+import {
+  isKind,
+  isMeant,
+  MAX_LOANS,
+  narrowingOrder,
+  powerProblem,
+  roleOf,
+  type May,
+  type Narrowing,
+  type OnlyLines,
+  type Power,
+} from './power.js'
 import {
   ACTS,
   AGENT,
@@ -44,10 +55,21 @@ import {
 } from './rights.js'
 import { rowIdOf, type RowId } from './rule.js'
 
-export { installRights, preloadRights, type DeclaredWord, type DeclaredWords }
+export {
+  installRights,
+  isKind,
+  isMeant,
+  narrowingOrder,
+  preloadRights,
+  type DeclaredWord,
+  type DeclaredWords,
+  type Narrowing,
+  type OnlyLines,
+}
 
 const HEX64 = /^[0-9a-f]{64}$/u
 const UTF8_DECODER = new TextDecoder()
+const isArray = (v: unknown): boolean => Array.isArray(v)
 
 /** One link of an evaluated power chain (lent from its predecessor in the chain). */
 export interface ChainPowerLink {
@@ -97,6 +119,8 @@ export interface ChainVia {
   readonly head: string | null
   /** Union of all `laws` hashes on the line, ascending. */
   readonly laws: readonly string[]
+  /** All narrowings on the line, each once, in `narrowingOrder` (empty when un-narrowed). */
+  readonly only: readonly Narrowing[]
 }
 
 function cborBytes(text: string): Uint8Array {
@@ -161,6 +185,7 @@ function packChainPower(
     ends: power.endsWithPerson === true,
     tied: power.tied === true,
     laws: power.laws ?? [],
+    only: power.only ?? [],
     ...(lender === undefined ? {} : { lender }),
     ...(lender === undefined || power.from === undefined || power.from === 'me' ? {} : { from: power.from }),
   }
@@ -179,6 +204,7 @@ export class ChainRights {
   readonly #wordNumbers: Map<string, number>
   readonly #wordNames: Map<number, string>
   readonly #knownAppWords: Set<string>
+  readonly #allKinds: readonly string[]
   readonly #hasAppExcept: boolean
   readonly #usedPowerIds: ReadonlySet<RowId>
   #nextWord: number
@@ -202,6 +228,7 @@ export class ChainRights {
     const partyNames = new Map<Party, string>()
     const usedPowerIds = new Set<RowId>()
     const usedLinkIds = new Set<RowId>()
+    const knownKinds = new Set<string>()
     let hasAppExcept = false
 
     const claimPowerId = (id: RowId, label: string): RowId => {
@@ -211,7 +238,7 @@ export class ChainRights {
       return id
     }
 
-    const recordKnownAppWords = (power: Power): void => {
+    const recordPowerMeta = (power: Power): void => {
       for (const w of power.may) {
         if (w !== '*' && !isRuntimeCapability(w)) {
           this.#wordOf(w)
@@ -226,6 +253,9 @@ export class ChainRights {
             hasAppExcept = true
           }
         }
+      }
+      if (power.only !== undefined) {
+        for (const n of power.only) knownKinds.add(n.of)
       }
     }
 
@@ -266,7 +296,7 @@ export class ChainRights {
         input.rootPowerIds?.[j] ?? rowIdOf(`chronolog/chain-root/v1:${input.rootWho}`, j),
         `rootPowerIds[${j}]`,
       )
-      recordKnownAppWords(power)
+      recordPowerMeta(power)
       if (input.revokedPowers?.has(id) === true) continue
       rows.set(powerKey(id), cborBytes(packPower(packChainPower(power, rootParty, undefined, w => this.#wordOf(w)))))
       rootLiveIds.push(id)
@@ -314,7 +344,7 @@ export class ChainRights {
           ? link.id
           : rowIdOf(link.id ?? `chronolog/chain-link/v1:${i}:${link.who}`, j)
         const id = claimPowerId(link.powerIds?.[j] ?? defaultId, `links[${i}].powerIds[${j}]`)
-        recordKnownAppWords(power)
+        recordPowerMeta(power)
         if (linkRevoked || input.revokedPowers?.has(id) === true) continue
         rows.set(powerKey(id), cborBytes(packPower(packChainPower(power, agentParty, prevParty, w => this.#wordOf(w)))))
         linkLiveIds.push(id)
@@ -334,6 +364,7 @@ export class ChainRights {
       prevParty = agentParty
     }
 
+    this.#allKinds = [...knownKinds].sort()
     this.#hasAppExcept = hasAppExcept
     this.#partyNames = partyNames
     this.#usedPowerIds = usedPowerIds
@@ -379,10 +410,11 @@ export class ChainRights {
       tied: v.tied,
       head: v.head === null ? null : (this.#partyNames.get(v.head) ?? null),
       laws: v.laws,
+      only: v.only,
     }
   }
 
-  /** Until when the terminal party holds `word` at `place` (`NEVER`: unbounded; `NOT_HELD`: not held). */
+  /** Until when the terminal party holds `word` in full at `place` (`NEVER`: unbounded; `NOT_HELD`: not held). Narrowed powers do not count. */
   until(word: string, place: Place): number {
     if (!isWord(word) || !isPlace(place)) return NOT_HELD
     return this.#rights.until(this.#terminalParty, this.#queryWord(word), placeKey(place))
@@ -390,7 +422,7 @@ export class ChainRights {
 
   /**
    * Latest time (`NEVER`: unbounded; `NOT_HELD`: none held) until which the terminal party holds at
-   * least one word named by `powers` at its place, answered directly by `rights.wasm`.
+   * least one word named by `powers` at its place (plain or narrowed), answered directly by `rights.wasm`.
    */
   maxUntil(powers: readonly Power[]): number {
     let best = NOT_HELD
@@ -399,12 +431,18 @@ export class ChainRights {
       const place = placeKey(power.at)
       for (const word of power.may) {
         if (word === '*') {
-          const held = this.#rights.words(this.#terminalParty, place)
+          const held = this.#rights.words(this.#terminalParty, place, [], this.#allKinds)
           for (const [, until] of held) {
             if (until > best) best = until
           }
-        } else {
-          const until = this.until(word, power.at)
+          if (this.#hasAppExcept) {
+            for (const name of this.#knownAppWords) {
+              const until = this.#rights.until(this.#terminalParty, this.#queryWord(name), place, [], this.#allKinds)
+              if (until > best) best = until
+            }
+          }
+        } else if (isWord(word)) {
+          const until = this.#rights.until(this.#terminalParty, this.#queryWord(word), place, [], this.#allKinds)
           if (until > best) best = until
         }
       }
@@ -414,21 +452,36 @@ export class ChainRights {
 
   // Every question names its time: whoever keeps a `ChainRights` for a session would else go on asking as of when it was made
 
-  /** Active lines by which the terminal party holds `word` at `place` at `atMs`, in `rights.wasm` rank order. */
+  /** Active un-narrowed lines by which the terminal party holds `word` in full at `place` at `atMs`, in `rights.wasm` rank order. Narrowed powers do not count. */
   via(word: string, place: Place, atMs: number): readonly ChainVia[] {
     const at = requireAtMs(atMs)
     if (!isValidAtMs(at) || !isWord(word) || !isPlace(place)) return []
     return this.#rights.via(this.#terminalParty, this.#queryWord(word), placeKey(place), at).map(v => this.#decodeVia(v))
   }
 
-  /** Whether the terminal party holds `word` at `place` at `atMs`. */
+  /**
+   * Narrowings of each live line by which the terminal party holds `word` at `place` at `atMs`, for a
+   * caller that reads every kind in `reads` (`Power.only`), for `isMeant`.
+   * An empty inner array (`[[]]`) means the word is held in full; `[]` means no right.
+   * Any line narrowed by a kind not in `reads` does not count.
+   */
+  only(word: string, place: Place, atMs: number, reads: readonly string[] = []): OnlyLines {
+    const at = requireAtMs(atMs)
+    if (!isArray(reads) || !reads.every(isKind)) {
+      throw new Error('CHAIN_RIGHTS: reads must name valid narrowing kinds')
+    }
+    if (!isValidAtMs(at) || !isWord(word) || !isPlace(place)) return []
+    return this.#rights.via(this.#terminalParty, this.#queryWord(word), placeKey(place), at, [], reads).map(v => v.only)
+  }
+
+  /** Whether the terminal party holds `word` in full at `place` at `atMs`. Narrowed powers do not count. */
   can(word: string, place: Place, atMs: number): boolean {
     const at = requireAtMs(atMs)
     if (!isValidAtMs(at)) return false
     return holdsAt(this.until(word, place), at)
   }
 
-  /** Sorted words held by the terminal party at `place` at `atMs`. */
+  /** Sorted words held in full by the terminal party at `place` at `atMs`. Narrowed powers do not count. */
   words(place: Place, atMs: number): readonly string[] {
     const at = requireAtMs(atMs)
     if (!isValidAtMs(at) || !isPlace(place)) return []
@@ -447,13 +500,32 @@ export class ChainRights {
     return [...out].sort()
   }
 
+  /** Whether the terminal party holds at least one live word (plain or narrowed) at `place` at `atMs`. */
+  hasAnyAt(place: Place, atMs: number): boolean {
+    const at = requireAtMs(atMs)
+    if (!isValidAtMs(at) || !isPlace(place)) return false
+    const key = placeKey(place)
+    const held = this.#rights.words(this.#terminalParty, key, [], this.#allKinds)
+    for (const [, until] of held) {
+      if (holdsAt(until, at)) return true
+    }
+    if (this.#hasAppExcept) {
+      for (const name of this.#knownAppWords) {
+        if (holdsAt(this.#rights.until(this.#terminalParty, this.#queryWord(name), key, [], this.#allKinds), at)) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
   /**
    * Whether the terminal party may lend every power in `childPowers` at `atMs`, checked directly
    * against `rights.wasm` by extending the chain by one hypothetical hop for each power.
    */
   mayLend(childPowers: readonly Power[], atMs: number): boolean {
     const at = requireAtMs(atMs)
-    if (!isValidAtMs(at) || !Array.isArray(childPowers) || childPowers.length === 0) return false
+    if (!isValidAtMs(at) || !isArray(childPowers) || childPowers.length === 0) return false
     for (const power of childPowers) {
       if (powerProblem(power, 'lends') !== null) return false
     }
@@ -499,18 +571,29 @@ export class ChainRights {
       }
       const extended = new Rights(extendedRows)
       const place = placeKey(power.at)
+      const reads = power.only === undefined
+        ? this.#allKinds
+        : [...new Set([...this.#allKinds, ...power.only.map(n => n.of)])]
 
       for (const word of power.may) {
         if (word === '*') continue
-        if (extended.via(childParty, wordFor(word), place, at).length === 0) return false
+        if (extended.via(childParty, wordFor(word), place, at, [], reads).length === 0) return false
       }
       if (power.may.includes('*')) {
-        const held = extended.words(childParty, place)
+        const held = extended.words(childParty, place, [], reads)
         let anyLive = false
         for (const [, until] of held) {
           if (holdsAt(until, at)) {
             anyLive = true
             break
+          }
+        }
+        if (!anyLive && (this.#hasAppExcept || power.except !== undefined)) {
+          for (const name of this.#knownAppWords) {
+            if (holdsAt(extended.until(childParty, wordFor(name), place, [], reads), at)) {
+              anyLive = true
+              break
+            }
           }
         }
         if (!anyLive) return false

@@ -17,8 +17,8 @@
  *     key or power by an ancestor key, the target key itself, or a trusted vouch issuer.
  *
  * Zero mirrored attenuation engine: all power attenuation, `lends`, `MAX_LOANS = 8`, `until`, `except`,
- * `laws`, `tied`, place narrowing, and `DeclaredWord.lend` (`'never' | 'once'`) are evaluated directly
- * by `evaluatePowers` (`@chronolog/authority/chain-rights` -> `rights.wasm`).
+ * `laws`, `only` narrowings, `tied`, place narrowing, and `DeclaredWord.lend` (`'never' | 'once'`)
+ * are evaluated directly by `evaluatePowers` (`@chronolog/authority/chain-rights` -> `rights.wasm`).
  */
 import {
   isSignatureHex,
@@ -189,6 +189,8 @@ export type RevocationQuery =
       readonly place: Place
       readonly markHex: string | null
     }
+
+const isArray = (v: unknown): boolean => Array.isArray(v)
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -491,7 +493,7 @@ export function verifyAgentRekey(rekey: SignedAgentRekey, nowMs?: number): boole
 
 /**
  * Sign one link of a `StandingAgentChain` (Link 0 from a `StandingParent`, or Link 1..7 from `{ powerIdHex }`).
- * Every power is validated with `powerProblem(p, 'lends')` (`who: '@guest'`, `from: 'me'`, no `only`, no `modes`, no roles).
+ * Every power is validated with `powerProblem(p, 'lends')` (`who: '@guest'`, `from: 'me'`, supports `only` narrowings, no `modes`, no roles).
  */
 export function signAgentPowerLink(params: {
   readonly issuerKey: MlDsaKeyPair
@@ -513,7 +515,7 @@ export function signAgentPowerLink(params: {
   if (!(params.agentPublicKey instanceof Uint8Array) || params.agentPublicKey.length !== MLDSA65_PUBLIC_KEY_BYTES) {
     throw new Error('AGENT_LINK: agentPublicKey must be a valid ML-DSA-65 public key')
   }
-  if (!Array.isArray(params.powers) || params.powers.length === 0 || params.powers.length > MAX_LINK_POWERS) {
+  if (!isArray(params.powers) || params.powers.length === 0 || params.powers.length > MAX_LINK_POWERS) {
     throw new Error(`AGENT_LINK: powers must contain 1..${MAX_LINK_POWERS} entries`)
   }
   for (let i = 0; i < params.powers.length; i++) {
@@ -570,6 +572,7 @@ export function signAgentPowerLink(params: {
       may: [...p.may],
       ...(p.except !== undefined ? { except: [...p.except] } : {}),
       ...(p.laws !== undefined ? { laws: [...p.laws] } : {}),
+      ...(p.only !== undefined ? { only: p.only.map(n => ({ of: n.of, any: [...n.any] })) } : {}),
     })),
     issuedAtMs,
   }
@@ -652,7 +655,7 @@ export function verifyAgentPowerLinkSignature(
     || !link.label.isWellFormed()
     || !Number.isSafeInteger(link.issuedAtMs)
     || link.issuedAtMs < 0
-    || !Array.isArray(link.powers)
+    || !isArray(link.powers)
     || link.powers.length === 0
     || link.powers.length > MAX_LINK_POWERS
   ) {
