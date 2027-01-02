@@ -1,0 +1,26 @@
+[package]
+name = "card-says"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Hiding wasm-native guest (S3) proving predicates over committed person-card evidence leaves (docs/design-T-identity-tree.md §5.4)"
+
+# Standalone workspace so adding this crate does not churn rust/private/Cargo.lock and invalidate tasks.wasm/groups.wasm manifests.
+[workspace]
+
+[lib]
+name = "card_says"
+path = "src/lib.rs"
+
+[[bin]]
+name = "card-says"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = true

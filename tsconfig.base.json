@@ -283,6 +283,9 @@
       "@chronolog/peer-session/proofs": [
         "./packages/peer-session/src/proofs.ts"
       ],
+      "@chronolog/peer-session/card-says": [
+        "./packages/peer-session/src/card-says.ts"
+      ],
       "@chronolog/peer-session/canonical": [
         "./packages/peer-session/src/canonical.ts"
       ],

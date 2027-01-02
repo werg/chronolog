@@ -181,7 +181,7 @@ const later = [
   },
   {
     // The verifier of process proofs and the prover, 1 MB and more: each loads with the first call that needs them
-    entries: ['index', 'browser', 'worker', 'log-service', 'effects', 'proofs', 'reducer-worker', 'rules'],
+    entries: ['index', 'browser', 'worker', 'log-service', 'effects', 'proofs', 'card-says', 'reducer-worker', 'rules'],
     inputs: /^packages\/materializer\/src\/wasm-native-(?:checker|prover)-wasm\.ts$/u,
   },
   {
