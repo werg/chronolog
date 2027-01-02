@@ -24,6 +24,7 @@ import {
   verifySignInWithHome,
   verifyZkDeviceRevocation,
   type FacetCaps,
+  type SignInKey,
 } from './index.js'
 
 const HOUR = 3_600_000
@@ -257,7 +258,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     const barredMarks = new Set<string>()
     const verifyOpts = {
       nowMs: now,
-      isDeviceRevoked: (mark: string, devKey: string) => revokedDevices.has(`${mark}:${devKey}`),
+      isKeyRevoked: ({ markHex, keyIdHex }: SignInKey) => revokedDevices.has(`${markHex}:${keyIdHex}`),
       isMarkBarred: (place: string, mark: string) => barredMarks.has(`${place}:${mark}`),
     }
 

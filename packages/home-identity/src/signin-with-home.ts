@@ -25,6 +25,7 @@ import {
 } from '@chronolog/zk-seat'
 import { signBytes, verifyBytes, type MlDsaKeyPair } from './device-keys.js'
 import {
+  CLOCK_SKEW_MS,
   facetCapsAttenuate,
   hashFacetCaps,
   isFacetCaps,
@@ -48,7 +49,8 @@ const CHALLENGE_SIGN_DOMAIN = 'chronolog/home-signin-challenge/v1:'
 export const MAX_AGENT_DEPTH = 8
 export const DEFAULT_MAX_ROLL_AGE_MS = 7 * 86_400_000
 export const DEFAULT_MAX_SEASON_DURATION_MS = 31 * 86_400_000
-const CLOCK_SKEW_MS = 5 * MINUTE
+/** How long a delegation to an agent may last from the time it was issued, where the challenge doesn't say. */
+export const DEFAULT_MAX_AGENT_DELEGATION_MS = 31 * 86_400_000
 
 function tryHexToBytes(hex: string): Uint8Array | null {
   if (typeof hex !== 'string') return null
@@ -74,6 +76,7 @@ export interface HomeSignInChallenge {
   readonly minRollEpoch?: number
   readonly maxRollAgeMs?: number
   readonly maxSeasonDurationMs?: number
+  readonly maxAgentDelegationMs?: number
 }
 
 export interface NamedSignInAssertion {
@@ -140,9 +143,23 @@ export interface VerifiedHomeIdentity {
   readonly rollRootHex: string
 }
 
+/** One key that a sign-in rests on: the person's device, or an agent of the chain. */
+export interface SignInKey {
+  readonly kind: 'device' | 'agent'
+  readonly place: string
+  readonly keyIdHex: string
+  /** The person behind it: account id or pseudonym UUID (`VerifiedHomeIdentity.responsibleId`). */
+  readonly responsibleId: string
+  /** The person's mark, if they sign in as a pseudonym: a `ZkDeviceRevocationProof` with it ends any of their keys. */
+  readonly markHex: string | null
+  /** Ids of the keys whose `SignedFacetKeyRevocation` ends this one: those above it in the chain, and itself. */
+  readonly endedBy: readonly string[]
+}
+
 export interface VerifySignInOptions {
   readonly nowMs?: number
-  readonly isDeviceRevoked?: (markHex: string, deviceKeyIdHex: string) => boolean | Promise<boolean>
+  /** Asked for each key that the sign-in rests on, the device first. One that is revoked ends all below it. */
+  readonly isKeyRevoked?: (key: SignInKey) => boolean | Promise<boolean>
   readonly isMarkBarred?: (place: string, markHex: string) => boolean | Promise<boolean>
   readonly runtime?: ZkSeatRuntime
 }
@@ -158,6 +175,7 @@ export function createSignInChallenge(params: {
   readonly minRollEpoch?: number
   readonly maxRollAgeMs?: number
   readonly maxSeasonDurationMs?: number
+  readonly maxAgentDelegationMs?: number
   readonly ttlMs?: number
   readonly nowMs?: number
 }): HomeSignInChallenge {
@@ -178,6 +196,7 @@ export function createSignInChallenge(params: {
     ...(params.minRollEpoch !== undefined ? { minRollEpoch: params.minRollEpoch } : {}),
     ...(params.maxRollAgeMs !== undefined ? { maxRollAgeMs: params.maxRollAgeMs } : {}),
     ...(params.maxSeasonDurationMs !== undefined ? { maxSeasonDurationMs: params.maxSeasonDurationMs } : {}),
+    ...(params.maxAgentDelegationMs !== undefined ? { maxAgentDelegationMs: params.maxAgentDelegationMs } : {}),
   }
 }
 
@@ -569,6 +588,8 @@ async function verifyAssertion(
   if (!Number.isFinite(challenge.expiresAtMs) || challenge.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' }
   if (assertion.protocol !== SIGNIN_PROTOCOL) return { ok: false, reason: 'unsupported_protocol' }
   if (assertion.challengeNonce !== challenge.nonce) return { ok: false, reason: 'nonce_mismatch' }
+  const isRevoked = async (kind: SignInKey['kind'], keyIdHex: string, responsibleId: string, markHex: string | null, above: readonly string[]): Promise<boolean> =>
+    await options.isKeyRevoked?.({ kind, place: challenge.place, keyIdHex, responsibleId, markHex, endedBy: [...above, keyIdHex] }) === true
 
   if (assertion.kind === 'named') {
     if (!challenge.allowNamed) return { ok: false, reason: 'named_not_allowed' }
@@ -623,6 +644,7 @@ async function verifyAssertion(
     if (!verifyBytes(pub, CHALLENGE_SIGN_DOMAIN, payload, sig)) {
       return { ok: false, reason: 'invalid_device_signature' }
     }
+    if (await isRevoked('device', assertion.deviceKeyIdHex, assertion.accountId, null, [])) return { ok: false, reason: 'facet_device_revoked' }
     return {
       ok: true,
       identity: {
@@ -668,9 +690,6 @@ async function verifyAssertion(
     if (options.isMarkBarred && await options.isMarkBarred(challenge.place, cred.markHex)) {
       return { ok: false, reason: 'pseudonym_barred' }
     }
-    if (options.isDeviceRevoked && await options.isDeviceRevoked(cred.markHex, cred.deviceFacetKeyIdHex)) {
-      return { ok: false, reason: 'facet_device_revoked' }
-    }
 
     const payload = zkChallengeBytes(
       challenge.place,
@@ -687,6 +706,7 @@ async function verifyAssertion(
     if (!verifyBytes(devicePub, CHALLENGE_SIGN_DOMAIN, payload, sig)) {
       return { ok: false, reason: 'invalid_device_signature' }
     }
+    if (await isRevoked('device', cred.deviceFacetKeyIdHex, cred.pseudonymUuid, cred.markHex, [])) return { ok: false, reason: 'facet_device_revoked' }
 
     return {
       ok: true,
@@ -725,6 +745,8 @@ async function verifyAssertion(
   let currentCaps = parentId.caps
   let expectedDepth = 0
   let minValidUntilMs = parentId.membershipValidUntilMs
+  const above = [parentId.deviceKeyIdHex]
+  const maxDelegationMs = challenge.maxAgentDelegationMs ?? DEFAULT_MAX_AGENT_DELEGATION_MS
 
   for (const link of assertion.chain) {
     if (!currentCaps.actFor) return { ok: false, reason: 'agent_delegation_not_permitted' }
@@ -734,7 +756,10 @@ async function verifyAssertion(
     if (expectedDepth > 0 && link.parentKind !== 'agent') return { ok: false, reason: 'agent_child_parent_kind_mismatch' }
     if (link.issuerKeyIdHex !== expectedIssuerKeyId) return { ok: false, reason: 'agent_chain_broken' }
     if (!verifyFacetAgentDelegationLink(link, nowMs)) return { ok: false, reason: 'agent_delegation_invalid' }
+    if (link.expiresAtMs - link.issuedAtMs > maxDelegationMs) return { ok: false, reason: 'agent_delegation_too_long' }
     if (!facetCapsAttenuate(currentCaps, link.caps)) return { ok: false, reason: 'agent_caps_escalation' }
+    if (await isRevoked('agent', link.agentKeyIdHex, parentId.responsibleId, parentId.markHex, above)) return { ok: false, reason: 'agent_revoked' }
+    above.push(link.agentKeyIdHex)
     expectedIssuerKeyId = link.agentKeyIdHex
     currentCaps = link.caps
     minValidUntilMs = Math.min(minValidUntilMs, link.expiresAtMs)

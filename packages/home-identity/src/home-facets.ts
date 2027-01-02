@@ -200,6 +200,7 @@ export interface DelegatedFacetBundle {
  * Anonymous mid-season per-device revocation proof for a ZK pseudonym `markHex`.
  * Generated under a NEW Roll root after `s_changing` has been rotated so the stolen device
  * cannot forge revocations or renew credentials, while surviving devices continue under `markHex`.
+ * The target may be an agent's key too: so a person ends an agent whose device is lost.
  */
 export interface ZkDeviceRevocationProof {
   readonly version: 1
@@ -217,6 +218,9 @@ export interface ZkDeviceRevocationProof {
 }
 
 const AGENT_DELEGATION_DOMAIN = 'chronolog/facet-agent-delegation/v1:'
+const KEY_REVOCATION_DOMAIN = 'chronolog/facet-key-revocation/v1:'
+/** How far another device's clock may be ahead. */
+export const CLOCK_SKEW_MS = 5 * MINUTE
 
 /** Signed delegation from a facet device (or parent agent) to an agent's ML-DSA-65 key. */
 export interface SignedFacetAgentDelegation {
@@ -266,6 +270,10 @@ export function signFacetAgentDelegation(params: {
   readonly issuedAtMs?: number
   readonly expiresAtMs: number
 }): SignedFacetAgentDelegation {
+  const issuedAtMs = params.issuedAtMs ?? Date.now()
+  if (!Number.isSafeInteger(issuedAtMs) || !Number.isSafeInteger(params.expiresAtMs) || params.expiresAtMs <= issuedAtMs) {
+    throw new Error('HOME_DELEGATE: an agent delegation ends after it was issued')
+  }
   const unsigned: Omit<SignedFacetAgentDelegation, 'signatureHex'> = {
     version: 1,
     place: params.place,
@@ -278,17 +286,19 @@ export function signFacetAgentDelegation(params: {
     depth: params.depth,
     caps: params.caps,
     capsHash: hashFacetCaps(params.caps),
-    issuedAtMs: params.issuedAtMs ?? Date.now(),
+    issuedAtMs,
     expiresAtMs: params.expiresAtMs,
   }
   const sig = signBytes(params.issuerKey, AGENT_DELEGATION_DOMAIN, agentDelegationBytes(unsigned))
   return { ...unsigned, signatureHex: bytesToHex(sig) }
 }
 
-/** Verify a single signed facet agent delegation link. */
+/** Verify a single signed facet agent delegation link. How long it may last from `issuedAtMs` on is for the place to say (`maxAgentDelegationMs`). */
 export function verifyFacetAgentDelegationLink(d: SignedFacetAgentDelegation, nowMs: number): boolean {
   if (d.version !== 1 || !isFacetCaps(d.caps)) return false
-  if (!Number.isFinite(d.expiresAtMs) || d.expiresAtMs <= nowMs) return false
+  if (!Number.isSafeInteger(d.expiresAtMs) || d.expiresAtMs <= nowMs) return false
+  // One dated ahead would outlast the longest time that a place allows
+  if (!Number.isSafeInteger(d.issuedAtMs) || d.issuedAtMs > nowMs + CLOCK_SKEW_MS) return false
   if (d.capsHash !== hashFacetCaps(d.caps)) return false
   try {
     const issuerPub = hexToBytes(d.issuerPublicKeyHex)
@@ -298,6 +308,55 @@ export function verifyFacetAgentDelegationLink(d: SignedFacetAgentDelegation, no
     const sig = hexToBytes(d.signatureHex)
     const { signatureHex: _, ...unsigned } = d
     return verifyBytes(issuerPub, AGENT_DELEGATION_DOMAIN, agentDelegationBytes(unsigned), sig)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Ends a key in `place` for good: that of an agent, before its delegation ends, or that of a device. It counts where one of the keys in `SignInKey.endedBy`
+ * signed it, so whoever is handed one can keep it without knowing whose key it is about.
+ */
+export interface SignedFacetKeyRevocation {
+  readonly version: 1
+  readonly place: string
+  readonly issuerPublicKeyHex: string
+  readonly issuerKeyIdHex: string
+  readonly targetKeyIdHex: string
+  readonly revokedAtMs: number
+  readonly signatureHex: string
+}
+
+function keyRevocationBytes(r: Omit<SignedFacetKeyRevocation, 'signatureHex'>): Uint8Array {
+  return encodeCanonicalCbor([BigInt(r.version), r.place, r.issuerPublicKeyHex, r.issuerKeyIdHex, r.targetKeyIdHex, BigInt(r.revokedAtMs)])
+}
+
+/** End a key that `issuerKey` delegated to, directly or through other agents, or `issuerKey` itself. */
+export function signFacetKeyRevocation(params: {
+  readonly issuerKey: MlDsaKeyPair
+  readonly place: string
+  readonly targetKeyIdHex: string
+  readonly revokedAtMs?: number
+}): SignedFacetKeyRevocation {
+  const unsigned: Omit<SignedFacetKeyRevocation, 'signatureHex'> = {
+    version: 1,
+    place: params.place,
+    issuerPublicKeyHex: bytesToHex(params.issuerKey.publicKey),
+    issuerKeyIdHex: params.issuerKey.keyIdHex,
+    targetKeyIdHex: params.targetKeyIdHex,
+    revokedAtMs: params.revokedAtMs ?? Date.now(),
+  }
+  return { ...unsigned, signatureHex: bytesToHex(signBytes(params.issuerKey, KEY_REVOCATION_DOMAIN, keyRevocationBytes(unsigned))) }
+}
+
+/** Whether `issuerKeyIdHex` signed this for `place`. Whether that key may end the target is what `SignInKey.endedBy` says when the target signs in. */
+export function verifyFacetKeyRevocation(r: SignedFacetKeyRevocation, place: string): boolean {
+  if (typeof r !== 'object' || r === null || r.version !== 1 || r.place !== place) return false
+  try {
+    const issuerPub = hexToBytes(r.issuerPublicKeyHex)
+    if (bytesToHex(principalIdSync(issuerPub)) !== r.issuerKeyIdHex || hexToBytes(r.targetKeyIdHex).length !== 32) return false
+    const { signatureHex, ...unsigned } = r
+    return verifyBytes(issuerPub, KEY_REVOCATION_DOMAIN, keyRevocationBytes(unsigned), hexToBytes(signatureHex))
   } catch {
     return false
   }

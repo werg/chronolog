@@ -39,6 +39,13 @@ export const COHORT_AGENT = 3
 export const AUDIENCE_ADMITTED = 'admitted'
 export const AUDIENCE_CURRENT_MEMBER = 'current_member'
 export const AUDIENCE_STANDING = 'standing'
+/** The cohort that an audience is made of. */
+const AUDIENCE_COHORTS = {
+  [AUDIENCE_ADMITTED]: COHORT_VERIFIED_HUMAN,
+  [AUDIENCE_CURRENT_MEMBER]: COHORT_CURRENT_MEMBER,
+  [AUDIENCE_STANDING]: COHORT_STANDING,
+} as const
+const AUDIENCES = [AUDIENCE_ADMITTED, AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING] as const
 
 const POINT_SIGN_DOMAIN = 'chronolog/roll-point/v1:'
 const ROLL_LOG_ENTRY_DOMAIN = 'chronolog/roll-log-entry/v1:'
@@ -169,8 +176,10 @@ export interface RollPersistedState {
   readonly audienceLeft: Record<string, Array<[number, number]>>
   readonly members: RollMemberRecord[]
   readonly weeklySnapshots: RollSnapshot[]
-  readonly log?: RollLogEntry[]
+  readonly log: RollLogEntry[]
 }
+
+type RollRoots = Pick<RollPoint, 'authorityRootHex' | 'seatsRootHex' | 'seatsDepth' | 'seatsCount'>
 
 export interface NamedSeatProofPayload {
   readonly seat: number
@@ -365,6 +374,11 @@ export class MembershipRoll {
   #log: RollLogEntry[]
   #seatRecords: Uint8Array[] = []
   #tree: Tree | null = null
+  /** What the tree of now commits to. It stays when the tree is given back. */
+  #roots: RollRoots | null = null
+  /** When the Roll last changed. */
+  #changedAtMs = 0
+  /** Of the Roll as it is now, once somebody asked for it. */
   #latestPoint: RollPoint | null = null
 
   private constructor(
@@ -376,15 +390,15 @@ export class MembershipRoll {
     this.#signer = signer
     this.#epoch = state?.epoch ?? 0
     this.#placeMs = state?.placeMs ?? 0
-    this.#audienceLost = state?.audienceLost
+    this.#audienceLost = state
       ? { ...state.audienceLost }
       : { [AUDIENCE_ADMITTED]: 0, [AUDIENCE_CURRENT_MEMBER]: 0, [AUDIENCE_STANDING]: 0 }
-    this.#audienceLeft = state?.audienceLeft
+    this.#audienceLeft = state
       ? Object.fromEntries(Object.entries(state.audienceLeft).map(([k, v]) => [k, v.map(x => [x[0], x[1]] as [number, number])]))
       : { [AUDIENCE_ADMITTED]: [], [AUDIENCE_CURRENT_MEMBER]: [], [AUDIENCE_STANDING]: [] }
-    this.#members = state?.members ? state.members.map(m => ({ ...m, devices: [...m.devices] })) : []
-    this.#weeklySnapshots = state?.weeklySnapshots ? [...state.weeklySnapshots] : []
-    this.#log = state?.log ? [...state.log] : []
+    this.#members = state ? state.members.map(m => ({ ...m, devices: [...m.devices] })) : []
+    this.#weeklySnapshots = state ? [...state.weeklySnapshots] : []
+    this.#log = state ? [...state.log] : []
     if (this.#members.length > 0) {
       this.#rebuildTree(this.#placeMs || Date.now())
     }
@@ -418,12 +432,12 @@ export class MembershipRoll {
     }
     for (const entry of entries) {
       roll.#applyActionNoLog(entry.action, entry.atMs)
-      const pt = roll.latestPoint
+      const roots = roll.#rootsNow(entry.atMs)
       if (
-        pt.authorityRootHex !== entry.authorityRootHex
-        || pt.seatsRootHex !== entry.seatsRootHex
-        || pt.epoch !== entry.epoch
-        || pt.seatsCount !== entry.seatsCount
+        roots.authorityRootHex !== entry.authorityRootHex
+        || roots.seatsRootHex !== entry.seatsRootHex
+        || roll.epoch !== entry.epoch
+        || roots.seatsCount !== entry.seatsCount
       ) {
         roll.release()
         throw new Error(`ROLL_LOG_STATE_MISMATCH: seq ${entry.seq} state mismatch`)
@@ -455,10 +469,9 @@ export class MembershipRoll {
   get log(): readonly RollLogEntry[] { return this.#log }
   get latestLogEntry(): RollLogEntry | undefined { return this.#log[this.#log.length - 1] }
   get latestPoint(): RollPoint {
-    if (!this.#latestPoint) {
-      this.#rebuildTree(Date.now())
-    }
-    return this.#latestPoint!
+    if (this.#latestPoint) return this.#latestPoint
+    this.#rootsNow(Date.now())
+    return this.signPoint(this.#changedAtMs)
   }
   get weeklySnapshots(): readonly RollSnapshot[] { return this.#weeklySnapshots }
 
@@ -503,7 +516,6 @@ export class MembershipRoll {
 
   /** Extend or update a member's paid-through current-member timestamp (called on Stripe or Ku fee payment). */
   renewMembership(seat: number, paidUntilMs: number | null, atMs = Date.now()): RollMemberRecord {
-    this.#requireHeld(seat)
     return this.#commit({ kind: 'renew', seat, paidUntilMs }, atMs)
   }
 
@@ -525,7 +537,6 @@ export class MembershipRoll {
     removeDeviceKeyIdHex?: string,
     atMs = Date.now(),
   ): RollMemberRecord {
-    this.#requireHeld(seat)
     return this.#commit({
       kind: 'rotate_changing',
       seat,
@@ -546,7 +557,6 @@ export class MembershipRoll {
     removeDeviceKeyIdHex?: string,
     atMs = Date.now(),
   ): RollMemberRecord {
-    this.#requireHeld(seat)
     return this.#commit({
       kind: 'rotate_lasting',
       seat,
@@ -571,20 +581,13 @@ export class MembershipRoll {
 
   /** Produce a fresh ML-DSA-65 signed RollPoint for the current tree state. */
   signPoint(atMs = Date.now()): RollPoint {
-    if (!this.#tree) this.#rebuildTree(atMs)
-    const summary = this.#members.length > 0
-      ? seatsMerkleSummary(this.#tree!)
-      : { root: new Uint8Array(32), depth: 1, count: 0 }
     const unsigned: Omit<RollPoint, 'signatureHex'> = {
       version: 1,
       rollLogId: this.rollLogId,
       epoch: this.#epoch,
       placeMs: this.#placeMs,
       atMs,
-      authorityRootHex: bytesToHex(this.#tree!.root),
-      seatsRootHex: bytesToHex(summary.root),
-      seatsDepth: summary.depth,
-      seatsCount: summary.count,
+      ...this.#rootsNow(atMs),
       signerPublicKeyHex: this.signerPublicKeyHex,
     }
     const sig = signBytes(this.#signer, POINT_SIGN_DOMAIN, pointSigningBytes(unsigned))
@@ -696,7 +699,7 @@ export class MembershipRoll {
   }
 
   #appendLogEntry(action: RollLogAction, atMs: number): RollLogEntry {
-    const pt = this.latestPoint
+    const { authorityRootHex, seatsRootHex, seatsCount } = this.#rootsNow(atMs)
     const prevEntryHashHex = this.#log.length > 0 ? this.#log[this.#log.length - 1]!.entryHashHex : ZERO_HASH_HEX
     const body: Omit<RollLogEntry, 'entryHashHex' | 'signatureHex'> = {
       version: 1,
@@ -706,9 +709,9 @@ export class MembershipRoll {
       atMs,
       prevEntryHashHex,
       action,
-      authorityRootHex: pt.authorityRootHex,
-      seatsRootHex: pt.seatsRootHex,
-      seatsCount: pt.seatsCount,
+      authorityRootHex,
+      seatsRootHex,
+      seatsCount,
       signerPublicKeyHex: this.signerPublicKeyHex,
     }
     const entryHash = sha256Sync(concatBytes(utf8(ROLL_LOG_ENTRY_DOMAIN), rollLogEntryBodyBytes(body)))
@@ -755,7 +758,7 @@ export class MembershipRoll {
           lastFactHex: bytesToHex(fact),
           revoked: false,
         })
-        this.#rebuildTree(atMs)
+        this.#writeSeat(action.seat, [], atMs)
         return
       }
       case 'renew':
@@ -786,7 +789,7 @@ export class MembershipRoll {
   }
 
   #applyRenew(seat: number, paidUntilMs: number | null, atMs: number): RollMemberRecord {
-    const m = this.#requireSeat(seat)
+    const m = this.#requireHeld(seat)
     const prev = m.paidUntilMs ?? 0
     const next = paidUntilMs ?? 0
     this.#epoch += 1
@@ -794,25 +797,24 @@ export class MembershipRoll {
     const fact = nextFactHash(this.rollLogId, this.#epoch, `renew:${seat}:${next}`)
     const updated: RollMemberRecord = { ...m, paidUntilMs, lastFactHex: bytesToHex(fact) }
     this.#members[seat] = updated
-    if (next < prev) this.#markLost(AUDIENCE_CURRENT_MEMBER, seat)
-    this.#rebuildTree(atMs)
+    this.#writeSeat(seat, next < prev ? [AUDIENCE_CURRENT_MEMBER] : [], atMs)
     return updated
   }
 
   #applyAddDevice(seat: number, deviceKeyIdHex: string, atMs: number): RollMemberRecord {
-    const m = this.#requireSeat(seat)
+    const m = this.#requireHeld(seat)
     if (m.devices.includes(deviceKeyIdHex)) return m
     this.#epoch += 1
     this.#placeMs = Math.max(atMs, this.#placeMs + 1)
     const fact = nextFactHash(this.rollLogId, this.#epoch, `add-device:${seat}:${deviceKeyIdHex}`)
     const updated: RollMemberRecord = { ...m, devices: [...m.devices, deviceKeyIdHex], lastFactHex: bytesToHex(fact) }
     this.#members[seat] = updated
-    this.#rebuildTree(atMs)
+    this.#writeSeat(seat, [], atMs)
     return updated
   }
 
   #applyRotateChanging(seat: number, newChangingDigest: Uint8Array, removeDeviceKeyIdHex: string | undefined, atMs: number): RollMemberRecord {
-    const m = this.#requireSeat(seat)
+    const m = this.#requireHeld(seat)
     if (!m.lastingDigestHex) throw new Error(`ROLL_SEAT: seat ${seat} has no lasting digest`)
     this.#epoch += 1
     this.#placeMs = Math.max(atMs, this.#placeMs + 1)
@@ -828,8 +830,7 @@ export class MembershipRoll {
       lastFactHex: bytesToHex(fact),
     }
     this.#members[seat] = updated
-    for (const aud of [AUDIENCE_ADMITTED, AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING]) this.#markLost(aud, seat)
-    this.#rebuildTree(atMs)
+    this.#writeSeat(seat, AUDIENCES, atMs)
     return updated
   }
 
@@ -840,7 +841,7 @@ export class MembershipRoll {
     removeDeviceKeyIdHex: string | undefined,
     atMs: number,
   ): RollMemberRecord {
-    const m = this.#requireSeat(seat)
+    const m = this.#requireHeld(seat)
     this.#epoch += 1
     this.#placeMs = Math.max(atMs, this.#placeMs + 1)
     const fact = nextFactHash(this.rollLogId, this.#epoch, `rotate-lasting:${seat}`)
@@ -856,13 +857,12 @@ export class MembershipRoll {
       lastFactHex: bytesToHex(fact),
     }
     this.#members[seat] = updated
-    for (const aud of [AUDIENCE_ADMITTED, AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING]) this.#markLost(aud, seat)
-    this.#rebuildTree(atMs)
+    this.#writeSeat(seat, AUDIENCES, atMs)
     return updated
   }
 
   #applyRevoke(seat: number, atMs: number): RollMemberRecord {
-    const m = this.#requireSeat(seat)
+    const m = this.#requireHeld(seat)
     this.#epoch += 1
     this.#placeMs = Math.max(atMs, this.#placeMs + 1)
     const fact = nextFactHash(this.rollLogId, this.#epoch, `revoke:${seat}`)
@@ -881,8 +881,7 @@ export class MembershipRoll {
       revoked: true,
     }
     this.#members[seat] = updated
-    for (const aud of [AUDIENCE_ADMITTED, AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING]) this.#markLost(aud, seat)
-    this.#rebuildTree(atMs)
+    this.#writeSeat(seat, AUDIENCES, atMs)
     return updated
   }
 
@@ -899,23 +898,17 @@ export class MembershipRoll {
     return m
   }
 
-  /** A revoked seat stays empty: it can't be paid for, get a device or a new secret. Replay doesn't ask, for what older logs hold. */
+  /** A revoked seat stays empty: it can't be paid for, get a device or a new secret. */
   #requireHeld(seat: number): RollMemberRecord {
     const m = this.#requireSeat(seat)
     if (m.revoked) throw new Error(`ROLL_SEAT_REVOKED: seat ${seat} is revoked`)
     return m
   }
 
-  #markLost(audience: string, seat: number): void {
-    this.#audienceLost[audience] = this.#placeMs
-    const list = (this.#audienceLeft[audience] ??= [])
-    list.push([seat, this.#placeMs])
-    if (list.length > 32) list.splice(0, list.length - 32)
-  }
-
-  #buildAudienceRows(): Record<string, AudienceRow> {
-    const row = (name: string, cohort: number, cap: string): AudienceRow => ({
-      caps: [cap],
+  #audienceRow(name: keyof typeof AUDIENCE_COHORTS): AudienceRow {
+    const cohort = AUDIENCE_COHORTS[name]
+    return {
+      caps: [name],
       target: 'namlu',
       cohorts: { [String(cohort)]: NO_END },
       bits: { [String(cohort)]: cohort },
@@ -924,26 +917,12 @@ export class MembershipRoll {
         since: 0,
         seats: this.#audienceLeft[name] ?? [],
       }),
-    })
-    return {
-      [AUDIENCE_ADMITTED]: row(AUDIENCE_ADMITTED, COHORT_VERIFIED_HUMAN, 'admitted'),
-      [AUDIENCE_CURRENT_MEMBER]: row(AUDIENCE_CURRENT_MEMBER, COHORT_CURRENT_MEMBER, 'current_member'),
-      [AUDIENCE_STANDING]: row(AUDIENCE_STANDING, COHORT_STANDING, 'standing'),
     }
   }
 
-  #rebuildTree(atMs: number): void {
-    this.#tree?.release()
-    const audiences = this.#buildAudienceRows()
-    const base = Tree.of({ audience: audiences, seats: [] })
-    if (this.#members.length === 0) {
-      this.#seatRecords = []
-      this.#tree = base
-      this.#latestPoint = this.signPoint(atMs)
-      return
-    }
-    const records = seatRecords(
-      this.#members.map(m => ({
+  #seatRecordsOf(members: readonly RollMemberRecord[]): readonly Uint8Array[] {
+    return seatRecords(
+      members.map(m => ({
         fact: hexToBytes(m.lastFactHex),
         seat: m.seat,
         devices: m.devices.map(hexToBytes),
@@ -953,16 +932,50 @@ export class MembershipRoll {
         unnamed: encodeUnnamed(memberUnnamedSeat(m)),
       })),
     )
-    this.#seatRecords = [...records]
-    const edits = records.map((record, i) => ({
-      path: ['seats', i] as const,
-      record,
-    }))
-    const next = base.with(edits)
+  }
+
+  /** Writes a seat that has changed, and that it has left the audiences `lost`. The rest of the tree stays as it is. */
+  #writeSeat(seat: number, lost: readonly (keyof typeof AUDIENCE_COHORTS)[], atMs: number): void {
+    for (const name of lost) {
+      this.#audienceLost[name] = this.#placeMs
+      const list = (this.#audienceLeft[name] ??= [])
+      list.push([seat, this.#placeMs])
+      if (list.length > 32) list.splice(0, list.length - 32)
+    }
+    const before = this.#tree
+    if (before === null) return this.#rebuildTree(atMs)
+    const record = this.#seatRecordsOf([this.#members[seat]!])[0]!
+    this.#seatRecords[seat] = record
+    this.#show(before.with([
+      ...lost.map(name => ({ path: ['audience', name], value: this.#audienceRow(name) })),
+      { path: ['seats', seat], record },
+    ]), atMs)
+    before.release()
+  }
+
+  #rebuildTree(atMs: number): void {
+    this.#tree?.release()
+    this.#tree = null
+    const base = Tree.of({ audience: Object.fromEntries(AUDIENCES.map(name => [name, this.#audienceRow(name)])), seats: [] })
+    this.#seatRecords = this.#members.length === 0 ? [] : [...this.#seatRecordsOf(this.#members)]
+    if (this.#seatRecords.length === 0) return this.#show(base, atMs)
+    this.#show(base.with(this.#seatRecords.map((record, i) => ({ path: ['seats', i], record }))), atMs)
     base.release()
-    if (!(next instanceof Tree)) throw new Error('ROLL_TREE: unexpected incomplete state tree')
-    this.#tree = next
-    this.#latestPoint = this.signPoint(atMs)
+  }
+
+  /** `tree` is that of the Roll from now on. */
+  #show(tree: ReturnType<Tree['with']>, atMs: number): void {
+    if (!(tree instanceof Tree)) throw new Error('ROLL_TREE: unexpected incomplete state tree')
+    const seats = this.#members.length > 0 ? seatsMerkleSummary(tree) : { root: new Uint8Array(32), depth: 1, count: 0 }
+    this.#tree = tree
+    this.#roots = { authorityRootHex: bytesToHex(tree.root), seatsRootHex: bytesToHex(seats.root), seatsDepth: seats.depth, seatsCount: seats.count }
+    this.#changedAtMs = atMs
+    this.#latestPoint = null
+  }
+
+  #rootsNow(atMs: number): RollRoots {
+    if (this.#roots === null) this.#rebuildTree(atMs)
+    return this.#roots!
   }
 }
 

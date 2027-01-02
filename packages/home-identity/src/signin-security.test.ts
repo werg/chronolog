@@ -16,9 +16,11 @@ import {
   signAgentFacetSignIn,
   signBytes,
   signFacetAgentDelegation,
+  signFacetKeyRevocation,
   signNamedSignIn,
   signZkPseudonymSignIn,
   verifyFacetAgentDelegationLink,
+  verifyFacetKeyRevocation,
   verifyNamedRight,
   verifyRollLogEntry,
   verifyRollPoint,
@@ -26,7 +28,10 @@ import {
   verifyZkDeviceRevocation,
   verifyZkFacetCredential,
   type FacetCaps,
+  type MlDsaKeyPair,
   type SignedFacetAgentDelegation,
+  type SignedFacetKeyRevocation,
+  type SignInKey,
 } from './index.js'
 
 const HOUR = 3_600_000
@@ -693,6 +698,116 @@ describe('Sign in with Home security regressions', () => {
     roll.release()
   })
 
+  it('ends an agent before its delegation does, by a key above it, and takes no delegation that lasts too long', async () => {
+    const now = Date.now()
+    const place = 'space:sec-agent-end'
+    const roll = MembershipRoll.create('roll-sec-agent-end')
+    const [laptop, agent, helper, stranger] = ['Laptop', 'Agent', 'Helper', 'Stranger'].map(label => createDeviceIdentity(label).homeSigning) as [MlDsaKeyPair, MlDsaKeyPair, MlDsaKeyPair, MlDsaKeyPair]
+    const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
+    roll.admitMember({ accountId: 'alice', deviceKeyIdHex: laptop.keyIdHex, changingDigest: digest(1), lastingDigest: digest(2), paidUntilMs: now + 300 * DAY, atMs: now })
+    const opened = roll.openNamedRight(0, laptop.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const link = (issuerKey: MlDsaKeyPair, to: MlDsaKeyPair, depth: number, times: { readonly issuedAtMs?: number; readonly expiresAtMs?: number } = {}): SignedFacetAgentDelegation => signFacetAgentDelegation({
+      issuerKey, parentKind: depth === 0 ? 'human_facet' : 'agent', place, agentPublicKey: to.publicKey, agentKeyIdHex: to.keyIdHex, label: 'Agent', depth, caps: FULL_FACET_CAPS, issuedAtMs: now, expiresAtMs: now + 30 * DAY, ...times,
+    })
+    // What the place was handed: it keeps whatever is signed, and asks by whom when the key signs in
+    const kept: SignedFacetKeyRevocation[] = []
+    const asked: SignInKey[] = []
+    const isKeyRevoked = (key: SignInKey): boolean => {
+      asked.push(key)
+      return kept.some(r => r.targetKeyIdHex === key.keyIdHex && key.endedBy.includes(r.issuerKeyIdHex))
+    }
+    const signIn = async (chain: readonly SignedFacetAgentDelegation[], agentKey: MlDsaKeyPair, limits: { readonly maxAgentDelegationMs?: number } = {}): Promise<string> => {
+      const challenge = createSignInChallenge({ place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now, ...limits })
+      const named = { challenge, accountId: 'alice', handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop, caps: FULL_FACET_CAPS }
+      const assertion = chain.length === 0 ? signNamedSignIn(named)
+        : signAgentFacetSignIn({ challenge, parent: signNamedSignIn({ ...named, forAgentKeyIdHex: chain[0]!.agentKeyIdHex }), chain, agentKey })
+      const said = await verifySignInWithHome(challenge, assertion, { nowMs: now, isKeyRevoked })
+      return said.ok ? said.identity.actorKind : said.reason
+    }
+    const end = (issuerKey: MlDsaKeyPair, target: MlDsaKeyPair): void => {
+      const revocation = signFacetKeyRevocation({ issuerKey, place, targetKeyIdHex: target.keyIdHex, revokedAtMs: now })
+      expect(verifyFacetKeyRevocation(revocation, place)).toBe(true)
+      expect(verifyFacetKeyRevocation(revocation, 'space:another')).toBe(false)
+      expect(verifyFacetKeyRevocation({ ...revocation, targetKeyIdHex: stranger.keyIdHex }, place)).toBe(false)
+      expect(verifyFacetKeyRevocation({ ...revocation, issuerKeyIdHex: (issuerKey === stranger ? laptop : stranger).keyIdHex }, place)).toBe(false)
+      kept.push(revocation)
+    }
+    const toAgent = link(laptop, agent, 0), toHelper = link(agent, helper, 1)
+
+    expect(await signIn([toAgent, toHelper], helper)).toBe('agent')
+    expect(asked).toEqual([
+      { kind: 'device', place, keyIdHex: laptop.keyIdHex, responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex] },
+      { kind: 'agent', place, keyIdHex: agent.keyIdHex, responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex, agent.keyIdHex] },
+      { kind: 'agent', place, keyIdHex: helper.keyIdHex, responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex, agent.keyIdHex, helper.keyIdHex] },
+    ])
+    // Neither a stranger nor somebody below may end a key
+    end(stranger, agent)
+    end(helper, agent)
+    expect(await signIn([toAgent, toHelper], helper)).toBe('agent')
+    // The person ends the helper over the agent's head, and the agent goes on
+    end(laptop, helper)
+    expect(await signIn([toAgent, toHelper], helper)).toBe('agent_revoked')
+    expect(await signIn([toAgent], agent)).toBe('agent')
+    // With the agent all below it ends
+    end(laptop, agent)
+    expect(await signIn([toAgent], agent)).toBe('agent_revoked')
+    expect(await signIn([toAgent, link(agent, stranger, 1)], stranger)).toBe('agent_revoked')
+    // And with the device everything, also in a named sign-in
+    expect(await signIn([], laptop)).toBe('human')
+    end(laptop, laptop)
+    expect(await signIn([], laptop)).toBe('facet_device_revoked')
+    expect(await signIn([toAgent], agent)).toBe('parent_facet_device_revoked')
+
+    kept.length = 0
+    expect(await signIn([link(laptop, agent, 0, { expiresAtMs: now + 32 * DAY })], agent)).toBe('agent_delegation_too_long')
+    expect(await signIn([toAgent], agent, { maxAgentDelegationMs: DAY })).toBe('agent_delegation_too_long')
+    expect(await signIn([link(laptop, agent, 0, { expiresAtMs: now + 40 * DAY })], agent, { maxAgentDelegationMs: 40 * DAY })).toBe('agent')
+    // Dated ahead, it would last longer than it says
+    expect(await signIn([link(laptop, agent, 0, { issuedAtMs: now + 20 * DAY, expiresAtMs: now + 50 * DAY })], agent)).toBe('agent_delegation_invalid')
+    expect(() => link(laptop, agent, 0, { expiresAtMs: now })).toThrow(/HOME_DELEGATE/)
+    roll.release()
+  })
+
+  it('writes one seat at a time into the same tree as a Roll that is made anew', () => {
+    const now = Date.now()
+    const roll = MembershipRoll.create('roll-sec-steps', new Uint8Array(32).fill(5))
+    const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
+    const key = (n: number): string => n.toString(16).padStart(2, '0').repeat(32)
+    const same = (): void => {
+      const { authorityRootHex, seatsRootHex, seatsDepth, seatsCount, epoch, placeMs } = roll.latestPoint
+      const anew = MembershipRoll.fromPersisted(roll.exportState())
+      expect(anew.latestPoint).toMatchObject({ authorityRootHex, seatsRootHex, seatsDepth, seatsCount, epoch, placeMs })
+      expect(anew.exportPublicSeatsBundle().seats).toEqual(roll.exportPublicSeatsBundle().seats)
+      anew.release()
+    }
+    for (let n = 0; n < 5; n++) {
+      roll.admitMember({ accountId: `a${n}`, handle: n % 2 === 0 ? `h${n}` : null, deviceKeyIdHex: key(n), changingDigest: digest(n), lastingDigest: digest(50 + n), paidUntilMs: now + DAY, standing: n === 3, atMs: now + n })
+      same()
+    }
+    const steps = [
+      () => roll.renewMembership(1, now + 9 * DAY, now + 10),
+      () => roll.renewMembership(2, null, now + 11),
+      () => roll.addDevice(0, key(20), now + 12),
+      () => roll.rotateChangingSecret(3, digest(60), undefined, now + 13),
+      () => roll.rotateLastingSecret(0, digest(61), digest(62), key(20), now + 14),
+      () => roll.revokeMember(4, now + 15),
+    ]
+    for (const step of steps) { step(); same() }
+    // A point is of the Roll as it is, and dated with its last change
+    expect(roll.latestPoint.atMs).toBe(now + 15)
+    expect(roll.latestPoint).toBe(roll.latestPoint)
+    // Given back, it still says what it commits to, and goes on
+    const { authorityRootHex } = roll.latestPoint
+    roll.release()
+    expect(roll.latestPoint.authorityRootHex).toBe(authorityRootHex)
+    roll.addDevice(1, key(21), now + 16)
+    same()
+    const replayed = MembershipRoll.fromLog(roll.log)
+    expect(replayed.latestPoint.authorityRootHex).toBe(roll.latestPoint.authorityRootHex)
+    replayed.release()
+    roll.release()
+  })
+
   it('takes no minute for another, and lets no credential outlast its grant', async () => {
     const now = Date.now()
     const place = 'space:sec-minutes'
@@ -734,6 +849,12 @@ describe('Sign in with Home security regressions', () => {
     expect(() => roll.rotateChangingSecret(0, digest(3), undefined, now)).toThrow(/ROLL_SEAT_REVOKED/)
     expect(() => roll.rotateLastingSecret(0, digest(3), digest(4), undefined, now)).toThrow(/ROLL_SEAT_REVOKED/)
     expect(roll.log).toHaveLength(entries)
+    // Nor does a log that says otherwise, though its signer wrote it
+    const state = roll.exportState()
+    const unheeding = MembershipRoll.fromPersisted({ ...state, members: state.members.map(m => ({ ...m, revoked: false })) })
+    unheeding.renewMembership(0, now + DAY, now)
+    expect(() => MembershipRoll.fromLog(unheeding.log)).toThrow(/ROLL_SEAT_REVOKED/)
+    unheeding.release()
 
     expect(() => MembershipRoll.fromLog(roll.log, { signerSeed: digest(9) })).toThrow(/ROLL_LOG_SIGNER_MISMATCH/)
     const continued = MembershipRoll.fromLog(roll.log, { signerSeed: seed })
