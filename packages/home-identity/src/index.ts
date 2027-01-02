@@ -8,11 +8,14 @@ export type { UnnamedSeat } from '@chronolog/authority/seats'
 export {
   facetPurposeHash,
   facetScopeHash,
+  govPurposeHash,
   installZkSeatWasm,
   loadZkSeat,
   markToUuid,
   proveSeat,
   verifySeatProof,
+  type GovPurposeAction,
+  type GovPurposeFields,
   type SeatsListWitness,
   type ZkSeatRuntime,
 } from '@chronolog/zk-seat'

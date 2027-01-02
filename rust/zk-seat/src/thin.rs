@@ -36,7 +36,7 @@ const P_FLAGS: usize = 27;
 const P_CHAINED: usize = 28;
 pub fn row_columns(r: usize) -> [bool; 10] {
     let half = r < 28;
-    [half && r % 4 == 0, half && r % 4 == 1, half && r % 4 == 2, half && r % 4 == 3, r == 0, half && r % 4 == 3 && r < 24, r == 28, r == 29, r == 30, r == 31]
+    [half && r.is_multiple_of(4), half && r % 4 == 1, half && r % 4 == 2, half && r % 4 == 3, r == 0, half && r % 4 == 3 && r < 24, r == 28, r == 29, r == 30, r == 31]
 }
 
 /// Limb `k` (0 to 15) of the digest, on rows 29 to 31.

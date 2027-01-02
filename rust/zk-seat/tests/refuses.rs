@@ -1,5 +1,8 @@
 //! What a forger may try. Each statement is false in one way; the prover fills the table as well as it can, and the checker must refuse.
 //! `mutations` changes single cells of a good table. Run at full speed: `cargo test --profile forge --features trial`.
+// Amounts are grouped as in cents
+#![allow(clippy::inconsistent_digit_grouping)]
+
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_matrix::dense::RowMajorMatrix;
 use rand::{RngExt, SeedableRng, rngs::StdRng};

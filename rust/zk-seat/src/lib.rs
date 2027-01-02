@@ -1,4 +1,6 @@
 //! Hidden proofs over the records of `docs/PROOFS_BY_DESIGN.md`. A prototype to measure and to attack: NOT REVIEWED, neither the circuit nor the hiding.
+// Circuit columns are addressed by their indices, and amounts are grouped as in cents
+#![allow(clippy::needless_range_loop, clippy::inconsistent_digit_grouping)]
 pub mod circuit;
 pub mod ffi;
 pub mod list;

@@ -8,7 +8,7 @@
  */
 import type * as NodeFiles from 'node:fs/promises'
 import { encodeUnnamed, MINUTE, NO_END, type UnnamedSeat } from '@chronolog/authority/seats'
-import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, compileWasm, concatBytes, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, compileWasm, concatBytes, encodeCanonicalCbor, hexToBytes, instantiateWasmAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { memberLasting, memberTag } from '@chronolog/crypto'
 import { extractPrivatePathSalt, scopeOf, Tree } from '@chronolog/state-tree'
 import { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, extractRecordListWitness, extractSeatsListWitness, seatsMerkleSummary, type MapMessageWitness, type MapPathWitness, type RecordListWitness, type SeatsListWitness } from '@chronolog/state-tree/witnesses'
@@ -18,7 +18,7 @@ export const NOT_ASKED = 0xffff_ffff
 /** Fixed inner row-map depth for `Shape::MapMessage` (`rust/zk-seat/src/plan.rs::ROW_MAP_DEPTH`). */
 export const ROW_MAP_DEPTH = 4
 /** Pinned SHA-256 hex digest of `packages/zk-seat/assets/zk-seat.wasm`. */
-export const ZK_SHOWN_WASM_SHA256 = '6015016f904ed0e94f0ce9da391595f7e525f7d4864981c8df94c4bc519a8c24'
+export const ZK_SHOWN_WASM_SHA256 = '47585ae8f465ce87ec17ef2b9aa7c8b94d0f39a4a581209499a5c4f116a3d6ec'
 /** Pinned CAS ref for the `zk-shown` proof registry entry (`docs/CROSS_DOMAIN.md §4`). */
 export const ZK_SHOWN_VERIFIER_REF = `cas:sha256-${ZK_SHOWN_WASM_SHA256}`
 
@@ -98,6 +98,7 @@ export function decodeZkStatement(statement: Uint8Array): DecodedZkStatement {
 }
 
 const TAG_KEY = /* @__PURE__ */ blake3Key(blake3Sync(utf8('chronolog/state-tree/v1/tag')))
+const GOV_PURPOSE_KEY = /* @__PURE__ */ blake3Key(blake3Sync(utf8('chronolog/gov-purpose/v1')))
 
 /**
  * Salt-based nullifier mark for `Shape::Message` (`BLAKE3_KEYED(K_TAG, salt || context)`),
@@ -252,7 +253,7 @@ export function facetScopeHash(rollLogId: string, place: string, facetSlot: numb
 
 /** Canonical purpose hash bound into the Plonky3 Fiat-Shamir transcript for a facet action. */
 export interface FacetPurposeFields {
-  readonly action: 'bind_device' | 'revoke_device' | 'sign_in' | 'vote' | 'allowance'
+  readonly action: 'bind_device' | 'revoke_device' | 'sign_in' | 'allowance'
   readonly place: string
   readonly facetSlot: number
   readonly devicePublicKeyHash: string
@@ -275,6 +276,80 @@ export function facetPurposeHash(fields: FacetPurposeFields): Uint8Array {
     challengeNonce: fields.challengeNonce ?? null,
   })
   try { return tree.root } finally { tree.release() }
+}
+
+/** Governance actions bound by `govPurposeHash`. */
+export type GovPurposeAction =
+  | 'vote_seal'
+  | 'vote_cast'
+  | 'vote_delegate'
+  | 'endorse'
+  | 'jury_join'
+  | 'jury_vote'
+  | 'veto_challenge'
+
+const GOV_PURPOSE_ACTIONS: ReadonlySet<string> = new Set<GovPurposeAction>([
+  'vote_seal',
+  'vote_cast',
+  'vote_delegate',
+  'endorse',
+  'jury_join',
+  'jury_vote',
+  'veto_challenge',
+])
+
+const HEX_32_RE = /^[0-9a-f]{64}$/u
+
+/** Fields bound into the Plonky3 Fiat-Shamir transcript for a governance action. */
+export interface GovPurposeFields {
+  readonly action: GovPurposeAction
+  readonly govLogId: string
+  readonly roundId: string
+  /** Canonical 32-byte digest (as 64 lowercase hex characters or a 32-byte Uint8Array) of the payload being authorized. */
+  readonly payloadHash: string | Uint8Array
+  /** Optional non-negative integer sequence (e.g., ballot replacement sequence); omit or pass null when unused. */
+  readonly ballotSeq?: number | null
+}
+
+/**
+ * Canonical 32-byte governance purpose hash bound into the Plonky3 Fiat-Shamir transcript,
+ * domain-separated from `facetPurposeHash` (`chronolog/gov-purpose/v1`).
+ */
+export function govPurposeHash(fields: GovPurposeFields): Uint8Array {
+  if (!GOV_PURPOSE_ACTIONS.has(fields.action)) {
+    throw new Error(`ZK_SEAT: invalid governance purpose action ${JSON.stringify(fields.action)}`)
+  }
+  if (typeof fields.govLogId !== 'string' || fields.govLogId.length === 0) {
+    throw new Error('ZK_SEAT: govLogId must be a non-empty string')
+  }
+  if (typeof fields.roundId !== 'string' || fields.roundId.length === 0) {
+    throw new Error('ZK_SEAT: roundId must be a non-empty string')
+  }
+  let payloadBytes: Uint8Array
+  if (fields.payloadHash instanceof Uint8Array) {
+    if (fields.payloadHash.length !== 32) {
+      throw new Error('ZK_SEAT: payloadHash must be 32 bytes')
+    }
+    payloadBytes = fields.payloadHash
+  } else if (typeof fields.payloadHash === 'string' && HEX_32_RE.test(fields.payloadHash)) {
+    payloadBytes = hexToBytes(fields.payloadHash)
+  } else {
+    throw new Error('ZK_SEAT: payloadHash must be 32 bytes or 64 lowercase hex characters')
+  }
+  const ballotSeq = fields.ballotSeq ?? null
+  if (ballotSeq !== null && (!Number.isSafeInteger(ballotSeq) || ballotSeq < 0)) {
+    throw new Error('ZK_SEAT: ballotSeq must be a non-negative safe integer or null')
+  }
+  return blake3Keyed(
+    GOV_PURPOSE_KEY,
+    encodeCanonicalCbor([
+      fields.action,
+      fields.govLogId,
+      fields.roundId,
+      payloadBytes,
+      ballotSeq !== null ? BigInt(ballotSeq) : null,
+    ]),
+  )
 }
 
 /** Deterministic RFC 9562 UUIDv8 derived from a 32-byte ZK pseudonym mark (for Postgres `namlu.person` / `nml_owner`). */

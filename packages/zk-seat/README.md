@@ -25,7 +25,8 @@ Runs in Node.js, browsers, and edge workers (such as Cloudflare Workers) over on
 - `extractSeatsListWitness(witness, seat)` — extracts a bare `SeatsListWitness` (`root`, `depth`, `count`, `beside`, `record64`, `namedHalf`) from a public `@chronolog/state-tree` `tree.prove(['seats', seat])` witness, lifting single-seat lists to `depth = 1`.
 - `seatsMerkleSummary(tree)` — extracts `{ root, depth, count }` directly from an authority `Tree`.
 - `facetScopeHash(rollLogId, place, facetSlot)` — canonical 32-byte scope hash for a ZK facet/pseudonym slot in a given place.
-- `facetPurposeHash(fields)` — canonical 32-byte purpose hash (`FacetPurposeFields`: `'bind_device' | 'revoke_device' | 'sign_in' | 'vote' | 'allowance'`) bound into the Fiat-Shamir transcript.
+- `facetPurposeHash(fields)` — canonical 32-byte purpose hash (`FacetPurposeFields`: `'bind_device' | 'revoke_device' | 'sign_in' | 'allowance'`) bound into the Fiat-Shamir transcript.
+- `govPurposeHash(fields)` — canonical 32-byte keyed BLAKE3 (`chronolog/gov-purpose/v1`) purpose hash (`GovPurposeFields`: `action` in `'vote_seal' | 'vote_cast' | 'vote_delegate' | 'endorse' | 'jury_join' | 'jury_vote' | 'veto_challenge'`, `govLogId`, `roundId`, `payloadHash`, optional `ballotSeq`), domain-separated from `facetPurposeHash`.
 - `markToUuid(mark)` — derives a deterministic RFC 9562 UUIDv8 from a 32-byte pseudonym mark.
 - `MINUTE`, `NO_END` — time-unit and unbounded-expiry constants re-exported from `@chronolog/authority/seats`.
 

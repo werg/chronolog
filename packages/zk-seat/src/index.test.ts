@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { encodeUnnamed, type UnnamedSeat } from '@chronolog/authority/seats'
-import { blake3Key, blake3Keyed, blake3Sync, concatBytes, utf8 } from '@chronolog/canonical'
+import { blake3Key, blake3Keyed, blake3Sync, bytesToHex, concatBytes, utf8 } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
 import { Tree } from '@chronolog/state-tree'
 import { extractSeatsListWitness } from '@chronolog/state-tree/witnesses'
@@ -11,11 +11,14 @@ import {
   encodeMessageStatement,
   encodeSeatStatement,
   encodeTotalStatement,
+  facetPurposeHash,
+  govPurposeHash,
   installZkSeatWasm,
   loadZkSeat,
   proveSeat,
   STATEMENT_BYTES,
   verifySeatProof,
+  type GovPurposeAction,
 } from './index.js'
 
 const u64le = (n: bigint): Uint8Array => {
@@ -470,4 +473,82 @@ describe('zk-seat statement encoding and cohort semantics', () => {
       tree.release()
     }
   }, 60_000)
+})
+
+describe('govPurposeHash domain separation and validation', () => {
+  const payloadBytes = new Uint8Array(32).fill(0xab)
+  const payloadHex = bytesToHex(payloadBytes)
+  const base = {
+    action: 'vote_cast' as const,
+    govLogId: 'gov-log-main',
+    roundId: 'round-2027-01',
+    payloadHash: payloadHex,
+    ballotSeq: 1,
+  }
+
+  it('produces identical 32-byte digests for equivalent hex and Uint8Array payloadHash inputs', () => {
+    const fromHex = govPurposeHash(base)
+    const fromBytes = govPurposeHash({ ...base, payloadHash: payloadBytes })
+    expect(fromHex).toBeInstanceOf(Uint8Array)
+    expect(fromHex.length).toBe(32)
+    expect(bytesToHex(fromHex)).toBe(bytesToHex(fromBytes))
+  })
+
+  it('separates every governance action, log, round, payload, ballotSeq, and facetPurposeHash', () => {
+    const actions: readonly GovPurposeAction[] = [
+      'vote_seal',
+      'vote_cast',
+      'vote_delegate',
+      'endorse',
+      'jury_join',
+      'jury_vote',
+      'veto_challenge',
+    ]
+    const seen = new Set(actions.map(action => bytesToHex(govPurposeHash({ ...base, action }))))
+    expect(seen.size).toBe(actions.length)
+
+    const ref = bytesToHex(govPurposeHash(base))
+    expect(bytesToHex(govPurposeHash({ ...base, govLogId: 'gov-log-other' }))).not.toBe(ref)
+    expect(bytesToHex(govPurposeHash({ ...base, roundId: 'round-2027-02' }))).not.toBe(ref)
+    expect(bytesToHex(govPurposeHash({ ...base, payloadHash: 'cd'.repeat(32) }))).not.toBe(ref)
+    expect(bytesToHex(govPurposeHash({ ...base, ballotSeq: 2 }))).not.toBe(ref)
+
+    // Sequence 0 must never collide with omitted / null ballotSeq
+    const seq0 = bytesToHex(govPurposeHash({ ...base, ballotSeq: 0 }))
+    const seqNull = bytesToHex(govPurposeHash({ ...base, ballotSeq: null }))
+    const seqOmitted = bytesToHex(govPurposeHash({
+      action: base.action,
+      govLogId: base.govLogId,
+      roundId: base.roundId,
+      payloadHash: base.payloadHash,
+    }))
+    expect(seqNull).toBe(seqOmitted)
+    expect(seq0).not.toBe(seqNull)
+
+    // Distinct from facetPurposeHash
+    const facet = bytesToHex(facetPurposeHash({
+      action: 'sign_in',
+      place: base.govLogId,
+      facetSlot: 0,
+      devicePublicKeyHash: payloadHex,
+      capsHash: payloadHex,
+      seasonEndMs: 1,
+      challengeNonce: base.roundId,
+    }))
+    expect(facet).not.toBe(ref)
+  })
+
+  it('rejects malformed actions, empty ids, bad payloadHash encodings, and invalid ballotSeq', () => {
+    expect(() => govPurposeHash({ ...base, action: 'unknown' as GovPurposeAction })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, govLogId: '' })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, roundId: '' })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, payloadHash: 'AB'.repeat(32) })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, payloadHash: 'ab'.repeat(31) })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, payloadHash: 'not-hex' })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, payloadHash: new Uint8Array(31) })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, ballotSeq: -1 })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, ballotSeq: 1.5 })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, ballotSeq: Number.NaN })).toThrow(/ZK_SEAT/)
+    expect(() => govPurposeHash({ ...base, ballotSeq: Number.POSITIVE_INFINITY })).toThrow(/ZK_SEAT/)
+  })
 })

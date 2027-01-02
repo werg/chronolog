@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import { encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
+import { memberChanging, memberLasting } from '@chronolog/crypto'
+import { seatHandleDigest, seatSubjectDigest } from '@chronolog/state-tree'
 import {
   AUDIENCE_ADMITTED,
   AUDIENCE_CURRENT_MEMBER,
   AUDIENCE_STANDING,
+  AUDIENCE_VOTING_MEMBER,
   audienceCohortMask,
   audienceForbiddenCohortMask,
   bytesToHex,
   COHORT_AGENT,
+  COHORT_VOTING_MEMBER,
   createDeviceIdentity,
   createSignInChallenge,
   DEFAULT_MAX_ROLL_AGE_MS,
@@ -15,11 +19,21 @@ import {
   facetPurposeHash,
   facetScopeHash,
   FULL_FACET_CAPS,
+  govPurposeHash,
+  GRACE_WINDOW_MIN,
+  hashFacetCaps,
   HomeIdentity,
+  isValidRelyingOrigin,
   markToUuid,
   MembershipRoll,
+  memberUnnamedSeat,
+  MINUTE,
+  NO_END,
+  placeMatchesRelyingOrigin,
   proveSeat,
   READ_ONLY_FACET_CAPS,
+  rollHandleCommitment,
+  rollSubjectCommitment,
   signAgentFacetSignIn,
   signBytes,
   signFacetAgentDelegation,
@@ -29,13 +43,17 @@ import {
   verifyFacetAgentDelegationLink,
   verifyFacetKeyRevocation,
   verifyNamedRight,
+  verifyRollLog,
   verifyRollLogEntry,
   verifyRollPoint,
+  verifySeatProof,
   verifySignInWithHome,
   verifyZkDeviceRevocation,
   verifyZkFacetCredential,
   type FacetCaps,
+  type HomeSignInChallenge,
   type MlDsaKeyPair,
+  type NamedSignInAssertion,
   type SignedFacetAgentDelegation,
   type SignedFacetKeyRevocation,
   type SignInKey,
@@ -43,8 +61,11 @@ import {
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
-
+const RP = 'https://namlu.test'
+const CHALLENGE_SIGN_DOMAIN = 'chronolog/home-signin-challenge/v1:'
 const AGENT_DELEGATION_DOMAIN = 'chronolog/facet-agent-delegation/v1:'
+
+const salt = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 
 function forgeAgentDelegationWithMismatchedIssuer(params: {
   readonly attackerKey: ReturnType<typeof createDeviceIdentity>['homeSigning']
@@ -111,9 +132,9 @@ describe('Sign in with Home security regressions', () => {
       atMs: now,
     })
 
+    const aliceSalt = salt(1)
     roll.admitMember({
-      accountId: alice.home.accountId,
-      homeLogId: alice.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt),
       deviceKeyIdHex: aliceDev.homeSigning.keyIdHex,
       changingDigest: alice.changingDigest,
       lastingDigest: alice.lastingDigest,
@@ -123,6 +144,7 @@ describe('Sign in with Home security regressions', () => {
     })
 
     const challenge = createSignInChallenge({
+      rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
@@ -130,7 +152,10 @@ describe('Sign in with Home security regressions', () => {
       nowMs: now,
     })
 
-    const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })!
     const parentAssertion = signNamedSignIn({
       challenge,
       accountId: alice.home.accountId,
@@ -227,9 +252,9 @@ describe('Sign in with Home security regressions', () => {
       atMs: now,
     })
 
+    const aliceSalt = salt(2)
     roll.admitMember({
-      accountId: alice.home.accountId,
-      homeLogId: alice.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt),
       deviceKeyIdHex: aliceDev.homeSigning.keyIdHex,
       changingDigest: alice.changingDigest,
       lastingDigest: alice.lastingDigest,
@@ -239,13 +264,17 @@ describe('Sign in with Home security regressions', () => {
     })
 
     const challenge = createSignInChallenge({
+      rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
       trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
       nowMs: now,
     })
-    const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })!
 
     // 1. Human device WITHOUT actFor cannot delegate even a read-only agent
     const noActForCaps: FacetCaps = { read: true, write: true, share: false, actFor: false, cas: false, push: false }
@@ -351,9 +380,10 @@ describe('Sign in with Home security regressions', () => {
       atMs: now,
     })
 
+    const aliceSalt = salt(3)
+    const bobSalt = salt(4)
     roll.admitMember({
-      accountId: alice.home.accountId,
-      homeLogId: alice.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt),
       deviceKeyIdHex: aliceDev.homeSigning.keyIdHex,
       changingDigest: alice.changingDigest,
       lastingDigest: alice.lastingDigest,
@@ -361,8 +391,7 @@ describe('Sign in with Home security regressions', () => {
       atMs: now,
     })
     roll.admitMember({
-      accountId: bob.home.accountId,
-      homeLogId: bob.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(bob.home.accountId, bobSalt),
       deviceKeyIdHex: bobDev.homeSigning.keyIdHex,
       changingDigest: bob.changingDigest,
       lastingDigest: bob.lastingDigest,
@@ -371,6 +400,7 @@ describe('Sign in with Home security regressions', () => {
     })
 
     const challenge = createSignInChallenge({
+      rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
@@ -378,8 +408,14 @@ describe('Sign in with Home security regressions', () => {
       nowMs: now,
     })
 
-    const aliceOpened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
-    const bobOpened = roll.openNamedRight(1, bobDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const aliceOpened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })!
+    const bobOpened = roll.openNamedRight(1, bobDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: bob.home.accountId,
+      subjectSalt: bobSalt,
+    })!
 
     // Attack 1: Bob signs in claiming Alice's accountId with Bob's seat proof
     const spoof1 = signNamedSignIn({
@@ -464,7 +500,7 @@ describe('Sign in with Home security regressions', () => {
       expect(validRes.identity.handleAttested).toBe(false)
     }
 
-    // Roll-attested handle: when admitted with `handle`, handle_slot binds it under authorityRoot
+    // Roll-attested handle: when admitted with salted `handleCommitment`, handle_slot binds it under authorityRoot
     const carolDev = createDeviceIdentity('Carol')
     const carol = HomeIdentity.create({
       homeLogId: 'home-carol',
@@ -475,19 +511,37 @@ describe('Sign in with Home security regressions', () => {
       primaryDevice: carolDev,
       atMs: now,
     })
+    const carolSubjectSalt = salt(5)
+    const carolHandleSalt = salt(6)
     roll.admitMember({
-      accountId: carol.home.accountId,
-      handle: 'carol',
-      homeLogId: carol.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(carol.home.accountId, carolSubjectSalt),
+      handleCommitment: rollHandleCommitment('carol', carolHandleSalt),
       deviceKeyIdHex: carolDev.homeSigning.keyIdHex,
       changingDigest: carol.changingDigest,
       lastingDigest: carol.lastingDigest,
       paidUntilMs: now + 30 * DAY,
       atMs: now,
     })
-    const carolOpened = roll.openNamedRight(2, carolDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const carolOpened = roll.openNamedRight(2, carolDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: carol.home.accountId,
+      subjectSalt: carolSubjectSalt,
+      handle: 'carol',
+      handleSalt: carolHandleSalt,
+    })!
     expect(carolOpened.shown.handleAttested).toBe(true)
     expect(carolOpened.shown.handle).toBe('carol')
+    // Wrong salt or wrong handle refuses opening a Named proof
+    expect(roll.openNamedRight(2, carolDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: carol.home.accountId,
+      subjectSalt: salt(99),
+    })).toBeNull()
+    expect(roll.openNamedRight(2, carolDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: carol.home.accountId,
+      subjectSalt: carolSubjectSalt,
+      handle: 'carol',
+      handleSalt: salt(99),
+      includeHandle: true,
+    })).toBeNull()
     const carolAssertion = signNamedSignIn({
       challenge,
       accountId: carol.home.accountId,
@@ -501,7 +555,7 @@ describe('Sign in with Home security regressions', () => {
     expect(carolRes.ok).toBe(true)
     if (carolRes.ok) expect(carolRes.identity.handleAttested).toBe(true)
 
-    // Carol cannot spoof an attested handle of 'admin' even with her own device key!
+    // Carol cannot spoof an attested handle of 'admin' or swap salts even with her own device key!
     const carolSpoofHandle = signNamedSignIn({
       challenge,
       accountId: carol.home.accountId,
@@ -514,6 +568,19 @@ describe('Sign in with Home security regressions', () => {
     const carolSpoofRes = await verifySignInWithHome(challenge, carolSpoofHandle, { nowMs: now })
     expect(carolSpoofRes.ok).toBe(false)
     if (!carolSpoofRes.ok) expect(carolSpoofRes.reason).toBe('named_seat_proof_invalid')
+
+    const carolBadSalt = signNamedSignIn({
+      challenge,
+      accountId: carol.home.accountId,
+      handle: 'carol',
+      rollPoint: carolOpened.point,
+      seatProof: { ...carolOpened.shown, handleSaltHex: '00'.repeat(32) },
+      deviceKey: carolDev.homeSigning,
+      caps: FULL_FACET_CAPS,
+    })
+    const carolBadSaltRes = await verifySignInWithHome(challenge, carolBadSalt, { nowMs: now })
+    expect(carolBadSaltRes.ok).toBe(false)
+    if (!carolBadSaltRes.ok) expect(carolBadSaltRes.reason).toBe('named_seat_proof_invalid')
 
     roll.release()
   })
@@ -547,9 +614,10 @@ describe('Sign in with Home security regressions', () => {
       atMs: oldTime,
     })
 
+    const aliceSalt = salt(7)
+    const bobSalt = salt(8)
     roll.admitMember({
-      accountId: alice.home.accountId,
-      homeLogId: alice.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt),
       deviceKeyIdHex: laptop.homeSigning.keyIdHex,
       changingDigest: alice.changingDigest,
       lastingDigest: alice.lastingDigest,
@@ -558,8 +626,7 @@ describe('Sign in with Home security regressions', () => {
       atMs: oldTime,
     })
     roll.admitMember({
-      accountId: bob.home.accountId,
-      homeLogId: bob.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(bob.home.accountId, bobSalt),
       deviceKeyIdHex: bobDev.homeSigning.keyIdHex,
       changingDigest: bob.changingDigest,
       lastingDigest: bob.lastingDigest,
@@ -587,6 +654,7 @@ describe('Sign in with Home security regressions', () => {
     })
 
     const chNow = createSignInChallenge({
+      rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
@@ -647,7 +715,13 @@ describe('Sign in with Home security regressions', () => {
     if (!unboundedRes.ok) expect(unboundedRes.reason).toBe('season_duration_exceeded')
 
     // 4. Stale RollPoint on Named sign-in is also rejected
-    const oldNamedOpened = { point: oldWitness.point, shown: roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!.shown }
+    const oldNamedOpened = {
+      point: oldWitness.point,
+      shown: roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+        accountId: alice.home.accountId,
+        subjectSalt: aliceSalt,
+      })!.shown,
+    }
     const staleNamedAssertion = signNamedSignIn({
       challenge: chNow,
       accountId: alice.home.accountId,
@@ -670,9 +744,10 @@ describe('Sign in with Home security regressions', () => {
     const roll = MembershipRoll.create('roll-sec-unwrap')
     const aliceDev = createDeviceIdentity('Laptop'), agentDev = createDeviceIdentity('Agent'), otherDev = createDeviceIdentity('Other')
     const alice = HomeIdentity.create({ homeLogId: 'home-alice', accountId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', rollLogId: roll.rollLogId, seat: 0, primaryDevice: aliceDev, atMs: now })
-    roll.admitMember({ accountId: alice.home.accountId, deviceKeyIdHex: aliceDev.homeSigning.keyIdHex, changingDigest: alice.changingDigest, lastingDigest: alice.lastingDigest, paidUntilMs: now + 30 * DAY, atMs: now })
-    const challenge = createSignInChallenge({ place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
-    const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const aliceSalt = salt(9)
+    roll.admitMember({ subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt), deviceKeyIdHex: aliceDev.homeSigning.keyIdHex, changingDigest: alice.changingDigest, lastingDigest: alice.lastingDigest, paidUntilMs: now + 30 * DAY, atMs: now })
+    const challenge = createSignInChallenge({ rp: RP, place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
+    const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: alice.home.accountId, subjectSalt: aliceSalt })!
     const named = { challenge, accountId: alice.home.accountId, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: aliceDev.homeSigning, caps: FULL_FACET_CAPS }
     const link = (agent: typeof agentDev, caps: FacetCaps = READ_ONLY_FACET_CAPS): SignedFacetAgentDelegation => signFacetAgentDelegation({
       issuerKey: aliceDev.homeSigning, parentKind: 'human_facet', place, agentPublicKey: agent.homeSigning.publicKey, agentKeyIdHex: agent.homeSigning.keyIdHex,
@@ -711,8 +786,9 @@ describe('Sign in with Home security regressions', () => {
     const roll = MembershipRoll.create('roll-sec-agent-end')
     const [laptop, agent, helper, stranger] = ['Laptop', 'Agent', 'Helper', 'Stranger'].map(label => createDeviceIdentity(label).homeSigning) as [MlDsaKeyPair, MlDsaKeyPair, MlDsaKeyPair, MlDsaKeyPair]
     const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
-    roll.admitMember({ accountId: 'alice', deviceKeyIdHex: laptop.keyIdHex, changingDigest: digest(1), lastingDigest: digest(2), paidUntilMs: now + 300 * DAY, atMs: now })
-    const opened = roll.openNamedRight(0, laptop.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const aliceSalt = salt(10)
+    roll.admitMember({ subjectCommitment: rollSubjectCommitment('alice', aliceSalt), deviceKeyIdHex: laptop.keyIdHex, changingDigest: digest(1), lastingDigest: digest(2), paidUntilMs: now + 300 * DAY, atMs: now })
+    const opened = roll.openNamedRight(0, laptop.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: 'alice', subjectSalt: aliceSalt })!
     const link = (issuerKey: MlDsaKeyPair, to: MlDsaKeyPair, depth: number, times: { readonly issuedAtMs?: number; readonly expiresAtMs?: number } = {}): SignedFacetAgentDelegation => signFacetAgentDelegation({
       issuerKey, parentKind: depth === 0 ? 'human_facet' : 'agent', place, agentPublicKey: to.publicKey, agentKeyIdHex: to.keyIdHex, label: 'Agent', depth, caps: FULL_FACET_CAPS, issuedAtMs: now, expiresAtMs: now + 30 * DAY, ...times,
     })
@@ -724,7 +800,7 @@ describe('Sign in with Home security regressions', () => {
       return kept.some(r => r.targetKeyIdHex === key.keyIdHex && key.endedBy.includes(r.issuerKeyIdHex))
     }
     const signIn = async (chain: readonly SignedFacetAgentDelegation[], agentKey: MlDsaKeyPair, limits: { readonly maxAgentDelegationMs?: number } = {}): Promise<string> => {
-      const challenge = createSignInChallenge({ place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now, ...limits })
+      const challenge = createSignInChallenge({ rp: RP, place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now, ...limits })
       const named = { challenge, accountId: 'alice', handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop, caps: FULL_FACET_CAPS }
       const assertion = chain.length === 0 ? signNamedSignIn(named)
         : signAgentFacetSignIn({ challenge, parent: signNamedSignIn({ ...named, forAgentKeyIdHex: chain[0]!.agentKeyIdHex }), chain, agentKey })
@@ -788,26 +864,46 @@ describe('Sign in with Home security regressions', () => {
       anew.release()
     }
     for (let n = 0; n < 5; n++) {
-      roll.admitMember({ accountId: `a${n}`, handle: n % 2 === 0 ? `h${n}` : null, deviceKeyIdHex: key(n), changingDigest: digest(n), lastingDigest: digest(50 + n), paidUntilMs: now + DAY, standing: n === 3, atMs: now + n })
+      roll.admitMember({
+        subjectCommitment: rollSubjectCommitment(`a${n}`, digest(100 + n)),
+        handleCommitment: n % 2 === 0 ? rollHandleCommitment(`h${n}`, digest(150 + n)) : null,
+        deviceKeyIdHex: key(n),
+        changingDigest: digest(n),
+        lastingDigest: digest(50 + n),
+        paidUntilMs: now + DAY,
+        standing: n === 3,
+        atMs: now + n,
+      })
       same()
     }
     const steps = [
       () => roll.renewMembership(1, now + 9 * DAY, now + 10),
       () => roll.renewMembership(2, null, now + 11),
-      () => roll.addDevice(0, key(20), now + 12),
-      () => roll.rotateChangingSecret(3, digest(60), undefined, now + 13),
-      () => roll.rotateLastingSecret(0, digest(61), digest(62), key(20), now + 14),
-      () => roll.revokeMember(4, now + 15),
+      () => roll.setStanding(1, true, now + 12),
+      () => roll.setStanding(3, false, now + 13),
+      () => roll.addDevice(0, key(20), now + 14),
+      () => roll.rotateChangingSecret(3, digest(60), undefined, now + 15),
+      () => roll.rotateLastingSecret(0, digest(61), digest(62), key(20), now + 16),
+      () => roll.revokeMember(4, now + 17),
+      () => roll.reinstateMember(4, {
+        newChangingDigest: digest(70),
+        newLastingDigest: digest(71),
+        deviceKeyIdHex: key(24),
+        paidUntilMs: now + 30 * DAY,
+        standing: true,
+        preserveContinuousTenure: true,
+        atMs: now + 18,
+      }),
     ]
     for (const step of steps) { step(); same() }
     // A point is of the Roll as it is, and dated with its last change
-    expect(roll.latestPoint.atMs).toBe(now + 15)
+    expect(roll.latestPoint.atMs).toBe(now + 18)
     expect(roll.latestPoint).toBe(roll.latestPoint)
     // Given back, it still says what it commits to, and goes on
     const { authorityRootHex } = roll.latestPoint
     roll.release()
     expect(roll.latestPoint.authorityRootHex).toBe(authorityRootHex)
-    roll.addDevice(1, key(21), now + 16)
+    roll.addDevice(1, key(21), now + 19)
     same()
     const replayed = MembershipRoll.fromLog(roll.log)
     expect(replayed.latestPoint.authorityRootHex).toBe(roll.latestPoint.authorityRootHex)
@@ -821,7 +917,7 @@ describe('Sign in with Home security regressions', () => {
     const roll = MembershipRoll.create('roll-sec-minutes')
     const dev = createDeviceIdentity('Laptop')
     const alice = HomeIdentity.create({ homeLogId: 'home-alice', accountId: 'abababab-abab-4bab-8bab-abababababab', rollLogId: roll.rollLogId, seat: 0, primaryDevice: dev, atMs: now })
-    roll.admitMember({ accountId: alice.home.accountId, deviceKeyIdHex: dev.homeSigning.keyIdHex, changingDigest: alice.changingDigest, lastingDigest: alice.lastingDigest, paidUntilMs: now + 30 * DAY, atMs: now })
+    roll.admitMember({ subjectCommitment: rollSubjectCommitment(alice.home.accountId, salt(11)), deviceKeyIdHex: dev.homeSigning.keyIdHex, changingDigest: alice.changingDigest, lastingDigest: alice.lastingDigest, paidUntilMs: now + 30 * DAY, atMs: now })
     const facet = alice.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', atMs: now })
     alice.home.grantDeviceFacet({ deviceId: dev.deviceId, facetId: 'anon', role: 'prover', expiresAtMs: now + DAY, atMs: now })
     // A checker that believes every proof: what is refused here is refused before it
@@ -843,15 +939,24 @@ describe('Sign in with Home security regressions', () => {
     roll.release()
   })
 
-  it('keeps a revoked seat empty, and continues a roll log only with its own key', () => {
+  it('keeps a revoked seat empty until reinstated, and continues a roll log only with its own key', () => {
     const now = Date.now()
     const seed = new Uint8Array(32).fill(7)
     const roll = MembershipRoll.create('roll-sec-revoked', seed)
     const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
-    roll.admitMember({ accountId: 'a', deviceKeyIdHex: '11'.repeat(32), changingDigest: digest(1), lastingDigest: digest(2), paidUntilMs: now + DAY, atMs: now })
+    roll.admitMember({ subjectCommitment: rollSubjectCommitment('a', digest(10)), deviceKeyIdHex: '11'.repeat(32), changingDigest: digest(1), lastingDigest: digest(2), paidUntilMs: now + DAY, atMs: now })
+    // Reinstate is refused on an active seat
+    expect(() => roll.reinstateMember(0, {
+      newChangingDigest: digest(5),
+      paidUntilMs: now + DAY,
+      standing: false,
+      preserveContinuousTenure: true,
+      atMs: now,
+    })).toThrow(/ROLL_SEAT_NOT_REVOKED/)
     roll.revokeMember(0, now)
     const entries = roll.log.length
     expect(() => roll.renewMembership(0, now + DAY, now)).toThrow(/ROLL_SEAT_REVOKED/)
+    expect(() => roll.setStanding(0, true, now)).toThrow(/ROLL_SEAT_REVOKED/)
     expect(() => roll.addDevice(0, '22'.repeat(32), now)).toThrow(/ROLL_SEAT_REVOKED/)
     expect(() => roll.rotateChangingSecret(0, digest(3), undefined, now)).toThrow(/ROLL_SEAT_REVOKED/)
     expect(() => roll.rotateLastingSecret(0, digest(3), digest(4), undefined, now)).toThrow(/ROLL_SEAT_REVOKED/)
@@ -862,6 +967,11 @@ describe('Sign in with Home security regressions', () => {
     unheeding.renewMembership(0, now + DAY, now)
     expect(() => MembershipRoll.fromLog(unheeding.log)).toThrow(/ROLL_SEAT_REVOKED/)
     unheeding.release()
+
+    const unheedingStanding = MembershipRoll.fromPersisted({ ...state, members: state.members.map(m => ({ ...m, revoked: false })) })
+    unheedingStanding.setStanding(0, true, now)
+    expect(() => MembershipRoll.fromLog(unheedingStanding.log)).toThrow(/ROLL_SEAT_REVOKED/)
+    unheedingStanding.release()
 
     expect(() => MembershipRoll.fromLog(roll.log, { signerSeed: digest(9) })).toThrow(/ROLL_LOG_SIGNER_MISMATCH/)
     const continued = MembershipRoll.fromLog(roll.log, { signerSeed: seed })
@@ -885,9 +995,9 @@ describe('Sign in with Home security regressions', () => {
       primaryDevice: laptop,
       atMs: now,
     })
+    const aliceSalt = salt(12)
     roll.admitMember({
-      accountId: alice.home.accountId,
-      homeLogId: alice.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt),
       deviceKeyIdHex: laptop.homeSigning.keyIdHex,
       changingDigest: alice.changingDigest,
       lastingDigest: alice.lastingDigest,
@@ -900,17 +1010,19 @@ describe('Sign in with Home security regressions', () => {
     expect(audienceCohortMask(AUDIENCE_ADMITTED)).toBe(1n)
     expect(audienceCohortMask(AUDIENCE_CURRENT_MEMBER)).toBe(2n)
     expect(audienceCohortMask(AUDIENCE_STANDING)).toBe(4n)
+    expect(audienceCohortMask(AUDIENCE_VOTING_MEMBER)).toBe(16n)
     expect(audienceForbiddenCohortMask(AUDIENCE_ADMITTED)).toBe(1n << BigInt(COHORT_AGENT))
     expect(audienceForbiddenCohortMask(AUDIENCE_CURRENT_MEMBER)).toBe(1n << BigInt(COHORT_AGENT))
     expect(audienceForbiddenCohortMask(AUDIENCE_STANDING)).toBe(1n << BigInt(COHORT_AGENT))
+    expect(audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER)).toBe(1n << BigInt(COHORT_AGENT))
     expect(() => audienceCohortMask('vip_admin')).toThrow(/ROLL_AUDIENCE_UNKNOWN/)
     expect(() => audienceCohortMask('')).toThrow(/ROLL_AUDIENCE_UNKNOWN/)
     expect(() => audienceForbiddenCohortMask('vip_admin')).toThrow(/ROLL_AUDIENCE_UNKNOWN/)
     expect(() => audienceForbiddenCohortMask('')).toThrow(/ROLL_AUDIENCE_UNKNOWN/)
-    expect(roll.openNamedRight(0, laptop.homeSigning.keyIdHex, 'vip_admin')).toBeNull()
+    expect(roll.openNamedRight(0, laptop.homeSigning.keyIdHex, 'vip_admin', { accountId: alice.home.accountId, subjectSalt: aliceSalt })).toBeNull()
 
     // 2. verifyRollPoint / verifyNamedRight require a non-empty trustedSignerPublicKeyHex
-    const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: alice.home.accountId, subjectSalt: aliceSalt })!
     expect(verifyRollPoint(opened.point, '')).toBe(false)
     expect(verifyRollPoint(opened.point, undefined as unknown as string)).toBe(false)
     expect(
@@ -951,6 +1063,7 @@ describe('Sign in with Home security regressions', () => {
     expect(verifyFacetAgentDelegationLink({ ...validLink, signatureHex: 'xyz' }, now)).toBe(false)
 
     const ch = createSignInChallenge({
+      rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
@@ -1117,8 +1230,7 @@ describe('Sign in with Home security regressions', () => {
     })
 
     roll.admitMember({
-      accountId: human.home.accountId,
-      homeLogId: human.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(human.home.accountId, salt(21)),
       deviceKeyIdHex: humanDev.homeSigning.keyIdHex,
       changingDigest: human.changingDigest,
       lastingDigest: human.lastingDigest,
@@ -1128,8 +1240,7 @@ describe('Sign in with Home security regressions', () => {
     })
     // Agent seat on the Roll: has active paidUntilMs (COHORT_CURRENT_MEMBER) AND standing (COHORT_STANDING), PLUS COHORT_AGENT!
     roll.admitMember({
-      accountId: agentHome.home.accountId,
-      homeLogId: agentHome.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(agentHome.home.accountId, salt(22)),
       deviceKeyIdHex: agentSeatDev.homeSigning.keyIdHex,
       changingDigest: agentHome.changingDigest,
       lastingDigest: agentHome.lastingDigest,
@@ -1158,7 +1269,7 @@ describe('Sign in with Home security regressions', () => {
       checkRaw: (stmt: Uint8Array) => { seenStatements.push(stmt.slice()); return true },
       memoryBytes: () => 0,
     }
-    for (const audience of [AUDIENCE_ADMITTED, AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING]) {
+    for (const audience of [AUDIENCE_ADMITTED, AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING, AUDIENCE_VOTING_MEMBER]) {
       const cred = await human.home.mintZkFacetCredential({
         facetId: 'anon',
         targetDevice: { deviceId: humanDev.deviceId, facetKeyPair: humanKey },
@@ -1251,6 +1362,7 @@ describe('Sign in with Home security regressions', () => {
       runtime: spyRuntime,
     })
     const chBound = createSignInChallenge({
+      rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
@@ -1270,6 +1382,7 @@ describe('Sign in with Home security regressions', () => {
     // 3. Real Plonky3 STARK check: agent seat (holding active current_member & standing + COHORT_AGENT) MUST be rejected!
     for (const audience of [AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING]) {
       const ch = createSignInChallenge({
+        rp: RP,
         place,
         audience,
         rollLogId: roll.rollLogId,
@@ -1395,4 +1508,1002 @@ describe('Sign in with Home security regressions', () => {
 
     roll.release()
   }, 90_000)
+
+  it('binds relying origin rp in all Sign in with Home assertions and blocks cross-RP replay and URL place spoofing', async () => {
+    const now = Date.now()
+    const rpNamlu = 'https://namlu.example'
+    const rpEvil = 'https://evil.example'
+    const place = 'space:shared-place'
+    const season = '2027-W01'
+
+    // 1. Relying origin normalization and HTTPS / loopback rules
+    for (const valid of [
+      'https://namlu.example',
+      'https://namlu.example:8443',
+      'http://localhost:3000',
+      'http://app.localhost:8080',
+      'http://127.0.0.1:8787',
+      'http://[::1]:3000',
+    ]) {
+      expect(isValidRelyingOrigin(valid)).toBe(true)
+    }
+    for (const invalid of [
+      '',
+      ' ',
+      'https://namlu.example/',
+      'https://namlu.example/path',
+      'https://namlu.example?q=1',
+      'https://namlu.example#frag',
+      'https://namlu.example:443',
+      'https://NAMLU.example',
+      'https://user:pass@namlu.example',
+      'http://namlu.example',
+      'http://evil.localhost.attacker.com',
+      'http://127.evil.com',
+      'javascript:alert(1)',
+      'space:shared-place',
+      ' https://namlu.example',
+    ]) {
+      expect(isValidRelyingOrigin(invalid)).toBe(false)
+    }
+
+    // URL place vs rp checks
+    expect(placeMatchesRelyingOrigin('space:shared-place', rpNamlu)).toBe(true)
+    expect(placeMatchesRelyingOrigin('https://namlu.example', rpNamlu)).toBe(true)
+    expect(placeMatchesRelyingOrigin('https://namlu.example/login', rpNamlu)).toBe(true)
+    expect(placeMatchesRelyingOrigin('https://namlu.example', rpEvil)).toBe(false)
+    expect(placeMatchesRelyingOrigin('HTTPS://namlu.example', rpEvil)).toBe(false)
+    expect(placeMatchesRelyingOrigin(' https://namlu.example', rpNamlu)).toBe(false)
+    expect(placeMatchesRelyingOrigin('https://namlu.example:8443', rpNamlu)).toBe(false)
+    expect(placeMatchesRelyingOrigin('http://namlu.example', rpNamlu)).toBe(false)
+    expect(placeMatchesRelyingOrigin('https://[broken', rpNamlu)).toBe(false)
+
+    const roll = MembershipRoll.create('roll-sec-rp')
+    const laptop = createDeviceIdentity('Laptop')
+    const agentDev = createDeviceIdentity('Agent')
+    const alice = HomeIdentity.create({
+      homeLogId: 'home-alice-rp',
+      accountId: '12121212-1212-4121-8121-121212121212',
+      rollLogId: roll.rollLogId,
+      seat: 0,
+      handle: 'alice',
+      primaryDevice: laptop,
+      atMs: now,
+    })
+    const aliceSalt = salt(31)
+    roll.admitMember({
+      subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt),
+      deviceKeyIdHex: laptop.homeSigning.keyIdHex,
+      changingDigest: alice.changingDigest,
+      lastingDigest: alice.lastingDigest,
+      paidUntilMs: now + 30 * DAY,
+      standing: true,
+      atMs: now,
+    })
+
+    // 2. createSignInChallenge refuses invalid rp and mismatched URL places
+    expect(() => createSignInChallenge({
+      rp: 'http://evil.example',
+      place,
+      rollLogId: roll.rollLogId,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      nowMs: now,
+    })).toThrow(/HOME_RP_INVALID/)
+    expect(() => createSignInChallenge({
+      rp: rpEvil,
+      place: 'https://namlu.example',
+      rollLogId: roll.rollLogId,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      nowMs: now,
+    })).toThrow(/HOME_PLACE_RP_MISMATCH/)
+
+    // 3. Cross-RP replay attack for Named, ZK Pseudonym, AND Agent (both parent and leaf)
+    const chNamlu = createSignInChallenge({
+      rp: rpNamlu,
+      place,
+      audience: AUDIENCE_CURRENT_MEMBER,
+      rollLogId: roll.rollLogId,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      nowMs: now,
+    })
+    // Same nonce, same place, different relying origin!
+    const chEvil: HomeSignInChallenge = { ...chNamlu, rp: rpEvil }
+
+    const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })!
+
+    // 3a. Named assertion signed for rpEvil cannot verify for rpNamlu (even if assertion.rp is rewritten)
+    const namedEvil = signNamedSignIn({
+      challenge: chEvil,
+      accountId: alice.home.accountId,
+      handle: null,
+      rollPoint: opened.point,
+      seatProof: opened.shown,
+      deviceKey: laptop.homeSigning,
+      caps: FULL_FACET_CAPS,
+    })
+    expect(await verifySignInWithHome(chEvil, namedEvil, { nowMs: now, expectedRp: rpEvil })).toMatchObject({
+      ok: true,
+      identity: { rp: rpEvil },
+    })
+    expect(await verifySignInWithHome(chEvil, namedEvil, { nowMs: now, expectedRp: rpNamlu })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chNamlu, namedEvil, { nowMs: now })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chNamlu, { ...namedEvil, rp: rpNamlu }, { nowMs: now })).toEqual({
+      ok: false,
+      reason: 'invalid_device_signature',
+    })
+    // Missing rp on wire is rejected as malformed
+    const { rp: _dropRp, ...namedWithoutRp } = namedEvil
+    expect(await verifySignInWithHome(chEvil, namedWithoutRp as unknown as NamedSignInAssertion, { nowMs: now })).toEqual({
+      ok: false,
+      reason: 'malformed_assertion',
+    })
+
+    // 3b. ZK Pseudonym assertion signed for rpEvil cannot verify for rpNamlu
+    const facet = alice.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', slot: 0, atMs: now })
+    alice.home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: 'anon', role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
+    const facetKey = deriveFacetDeviceKey(laptop.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season })
+    const runtime = { statementBytes: 179, proveRaw: () => new Uint8Array(1), checkRaw: () => true, memoryBytes: () => 0 }
+    const cred = await alice.home.mintZkFacetCredential({
+      facetId: 'anon',
+      targetDevice: { deviceId: laptop.deviceId, facetKeyPair: facetKey },
+      place,
+      season,
+      seasonEndMs: now + 7 * DAY,
+      publicSeatsBundle: roll.exportPublicSeatsBundle(),
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      secrets: alice.secrets,
+      validAtMs: now,
+      runtime,
+    })
+    const zkEvil = signZkPseudonymSignIn({ challenge: chEvil, credential: cred, deviceFacetKey: facetKey })
+    expect(await verifySignInWithHome(chEvil, zkEvil, { nowMs: now, expectedRp: rpEvil, runtime })).toMatchObject({
+      ok: true,
+      identity: { rp: rpEvil },
+    })
+    expect(await verifySignInWithHome(chNamlu, zkEvil, { nowMs: now, runtime })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chNamlu, { ...zkEvil, rp: rpNamlu }, { nowMs: now, runtime })).toEqual({
+      ok: false,
+      reason: 'invalid_device_signature',
+    })
+
+    // 3c. Agent assertion: BOTH parent AND leaf agent signatures bind rp
+    const link = signFacetAgentDelegation({
+      issuerKey: laptop.homeSigning,
+      parentKind: 'human_facet',
+      place,
+      agentPublicKey: agentDev.homeSigning.publicKey,
+      agentKeyIdHex: agentDev.homeSigning.keyIdHex,
+      label: 'Agent',
+      depth: 0,
+      caps: READ_ONLY_FACET_CAPS,
+      issuedAtMs: now,
+      expiresAtMs: now + HOUR,
+    })
+    const parentEvil = signNamedSignIn({
+      challenge: chEvil,
+      accountId: alice.home.accountId,
+      handle: null,
+      rollPoint: opened.point,
+      seatProof: opened.shown,
+      deviceKey: laptop.homeSigning,
+      caps: FULL_FACET_CAPS,
+      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
+    })
+    const parentNamlu = signNamedSignIn({
+      challenge: chNamlu,
+      accountId: alice.home.accountId,
+      handle: null,
+      rollPoint: opened.point,
+      seatProof: opened.shown,
+      deviceKey: laptop.homeSigning,
+      caps: FULL_FACET_CAPS,
+      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
+    })
+    const agentEvil = signAgentFacetSignIn({ challenge: chEvil, parent: parentEvil, chain: [link], agentKey: agentDev.homeSigning })
+    expect(await verifySignInWithHome(chEvil, agentEvil, { nowMs: now, expectedRp: rpEvil })).toMatchObject({
+      ok: true,
+      identity: { rp: rpEvil, actorKind: 'agent' },
+    })
+    expect(await verifySignInWithHome(chNamlu, agentEvil, { nowMs: now })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chNamlu, {
+      ...agentEvil,
+      rp: rpNamlu,
+      parent: { ...parentEvil, rp: rpNamlu },
+    }, { nowMs: now })).toEqual({ ok: false, reason: 'parent_invalid_device_signature' })
+    // Even with a valid parent signed for rpNamlu, leaf signature signed for rpEvil MUST fail!
+    expect(await verifySignInWithHome(chNamlu, {
+      ...agentEvil,
+      rp: rpNamlu,
+      parent: parentNamlu,
+    }, { nowMs: now })).toEqual({ ok: false, reason: 'invalid_agent_signature' })
+
+    // 4. Forged challenge with URL place !== rp is refused by signer AND by verifier even with a hand-crafted valid signature!
+    const forgedCh: HomeSignInChallenge = { ...chEvil, place: 'https://namlu.example' }
+    expect(() => signNamedSignIn({
+      challenge: forgedCh,
+      accountId: alice.home.accountId,
+      handle: null,
+      rollPoint: opened.point,
+      seatProof: opened.shown,
+      deviceKey: laptop.homeSigning,
+      caps: FULL_FACET_CAPS,
+    })).toThrow(/HOME_PLACE_RP_MISMATCH/)
+    const forgedPayload = encodeCanonicalCbor([
+      'named',
+      ['rp', forgedCh.rp],
+      forgedCh.place,
+      forgedCh.audience,
+      forgedCh.nonce,
+      alice.home.accountId,
+      null,
+      laptop.homeSigning.keyIdHex,
+      hashFacetCaps(FULL_FACET_CAPS),
+    ])
+    const forgedNamed: NamedSignInAssertion = {
+      ...namedEvil,
+      rp: forgedCh.rp,
+      place: forgedCh.place,
+      signatureHex: bytesToHex(signBytes(laptop.homeSigning, CHALLENGE_SIGN_DOMAIN, forgedPayload)),
+    }
+    expect(await verifySignInWithHome(forgedCh, forgedNamed, { nowMs: now })).toEqual({ ok: false, reason: 'place_rp_mismatch' })
+    expect(await verifySignInWithHome({ ...chEvil, rp: 'http://evil.example' }, { ...namedEvil, rp: 'http://evil.example' }, { nowMs: now })).toEqual({
+      ok: false,
+      reason: 'invalid_rp',
+    })
+
+    // 5. URL place whose origin matches rp verifies cleanly
+    const originCh = createSignInChallenge({
+      rp: rpNamlu,
+      place: 'https://namlu.example/login',
+      audience: AUDIENCE_CURRENT_MEMBER,
+      rollLogId: roll.rollLogId,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      nowMs: now,
+    })
+    const originAssertion = signNamedSignIn({
+      challenge: originCh,
+      accountId: alice.home.accountId,
+      handle: null,
+      rollPoint: opened.point,
+      seatProof: opened.shown,
+      deviceKey: laptop.homeSigning,
+      caps: FULL_FACET_CAPS,
+    })
+    expect(await verifySignInWithHome(originCh, originAssertion, { nowMs: now, expectedRp: rpNamlu })).toMatchObject({
+      ok: true,
+      identity: { rp: rpNamlu, subjectId: alice.home.accountId },
+    })
+
+    roll.release()
+  })
+
+  it('stores zero account id, handle, homeLogId, or unsalted digests in MembershipRoll entries, state, and bundles', () => {
+    const now = Date.now()
+    const accountId = '99999999-9999-4999-8999-999999999999'
+    const handle = 'secret_alice_handle'
+    const homeLogId = 'home-log-private-identifier-xyz'
+    const subjectSaltA = salt(41)
+    const subjectSaltB = salt(42)
+    const handleSaltA = salt(43)
+    const handleSaltB = salt(44)
+    const laptop = createDeviceIdentity('Laptop')
+    const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
+
+    const rollA = MembershipRoll.create('roll-pii-a')
+    const rollB = MembershipRoll.create('roll-pii-b')
+
+    const subjA = rollSubjectCommitment(accountId, subjectSaltA)
+    const subjB = rollSubjectCommitment(accountId, subjectSaltB)
+    const hdlA = rollHandleCommitment(handle, handleSaltA)
+    const hdlB = rollHandleCommitment(handle, handleSaltB)
+
+    // Salted commitments are dictionary-resistant and domain-separated
+    expect(bytesToHex(subjA)).not.toBe(bytesToHex(subjB))
+    expect(bytesToHex(hdlA)).not.toBe(bytesToHex(hdlB))
+    expect(bytesToHex(subjA)).not.toBe(bytesToHex(seatSubjectDigest(accountId)))
+    expect(bytesToHex(hdlA)).not.toBe(bytesToHex(seatHandleDigest(handle)))
+    expect(bytesToHex(rollSubjectCommitment('same', subjectSaltA))).not.toBe(bytesToHex(rollHandleCommitment('same', subjectSaltA)))
+
+    rollA.admitMember({
+      subjectCommitment: subjA,
+      handleCommitment: hdlA,
+      deviceKeyIdHex: laptop.homeSigning.keyIdHex,
+      changingDigest: digest(1),
+      lastingDigest: digest(2),
+      paidUntilMs: now + 30 * DAY,
+      standing: true,
+      atMs: now,
+    })
+    rollB.admitMember({
+      subjectCommitment: subjB,
+      handleCommitment: hdlB,
+      deviceKeyIdHex: laptop.homeSigning.keyIdHex,
+      changingDigest: digest(1),
+      lastingDigest: digest(2),
+      paidUntilMs: now + 30 * DAY,
+      standing: true,
+      atMs: now,
+    })
+
+    // Duplicate subjectCommitment is refused
+    expect(() => rollA.admitMember({
+      subjectCommitment: subjA,
+      deviceKeyIdHex: laptop.homeSigning.keyIdHex,
+      changingDigest: digest(3),
+      lastingDigest: digest(4),
+      paidUntilMs: now + 30 * DAY,
+      atMs: now + 1000,
+    })).toThrow(/ROLL_MEMBER_EXISTS/)
+
+    // Scan serialized log, persisted state, and public bundle for ZERO PII and ZERO salts / unsalted digests
+    const dumps = [
+      JSON.stringify(rollA.log),
+      JSON.stringify(rollA.exportState()),
+      JSON.stringify(rollA.exportPublicSeatsBundle()),
+    ]
+    const forbidden = [
+      accountId,
+      handle,
+      homeLogId,
+      bytesToHex(subjectSaltA),
+      bytesToHex(handleSaltA),
+      bytesToHex(seatSubjectDigest(accountId)),
+      bytesToHex(seatHandleDigest(handle)),
+    ]
+    for (const dump of dumps) {
+      for (const secret of forbidden) {
+        expect(dump).not.toContain(secret)
+      }
+    }
+
+    const member0 = rollA.getMember(0)!
+    const admitAction = rollA.log[0]!.action
+    for (const key of ['accountId', 'handle', 'homeLogId']) {
+      expect(key in member0).toBe(false)
+      expect(key in admitAction).toBe(false)
+    }
+
+    expect(rollA.findMemberBySubjectCommitment(bytesToHex(subjA))?.seat).toBe(0)
+    rollA.release()
+    rollB.release()
+  })
+
+  it('supports set_standing and same-seat reinstate with secret rotation, tenure rules, and deterministic replay', async () => {
+    const t0 = Math.floor(Date.now() / MINUTE) * MINUTE - 60 * DAY
+    const roll = MembershipRoll.create('roll-sec-lifecycle')
+    const devOld = createDeviceIdentity('OldLaptop')
+    const devNew = createDeviceIdentity('RecoveredLaptop')
+    const agentDev = createDeviceIdentity('Bot')
+    const aliceSalt = salt(51)
+    const botSalt = salt(52)
+
+    const alice = HomeIdentity.create({
+      homeLogId: 'home-alice-life',
+      accountId: '34343434-3434-4343-8343-343434343434',
+      rollLogId: roll.rollLogId,
+      seat: 0,
+      handle: 'alice',
+      primaryDevice: devOld,
+      atMs: t0,
+    })
+    const bot = HomeIdentity.create({
+      homeLogId: 'home-bot',
+      accountId: '56565656-5656-4565-8565-565656565656',
+      rollLogId: roll.rollLogId,
+      seat: 1,
+      primaryDevice: agentDev,
+      atMs: t0,
+    })
+
+    const aliceRec0 = roll.admitMember({
+      subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt),
+      deviceKeyIdHex: devOld.homeSigning.keyIdHex,
+      changingDigest: alice.changingDigest,
+      lastingDigest: alice.lastingDigest,
+      paidUntilMs: t0 + 90 * DAY,
+      standing: false,
+      atMs: t0,
+    })
+    roll.admitMember({
+      subjectCommitment: rollSubjectCommitment(bot.home.accountId, botSalt),
+      deviceKeyIdHex: agentDev.homeSigning.keyIdHex,
+      changingDigest: bot.changingDigest,
+      lastingDigest: bot.lastingDigest,
+      paidUntilMs: t0 + 90 * DAY,
+      standing: false,
+      isAgent: true,
+      atMs: t0,
+    })
+    const originalContinuous = aliceRec0.continuousSinceMin
+    const originalMemberSince = aliceRec0.memberSinceMin
+
+    // 1. set_standing toggles COHORT_STANDING without disturbing tenure, secrets, or devices
+    const scopeStanding = facetScopeHash(roll.rollLogId, 'gov:standing-check', 0)
+    const purposeStanding = govPurposeHash({
+      action: 'jury_join',
+      govLogId: 'gov-1',
+      roundId: 'jury-1',
+      payloadHash: '11'.repeat(32),
+    })
+
+    // Before setStanding(0, true): Named and ZK proofs for AUDIENCE_STANDING fail
+    expect(roll.openNamedRight(0, devOld.homeSigning.keyIdHex, AUDIENCE_STANDING, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })).toBeNull()
+    const witBefore = roll.openZkSeatWitness(0)
+    const proofBefore = await proveSeat({
+      mode: 'lasting',
+      seat: 0,
+      unnamed: witBefore.unnamed,
+      listWitness: witBefore.listWitness,
+      changingSecret: alice.secrets.changingSecret,
+      lastingSecret: alice.secrets.lastingSecret,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_STANDING),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_STANDING),
+      validAtMinute: Math.floor((t0 + 40 * DAY) / MINUTE),
+      purpose: purposeStanding,
+    })
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witBefore.listWitness.depth,
+      seatsRoot: witBefore.listWitness.root,
+      mark: proofBefore.mark,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_STANDING),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_STANDING),
+      validAtMinute: Math.floor((t0 + 40 * DAY) / MINUTE),
+      purpose: purposeStanding,
+    }, proofBefore.proof)).toBe(false)
+
+    // Enable standing
+    const withStanding = roll.setStanding(0, true, t0 + 40 * DAY)
+    expect(withStanding.standing).toBe(true)
+    expect(withStanding.continuousSinceMin).toBe(originalContinuous)
+    expect(withStanding.memberSinceMin).toBe(originalMemberSince)
+    expect(withStanding.seatCommitmentHex).toBe(aliceRec0.seatCommitmentHex)
+    expect(withStanding.devices).toEqual([devOld.homeSigning.keyIdHex])
+    expect(roll.openNamedRight(0, devOld.homeSigning.keyIdHex, AUDIENCE_STANDING, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })).not.toBeNull()
+    const witStanding = roll.openZkSeatWitness(0)
+    const proofStanding = await proveSeat({
+      mode: 'lasting',
+      seat: 0,
+      unnamed: witStanding.unnamed,
+      listWitness: witStanding.listWitness,
+      changingSecret: alice.secrets.changingSecret,
+      lastingSecret: alice.secrets.lastingSecret,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_STANDING),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_STANDING),
+      validAtMinute: Math.floor((t0 + 40 * DAY) / MINUTE),
+      purpose: purposeStanding,
+    })
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witStanding.listWitness.depth,
+      seatsRoot: witStanding.listWitness.root,
+      mark: proofStanding.mark,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_STANDING),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_STANDING),
+      validAtMinute: Math.floor((t0 + 40 * DAY) / MINUTE),
+      purpose: purposeStanding,
+    }, proofStanding.proof)).toBe(true)
+    const originalMarkHex = bytesToHex(proofStanding.mark)
+
+    // Remove standing -> audienceLost updated; tenure & voting cohort remain intact
+    const withoutStanding = roll.setStanding(0, false, t0 + 41 * DAY)
+    expect(withoutStanding.standing).toBe(false)
+    expect(withoutStanding.continuousSinceMin).toBe(originalContinuous)
+    expect(roll.openNamedRight(0, devOld.homeSigning.keyIdHex, AUDIENCE_STANDING, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })).toBeNull()
+    expect(roll.openNamedRight(0, devOld.homeSigning.keyIdHex, AUDIENCE_VOTING_MEMBER, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })).not.toBeNull()
+
+    // 2. Revoke seat 0 (e.g., account recovery), then reinstate ON THE EXACT SAME SEAT within grace window
+    const tRevoke = t0 + 45 * DAY
+    roll.revokeMember(0, tRevoke)
+    expect(roll.getMember(0)?.revoked).toBe(true)
+    expect(roll.seatCount).toBe(2)
+
+    const tReinstate1 = tRevoke + 5 * DAY // 5 days <= 14-day grace
+    const freshChanging1 = globalThis.crypto.getRandomValues(new Uint8Array(32))
+    const reinstated1 = roll.reinstateMember(0, {
+      newChangingDigest: memberChanging(freshChanging1),
+      // Keep lastingDigest -> mark M survives on seat 0!
+      deviceKeyIdHex: devNew.homeSigning.keyIdHex,
+      paidUntilMs: tReinstate1 + 30 * DAY,
+      standing: true,
+      preserveContinuousTenure: true,
+      atMs: tReinstate1,
+    })
+    expect(reinstated1.seat).toBe(0)
+    expect(roll.seatCount).toBe(2) // NO second seat allocated!
+    expect(reinstated1.revoked).toBe(false)
+    expect(reinstated1.verifiedHuman).toBe(true)
+    expect(reinstated1.standing).toBe(true)
+    expect(reinstated1.continuousSinceMin).toBe(originalContinuous) // Preserved within grace!
+    expect(reinstated1.devices).toEqual([devNew.homeSigning.keyIdHex])
+    // Old stolen device is NOT restored
+    expect(roll.openNamedRight(0, devOld.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })).toBeNull()
+    expect(roll.openNamedRight(0, devNew.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+      accountId: alice.home.accountId,
+      subjectSalt: aliceSalt,
+    })).not.toBeNull()
+
+    // Stolen old s_changing CANNOT prove against the reinstated Roll root!
+    const witReinstated1 = roll.openZkSeatWitness(0)
+    const staleSecretProof = await proveSeat({
+      mode: 'lasting',
+      seat: 0,
+      unnamed: witReinstated1.unnamed,
+      listWitness: witReinstated1.listWitness,
+      changingSecret: alice.secrets.changingSecret, // stale!
+      lastingSecret: alice.secrets.lastingSecret,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(tReinstate1 / MINUTE),
+      purpose: purposeStanding,
+    })
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witReinstated1.listWitness.depth,
+      seatsRoot: witReinstated1.listWitness.root,
+      mark: staleSecretProof.mark,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(tReinstate1 / MINUTE),
+      purpose: purposeStanding,
+    }, staleSecretProof.proof)).toBe(false)
+
+    // New s_changing + preserved s_lasting SUCCEEDS and keeps the exact same mark M and continuous tenure!
+    const freshProof1 = await proveSeat({
+      mode: 'lasting',
+      seat: 0,
+      unnamed: witReinstated1.unnamed,
+      listWitness: witReinstated1.listWitness,
+      changingSecret: freshChanging1,
+      lastingSecret: alice.secrets.lastingSecret,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(tReinstate1 / MINUTE),
+      memberSinceMaxMinute: Math.floor((tReinstate1 - 30 * DAY) / MINUTE),
+      purpose: purposeStanding,
+    })
+    expect(bytesToHex(freshProof1.mark)).toBe(originalMarkHex)
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witReinstated1.listWitness.depth,
+      seatsRoot: witReinstated1.listWitness.root,
+      mark: freshProof1.mark,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(tReinstate1 / MINUTE),
+      memberSinceMaxMinute: Math.floor((tReinstate1 - 30 * DAY) / MINUTE),
+      purpose: purposeStanding,
+    }, freshProof1.proof)).toBe(true)
+
+    // 3. Revoke again and reinstate with preserveContinuousTenure: false (unban) + rotated s_lasting
+    const tRevoke2 = tReinstate1 + 2 * DAY
+    roll.revokeMember(0, tRevoke2)
+    const tUnban = tRevoke2 + DAY // even 1 day later, preserveContinuousTenure=false resets tenure!
+    const freshChanging2 = globalThis.crypto.getRandomValues(new Uint8Array(32))
+    const freshLasting2 = globalThis.crypto.getRandomValues(new Uint8Array(32))
+    const reinstated2 = roll.reinstateMember(0, {
+      newChangingDigest: memberChanging(freshChanging2),
+      newLastingDigest: memberLasting(freshLasting2),
+      deviceKeyIdHex: devNew.homeSigning.keyIdHex,
+      paidUntilMs: tUnban + 30 * DAY,
+      standing: false,
+      preserveContinuousTenure: false,
+      atMs: tUnban,
+    })
+    expect(reinstated2.seat).toBe(0)
+    expect(reinstated2.continuousSinceMin).toBeGreaterThan(originalContinuous)
+    const witReinstated2 = roll.openZkSeatWitness(0)
+    // Old s_lasting fails, new s_lasting produces new mark M' and fails 30-day tenure check
+    const proofAfterUnban = await proveSeat({
+      mode: 'lasting',
+      seat: 0,
+      unnamed: witReinstated2.unnamed,
+      listWitness: witReinstated2.listWitness,
+      changingSecret: freshChanging2,
+      lastingSecret: freshLasting2,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(tUnban / MINUTE),
+      memberSinceMaxMinute: Math.floor((tUnban - 30 * DAY) / MINUTE),
+      purpose: purposeStanding,
+    })
+    expect(bytesToHex(proofAfterUnban.mark)).not.toBe(originalMarkHex)
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witReinstated2.listWitness.depth,
+      seatsRoot: witReinstated2.listWitness.root,
+      mark: proofAfterUnban.mark,
+      scope: scopeStanding,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(tUnban / MINUTE),
+      memberSinceMaxMinute: Math.floor((tUnban - 30 * DAY) / MINUTE),
+      purpose: purposeStanding,
+    }, proofAfterUnban.proof)).toBe(false)
+
+    // 4. Revoke + reinstate with preserveContinuousTenure: true BEYOND grace window still resets tenure!
+    const tRevoke3 = tUnban + 10 * DAY
+    roll.revokeMember(0, tRevoke3)
+    const tLateRecover = tRevoke3 + (GRACE_WINDOW_MIN + 1) * MINUTE
+    const reinstatedLate = roll.reinstateMember(0, {
+      newChangingDigest: memberChanging(globalThis.crypto.getRandomValues(new Uint8Array(32))),
+      paidUntilMs: tLateRecover + 30 * DAY,
+      standing: true,
+      preserveContinuousTenure: true,
+      atMs: tLateRecover,
+    })
+    expect(reinstatedLate.continuousSinceMin).toBe(Math.ceil(tLateRecover / MINUTE))
+
+    // 5. Agent seat cannot escalate to human / COHORT_VOTING_MEMBER via revoke + reinstate!
+    const tBotRevoke = tLateRecover + MINUTE
+    const tBotReinstate = tLateRecover + 2 * MINUTE
+    roll.revokeMember(1, tBotRevoke)
+    const botReinstated = roll.reinstateMember(1, {
+      newChangingDigest: memberChanging(globalThis.crypto.getRandomValues(new Uint8Array(32))),
+      deviceKeyIdHex: agentDev.homeSigning.keyIdHex,
+      paidUntilMs: tBotReinstate + 30 * DAY,
+      standing: true,
+      preserveContinuousTenure: true,
+      atMs: tBotReinstate,
+    })
+    expect(botReinstated.isAgent).toBe(true)
+    expect(botReinstated.verifiedHuman).toBe(false)
+    expect((memberUnnamedSeat(botReinstated).ending & (1n << BigInt(COHORT_VOTING_MEMBER)))).toBe(0n)
+
+    // 6. Deterministic log replay reproduces exact authority & seats roots across all actions
+    expect(verifyRollLog(roll.log, roll.signerPublicKeyHex).ok).toBe(true)
+    const replayed = MembershipRoll.fromLog(roll.log, { trustedSignerPublicKeyHex: roll.signerPublicKeyHex })
+    expect(replayed.latestPoint.authorityRootHex).toBe(roll.latestPoint.authorityRootHex)
+    expect(replayed.latestPoint.seatsRootHex).toBe(roll.latestPoint.seatsRootHex)
+    expect(replayed.seatCount).toBe(roll.seatCount)
+    replayed.release()
+    roll.release()
+  }, 60_000)
+
+  it('enforces composite COHORT_VOTING_MEMBER, continuous-membership tenure grace window, and govPurposeHash binding', async () => {
+    // Minute-aligned origin so boundary arithmetic is exact
+    const t0 = Math.floor((Date.now() - 200 * DAY) / MINUTE) * MINUTE
+    const roll = MembershipRoll.create('roll-sec-voting')
+    const aliceDev = createDeviceIdentity('Alice')
+    const bobDev = createDeviceIdentity('BobUnpaid')
+    const botDev = createDeviceIdentity('PaidAgent')
+    const aliceSalt = salt(61)
+    const bobSalt = salt(62)
+    const botSalt = salt(63)
+
+    const alice = HomeIdentity.create({ homeLogId: 'h-a', accountId: 'acct-alice', rollLogId: roll.rollLogId, seat: 0, primaryDevice: aliceDev, atMs: t0 })
+    const bob = HomeIdentity.create({ homeLogId: 'h-b', accountId: 'acct-bob', rollLogId: roll.rollLogId, seat: 1, primaryDevice: bobDev, atMs: t0 })
+    const bot = HomeIdentity.create({ homeLogId: 'h-bot', accountId: 'acct-bot', rollLogId: roll.rollLogId, seat: 2, primaryDevice: botDev, atMs: t0 })
+
+    // Seat 0: paid verified human (standing=false -> still eligible for general COHORT_VOTING_MEMBER!)
+    roll.admitMember({
+      subjectCommitment: rollSubjectCommitment('acct-alice', aliceSalt),
+      deviceKeyIdHex: aliceDev.homeSigning.keyIdHex,
+      changingDigest: alice.changingDigest,
+      lastingDigest: alice.lastingDigest,
+      paidUntilMs: t0 + 30 * DAY,
+      standing: false,
+      atMs: t0,
+    })
+    // Seat 1: UNPAID verified human
+    roll.admitMember({
+      subjectCommitment: rollSubjectCommitment('acct-bob', bobSalt),
+      deviceKeyIdHex: bobDev.homeSigning.keyIdHex,
+      changingDigest: bob.changingDigest,
+      lastingDigest: bob.lastingDigest,
+      paidUntilMs: null,
+      standing: true,
+      atMs: t0,
+    })
+    // Seat 2: PAID agent (must NEVER receive COHORT_VOTING_MEMBER!)
+    roll.admitMember({
+      subjectCommitment: rollSubjectCommitment('acct-bot', botSalt),
+      deviceKeyIdHex: botDev.homeSigning.keyIdHex,
+      changingDigest: bot.changingDigest,
+      lastingDigest: bot.lastingDigest,
+      paidUntilMs: t0 + 180 * DAY,
+      standing: true,
+      isAgent: true,
+      atMs: t0,
+    })
+
+    // Structural bit checks: bit 4 ONLY in timed `ending`, never in untimed `cohorts`
+    const aliceUnnamed = memberUnnamedSeat(roll.getMember(0)!)
+    const bobUnnamed = memberUnnamedSeat(roll.getMember(1)!)
+    const botUnnamed = memberUnnamedSeat(roll.getMember(2)!)
+    const voteBit = 1n << BigInt(COHORT_VOTING_MEMBER)
+    expect(aliceUnnamed.cohorts & voteBit).toBe(0n)
+    expect(aliceUnnamed.ending & voteBit).toBe(voteBit)
+    expect(bobUnnamed.ending & voteBit).toBe(0n)
+    expect(bobUnnamed.memberSince).toBe(NO_END)
+    expect(botUnnamed.ending & voteBit).toBe(0n)
+    expect(roll.openNamedRight(2, botDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: 'acct-bot', subjectSalt: botSalt })).not.toBeNull()
+    expect(roll.openNamedRight(2, botDev.homeSigning.keyIdHex, AUDIENCE_VOTING_MEMBER, { accountId: 'acct-bot', subjectSalt: botSalt })).toBeNull()
+    expect(roll.openNamedRight(1, bobDev.homeSigning.keyIdHex, AUDIENCE_VOTING_MEMBER, { accountId: 'acct-bob', subjectSalt: bobSalt })).toBeNull()
+
+    const scope = facetScopeHash(roll.rollLogId, 'gov:round-1', 0)
+    const purpose = govPurposeHash({
+      action: 'vote_cast',
+      govLogId: 'gov-main',
+      roundId: 'round-1',
+      payloadHash: '22'.repeat(32),
+      ballotSeq: 1,
+    })
+    const wrongPurpose = govPurposeHash({
+      action: 'vote_cast',
+      govLogId: 'gov-main',
+      roundId: 'round-1',
+      payloadHash: '22'.repeat(32),
+      ballotSeq: 2,
+    })
+
+    // 1. Alice at Day 30 passes COHORT_VOTING_MEMBER + 30-day continuous tenure, and fails with altered govPurposeHash
+    const day30 = t0 + 30 * DAY
+    const day30Min = Math.floor(day30 / MINUTE)
+    const witAlice0 = roll.openZkSeatWitness(0)
+    const aliceVote30 = await proveSeat({
+      mode: 'lasting',
+      seat: 0,
+      unnamed: witAlice0.unnamed,
+      listWitness: witAlice0.listWitness,
+      changingSecret: alice.secrets.changingSecret,
+      lastingSecret: alice.secrets.lastingSecret,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: day30Min,
+      memberSinceMaxMinute: Math.floor((day30 - 30 * DAY) / MINUTE),
+      purpose,
+    })
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witAlice0.listWitness.depth,
+      seatsRoot: witAlice0.listWitness.root,
+      mark: aliceVote30.mark,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: day30Min,
+      memberSinceMaxMinute: Math.floor((day30 - 30 * DAY) / MINUTE),
+      purpose,
+    }, aliceVote30.proof)).toBe(true)
+    // Altered ballotSeq in govPurposeHash fails STARK verification
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witAlice0.listWitness.depth,
+      seatsRoot: witAlice0.listWitness.root,
+      mark: aliceVote30.mark,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: day30Min,
+      memberSinceMaxMinute: Math.floor((day30 - 30 * DAY) / MINUTE),
+      purpose: wrongPurpose,
+    }, aliceVote30.proof)).toBe(false)
+
+    // At Day 29, Alice fails 30-day continuous tenure check!
+    const day29 = t0 + 29 * DAY
+    const aliceTooYoung = await proveSeat({
+      mode: 'lasting',
+      seat: 0,
+      unnamed: witAlice0.unnamed,
+      listWitness: witAlice0.listWitness,
+      changingSecret: alice.secrets.changingSecret,
+      lastingSecret: alice.secrets.lastingSecret,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(day29 / MINUTE),
+      memberSinceMaxMinute: Math.floor((day29 - 30 * DAY) / MINUTE),
+      purpose,
+    })
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witAlice0.listWitness.depth,
+      seatsRoot: witAlice0.listWitness.root,
+      mark: aliceTooYoung.mark,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(day29 / MINUTE),
+      memberSinceMaxMinute: Math.floor((day29 - 30 * DAY) / MINUTE),
+      purpose,
+    }, aliceTooYoung.proof)).toBe(false)
+
+    // At Day 31 (expired paidUntilMs!), Alice FAILS COHORT_VOTING_MEMBER (cannot set TIMED=0!)
+    const day31Min = Math.floor((t0 + 31 * DAY) / MINUTE)
+    const aliceExpired = await proveSeat({
+      mode: 'lasting',
+      seat: 0,
+      unnamed: witAlice0.unnamed,
+      listWitness: witAlice0.listWitness,
+      changingSecret: alice.secrets.changingSecret,
+      lastingSecret: alice.secrets.lastingSecret,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: day31Min,
+      purpose,
+    })
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witAlice0.listWitness.depth,
+      seatsRoot: witAlice0.listWitness.root,
+      mark: aliceExpired.mark,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: day31Min,
+      purpose,
+    }, aliceExpired.proof)).toBe(false)
+
+    // 2. Paid agent FAILS COHORT_VOTING_MEMBER in-circuit even without forbiddenCohortsMask (bit 4 is never granted to agents)
+    const witBot = roll.openZkSeatWitness(2)
+    const botVote = await proveSeat({
+      mode: 'lasting',
+      seat: 2,
+      unnamed: witBot.unnamed,
+      listWitness: witBot.listWitness,
+      changingSecret: bot.secrets.changingSecret,
+      lastingSecret: bot.secrets.lastingSecret,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: day30Min,
+      purpose,
+    })
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witBot.listWitness.depth,
+      seatsRoot: witBot.listWitness.root,
+      mark: botVote.mark,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: day30Min,
+      purpose,
+    }, botVote.proof)).toBe(false)
+
+    // 3. Unpaid human Bob has memberSince = NO_END -> fails ANY tenure check even on AUDIENCE_ADMITTED,
+    //    and paying at Day 60 starts continuousSinceMin at Day 60 (NOT Day 0)!
+    const witBobUnpaid = roll.openZkSeatWitness(1)
+    const bobUnpaidTenure = await proveSeat({
+      mode: 'lasting',
+      seat: 1,
+      unnamed: witBobUnpaid.unnamed,
+      listWitness: witBobUnpaid.listWitness,
+      changingSecret: bob.secrets.changingSecret,
+      lastingSecret: bob.secrets.lastingSecret,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_ADMITTED),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_ADMITTED),
+      validAtMinute: day30Min,
+      memberSinceMaxMinute: day30Min,
+      purpose,
+    })
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witBobUnpaid.listWitness.depth,
+      seatsRoot: witBobUnpaid.listWitness.root,
+      mark: bobUnpaidTenure.mark,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_ADMITTED),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_ADMITTED),
+      validAtMinute: day30Min,
+      memberSinceMaxMinute: day30Min,
+      purpose,
+    }, bobUnpaidTenure.proof)).toBe(false)
+
+    const day60 = t0 + 60 * DAY
+    const bobFirstPay = roll.renewMembership(1, day60 + 30 * DAY, day60)
+    expect(bobFirstPay.continuousSinceMin).toBe(Math.ceil(day60 / MINUTE))
+
+    // 4. Grace window exact boundary:
+    //    Alice paid through Day 30 -> renews at exact Day 30 + GRACE_WINDOW_MIN (with +30s sub-minute offset) -> PRESERVED!
+    const tGraceExact = t0 + 30 * DAY + GRACE_WINDOW_MIN * MINUTE + 30_000
+    const aliceGrace = roll.renewMembership(0, t0 + 75 * DAY, tGraceExact)
+    expect(aliceGrace.continuousSinceMin).toBe(Math.ceil(t0 / MINUTE))
+
+    //    Clear to null on Day 80 (5d after Day 75 expiry), renew on Day 85 (10d <= 14d grace) -> PRESERVED!
+    roll.renewMembership(0, null, t0 + 80 * DAY)
+    expect(memberUnnamedSeat(roll.getMember(0)!).memberSince).toBe(NO_END)
+    const aliceGraceAfterNull = roll.renewMembership(0, t0 + 115 * DAY, t0 + 85 * DAY)
+    expect(aliceGraceAfterNull.continuousSinceMin).toBe(Math.ceil(t0 / MINUTE))
+
+    // 5. Lapse-and-repay attack: lapse by GRACE_WINDOW_MIN + 1 minute -> RESETS continuousSinceMin!
+    const tLapsed = t0 + 115 * DAY + (GRACE_WINDOW_MIN + 1) * MINUTE
+    const aliceReset = roll.renewMembership(0, tLapsed + 30 * DAY, tLapsed)
+    expect(aliceReset.continuousSinceMin).toBe(Math.ceil(tLapsed / MINUTE))
+    expect(aliceReset.memberSinceMin).toBe(Math.ceil(t0 / MINUTE)) // initial admission preserved separately
+
+    // Alice tries to pass a 30-day continuous-tenure ZK vote proof right after lapse-and-repay -> REJECTED!
+    const witAliceLapsed = roll.openZkSeatWitness(0)
+    const aliceLapseProof = await proveSeat({
+      mode: 'lasting',
+      seat: 0,
+      unnamed: witAliceLapsed.unnamed,
+      listWitness: witAliceLapsed.listWitness,
+      changingSecret: alice.secrets.changingSecret,
+      lastingSecret: alice.secrets.lastingSecret,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(tLapsed / MINUTE),
+      memberSinceMaxMinute: Math.floor((tLapsed - 30 * DAY) / MINUTE),
+      purpose,
+    })
+    expect(await verifySeatProof({
+      mode: 'lasting',
+      depth: witAliceLapsed.listWitness.depth,
+      seatsRoot: witAliceLapsed.listWitness.root,
+      mark: aliceLapseProof.mark,
+      scope,
+      cohortsMask: audienceCohortMask(AUDIENCE_VOTING_MEMBER),
+      forbiddenCohortsMask: audienceForbiddenCohortMask(AUDIENCE_VOTING_MEMBER),
+      validAtMinute: Math.floor(tLapsed / MINUTE),
+      memberSinceMaxMinute: Math.floor((tLapsed - 30 * DAY) / MINUTE),
+      purpose,
+    }, aliceLapseProof.proof)).toBe(false)
+
+    // 6. Sign-in challenge with memberSinceMaxMinute refuses credential that omitted tenure (NOT_ASKED)
+    const facet = alice.home.createZkPseudonymFacet({ facetId: 'vote', label: 'Voter', slot: 0, atMs: tLapsed })
+    alice.home.grantDeviceFacet({ deviceId: aliceDev.deviceId, facetId: 'vote', role: 'prover', caps: FULL_FACET_CAPS, atMs: tLapsed })
+    const voterKey = deriveFacetDeviceKey(aliceDev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place: 'space:gov', season: 's' })
+    const fakeRuntime = { statementBytes: 179, proveRaw: () => new Uint8Array(1), checkRaw: () => true, memoryBytes: () => 0 }
+    const credNoTenure = await alice.home.mintZkFacetCredential({
+      facetId: 'vote',
+      targetDevice: { deviceId: aliceDev.deviceId, facetKeyPair: voterKey },
+      place: 'space:gov',
+      season: 's',
+      seasonEndMs: tLapsed + 7 * DAY,
+      audience: AUDIENCE_VOTING_MEMBER,
+      publicSeatsBundle: roll.exportPublicSeatsBundle(),
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      secrets: alice.secrets,
+      validAtMs: tLapsed,
+      runtime: fakeRuntime,
+    })
+    const tenureChallenge = createSignInChallenge({
+      rp: RP,
+      place: 'space:gov',
+      audience: AUDIENCE_VOTING_MEMBER,
+      rollLogId: roll.rollLogId,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      memberSinceMaxMinute: Math.floor((tLapsed - 30 * DAY) / MINUTE),
+      nowMs: tLapsed,
+    })
+    const noTenureRes = await verifySignInWithHome(
+      tenureChallenge,
+      signZkPseudonymSignIn({ challenge: tenureChallenge, credential: credNoTenure, deviceFacetKey: voterKey }),
+      { nowMs: tLapsed, runtime: fakeRuntime },
+    )
+    expect(noTenureRes).toEqual({ ok: false, reason: 'tenure_requirement_not_met' })
+
+    roll.release()
+  }, 60_000)
 })
