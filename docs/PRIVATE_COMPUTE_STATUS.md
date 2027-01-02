@@ -28,7 +28,11 @@ The system is to be opened for review as one whole (owner, 2027-01-01). This fil
 | Phase 1 E, F: one compute contract, kit | ledger (uncommitted) | written; `check:all` passes on local packages; waits for `peer-session` 0.23.0, whose release failed; not reviewed |
 | Phase 1 G, H: agent subtasks, one paid run end to end | ledger | after E, F |
 | Relay, with other relays and Tor as settings | `packages/relay`, tendriller | built in both, tests pass; a replay fault its model found is fixed. Open: full tendriller suite, push, gateway keys and `RELAY_READY`; laws of `rules.ts` unproved |
-| Phases 2 to 4: standing tasks, split, drawn groups | `PRIVATE_COMPUTE_PHASE2-4.md` | cores built and proved: `rust/private/{runs,standing,shares,draw}`, `packages/{runs,standing}`, not in CI. Not built: program `tasks`, runner, contracts, MPC engine, group sessions and programs, executor app |
+| Phases 2 to 4: the cores | `rust/private/{runs,standing,shares,draw}`, `@chronolog/derivations/{modes,standing}` | built and proved; lint and tests in CI, proofs not |
+| Phase 2B: program `tasks` | `rust/private/tasks-program` | built; tests, property test and `Firing` with five controls pass; its rules proved (7 theorems). Its manifest is read, its module is in no package |
+| Phase 2C: task runner | chronolog-os (uncommitted) | written, never run: waits for `derivations` 0.24.0 |
+| Phase 3B: engine for split data | `rust/private/engine`, `bench/split` | built; 26 tests with a liar at every message, 12 controls and 45 theorems pass; the 2 KB gate holds (`bench/split/README.md`). Own cryptographic combination, not reviewed |
+| Phases 2 to 4: the rest | `PRIVATE_COMPUTE_PHASE2-4.md` | not built: rows triggers, reads, acting and paying in the runner, contracts for tasks, group sessions and programs, seat commands, comparison with MP-SPDZ, executor app |
 | Hidden payments and unlinkable names for commissioners | ledger Spec 13, 28 §6 and §7 | in the phase plan |
 | Phase 5: matching and scoring under one's own key | `rust/he`, `packages/he` | built, tests pass; laws tested not proved; two-party transport and command not built; not reviewed |
 | Phase 6: secret programs, circuit compiler | `rust/secret` | built; tests, random programs against wasmi and 3 Lean theorems pass; interpreter translates with Aeneas but 11 std axioms remain and nothing is proved over it |

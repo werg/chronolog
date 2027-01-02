@@ -244,8 +244,19 @@ theorem two_cannot_read {k : Nat} (h : 0 < k) : 2 * cap k < k := by unfold cap; 
 
 /-! ## One group -/
 
+/-- One person more: they sit if there is room, and else they are left. -/
+noncomputable def sit (n m : Nat) (now : List draw.Stand × List draw.Stand) (s : draw.Stand) : List draw.Stand × List draw.Stand :=
+  open Classical in if now.1.length < n ∧ Room now.1 s m then (now.1 ++ [s], now.2) else (now.1, now.2 ++ [s])
+theorem sit_yes {n m : Nat} {a b : List draw.Stand} {s : draw.Stand} (h : a.length < n ∧ Room a s m) : sit n m (a, b) s = (a ++ [s], b) := if_pos h
+theorem sit_no {n m : Nat} {a b : List draw.Stand} {s : draw.Stand} (h : ¬ (a.length < n ∧ Room a s m)) : sit n m (a, b) s = (a, b ++ [s]) := if_neg h
+/-- Who sits and who is left, after all of them. -/
+noncomputable def filled (n m : Nat) (pool : List draw.Stand) : List draw.Stand × List draw.Stand := pool.foldl (sit n m) ([], [])
+theorem filled_next (n m : Nat) (l : List draw.Stand) (s : draw.Stand) : filled n m (l ++ [s]) = sit n m (filled n m l) s := by
+  unfold filled; rw [List.foldl_append, List.foldl_cons, List.foldl_nil]
+
 /-- What holds of a group and of who is left, at each step: `whole` is who was looked at. -/
 structure Sits (whole : List draw.Stand) (n m : Nat) (sits rest : List draw.Stand) : Prop where
+  is : filled n m whole = (sits, rest)
   all : (sits ++ rest).Perm whole
   order : sits.Sublist whole
   orderLeft : rest.Sublist whole
@@ -253,8 +264,9 @@ structure Sits (whole : List draw.Stand) (n m : Nat) (sits rest : List draw.Stan
   names : sits.Pairwise fun a b => a.name ≠ b.name
   few : ∀ p, seats sits p ≤ m
 theorem Sits.none (n m) : Sits [] n m [] [] :=
-  ⟨List.Perm.refl _, List.Sublist.refl _, List.Sublist.refl _, Nat.zero_le _, List.Pairwise.nil, fun p => by rw [seats_none]; exact Nat.zero_le _⟩
-theorem Sits.left {w n m s r} (h : Sits w n m s r) (o : draw.Stand) : Sits (w ++ [o]) n m s (r ++ [o]) where
+  ⟨rfl, List.Perm.refl _, List.Sublist.refl _, List.Sublist.refl _, Nat.zero_le _, List.Pairwise.nil, fun p => by rw [seats_none]; exact Nat.zero_le _⟩
+theorem Sits.left {w n m s r} (h : Sits w n m s r) {o : draw.Stand} (no : ¬ (s.length < n ∧ Room s o m)) : Sits (w ++ [o]) n m s (r ++ [o]) where
+  is := by rw [filled_next, h.is]; exact sit_no no
   all := by rw [← List.append_assoc]; exact List.Perm.append_right [o] h.all
   order := h.order.trans (List.sublist_append_left _ _)
   orderLeft := h.orderLeft.append_right [o]
@@ -262,9 +274,11 @@ theorem Sits.left {w n m s r} (h : Sits w n m s r) (o : draw.Stand) : Sits (w ++
   names := h.names
   few := h.few
 theorem Sits.add {w n m s r} (h : Sits w n m s r) {o : draw.Stand} (l : s.length < n) (y : Room s o m) : Sits (w ++ [o]) n m (s ++ [o]) r where
+  is := by rw [filled_next, h.is]; exact sit_yes ⟨l, y⟩
   all := by
     have a : (s ++ [o] ++ r).Perm (s ++ (r ++ [o])) := by rw [List.append_assoc]; exact List.Perm.append_left s List.perm_append_comm
-    exact a.trans (h.left o).all
+    refine a.trans ?_
+    rw [← List.append_assoc]; exact List.Perm.append_right [o] h.all
   order := h.order.append_right [o]
   orderLeft := h.orderLeft.trans (List.sublist_append_left _ _)
   size := by rw [List.length_append, List.length_singleton]; omega
@@ -281,8 +295,9 @@ structure Group (pool : List draw.Stand) (n k : Nat) (sits rest : List draw.Stan
   made : Sits pool n (cap k) sits rest
   full : sits.length = n
 
-theorem drawn_says (pool : Slice draw.Stand) (n k : Usize) :
-    draw.drawn pool n k ⦃ r => ∀ d, r = some d → Group pool.val n.val k.val d.sits.val d.rest.val ⦄ := by
+theorem drawn_all_says (pool : Slice draw.Stand) (n k : Usize) :
+    draw.drawn pool n k ⦃ r => (∀ d, r = some d → Group pool.val n.val k.val d.sits.val d.rest.val) ∧
+      (r = none → ¬ Asc pool.val ∨ (filled n.val (cap k.val) pool.val).1.length ≠ n.val) ⦄ := by
   unfold draw.drawn
   have room := pool.property
   step with ordered_says as ⟨o, ho⟩
@@ -315,10 +330,11 @@ theorem drawn_says (pool : Slice draw.Stand) (n k : Usize) :
             step as ⟨j, hj⟩
             refine ⟨by omega, ?_, by omega⟩
             rw [hj, next, hv]; exact h.add t.1 t.2
-          · step as ⟨v, hv⟩
+          · rename_i t
+            step as ⟨v, hv⟩
             step as ⟨j, hj⟩
             refine ⟨by omega, ?_, by omega⟩
-            rw [hj, next, hv]; exact h.left x
+            rw [hj, next, hv]; exact h.left fun c => t (hb.2 c)
         · rename_i g
           have g : i.val = pool.val.length := by scalar_tac
           rw [g, List.take_length] at h
@@ -332,11 +348,20 @@ theorem drawn_says (pool : Slice draw.Stand) (n k : Usize) :
       · rename_i e
         have e : s.val.length = n.val := by scalar_tac
         simp only [WP.spec_ok]
-        intro d hd
+        refine ⟨fun d hd => ?_, fun c => by cases c⟩
         cases hd
         exact ⟨asc, by rw [← hm]; exact h, e⟩
-      · simp
-  · simp
+      · rename_i e
+        have e : ¬ s.val.length = n.val := by scalar_tac
+        simp only [WP.spec_ok]
+        refine ⟨fun d hd => (by cases hd), fun _ => Or.inr ?_⟩
+        rw [← hm, h.is]; exact e
+  · rename_i y
+    simp only [WP.spec_ok]
+    exact ⟨fun d hd => (by cases hd), fun _ => Or.inl fun a => y (ho.2 a)⟩
+theorem drawn_says (pool : Slice draw.Stand) (n k : Usize) :
+    draw.drawn pool n k ⦃ r => ∀ d, r = some d → Group pool.val n.val k.val d.sits.val d.rest.val ⦄ :=
+  WP.spec_mono (drawn_all_says pool n k) fun _ h => h.1
 
 /-! ## The laws of a group -/
 
@@ -354,6 +379,109 @@ theorem all_seats {pool : Slice draw.Stand} {n k : Usize} {d} (e : draw.drawn po
     d.sits.val.length = n.val ∧ ∀ s ∈ d.sits.val, s ∈ pool.val := by
   have h := told e (drawn_says pool n k) d rfl
   exact ⟨h.full, fun s hs => h.made.order.subset hs⟩
+
+/-! ## People whom the draw can't tell apart -/
+
+/-- Two people at the same place. If either is at a provider that counts as large, both are at the same one. -/
+def Same (large : draw.Key → Prop) (x y : draw.Stand) : Prop := x.place = y.place ∧ (large x.provider ∨ large y.provider → x.provider = y.provider)
+
+theorem seats_first (o : draw.Stand) (l : List draw.Stand) (p) : seats (o :: l) p = seats l p + if o.provider = p then 1 else 0 := by
+  unfold seats; rw [List.countP_cons]; simp
+theorem both_next {R : draw.Stand → draw.Stand → Prop} {a b : List draw.Stand} {x y : draw.Stand} (h : List.Forall₂ R a b) (r : R x y) :
+    List.Forall₂ R (a ++ [x]) (b ++ [y]) := by
+  induction h with
+  | nil => exact List.Forall₂.cons r List.Forall₂.nil
+  | cons r1 _ ih => exact List.Forall₂.cons r1 ih
+theorem both_long {R : draw.Stand → draw.Stand → Prop} {a b : List draw.Stand} (h : List.Forall₂ R a b) : a.length = b.length := by
+  induction h with
+  | nil => rfl
+  | cons _ _ ih => rw [List.length_cons, List.length_cons, ih]
+theorem same_seats_of {large : draw.Key → Prop} {a b : List draw.Stand} (h : List.Forall₂ (Same large) a b) {p : draw.Key} (l : large p) : seats a p = seats b p := by
+  induction h with
+  | nil => rfl
+  | @cons x y a b r _ ih =>
+    rw [seats_first, seats_first, ih]
+    by_cases e : x.provider = p
+    · have f : y.provider = p := (r.2 (Or.inl (by rw [e]; exact l))).symm.trans e
+      rw [if_pos e, if_pos f]
+    · have f : ¬ y.provider = p := fun f => e ((r.2 (Or.inr (by rw [f]; exact l))).trans f)
+      rw [if_neg e, if_neg f]
+theorem same_order {large : draw.Key → Prop} {a b : List draw.Stand} (h : List.Forall₂ (Same large) a b) : a.map (·.place) = b.map (·.place) := by
+  induction h with
+  | nil => rfl
+  | cons r _ ih => rw [List.map_cons, List.map_cons, r.1, ih]
+
+theorem same_filled {large : draw.Key → Prop} {n m : Nat} {a b : List draw.Stand} (h : List.Forall₂ (Same large) a b) : ∀ (s r s' r' : List draw.Stand),
+    List.Forall₂ (Same large) s s' → List.Forall₂ (Same large) r r' → (s ++ a).Pairwise (fun x y => x.name ≠ y.name) → (s' ++ b).Pairwise (fun x y => x.name ≠ y.name) →
+    (∀ p, ¬ large p → seats s p + seats a p ≤ m) → (∀ p, ¬ large p → seats s' p + seats b p ≤ m) →
+    List.Forall₂ (Same large) (a.foldl (sit n m) (s, r)).1 (b.foldl (sit n m) (s', r')).1 ∧ List.Forall₂ (Same large) (a.foldl (sit n m) (s, r)).2 (b.foldl (sit n m) (s', r')).2 := by
+  induction h with
+  | nil => exact fun _ _ _ _ hs hr _ _ _ _ => ⟨hs, hr⟩
+  | @cons x y a b xy _ ih =>
+    intro s r s' r' hs hr na nb fa fb
+    have n1 : ∀ o ∈ s, o.name ≠ x.name := fun o ho => (List.pairwise_append.1 na).2.2 o ho x List.mem_cons_self
+    have n2 : ∀ o ∈ s', o.name ≠ y.name := fun o ho => (List.pairwise_append.1 nb).2.2 o ho y List.mem_cons_self
+    have room : seats s x.provider < m ↔ seats s' y.provider < m := by
+      by_cases g : large x.provider ∨ large y.provider
+      · have e := xy.2 g
+        have l : large y.provider := by
+          rcases g with g | g
+          · rw [← e]; exact g
+          · exact g
+        rw [e, same_seats_of hs l]
+      · have h1 := fa x.provider fun l => g (Or.inl l)
+        have h2 := fb y.provider fun l => g (Or.inr l)
+        rw [seats_first, if_pos rfl] at h1 h2
+        constructor <;> intro _ <;> omega
+    have long := both_long hs
+    have both : (s.length < n ∧ Room s x m) ↔ (s'.length < n ∧ Room s' y m) :=
+      ⟨fun c => ⟨by omega, n2, room.1 c.2.2⟩, fun c => ⟨by omega, n1, room.2 c.2.2⟩⟩
+    rw [List.foldl_cons, List.foldl_cons]
+    by_cases c : s.length < n ∧ Room s x m
+    · rw [sit_yes c, sit_yes (both.1 c)]
+      refine ih _ _ _ _ (both_next hs xy) hr (by rw [List.append_assoc]; exact na) (by rw [List.append_assoc]; exact nb) (fun p l => ?_) (fun p l => ?_)
+      · have f := fa p l
+        rw [seats_first] at f
+        rw [seats_push]; omega
+      · have f := fb p l
+        rw [seats_first] at f
+        rw [seats_push]; omega
+    · rw [sit_no c, sit_no fun d => c (both.2 d)]
+      refine ih _ _ _ _ hs (both_next hr xy) (na.sublist ((List.sublist_cons_self x a).append_left s)) (nb.sublist ((List.sublist_cons_self y b).append_left s'))
+        (fun p l => ?_) (fun p l => ?_)
+      · have f := fa p l
+        rw [seats_first] at f; omega
+      · have f := fb p l
+        rw [seats_first] at f; omega
+
+/-- **The draw tells people apart by nothing but large providers.** `a` and `b` are two ways to put people on the same places. Where either has somebody of a large provider
+the other has somebody of it too, and every other provider has no more people than it may have seats. Then the same places sit, and the same places are left, so it is so
+for the next group of the hour too. So among all the orders that look alike in that way, each set of a part's people is as likely as any other to have its seats, and
+that is what `risk_of` counts. -/
+theorem same_seats {a b : Slice draw.Stand} {n k : Usize} {da} (e : draw.drawn a n k = ok (some da)) {large : draw.Key → Prop}
+    (h : List.Forall₂ (Same large) a.val b.val) (na : a.val.Pairwise fun x y => x.name ≠ y.name) (nb : b.val.Pairwise fun x y => x.name ≠ y.name)
+    (fa : ∀ p, ¬ large p → seats a.val p ≤ cap k.val) (fb : ∀ p, ¬ large p → seats b.val p ≤ cap k.val) :
+    draw.drawn b n k ⦃ r => ∃ db, r = some db ∧ List.Forall₂ (Same large) da.sits.val db.sits.val ∧ List.Forall₂ (Same large) da.rest.val db.rest.val ⦄ := by
+  have ga := told e (drawn_says a n k) da rfl
+  have f := same_filled (n := n.val) (m := cap k.val) h [] [] [] [] List.Forall₂.nil List.Forall₂.nil na nb
+    (fun p l => by rw [seats_none, Nat.zero_add]; exact fa p l) (fun p l => by rw [seats_none, Nat.zero_add]; exact fb p l)
+  have f : List.Forall₂ (Same large) (filled n.val (cap k.val) a.val).1 (filled n.val (cap k.val) b.val).1 ∧
+    List.Forall₂ (Same large) (filled n.val (cap k.val) a.val).2 (filled n.val (cap k.val) b.val).2 := f
+  rw [ga.made.is] at f
+  have asc : Asc b.val := by
+    have p : (a.val.map (·.place)).Pairwise under := List.pairwise_map.2 ga.ordered
+    rw [same_order h] at p
+    exact List.pairwise_map.1 p
+  refine WP.spec_mono (drawn_all_says b n k) fun r hr => ?_
+  cases r with
+  | none =>
+    rcases hr.2 rfl with c | c
+    · exact absurd asc c
+    · exact absurd ((both_long f.1).symm.trans ga.full) c
+  | some db =>
+    have gb := hr.1 db rfl
+    rw [gb.made.is] at f
+    exact ⟨db, rfl, f.1, f.2⟩
 
 /-! ## The groups of an hour -/
 
@@ -505,6 +633,7 @@ theorem same_seat {a b : Slice draw.Stand} (p : a.val.Perm b.val) (ha : Asc a.va
 
 #print axioms ordered_says
 #print axioms drawn_says
+#print axioms same_seats
 #print axioms same_for_all
 #print axioms cap_holds
 #print axioms two_cannot_read

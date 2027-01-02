@@ -386,7 +386,7 @@ anon = { key: the purse's ML-DSA-65 key, class: 0..15, back: 32 B sealed name, r
 | 31, 15, 0 | 2.2·10^-13 | 6.9·10^-9 | 8.8·10^-5 | 0.04 | 0.20 | only to *keep* a secret |
 | 45, 20, 4 | 5.6·10^-16 | 3.4·10^-10 | 5.1·10^-5 | 0.53 | 0.93 | needs a ring of degree 6 |
 
-**[calc]**, drawing with replacement. "Enough there" is for the whole run without a replacement; with one the run pauses and goes on. Groups above 31 need `GR(2^k, 6)`, at a fifth more traffic, and another scheme name. They are not built before somebody needs them.
+**[calc]**, drawing with replacement, and where no provider is so large that its limit binds (§6.2). "Enough there" is for the whole run without a replacement; with one the run pauses and goes on. Groups above 31 need `GR(2^k, 6)`, at a fifth more traffic, and another scheme name. They are not built before somebody needs them.
 
 ### 6.2 The risk that is shown
 
@@ -400,6 +400,22 @@ anon = { key: the purse's ML-DSA-65 key, class: 0..15, back: 32 B sealed name, r
 | 1,000 | 50% | 6.6·10^-8 | 3.2·10^-4 | 0.11 |
 | 1,000 | 30% | 1.9·10^-5 | 1.8·10^-2 | 0.59 |
 | 10,000 | 30% | 5.2·10^-5 | 2.2·10^-2 | 0.58 |
+
+**The limit for one provider can make it worse, so that table compares shapes and is not what a person is shown.** The seats that a large provider may not have go to those elsewhere, and the liars may all be elsewhere. 1,000 enrolled, 90% of the honest awake, and so much of who is awake at one provider, which then has its 6 seats:
+
+| Of those awake | 5% dishonest | 10% | 20% |
+|---|---|---|---|
+| 0% at one | 5.0·10^-11 | 8.5·10^-7 | 2.6·10^-3 |
+| 20% at one | 5.3·10^-11 | 1.4·10^-6 | 3.9·10^-3 |
+| 50% at one | 1.2·10^-8 | 2.2·10^-4 | 0.18 |
+| 80% at one | 1.2·10^-3 | 0.64 | 1 |
+
+**What is shown before sealing is `risk_of(parts, k, bad)`,** for the group that was drawn:
+
+- **Parts.** Each provider with more people there than it may have seats is a part of its own, and everybody else is one part. The draw never turns away anybody of that last part for their provider. It can't tell two people of one part apart, so each set of a part's people is as likely as any other to have that part's seats.
+- **The worst spread.** Nobody knows where the dishonest are, so the figure is the highest over every way to spread `bad` of them over the parts. From 64 on they are reckoned with in heaps, and each part's heaps are rounded up. So the figure is never too low, and may be a little too high.
+- **Replacements.** Each part counts `replaced` seats more: everybody taken or passed over in the queue of those left, for all groups of the hour, since they share it.
+- **Tries** add up (`adds`). A person agrees to the highest sum that a run may come to. The device seals no try that would go above it, so the group has to be known before sealing, as it is with `now` and `next` (§6.3).
 
 **So phones and machines are two pools** (§6.7), and a page shows the number of the pool that is used. At 20% dishonest and sleepy devices, drawing protects nobody, and no shape of 31 seats changes that.
 
@@ -416,7 +432,7 @@ One function, `drawn`, in Rust; the program, the devices and the evaluator in Le
 
 - `now`: the asker's device picks one of this hour's groups at random. *Is that safe?* A dishonest asker could pick a group of friends. It is their own data, so they give away nothing that is somebody else's. A colluding group knows that it is one, and can't draw asks to itself.
 - `next`: the group follows from the first seed made after the request *and all dealings' owners* are final: `H(seed ‖ request id)` names it. **Required** as soon as `owners` has more than one, or an output goes to the log for anybody but the asker's own account. The program refuses `now` there. Dealings follow once the group is known.
-- **Stopping good groups on purpose** is the attack left: whoever sits in many groups with one seat can make runs fail until they land in a bad one. That is why a failed run first replaces the pair in dispute and keeps the group, why `redos` is small, and why every redo adds to the risk that is shown: at most `redos + 1` times one group's.
+- **Stopping good groups on purpose** is the attack left: whoever sits in many groups with one seat can make runs fail until they land in a bad one. That is why a failed run first replaces the pair in dispute and keeps the group, why `redos` is small, and why every redo adds its own group's figure to the risk that is shown (§6.2).
 
 ### 6.4 Dealing to a drawn group: `gr32-v1`
 
@@ -502,13 +518,13 @@ P1's rules for everybody hold (§8 there): own files only, proofs in the package
 Owns `tools/prove-rust.ts`, `proofs/aeneas/**` (pins, shared lemmas), its line in `tools/verify-formal.ts`. Moves what `scripts/contracts.sh prove` of the ledger does into one tool for both: same pins, same refusals, and a memory of what passed (PP §6.2, §6.7). The ledger's script goes over to it after 0.17.0.
 
 **Z2. The crate `runs`, and the empty places.** *Now.*
-Owns `rust/private/Cargo.toml`, `rust/private/runs/src/{lib,form,readers,shape,wasm}.rs` with `proof/`, `packages/runs/**` (the module for TypeScript). Gives the form of `runs` for all modes, `readers`, `no_weaker`, `shape(withstand) → { n, c, d, k }`, the provider cap, the domain's minimums. **Proved (Lean):** PP §5.1's rows; `shape` never gives fewer than `c + 1` to read. **Compared:** P1's reader in `runs.ts` and this one on the same vectors for `trusted`.
+Owns `rust/private/Cargo.toml`, `rust/private/runs/src/{lib,form,readers,shape,wasm}.rs` with `proof/`, `packages/derivations/{src/modes.ts,wasm}`, `tools/build-runs-wasm.ts` (the module for TypeScript). Gives the form of `runs` for all modes, `readers`, `no_weaker`, `shape(withstand) → { n, c, d, k }`, the provider cap, the domain's minimums. **Proved (Lean):** PP §5.1's rows; `shape` never gives fewer than `c + 1` to read. **Compared:** P1's reader in `runs.ts` and this one on the same vectors for `trusted`.
 
 ### Phase 2
 
 | | Owns | Gives | Proved, modelled | Needs |
 |---|---|---|---|---|
-| **2A** core of tasks | `rust/private/standing/**`, `packages/standing/**` with vectors | task form and ids, `due`, `turn`, `leaf`, `recordOf`'s slot part, `may_act` | Lean: `due` is one time for one slot and rises; one seat has the turn at any time; `may_act` once and in time; a leaf fixes task, slot, result and act. ProVerif `specs/crypto/standing_task.pv`: opening one slot shows no other's output; a box for one task or seat opens under no other. Controls: one key for all slots; no seat in the `aad` | – **now** |
+| **2A** core of tasks | `rust/private/standing/**`, `packages/derivations/{src/standing,ref}/**` with vectors | task form and ids, `due`, `turn`, `leaf`, `recordOf`'s slot part, `may_act` | Lean: `due` is one time for one slot and rises; one seat has the turn at any time; `may_act` once and in time; a leaf fixes task, slot, result and act. ProVerif `specs/crypto/standing_task.pv`: opening one slot shows no other's output; a box for one task or seat opens under no other. Controls: one key for all slots; no seat in the `aad` | – **now** |
 | **2B** program `tasks` | `rust/private/tasks-program/**`, `tools/build-tasks-program.ts`, `specs/tla/Firing*` | §4.7 | TLA `Firing`: two seats, a late one, an ended task, a changed task, a clock that is off. Each slot acts at most once; what was due is fired or counted as missed. Mutants: act without the row's key; turn by arrival; no end date. Property test against a small second writing | 2A |
 | **2C** running tasks | chronolog-os: `packages/wasm-os/src/task-step.ts`, `task-runner.ts`, `every.ts`, `verification/tla/TaskRunner*`, `tests/task*.test.ts`, `docs/STANDING_TASKS.md`; later the line in `cli.ts` | `chronolog every`, and `serve --executor` also runs tasks | a model over `task-step.ts` itself: crash at each point, no slot run twice with two outputs in beats, the timer neither forgets nor spins (the rules of the ledger's `wake.ts`) | P1 C and D, 2A |
 | **2D** contract `tasks` | ledger: `crates/contracts/tasks/**`, `crates/contracts/tasks_base/**` with `proof/`, `formal/tla/StandingTasks*`, `docs/specs/32-STANDING-TASKS.md` (next free number) | §4.6 | the laws of §4.6; TLA: owner, seats, standby, checkers may lie, sleep or agree, as long as the checkers' account holds. Mutants: one bond for all bills; silence pays; `done` unbounded | P1 E, 2A (copied word for word with `SOURCE.md`, or by an npm release: owner's decision 4) |
@@ -544,7 +560,7 @@ Owns `rust/private/Cargo.toml`, `rust/private/runs/src/{lib,form,readers,shape,w
 
 | | Owns | Gives | Proved, modelled | Needs |
 |---|---|---|---|---|
-| **4A** draw and risk | `rust/private/draw/**` with `proof/`, `formal`-side evaluator `specs/lean/draw/**` | `drawn`, `next_seat`, `risk`, over redos and replacements too | Lean: one seat for a name; same group for all; the cap holds for what was declared; `risk` is never below the share of groups with `k` bad ones, over different people, and adds up over redos. Table of §6.1 and §6.2 made by a test from the function | – **now** |
+| **4A** draw and risk | `rust/private/draw/**` with `proof/`, `formal`-side evaluator `specs/lean/draw/**` | `drawn`, `next_seat`, `risk`, and `risk_of` the group that was drawn, over redos and replacements too | Lean: one seat for a name; same group for all; the cap holds for what was declared; `risk` is never below the share of groups with `k` bad ones, over different people; `risk_of` neither, for the parts that the limit makes and any spread of the bad ones; tries add up. Table of §6.1 and §6.2 made by a test from the function | – **now** |
 | **4B** program `groups`, drawn part | `rust/private/groups-program/src/{stand,there,period,keep,renew,verdict,minimum}.rs`, `specs/tla/{ExecutorCall,GroupKept}*` | §6.3, §6.6 | TLA: request and owners final before the seed (mutant: `now` with two owners); `GroupKept`: an adversary that keeps every share it ever had reads only if it held `k` of one epoch. Mutants: replacement without resharing; disputed pair kept; weaker redo | 3E, 4A; the seed as a row that a program can be shown. **Look first** whether `validators.draw` stands in the authority's tree; if not, ask who owns `peer-session` |
 | **4C** pair, spares, resharing in the engine | `rust/private/engine-life/**` with `proof/` | §6.5, spares, moving a run to another seat | Lean: a pair that `k` seats name has a liar; what is opened for it is uniform. An engine that lies at each message gets itself or a pair with itself named. TLA over the real step function: spares never send in flight | 3B, 4A; lawyer's word on §2.5 before release |
 | **4D** names of executors | `packages/executor-name/**` | `stand` with its mark, keys, chain of numbers, lease among one's own devices, all through the relay | `lease.tla.ts` over the real function: never two seats for one person in a group, also after a split | 3S, the relay |
