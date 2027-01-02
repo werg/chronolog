@@ -116,6 +116,7 @@ pnpm verify:all
 | Command | What must pass |
 | --- | --- |
 | `pnpm verify:formal --json artifacts/formal-summary.json` | All symbolic proofs, and Lean with all exports |
+| `pnpm verify:grants` | The laws of the conditions on which rights rest, proved in Lean over the Rust of `rust/core/grants` that the rights module calls. It needs `AENEAS` (charon and aeneas) and `AENEAS_LEAN` (their built Lean library), so the formal workflow does not run it; `verify:all` does |
 | `pnpm verify:crypto` | Every declared lemma and query with matching native results, plus the negative controls |
 | `pnpm verify:lean` and `pnpm verify:lean-export` | Core proofs, then warning-checked compilation and exact regeneration of the core, ledger and native-memory exports |
 | `pnpm test:fast` | Serial run of every Vitest file |

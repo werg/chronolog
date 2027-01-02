@@ -1,6 +1,6 @@
 # Powers: one primitive for who may do what
 
-Status: **design, 2027-01-01. Built: powers with ids, given and lent, ending and replacing them, agents, and coming in by place (§2 to §2.2, §2.4, §3.3, §6.1 but for questions); rules by place and subtrees that govern themselves (§2.3, §3 but for §3.1); words (§4 but for the one list); and enough of them (§5, where rules use it). Not built: limits and `only` (§7), who by state (§6), `mount` (§3.1), `why`, `locks`, reach and presets (§8, §11), the proofs of §12.1 and downstream (§12). §13 says what comes when.** What is built stands in [AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2 to §4, and where this text differs, that one holds. Asked for by the owner: self-governing subtrees, and one permission primitive that everything downstream rests on. Nothing is public, so there is no compatibility; every ability that goes says here where it went.
+Status: **design, 2027-01-01. Built: powers with ids, given and lent, ending and replacing them, agents, and coming in by place (§2 to §2.2, §2.4, §3.3, §6.1 but for questions); rules by place and subtrees that govern themselves (§2.3, §3 but for §3.1); words (§4 but for the one list); and enough of them (§5, where rules use it). Not built: limits and `only` (§7), who by state (§6), `mount` (§3.1), `why`, `locks`, reach and presets (§8, §11), the proofs of §12.1 but those of `grants`, and downstream (§12). §13 says what comes when.** What is built stands in [AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2 to §4, and where this text differs, that one holds. Asked for by the owner: self-governing subtrees, and one permission primitive that everything downstream rests on. Nothing is public, so there is no compatibility; every ability that goes says here where it went.
 
 ## 1. What was wrong
 
@@ -328,7 +328,7 @@ The statements are judged by four files, one each for powers and rules (`judge-p
 
 **Ledger.** `voters.ts`, the half of `notice.ts` that reads rules, and the wrappers around proposals become calls at a place. A ledger may be a subtree of a log whose governors its people accept as its root. One that others rely on is a log of its own, as is an L2 beside its home: if the L2's people can influence home's order, its watch protects nothing.
 
-- One crate `rust/core/grants` (no `alloc`, translatable by Aeneas) has votes, limits, lines, waits and rules. The rights module, `account`, `agent` and `runway` all call it, and none has a second version. *Built:* the functions of lines and of rules, called by the rights module, with tests and no proofs yet. Votes and limits aren't in it.
+- One crate `rust/core/grants` (no `alloc`, translatable by Aeneas) has votes, limits, lines, waits and rules. The rights module, `account`, `agent` and `runway` all call it, and none has a second version. *Built:* the functions of lines and of rules, called by the rights module, with tests and with laws proved over that Rust ([`proof/`](../rust/core/grants/proof/GrantsProof.lean), `pnpm verify:grants`). Votes and limits aren't in it.
 - **`agent` loses its own table of roles and its own amendments.** Its roles become powers and rules, its amendments the general waiting act (§5), and graduating replaces one bundle by another in one act. Reserves, payees and its life cycle stay: they are about money and state.
 - Members' rules may exchange the program that speaks for an account's money, after their notice (the owner, 2027-01-01). Whoever pays in sees that, and a law can forbid it.
 - The share for each person stays as Spec 28 §5 has it: counted up a line, every entry would wait for the one before.
@@ -373,7 +373,7 @@ Models before code. Each step lands whole and deletes what it replaces.
 
 1. `ctx.can` at a place, one vocabulary, declared needs of commands. **Built** ([RIGHTS_IN_PROGRAMS.md](RIGHTS_IN_PROGRAMS.md)).
 2. and 3., in one landing, since no second quorum may exist without its guards: rules by place with proposals, notice, reliance and seals, and `govern` at a place. The rights module isn't told that "enough agreed" but which rules were met, by their ids, and answers with those that weren't. Models: `PowersRules`, `PowersProposals`. **Built** ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.7 to §2.9).
-4. Powers with ids, given and lent; names, `admit`, `anchor` and who came in, by place; `end` for powers; the four judges. Crate `grants`, with its proofs. Model: `PowersModel`. Nothing downstream moves before this one. **Built,** but for the proofs of `grants` ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2 to §4).
+4. Powers with ids, given and lent; names, `admit`, `anchor` and who came in, by place; `end` for powers; the four judges. Crate `grants`, with its proofs. Model: `PowersModel`. Nothing downstream moves before this one. **Built** ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2 to §4).
 5. Limits, guests' included.
 6. Who by state: asked, then shown.
 7. `mount`.
