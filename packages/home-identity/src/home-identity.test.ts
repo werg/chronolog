@@ -6,27 +6,31 @@ import {
   bytesToHex,
   createDeviceIdentity,
   createSignInChallenge,
+  DEFAULT_FACET_POWERS,
   deriveFacetDeviceKey,
   exportHomeVaultState,
-  FULL_FACET_CAPS,
+  GUEST,
   HomeIdentity,
   importHomeVaultState,
+  linkPowerIdHex,
   MembershipRoll,
   openZkSeatWitnessFromPublicSeats,
-  READ_ONLY_FACET_CAPS,
   rollHandleCommitment,
   rollSubjectCommitment,
   rotateVaultChangingSecret,
   rotateVaultLastingSecret,
-  signAgentFacetSignIn,
-  signFacetAgentDelegation,
+  signAgentPowerLink,
+  signAgentSignIn,
   signNamedSignIn,
   signZkPseudonymSignIn,
   verifyRollLog,
   verifySignInWithHome,
   verifyZkDeviceRevocation,
-  type FacetCaps,
-  type SignInKey,
+  type DeclaredWords,
+  type Power,
+  type RevocationQuery,
+  type StandingAgentChain,
+  type ZkPseudonymStandingParent,
 } from './index.js'
 
 const HOUR = 3_600_000
@@ -34,6 +38,26 @@ const DAY = 24 * HOUR
 const RP = 'https://namlu.test'
 
 const salt = (n: number): Uint8Array => new Uint8Array(32).fill(n)
+const give = (may: readonly string[], at: string, more: Partial<Omit<Power, 'who' | 'may' | 'at'>> = {}): Power => ({
+  who: GUEST,
+  may: [...may].sort(),
+  at,
+  ...more,
+})
+const lend = (may: readonly string[], at: string, more: Partial<Omit<Power, 'who' | 'may' | 'at'>> = {}): Power => ({
+  who: GUEST,
+  may: [...may].sort(),
+  at,
+  from: 'me',
+  ...more,
+})
+
+const SPACE_WORDS: DeclaredWords = {
+  'space.select': { label: 'Select' },
+  'space.insert': { label: 'Insert' },
+  'space.share': { label: 'Share' },
+  'cas.read': { label: 'Read CAS' },
+}
 
 describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with Home', () => {
   it('supports Named Sign in with Home, membership fee expiry, and device removal', async () => {
@@ -73,7 +97,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
 
     const challenge = createSignInChallenge({
       rp: RP,
-      place: 'space:stays-main',
+      place: 'space/stays-main',
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
       trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
@@ -91,23 +115,24 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       rollPoint: opened!.point,
       seatProof: opened!.shown,
       deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
 
     const verified = await verifySignInWithHome(challenge, assertion, { nowMs: now, expectedRp: RP })
     expect(verified.ok).toBe(true)
     if (verified.ok) {
       expect(verified.identity.rp).toBe(RP)
-      expect(verified.identity.authMode).toBe('chronolog_named')
+      expect(verified.identity.authMode).toBe('named')
       expect(verified.identity.subjectId).toBe(home.accountId)
       expect(verified.identity.handle).toBe('alice')
       expect(verified.identity.seat).toBe(0)
+      expect(verified.identity.rights.can('write', 'space/stays-main', now)).toBe(true)
     }
 
     // After membership fee expires (31 days later), the exact same proof is rejected!
     const futureChallenge = createSignInChallenge({
       rp: RP,
-      place: 'space:stays-main',
+      place: 'space/stays-main',
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
       trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
@@ -120,7 +145,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       rollPoint: opened!.point,
       seatProof: opened!.shown,
       deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const expired = await verifySignInWithHome(futureChallenge, expiredAssertion, { nowMs: now + 31 * DAY, expectedRp: RP })
     expect(expired.ok).toBe(false)
@@ -135,7 +160,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       rollPoint: renewedOpened.point,
       seatProof: renewedOpened.shown,
       deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const renewedVerified = await verifySignInWithHome(futureChallenge, renewedAssertion, { nowMs: now + 31 * DAY, expectedRp: RP })
     expect(renewedVerified.ok).toBe(true)
@@ -143,12 +168,12 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     roll.release()
   })
 
-  it('proves keyless ZK pseudonyms, multi-device joint control, per-device caps, instant revocation, and facet agents', async () => {
+  it('proves keyless ZK pseudonyms, multi-device joint control, per-device powers, instant revocation, and standing facet agents', async () => {
     const now = Date.now()
     const season = '2026-W52'
     const seasonEndMs = now + 28 * DAY
-    const placeA = 'space:neighborhood'
-    const placeB = 'space:research'
+    const placeA = 'space/neighborhood'
+    const placeB = 'space/research'
 
     const roll = MembershipRoll.create('roll-namlu-zk')
     const laptop = createDeviceIdentity('Laptop')
@@ -197,25 +222,17 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     home.addDevice(phone, false, now)
 
     // Create two keyless ZK pseudonym facets in Home:
-    //   - `neighborhood`: jointly controlled by Laptop (prover, full caps) + Phone (delegated, narrowed caps, NO s_lasting!)
+    //   - `neighborhood`: jointly controlled by Laptop (prover, full powers) + Phone (delegated, narrowed powers, NO s_lasting!)
     //   - `whistleblower`: controlled ONLY by Laptop (Phone is NOT granted!)
     const fNeighborhood = home.createZkPseudonymFacet({ facetId: 'neighborhood', label: 'Oak Street Neighbor', slot: 0, atMs: now })
     const fWhistle = home.createZkPseudonymFacet({ facetId: 'whistleblower', label: 'Civic Audit', slot: 0, atMs: now })
 
-    const phoneCaps: FacetCaps = {
-      read: true,
-      write: true,
-      share: false,
-      actFor: false,
-      cas: true,
-      push: false,
-      spendPerPaymentKu: 50,
-      spendPerDayKu: 200,
-    }
+    const laptopPowers = [give(['space.select', 'space.insert', 'space.share', 'cas.read'], placeA)]
+    const phonePowers = [give(['space.select', 'space.insert', 'cas.read'], placeA, { lends: 0 })]
 
-    home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: fNeighborhood.facetId, role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
-    home.grantDeviceFacet({ deviceId: phone.deviceId, facetId: fNeighborhood.facetId, role: 'delegated', caps: phoneCaps, atMs: now })
-    home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: fWhistle.facetId, role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
+    home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: fNeighborhood.facetId, role: 'prover', powers: laptopPowers, atMs: now })
+    home.grantDeviceFacet({ deviceId: phone.deviceId, facetId: fNeighborhood.facetId, role: 'delegated', powers: phonePowers, atMs: now })
+    home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: fWhistle.facetId, role: 'prover', powers: DEFAULT_FACET_POWERS, atMs: now })
 
     // Derive per-facet device signing keys — completely unlinkable across devices, facets, and places!
     const laptopKeyA = deriveFacetDeviceKey(laptop.masterSeed, { facetSalt: hexToBytes(fNeighborhood.saltHex), place: placeA, season })
@@ -268,7 +285,8 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     const verifyOpts = {
       nowMs: now,
       expectedRp: RP,
-      isKeyRevoked: ({ markHex, keyIdHex }: SignInKey) => revokedDevices.has(`${markHex}:${keyIdHex}`),
+      declaredWords: SPACE_WORDS,
+      isRevoked: (q: RevocationQuery) => q.targetKind === 'key' && revokedDevices.has(`${q.markHex}:${q.targetIdHex}`),
       isMarkBarred: (place: string, mark: string) => barredMarks.has(`${place}:${mark}`),
     }
 
@@ -298,15 +316,16 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     if (!laptopVerified.ok || !phoneVerified.ok) throw new Error('expected both devices to verify')
 
     // JOINT CONTROL: Both devices present the EXACT SAME keyless ZK pseudonym UUID & mark,
-    // with ZERO link to Alice's real accountId, different device keys, and per-device caps!
+    // with ZERO link to Alice's real accountId, different device keys, and per-device powers!
+    expect(laptopVerified.identity.authMode).toBe('zk_pseudonym')
     expect(laptopVerified.identity.subjectId).toBe(phoneVerified.identity.subjectId)
     expect(laptopVerified.identity.markHex).toBe(phoneVerified.identity.markHex)
     expect(laptopVerified.identity.subjectId).not.toBe(home.accountId)
     expect(laptopVerified.identity.seat).toBeNull()
     expect(laptopVerified.identity.deviceKeyIdHex).not.toBe(phoneVerified.identity.deviceKeyIdHex)
-    expect(laptopVerified.identity.caps.share).toBe(true)
-    expect(phoneVerified.identity.caps.share).toBe(false)
-    expect(phoneVerified.identity.caps.spendPerDayKu).toBe(200)
+    expect(laptopVerified.identity.rights.can('space.share', placeA, now)).toBe(true)
+    expect(phoneVerified.identity.rights.can('space.share', placeA, now)).toBe(false)
+    expect(phoneVerified.identity.rights.can('space.insert', placeA, now)).toBe(true)
 
     // UNLINKABILITY: Place B produces a completely different mark & pseudonymUuid
     const laptopCredB = await home.mintZkFacetCredential({
@@ -324,71 +343,60 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     expect(laptopCredB.markHex).not.toBe(laptopCredA.markHex)
     expect(laptopCredB.pseudonymUuid).not.toBe(laptopCredA.pseudonymUuid)
 
-    // 3. FACET-SCOPED AGENT + HELPER CHAIN under ZK Pseudonym M (never knows Alice's real account!)
+    // 3. STANDING FACET-SCOPED AGENT + HELPER CHAIN under ZK Pseudonym M (human offline; never knows Alice's account!)
     const agentDev = createDeviceIdentity('CodingAgent')
     const helperDev = createDeviceIdentity('SubHelper')
-    const agentCaps: FacetCaps = { read: true, write: true, share: false, actFor: true, cas: false, push: false }
-    const link0 = signFacetAgentDelegation({
+    const zkParent: ZkPseudonymStandingParent = { kind: 'zk_pseudonym', credential: laptopCredA }
+    const link0 = signAgentPowerLink({
       issuerKey: laptopKeyA,
-      parentKind: 'human_facet',
-      place: placeA,
+      parent: zkParent,
       agentPublicKey: agentDev.homeSigning.publicKey,
-      agentKeyIdHex: agentDev.homeSigning.keyIdHex,
       label: 'Scheduler Agent',
-      depth: 0,
-      caps: agentCaps,
+      powers: [lend(['space.select', 'space.insert'], placeA, { until: now + HOUR })],
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
-    const link1 = signFacetAgentDelegation({
+    const powerId0 = linkPowerIdHex(link0, zkParent)
+    const link1 = signAgentPowerLink({
       issuerKey: agentDev.homeSigning,
-      parentKind: 'agent',
-      place: placeA,
+      parent: { powerIdHex: powerId0 },
       agentPublicKey: helperDev.homeSigning.publicKey,
-      agentKeyIdHex: helperDev.homeSigning.keyIdHex,
       label: 'Read-only Helper',
-      depth: 1,
-      caps: READ_ONLY_FACET_CAPS,
+      powers: [lend(['space.select'], placeA, { until: now + HOUR })],
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
 
-    const parentAssertion = signZkPseudonymSignIn({ challenge: challengeA, credential: laptopCredA, deviceFacetKey: laptopKeyA, forAgentKeyIdHex: agentDev.homeSigning.keyIdHex })
+    const helperChain: StandingAgentChain = { version: 1, parent: zkParent, links: [link0, link1] }
     const helperVerified = await verifySignInWithHome(
       challengeA,
-      signAgentFacetSignIn({ challenge: challengeA, parent: parentAssertion, chain: [link0, link1], agentKey: helperDev.homeSigning }),
+      signAgentSignIn({ challenge: challengeA, chain: helperChain, agentKey: helperDev.homeSigning }),
       verifyOpts,
     )
     expect(helperVerified.ok).toBe(true)
     if (helperVerified.ok) {
-      expect(helperVerified.identity.authMode).toBe('chronolog_agent')
+      expect(helperVerified.identity.authMode).toBe('agent')
       expect(helperVerified.identity.actorKind).toBe('agent')
       expect(helperVerified.identity.responsibleId).toBe(laptopCredA.pseudonymUuid)
-      expect(helperVerified.identity.responsibleAuthMode).toBe('chronolog_zk_pseudonym')
+      expect(helperVerified.identity.responsibleAuthMode).toBe('zk_pseudonym')
       expect(helperVerified.identity.spawnDepth).toBe(1)
-      expect(helperVerified.identity.caps.write).toBe(false)
+      expect(helperVerified.identity.rights.can('space.select', placeA, now)).toBe(true)
+      expect(helperVerified.identity.rights.can('space.insert', placeA, now)).toBe(false)
     }
 
-    // Attempting capability escalation by helper fails!
-    const badLink1 = signFacetAgentDelegation({
+    // Attempting power escalation by helper fails via rights.wasm!
+    const badLink1 = signAgentPowerLink({
       issuerKey: agentDev.homeSigning,
-      parentKind: 'agent',
-      place: placeA,
+      parent: { powerIdHex: powerId0 },
       agentPublicKey: helperDev.homeSigning.publicKey,
-      agentKeyIdHex: helperDev.homeSigning.keyIdHex,
       label: 'Escalating Helper',
-      depth: 1,
-      caps: FULL_FACET_CAPS, // share=true > parent share=false!
+      powers: [lend(['space.select', 'space.share'], placeA, { until: now + HOUR })], // space.share not held by link0!
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
     const badHelper = await verifySignInWithHome(
       challengeA,
-      signAgentFacetSignIn({ challenge: challengeA, parent: parentAssertion, chain: [link0, badLink1], agentKey: helperDev.homeSigning }),
+      signAgentSignIn({ challenge: challengeA, chain: { version: 1, parent: zkParent, links: [link0, badLink1] }, agentKey: helperDev.homeSigning }),
       verifyOpts,
     )
-    expect(badHelper.ok).toBe(false)
-    if (!badHelper.ok) expect(badHelper.reason).toBe('agent_caps_escalation')
+    expect(badHelper).toEqual({ ok: false, reason: 'agent_power_escalation' })
 
     // 4. INSTANT MID-SEASON PER-DEVICE REVOCATION when Phone is stolen!
     const newChangingSecret = globalThis.crypto.getRandomValues(new Uint8Array(32))
@@ -424,8 +432,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       signZkPseudonymSignIn({ challenge: challengeA, credential: phoneOpened!.bundle.credential, deviceFacetKey: phoneOpened!.facetKeyPair }),
       verifyOpts,
     )
-    expect(phoneAfterRevoke.ok).toBe(false)
-    if (!phoneAfterRevoke.ok) expect(phoneAfterRevoke.reason).toBe('facet_device_revoked')
+    expect(phoneAfterRevoke).toEqual({ ok: false, reason: 'facet_device_revoked' })
 
     const laptopAfterRevoke = await verifySignInWithHome(
       challengeA,
@@ -441,8 +448,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       signZkPseudonymSignIn({ challenge: challengeA, credential: laptopCredA, deviceFacetKey: laptopKeyA }),
       verifyOpts,
     )
-    expect(laptopAfterBar.ok).toBe(false)
-    if (!laptopAfterBar.ok) expect(laptopAfterBar.reason).toBe('pseudonym_barred')
+    expect(laptopAfterBar).toEqual({ ok: false, reason: 'pseudonym_barred' })
 
     roll.release()
   }, 30_000)
@@ -451,7 +457,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     const now = Date.now()
     const season = '2026-W52'
     const seasonEndMs = now + 28 * DAY
-    const place = 'space:zero-leak'
+    const place = 'space/zero-leak'
 
     const roll = MembershipRoll.create('roll-log-audit')
     const vaultDev = createDeviceIdentity('ColdVault')
@@ -513,14 +519,13 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     expect(alice.home.deviceSecurityTier(vaultDev.deviceId)).toBe('vault_prover')
     expect(alice.home.deviceSecurityTier(dailyLaptop.deviceId)).toBe('daily_delegated')
     const facet = alice.home.createZkPseudonymFacet({ facetId: 'civic', label: 'Civic', slot: 0, atMs: now })
-    alice.home.grantDeviceFacet({ deviceId: vaultDev.deviceId, facetId: facet.facetId, role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
-    alice.home.grantDeviceFacet({ deviceId: dailyLaptop.deviceId, facetId: facet.facetId, role: 'delegated', caps: FULL_FACET_CAPS, atMs: now })
+    alice.home.grantDeviceFacet({ deviceId: vaultDev.deviceId, facetId: facet.facetId, role: 'prover', powers: DEFAULT_FACET_POWERS, atMs: now })
+    alice.home.grantDeviceFacet({ deviceId: dailyLaptop.deviceId, facetId: facet.facetId, role: 'delegated', powers: DEFAULT_FACET_POWERS, atMs: now })
     expect(alice.home.canDeviceProveDirectly(vaultDev.deviceId, facet.facetId, now)).toBe(true)
     expect(alice.home.canDeviceProveDirectly(dailyLaptop.deviceId, facet.facetId, now)).toBe(false)
 
     // 3. Zero-leak PublicSeatsBundle -> local witness derivation + proving!
     const pubBundle = roll.exportPublicSeatsBundle()
-    // Ensure ZERO PII leaked into public bundle
     expect(JSON.stringify(pubBundle)).not.toContain(alice.home.accountId)
     expect(JSON.stringify(pubBundle)).not.toContain(alice.home.homeLogId)
 

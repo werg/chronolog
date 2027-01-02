@@ -7,13 +7,32 @@
  *   - One pseudonym = one deterministic 32-byte ZK Mark `M` (NOT a keypair!).
  *   - Multiple devices can jointly control the same pseudonym `M`, each using its own
  *     unlinkable derived ML-DSA-65 key `pk_{device, facet, place, season}` and its own
- *     per-(device, facet) capability limits (`FacetCaps`).
+ *     per-(device, facet) Chronolog `Power[]` limits.
  *   - Standing `'prover'` devices hold `(s_changing, s_lasting)` and generate Plonky3 STARK proofs
  *     directly. Restricted `'delegated'` devices NEVER see `s_lasting` — instead, a prover device
- *     mints seasonal ZK Facet Delegation Proofs binding `(M, pk_{device, facet}, caps, seasonEnd)`
+ *     mints seasonal ZK Facet Delegation Proofs binding `(M, pk_{device, facet}, powers, seasonEnd)`
  *     and seals them via ML-KEM-768 HPKE exclusively to that device!
  */
-import { bytesToHex, concatBytes, encodeCanonicalCbor, hexToBytes, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import {
+  GUEST,
+  isAtOrBelow,
+  isPlace,
+  PAGE_WORDS,
+  powerProblem,
+  roleOf,
+  type Place,
+  type Power,
+} from '@chronolog/authority'
+import type { UnnamedSeat } from '@chronolog/authority/seats'
+import {
+  bytesToHex,
+  concatBytes,
+  encodeCanonicalCbor,
+  hexToBytes,
+  sha256Sync,
+  utf8,
+  type CborValue,
+} from '@chronolog/canonical'
 import { memberChanging, memberLasting, memberTag } from '@chronolog/crypto'
 import {
   facetPurposeHash,
@@ -25,13 +44,10 @@ import {
   type SeatsListWitness,
   type ZkSeatRuntime,
 } from '@chronolog/zk-seat'
-import type { UnnamedSeat } from '@chronolog/authority/seats'
 import {
   deriveFacetDeviceKey,
   openForDevice,
   sealForDevice,
-  signBytes,
-  verifyBytes,
   type DeviceIdentity,
   type MlDsaKeyPair,
   type SealedEnvelope,
@@ -48,86 +64,98 @@ import {
 export type FacetKind = 'named' | 'zk_pseudonym'
 export type DeviceFacetRole = 'prover' | 'delegated'
 
-export interface FacetCaps {
-  readonly read: boolean
-  readonly write: boolean
-  readonly share: boolean
-  readonly actFor: boolean
-  readonly cas: boolean
-  readonly push: boolean
-  readonly spendPerPaymentKu?: number
-  readonly spendPerDayKu?: number
-  readonly allowedTables?: readonly string[]
+/** How far another device's clock may be ahead. */
+export const CLOCK_SKEW_MS = 5 * MINUTE
+
+/** Default root powers granted to a Home facet (`*` at `/`, narrowed to `place` when minting a ZK credential). */
+export const DEFAULT_FACET_POWERS: readonly Power[] = Object.freeze([
+  Object.freeze({ who: GUEST, may: Object.freeze(['*']), at: '/' }),
+])
+
+/** Canonical CBOR representation of one Chronolog `Power` (used by `hashPowers` and agent power links). */
+export function canonicalPowerCbor(p: Power): readonly CborValue[] {
+  return [
+    p.who,
+    [...p.may],
+    p.at,
+    p.until !== undefined ? BigInt(p.until) : null,
+    p.except !== undefined ? [...p.except] : null,
+    p.lends !== undefined ? BigInt(p.lends) : null,
+    p.laws !== undefined ? [...p.laws] : null,
+    p.endsWithPerson === true,
+    p.from ?? null,
+    p.tied === true,
+  ]
 }
 
-export const FULL_FACET_CAPS: FacetCaps = {
-  read: true,
-  write: true,
-  share: true,
-  actFor: true,
-  cas: true,
-  push: true,
-}
-
-export const READ_ONLY_FACET_CAPS: FacetCaps = {
-  read: true,
-  write: false,
-  share: false,
-  actFor: false,
-  cas: false,
-  push: false,
-}
-
-const FACET_RIGHTS = ['read', 'write', 'share', 'actFor', 'cas', 'push'] as const
-
-/** Whether caps that somebody else sent are caps: a limit that isn't a whole number compares as no limit at all. */
-export function isFacetCaps(value: unknown): value is FacetCaps {
-  if (typeof value !== 'object' || value === null) return false
-  const caps = value as Record<string, unknown>
-  const limit = (n: unknown): boolean => n === undefined || (Number.isSafeInteger(n) && (n as number) >= 0)
-  const tables = caps['allowedTables']
-  return FACET_RIGHTS.every(right => typeof caps[right] === 'boolean')
-    && limit(caps['spendPerPaymentKu']) && limit(caps['spendPerDayKu'])
-    && (tables === undefined || (Array.isArray(tables) && tables.every(table => typeof table === 'string')))
-}
-
-/** Canonical digest of a FacetCaps object (bound into ZK purpose hash & agent delegations). */
-export function hashFacetCaps(caps: FacetCaps): string {
+/** Canonical digest of a Chronolog `Power[]` list (bound into ZK purpose hashes and Named challenge bytes). */
+export function hashPowers(powers: readonly Power[]): string {
   return bytesToHex(
     sha256Sync(
       concatBytes(
-        utf8('chronolog/facet-caps/v1:'),
-        encodeCanonicalCbor([
-          caps.read,
-          caps.write,
-          caps.share,
-          caps.actFor,
-          caps.cas,
-          caps.push,
-          caps.spendPerPaymentKu !== undefined ? BigInt(caps.spendPerPaymentKu) : null,
-          caps.spendPerDayKu !== undefined ? BigInt(caps.spendPerDayKu) : null,
-          caps.allowedTables ? [...caps.allowedTables].sort() : null,
-        ]),
+        utf8('chronolog/powers/v1:'),
+        encodeCanonicalCbor(powers.map(canonicalPowerCbor)),
       ),
     ),
   )
 }
 
-/** Check monotonic attenuation: child capabilities must be <= parent capabilities. */
-export function facetCapsAttenuate(parent: FacetCaps, child: FacetCaps): boolean {
-  if (FACET_RIGHTS.some(right => child[right] && !parent[right])) return false
-  if (parent.spendPerPaymentKu !== undefined) {
-    if (child.spendPerPaymentKu === undefined || child.spendPerPaymentKu > parent.spendPerPaymentKu) return false
+/** Validate a non-empty list of `'gives'` powers (words only — no roles; rejects unknown fields such as `only`). */
+export function givenPowersProblem(powers: unknown, confinedToPlace?: Place): string | null {
+  if (!Array.isArray(powers) || powers.length === 0) return 'powers must be a non-empty array'
+  const list = powers as readonly unknown[]
+  for (let i = 0; i < list.length; i++) {
+    const p: unknown = list[i]
+    const problem = powerProblem(p, 'gives')
+    if (problem !== null) return `powers[${i}]: ${problem}`
+    const power = p as Power
+    if (power.may.some(w => roleOf(w) !== null)) return `powers[${i}]: roles are not allowed in facet powers`
+    if (confinedToPlace !== undefined && !isAtOrBelow(power.at, confinedToPlace)) {
+      return `powers[${i}]: place ${JSON.stringify(power.at)} escapes ${JSON.stringify(confinedToPlace)}`
+    }
   }
-  if (parent.spendPerDayKu !== undefined) {
-    if (child.spendPerDayKu === undefined || child.spendPerDayKu > parent.spendPerDayKu) return false
+  return null
+}
+
+function assertValidGivenPowers(powers: readonly Power[], label: string, confinedToPlace?: Place): void {
+  const problem = givenPowersProblem(powers, confinedToPlace)
+  if (problem !== null) throw new Error(`${label}: ${problem}`)
+}
+
+function clonePowers(powers: readonly Power[]): Power[] {
+  return powers.map(p => ({
+    ...p,
+    may: [...p.may],
+    ...(p.except !== undefined ? { except: [...p.except] } : {}),
+    ...(p.laws !== undefined ? { laws: [...p.laws] } : {}),
+  }))
+}
+
+/** Narrow a facet grant's powers to `place` so every credential power satisfies `isAtOrBelow(p.at, place)`. */
+function narrowPowersToPlace(powers: readonly Power[], place: Place): Power[] {
+  const out: Power[] = []
+  for (const p of powers) {
+    if (isAtOrBelow(p.at, place)) {
+      out.push(...clonePowers([p]))
+    } else if (isAtOrBelow(place, p.at)) {
+      const may = place === '/' ? [...p.may] : p.may.filter(w => !PAGE_WORDS.has(w))
+      if (may.length === 0) continue
+      const except = p.except === undefined
+        ? undefined
+        : place === '/'
+          ? [...p.except]
+          : p.except.filter(w => !PAGE_WORDS.has(w))
+      const { except: _dropExcept, ...rest } = p
+      out.push({
+        ...rest,
+        may,
+        at: place,
+        ...(except !== undefined && except.length > 0 ? { except } : {}),
+        ...(p.laws !== undefined ? { laws: [...p.laws] } : {}),
+      })
+    }
   }
-  if (parent.allowedTables !== undefined) {
-    if (child.allowedTables === undefined) return false
-    const allowed = new Set(parent.allowedTables)
-    if (!child.allowedTables.every(t => allowed.has(t))) return false
-  }
-  return true
+  return out
 }
 
 export interface HomeDeviceRecord {
@@ -149,7 +177,7 @@ export interface HomeFacetRecord {
   readonly slot: number
   /** Random 32-byte salt isolating derived per-facet device keys. */
   readonly saltHex: string
-  readonly defaultCaps: FacetCaps
+  readonly defaultPowers: readonly Power[]
   readonly createdAtMs: number
 }
 
@@ -157,7 +185,7 @@ export interface DeviceFacetGrantRecord {
   readonly deviceId: string
   readonly facetId: string
   readonly role: DeviceFacetRole
-  readonly caps: FacetCaps
+  readonly powers: readonly Power[]
   readonly grantedAtMs: number
   readonly expiresAtMs?: number
   readonly revokedAtMs?: number
@@ -165,7 +193,7 @@ export interface DeviceFacetGrantRecord {
 
 /**
  * Seasonal ZK Facet Credential: proves that a valid, current member controls `markHex`
- * in `place` (slot `facetSlot`) and binds `deviceFacetPublicKeyHex` + `caps` until `seasonEndMs`.
+ * in `place` (slot `facetSlot`) and binds `deviceFacetPublicKeyHex` + `powers` until `seasonEndMs`.
  *
  * Can be produced directly by a `'prover'` device for itself, OR minted by a `'prover'` device
  * and sealed via ML-KEM-768 HPKE to a `'delegated'` device (which NEVER sees `s_lasting`).
@@ -174,7 +202,7 @@ export interface ZkFacetCredential {
   readonly version: 1
   readonly rollPoint: RollPoint
   readonly audience: string
-  readonly place: string
+  readonly place: Place
   readonly facetSlot: number
   readonly season: string
   readonly seasonEndMs: number
@@ -182,8 +210,8 @@ export interface ZkFacetCredential {
   readonly pseudonymUuid: string
   readonly deviceFacetPublicKeyHex: string
   readonly deviceFacetKeyIdHex: string
-  readonly caps: FacetCaps
-  readonly capsHash: string
+  readonly powers: readonly Power[]
+  readonly powersHash: string
   readonly validAtMinute: number
   readonly secretBeforeMinute: number
   readonly memberSinceMaxMinute: number
@@ -207,7 +235,7 @@ export interface ZkDeviceRevocationProof {
   readonly version: 1
   readonly rollPoint: RollPoint
   readonly audience: string
-  readonly place: string
+  readonly place: Place
   readonly facetSlot: number
   readonly seasonEndMs: number
   readonly markHex: string
@@ -216,151 +244,6 @@ export interface ZkDeviceRevocationProof {
   readonly secretBeforeMinute: number
   readonly memberSinceMaxMinute: number
   readonly proofHex: string
-}
-
-const AGENT_DELEGATION_DOMAIN = 'chronolog/facet-agent-delegation/v1:'
-const KEY_REVOCATION_DOMAIN = 'chronolog/facet-key-revocation/v1:'
-/** How far another device's clock may be ahead. */
-export const CLOCK_SKEW_MS = 5 * MINUTE
-
-/** Signed delegation from a facet device (or parent agent) to an agent's ML-DSA-65 key. */
-export interface SignedFacetAgentDelegation {
-  readonly version: 1
-  readonly place: string
-  readonly parentKind: 'human_facet' | 'agent'
-  readonly issuerPublicKeyHex: string
-  readonly issuerKeyIdHex: string
-  readonly agentPublicKeyHex: string
-  readonly agentKeyIdHex: string
-  readonly label: string
-  readonly depth: number
-  readonly caps: FacetCaps
-  readonly capsHash: string
-  readonly issuedAtMs: number
-  readonly expiresAtMs: number
-  readonly signatureHex: string
-}
-
-function agentDelegationBytes(d: Omit<SignedFacetAgentDelegation, 'signatureHex'>): Uint8Array {
-  return encodeCanonicalCbor([
-    BigInt(d.version),
-    d.place,
-    d.parentKind,
-    d.issuerPublicKeyHex,
-    d.issuerKeyIdHex,
-    d.agentPublicKeyHex,
-    d.agentKeyIdHex,
-    d.label,
-    BigInt(d.depth),
-    d.capsHash,
-    BigInt(d.issuedAtMs),
-    BigInt(d.expiresAtMs),
-  ])
-}
-
-/** Sign a facet-scoped agent delegation (depth 0 from human facet device, or depth + 1 from parent agent). */
-export function signFacetAgentDelegation(params: {
-  readonly issuerKey: MlDsaKeyPair
-  readonly parentKind: 'human_facet' | 'agent'
-  readonly place: string
-  readonly agentPublicKey: Uint8Array
-  readonly agentKeyIdHex: string
-  readonly label: string
-  readonly depth: number
-  readonly caps: FacetCaps
-  readonly issuedAtMs?: number
-  readonly expiresAtMs: number
-}): SignedFacetAgentDelegation {
-  const issuedAtMs = params.issuedAtMs ?? Date.now()
-  if (!Number.isSafeInteger(issuedAtMs) || !Number.isSafeInteger(params.expiresAtMs) || params.expiresAtMs <= issuedAtMs) {
-    throw new Error('HOME_DELEGATE: an agent delegation ends after it was issued')
-  }
-  const unsigned: Omit<SignedFacetAgentDelegation, 'signatureHex'> = {
-    version: 1,
-    place: params.place,
-    parentKind: params.parentKind,
-    issuerPublicKeyHex: bytesToHex(params.issuerKey.publicKey),
-    issuerKeyIdHex: params.issuerKey.keyIdHex,
-    agentPublicKeyHex: bytesToHex(params.agentPublicKey),
-    agentKeyIdHex: params.agentKeyIdHex,
-    label: params.label,
-    depth: params.depth,
-    caps: params.caps,
-    capsHash: hashFacetCaps(params.caps),
-    issuedAtMs,
-    expiresAtMs: params.expiresAtMs,
-  }
-  const sig = signBytes(params.issuerKey, AGENT_DELEGATION_DOMAIN, agentDelegationBytes(unsigned))
-  return { ...unsigned, signatureHex: bytesToHex(sig) }
-}
-
-/** Verify a single signed facet agent delegation link. How long it may last from `issuedAtMs` on is for the place to say (`maxAgentDelegationMs`). */
-export function verifyFacetAgentDelegationLink(d: SignedFacetAgentDelegation, nowMs: number): boolean {
-  if (d.version !== 1 || !isFacetCaps(d.caps)) return false
-  if (!Number.isSafeInteger(d.expiresAtMs) || d.expiresAtMs <= nowMs) return false
-  // One dated ahead would outlast the longest time that a place allows
-  if (!Number.isSafeInteger(d.issuedAtMs) || d.issuedAtMs > nowMs + CLOCK_SKEW_MS) return false
-  if (d.capsHash !== hashFacetCaps(d.caps)) return false
-  try {
-    const issuerPub = hexToBytes(d.issuerPublicKeyHex)
-    if (bytesToHex(principalIdSync(issuerPub)) !== d.issuerKeyIdHex) return false
-    const agentPub = hexToBytes(d.agentPublicKeyHex)
-    if (bytesToHex(principalIdSync(agentPub)) !== d.agentKeyIdHex) return false
-    const sig = hexToBytes(d.signatureHex)
-    const { signatureHex: _, ...unsigned } = d
-    return verifyBytes(issuerPub, AGENT_DELEGATION_DOMAIN, agentDelegationBytes(unsigned), sig)
-  } catch {
-    return false
-  }
-}
-
-/**
- * Ends a key in `place` for good: that of an agent, before its delegation ends, or that of a device. It counts where one of the keys in `SignInKey.endedBy`
- * signed it, so whoever is handed one can keep it without knowing whose key it is about.
- */
-export interface SignedFacetKeyRevocation {
-  readonly version: 1
-  readonly place: string
-  readonly issuerPublicKeyHex: string
-  readonly issuerKeyIdHex: string
-  readonly targetKeyIdHex: string
-  readonly revokedAtMs: number
-  readonly signatureHex: string
-}
-
-function keyRevocationBytes(r: Omit<SignedFacetKeyRevocation, 'signatureHex'>): Uint8Array {
-  return encodeCanonicalCbor([BigInt(r.version), r.place, r.issuerPublicKeyHex, r.issuerKeyIdHex, r.targetKeyIdHex, BigInt(r.revokedAtMs)])
-}
-
-/** End a key that `issuerKey` delegated to, directly or through other agents, or `issuerKey` itself. */
-export function signFacetKeyRevocation(params: {
-  readonly issuerKey: MlDsaKeyPair
-  readonly place: string
-  readonly targetKeyIdHex: string
-  readonly revokedAtMs?: number
-}): SignedFacetKeyRevocation {
-  const unsigned: Omit<SignedFacetKeyRevocation, 'signatureHex'> = {
-    version: 1,
-    place: params.place,
-    issuerPublicKeyHex: bytesToHex(params.issuerKey.publicKey),
-    issuerKeyIdHex: params.issuerKey.keyIdHex,
-    targetKeyIdHex: params.targetKeyIdHex,
-    revokedAtMs: params.revokedAtMs ?? Date.now(),
-  }
-  return { ...unsigned, signatureHex: bytesToHex(signBytes(params.issuerKey, KEY_REVOCATION_DOMAIN, keyRevocationBytes(unsigned))) }
-}
-
-/** Whether `issuerKeyIdHex` signed this for `place`. Whether that key may end the target is what `SignInKey.endedBy` says when the target signs in. */
-export function verifyFacetKeyRevocation(r: SignedFacetKeyRevocation, place: string): boolean {
-  if (typeof r !== 'object' || r === null || r.version !== 1 || r.place !== place) return false
-  try {
-    const issuerPub = hexToBytes(r.issuerPublicKeyHex)
-    if (bytesToHex(principalIdSync(issuerPub)) !== r.issuerKeyIdHex || hexToBytes(r.targetKeyIdHex).length !== 32) return false
-    const { signatureHex, ...unsigned } = r
-    return verifyBytes(issuerPub, KEY_REVOCATION_DOMAIN, keyRevocationBytes(unsigned), hexToBytes(signatureHex))
-  } catch {
-    return false
-  }
 }
 
 /** Where a prover has its seat's place in the Roll from: everybody's bundle, checked against the Roll's signer, or a witness it already has. */
@@ -515,8 +398,8 @@ export class HomeIdentity {
     this.seat = state.seat
     this.#handle = state.handle
     this.#devices = state.devices.map(d => ({ ...d }))
-    this.#facets = state.facets.map(f => ({ ...f }))
-    this.#grants = state.grants.map(g => ({ ...g }))
+    this.#facets = state.facets.map(f => ({ ...f, defaultPowers: clonePowers(f.defaultPowers) }))
+    this.#grants = state.grants.map(g => ({ ...g, powers: clonePowers(g.powers) }))
     this.#sealedDelegations = new Map(Object.entries(state.sealedDelegations))
   }
 
@@ -554,14 +437,14 @@ export class HomeIdentity {
         kind: 'named',
         slot: 0,
         saltHex: bytesToHex(namedSalt),
-        defaultCaps: FULL_FACET_CAPS,
+        defaultPowers: clonePowers(DEFAULT_FACET_POWERS),
         createdAtMs: nowMs,
       }],
       grants: [{
         deviceId: params.primaryDevice.deviceId,
         facetId: 'named',
         role: 'prover',
-        caps: FULL_FACET_CAPS,
+        powers: clonePowers(DEFAULT_FACET_POWERS),
         grantedAtMs: nowMs,
       }],
       sealedDelegations: {},
@@ -588,8 +471,8 @@ export class HomeIdentity {
       seat: this.seat,
       handle: this.#handle,
       devices: this.#devices.map(d => ({ ...d })),
-      facets: this.#facets.map(f => ({ ...f })),
-      grants: this.#grants.map(g => ({ ...g })),
+      facets: this.#facets.map(f => ({ ...f, defaultPowers: clonePowers(f.defaultPowers) })),
+      grants: this.#grants.map(g => ({ ...g, powers: clonePowers(g.powers) })),
       sealedDelegations: Object.fromEntries(this.#sealedDelegations.entries()),
     }
   }
@@ -626,7 +509,7 @@ export class HomeIdentity {
     readonly facetId: string
     readonly label: string
     readonly slot?: number
-    readonly defaultCaps?: FacetCaps
+    readonly defaultPowers?: readonly Power[]
     readonly atMs?: number
   }): HomeFacetRecord {
     if (this.#facets.some(f => f.facetId === params.facetId)) {
@@ -634,13 +517,15 @@ export class HomeIdentity {
     }
     const slot = params.slot ?? 0
     if (!Number.isInteger(slot) || slot < 0) throw new Error('HOME_FACET: slot must be >= 0')
+    const defaultPowers = params.defaultPowers ?? DEFAULT_FACET_POWERS
+    assertValidGivenPowers(defaultPowers, 'HOME_FACET')
     const rec: HomeFacetRecord = {
       facetId: params.facetId,
       label: params.label,
       kind: 'zk_pseudonym',
       slot,
       saltHex: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
-      defaultCaps: params.defaultCaps ?? FULL_FACET_CAPS,
+      defaultPowers: clonePowers(defaultPowers),
       createdAtMs: params.atMs ?? Date.now(),
     }
     this.#facets.push(rec)
@@ -652,7 +537,7 @@ export class HomeIdentity {
     readonly deviceId: string
     readonly facetId: string
     readonly role: DeviceFacetRole
-    readonly caps?: FacetCaps
+    readonly powers?: readonly Power[]
     readonly expiresAtMs?: number
     readonly atMs?: number
   }): DeviceFacetGrantRecord {
@@ -661,14 +546,15 @@ export class HomeIdentity {
     if (params.role === 'prover' && !dev.standing) {
       throw new Error(`HOME_GRANT: non-standing device ${params.deviceId} cannot be granted prover role`)
     }
-    const facet = this.#facets.find(f => f.facetId === params.facetId)
+    const facet = this.getFacet(params.facetId)
     if (!facet) throw new Error(`HOME_GRANT: unknown facet ${params.facetId}`)
-    const caps = params.caps ?? facet.defaultCaps
+    const powers = params.powers ?? facet.defaultPowers
+    assertValidGivenPowers(powers, 'HOME_GRANT')
     const grant: DeviceFacetGrantRecord = {
       deviceId: params.deviceId,
       facetId: params.facetId,
       role: params.role,
-      caps,
+      powers: clonePowers(powers),
       grantedAtMs: params.atMs ?? Date.now(),
       ...(params.expiresAtMs !== undefined ? { expiresAtMs: params.expiresAtMs } : {}),
     }
@@ -704,7 +590,7 @@ export class HomeIdentity {
     return grant?.role === 'prover'
   }
 
-  /** List all active facets a device is allowed to sign in with, plus its role and caps. */
+  /** List all active facets a device is allowed to sign in with, plus its role and powers. */
   listAuthorizedFacetsForDevice(deviceId: string, nowMs = Date.now()): Array<{
     readonly facet: HomeFacetRecord
     readonly grant: DeviceFacetGrantRecord
@@ -721,9 +607,10 @@ export class HomeIdentity {
   }
 
   /** Compute the deterministic ZK pseudonym mark & UUIDv8 for a facet in a given place (prover-only). */
-  computeFacetMark(facetId: string, place: string, secrets: RollSecrets): { readonly mark: Uint8Array; readonly markHex: string; readonly pseudonymUuid: string } {
+  computeFacetMark(facetId: string, place: Place, secrets: RollSecrets): { readonly mark: Uint8Array; readonly markHex: string; readonly pseudonymUuid: string } {
     const facet = this.getFacet(facetId)
     if (!facet || facet.kind !== 'zk_pseudonym') throw new Error(`HOME_FACET: ${facetId} is not a zk_pseudonym facet`)
+    if (!isPlace(place)) throw new Error(`HOME_FACET: invalid place ${JSON.stringify(place)}`)
     const scope = facetScopeHash(this.rollLogId, place, facet.slot)
     const mark = memberTag(secrets.lastingSecret, scope, secrets.seat)
     return { mark, markHex: bytesToHex(mark), pseudonymUuid: markToUuid(mark) }
@@ -737,9 +624,10 @@ export class HomeIdentity {
   async mintZkFacetCredential(params: {
     readonly facetId: string
     readonly targetDevice: { readonly deviceId: string; readonly facetKeyPair: Pick<MlDsaKeyPair, 'publicKey' | 'keyIdHex'> }
-    readonly place: string
+    readonly place: Place
     readonly season: string
     readonly seasonEndMs: number
+    readonly powers?: readonly Power[]
     readonly audience?: string
     readonly secrets: RollSecrets
     readonly validAtMs?: number
@@ -747,6 +635,9 @@ export class HomeIdentity {
     readonly memberSinceMaxMinute?: number
     readonly runtime?: ZkSeatRuntime
   } & SeatWitnessSource): Promise<ZkFacetCredential> {
+    if (!isPlace(params.place)) {
+      throw new Error(`HOME_PROVE: invalid place ${JSON.stringify(params.place)}`)
+    }
     const nowMs = params.validAtMs ?? Date.now()
     const secretBeforeMinute = params.secretBeforeMinute ?? NOT_ASKED
     const memberSinceMaxMinute = params.memberSinceMaxMinute ?? NOT_ASKED
@@ -760,18 +651,31 @@ export class HomeIdentity {
     if (!facet || facet.kind !== 'zk_pseudonym') throw new Error(`HOME_FACET: ${params.facetId} is not a zk_pseudonym facet`)
     const grant = this.getActiveGrant(params.targetDevice.deviceId, params.facetId, nowMs)
     if (!grant) throw new Error(`HOME_GRANT: device ${params.targetDevice.deviceId} is not authorized for facet ${params.facetId}`)
+
+    let powers: Power[]
+    if (params.powers !== undefined) {
+      assertValidGivenPowers(params.powers, 'HOME_PROVE', params.place)
+      powers = clonePowers(params.powers)
+    } else {
+      powers = narrowPowersToPlace(grant.powers, params.place)
+      if (powers.length === 0) {
+        throw new Error(`HOME_GRANT: device ${params.targetDevice.deviceId} has no powers for place ${params.place}`)
+      }
+      assertValidGivenPowers(powers, 'HOME_PROVE', params.place)
+    }
+
     const resolved = seatWitness(params, params.secrets.seat)
     // A relying party never sees the grant, so the credential ends with it
     const seasonEndMs = Math.min(params.seasonEndMs, grant.expiresAtMs ?? params.seasonEndMs)
     const audience = params.audience ?? AUDIENCE_CURRENT_MEMBER
     const scope = facetScopeHash(this.rollLogId, params.place, facet.slot)
-    const capsHash = hashFacetCaps(grant.caps)
+    const powersHash = hashPowers(powers)
     const purpose = facetPurposeHash({
       action: 'bind_device',
       place: params.place,
       facetSlot: facet.slot,
       devicePublicKeyHash: params.targetDevice.facetKeyPair.keyIdHex,
-      capsHash,
+      capsHash: powersHash,
       seasonEndMs,
     })
 
@@ -807,8 +711,8 @@ export class HomeIdentity {
       pseudonymUuid: markToUuid(bundle.mark),
       deviceFacetPublicKeyHex: bytesToHex(params.targetDevice.facetKeyPair.publicKey),
       deviceFacetKeyIdHex: params.targetDevice.facetKeyPair.keyIdHex,
-      caps: grant.caps,
-      capsHash,
+      powers,
+      powersHash,
       validAtMinute,
       secretBeforeMinute,
       memberSinceMaxMinute,
@@ -824,9 +728,10 @@ export class HomeIdentity {
     readonly facetId: string
     readonly targetDeviceId: string
     readonly targetDeviceFacetKey: Pick<MlDsaKeyPair, 'publicKey' | 'keyIdHex'>
-    readonly place: string
+    readonly place: Place
     readonly season: string
     readonly seasonEndMs: number
+    readonly powers?: readonly Power[]
     readonly audience?: string
     readonly secrets: RollSecrets
     readonly validAtMs?: number
@@ -857,7 +762,7 @@ export class HomeIdentity {
   async openDelegatedFacet(
     device: DeviceIdentity,
     facetId: string,
-    place: string,
+    place: Place,
     season: string,
   ): Promise<{ readonly bundle: DelegatedFacetBundle; readonly facetKeyPair: MlDsaKeyPair } | null> {
     const envelope = this.#sealedDelegations.get(`${device.deviceId}:${facetId}:${place}:${season}`)
@@ -882,7 +787,7 @@ export class HomeIdentity {
    */
   async createZkDeviceRevocation(params: {
     readonly facetId: string
-    readonly place: string
+    readonly place: Place
     readonly seasonEndMs: number
     readonly targetDeviceKeyIdHex: string
     readonly audience?: string
@@ -890,6 +795,9 @@ export class HomeIdentity {
     readonly validAtMs?: number
     readonly runtime?: ZkSeatRuntime
   } & SeatWitnessSource): Promise<ZkDeviceRevocationProof> {
+    if (!isPlace(params.place)) {
+      throw new Error(`HOME_PROVE: invalid place ${JSON.stringify(params.place)}`)
+    }
     const nowMs = params.validAtMs ?? Date.now()
     const facet = this.getFacet(params.facetId)
     if (!facet || facet.kind !== 'zk_pseudonym') throw new Error(`HOME_FACET: ${params.facetId} is not a zk_pseudonym facet`)

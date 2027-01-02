@@ -10,6 +10,7 @@
     "./definition": "./src/definition.ts",
     "./model": "./src/model.ts",
     "./rights": "./src/rights.ts",
+    "./chain-rights": "./src/chain-rights.ts",
     "./rights.wasm": "./wasm/rights.wasm",
     "./seats": "./src/seats.ts",
     "./signers": "./src/signers.ts"

@@ -13,16 +13,18 @@ import {
   COHORT_VOTING_MEMBER,
   createDeviceIdentity,
   createSignInChallenge,
+  DEFAULT_FACET_POWERS,
   DEFAULT_MAX_ROLL_AGE_MS,
   deriveFacetDeviceKey,
   facetPurposeHash,
   facetScopeHash,
-  FULL_FACET_CAPS,
   govPurposeHash,
   GRACE_WINDOW_MIN,
-  hashFacetCaps,
+  GUEST,
+  hashPowers,
   HomeIdentity,
   isValidRelyingOrigin,
+  linkPowerIdHex,
   markToUuid,
   MembershipRoll,
   memberUnnamedSeat,
@@ -30,18 +32,18 @@ import {
   NO_END,
   placeMatchesRelyingOrigin,
   proveSeat,
-  READ_ONLY_FACET_CAPS,
   rollHandleCommitment,
   rollSubjectCommitment,
-  signAgentFacetSignIn,
+  signAgentPowerLink,
+  signAgentSignIn,
   signBytes,
-  signFacetAgentDelegation,
-  signFacetKeyRevocation,
   signNamedSignIn,
+  signPowerRevocation,
   signZkPseudonymSignIn,
-  verifyFacetAgentDelegationLink,
-  verifyFacetKeyRevocation,
+  standingParentIdHex,
+  verifyAgentPowerLinkSignature,
   verifyNamedRight,
+  verifyPowerRevocation,
   verifyRollLog,
   verifyRollLogEntry,
   verifyRollPoint,
@@ -49,72 +51,41 @@ import {
   verifySignInWithHome,
   verifyZkDeviceRevocation,
   verifyZkFacetCredential,
-  type FacetCaps,
   type HomeSignInChallenge,
   type MlDsaKeyPair,
   type NamedSignInAssertion,
-  type SignedFacetAgentDelegation,
-  type SignedFacetKeyRevocation,
-  type SignInKey,
+  type NamedStandingParent,
+  type Power,
+  type RevocationQuery,
+  type SignedAgentPowerLink,
+  type SignedPowerRevocation,
+  type StandingAgentChain,
 } from './index.js'
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
 const RP = 'https://namlu.test'
 const CHALLENGE_SIGN_DOMAIN = 'chronolog/home-signin-challenge/v1:'
-const AGENT_DELEGATION_DOMAIN = 'chronolog/facet-agent-delegation/v1:'
 
 const salt = (n: number): Uint8Array => new Uint8Array(32).fill(n)
-
-function forgeAgentDelegationWithMismatchedIssuer(params: {
-  readonly attackerKey: ReturnType<typeof createDeviceIdentity>['homeSigning']
-  readonly victimKeyIdHex: string
-  readonly agentKey: ReturnType<typeof createDeviceIdentity>['homeSigning']
-  readonly place: string
-  readonly parentKind: 'human_facet' | 'agent'
-  readonly depth: number
-  readonly caps: FacetCaps
-  readonly capsHash: string
-  readonly issuedAtMs: number
-  readonly expiresAtMs: number
-}): SignedFacetAgentDelegation {
-  const unsigned = {
-    version: 1 as const,
-    place: params.place,
-    parentKind: params.parentKind,
-    issuerPublicKeyHex: bytesToHex(params.attackerKey.publicKey),
-    issuerKeyIdHex: params.victimKeyIdHex, // spoofed!
-    agentPublicKeyHex: bytesToHex(params.agentKey.publicKey),
-    agentKeyIdHex: params.agentKey.keyIdHex,
-    label: 'Forged Agent',
-    depth: params.depth,
-    caps: params.caps,
-    capsHash: params.capsHash,
-    issuedAtMs: params.issuedAtMs,
-    expiresAtMs: params.expiresAtMs,
-  }
-  const bytes = encodeCanonicalCbor([
-    BigInt(unsigned.version),
-    unsigned.place,
-    unsigned.parentKind,
-    unsigned.issuerPublicKeyHex,
-    unsigned.issuerKeyIdHex,
-    unsigned.agentPublicKeyHex,
-    unsigned.agentKeyIdHex,
-    unsigned.label,
-    BigInt(unsigned.depth),
-    unsigned.capsHash,
-    BigInt(unsigned.issuedAtMs),
-    BigInt(unsigned.expiresAtMs),
-  ])
-  const sig = signBytes(params.attackerKey, AGENT_DELEGATION_DOMAIN, bytes)
-  return { ...unsigned, signatureHex: bytesToHex(sig) }
-}
+const give = (may: readonly string[], at = '/', more: Partial<Omit<Power, 'who' | 'may' | 'at'>> = {}): Power => ({
+  who: GUEST,
+  may: [...may].sort(),
+  at,
+  ...more,
+})
+const lend = (may: readonly string[], at = '/', more: Partial<Omit<Power, 'who' | 'may' | 'at'>> = {}): Power => ({
+  who: GUEST,
+  may: [...may].sort(),
+  at,
+  from: 'me',
+  ...more,
+})
 
 describe('Sign in with Home security regressions', () => {
-  it('rejects forged agent delegations with mismatched issuerPublicKeyHex or agentPublicKeyHex', async () => {
+  it('rejects forged agent power links with wrong issuer key or mismatched agent key', async () => {
     const now = Date.now()
-    const place = 'space:sec-delegation'
+    const place = 'space/sec-delegation'
     const roll = MembershipRoll.create('roll-sec-delegation')
     const aliceDev = createDeviceIdentity('AliceLaptop')
     const attackerDev = createDeviceIdentity('Attacker')
@@ -150,93 +121,77 @@ describe('Sign in with Home security regressions', () => {
       trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
       nowMs: now,
     })
-
-    const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+    const parent: NamedStandingParent = {
+      kind: 'named',
+      rollLogId: roll.rollLogId,
       accountId: alice.home.accountId,
-      subjectSalt: aliceSalt,
-    })!
-    const parentAssertion = signNamedSignIn({
-      challenge,
-      accountId: alice.home.accountId,
-      handle: alice.home.handle,
-      rollPoint: opened.point,
-      seatProof: opened.shown,
-      deviceKey: aliceDev.homeSigning,
-      caps: FULL_FACET_CAPS,
-      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
-    })
+      devicePublicKeyHex: bytesToHex(aliceDev.homeSigning.publicKey),
+    }
+    const verifyNamedDevice = () => ({ validUntilMs: now + 30 * DAY, seat: 0 })
 
-    // 1. Forged link: attacker signs with their own public key while claiming Alice's issuerKeyIdHex
-    const validRef = signFacetAgentDelegation({
+    // 1. Valid link verifies cleanly
+    const validRef = signAgentPowerLink({
       issuerKey: aliceDev.homeSigning,
-      parentKind: 'human_facet',
-      place,
+      parent,
       agentPublicKey: agentDev.homeSigning.publicKey,
-      agentKeyIdHex: agentDev.homeSigning.keyIdHex,
       label: 'Legit',
-      depth: 0,
-      caps: READ_ONLY_FACET_CAPS,
+      powers: [lend(['read'], place, { until: now + HOUR })],
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
-    expect(verifyFacetAgentDelegationLink(validRef, now)).toBe(true)
+    expect(verifyAgentPowerLinkSignature(validRef, standingParentIdHex(parent)).ok).toBe(true)
 
-    const forgedIssuerLink = forgeAgentDelegationWithMismatchedIssuer({
-      attackerKey: attackerDev.homeSigning,
-      victimKeyIdHex: aliceDev.homeSigning.keyIdHex,
-      agentKey: agentDev.homeSigning,
-      place,
-      parentKind: 'human_facet',
-      depth: 0,
-      caps: READ_ONLY_FACET_CAPS,
-      capsHash: validRef.capsHash,
+    // 2. Forged link: attacker signs with their own key while naming Alice as parent
+    const attackerParent: NamedStandingParent = {
+      ...parent,
+      devicePublicKeyHex: bytesToHex(attackerDev.homeSigning.publicKey),
+    }
+    const attackerLink = signAgentPowerLink({
+      issuerKey: attackerDev.homeSigning,
+      parent: attackerParent,
+      agentPublicKey: agentDev.homeSigning.publicKey,
+      label: 'Forged Agent',
+      powers: [lend(['read'], place, { until: now + HOUR })],
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
-    expect(verifyFacetAgentDelegationLink(forgedIssuerLink, now)).toBe(false)
-
-    const forgedSignIn = signAgentFacetSignIn({
+    // Substituting attackerLink under Alice's parent fails issuer matching (`agent_chain_broken`)
+    const forgedChain: StandingAgentChain = { version: 1, parent, links: [attackerLink] }
+    const forgedResult = await verifySignInWithHome(
       challenge,
-      parent: parentAssertion,
-      chain: [forgedIssuerLink],
-      agentKey: agentDev.homeSigning,
-    })
-    const forgedResult = await verifySignInWithHome(challenge, forgedSignIn, { nowMs: now, expectedRp: RP })
-    expect(forgedResult.ok).toBe(false)
-    if (!forgedResult.ok) expect(forgedResult.reason).toBe('agent_delegation_invalid')
+      signAgentSignIn({ challenge, chain: forgedChain, agentKey: agentDev.homeSigning }),
+      { nowMs: now, expectedRp: RP, verifyNamedDevice },
+    )
+    expect(forgedResult).toEqual({ ok: false, reason: 'agent_chain_broken' })
 
-    // 2. Mismatched agentPublicKeyHex vs agentKeyIdHex
-    const mismatchedAgentLink = signFacetAgentDelegation({
-      issuerKey: aliceDev.homeSigning,
-      parentKind: 'human_facet',
-      place,
-      agentPublicKey: decoyAgentDev.homeSigning.publicKey,
-      agentKeyIdHex: agentDev.homeSigning.keyIdHex, // does not match decoyAgentDev.publicKey!
-      label: 'Mismatched Agent Key',
-      depth: 0,
-      caps: READ_ONLY_FACET_CAPS,
-      issuedAtMs: now,
-      expiresAtMs: now + HOUR,
-    })
-    expect(verifyFacetAgentDelegationLink(mismatchedAgentLink, now)).toBe(false)
-
-    const mismatchedSignIn = signAgentFacetSignIn({
+    // Rewriting issuerPublicKeyHex to Alice's key without Alice's signature fails signature verification
+    const rewrittenIssuer: SignedAgentPowerLink = {
+      ...attackerLink,
+      issuerPublicKeyHex: bytesToHex(aliceDev.homeSigning.publicKey),
+    }
+    expect(verifyAgentPowerLinkSignature(rewrittenIssuer, standingParentIdHex(parent)).ok).toBe(false)
+    const rewrittenResult = await verifySignInWithHome(
       challenge,
-      parent: parentAssertion,
-      chain: [mismatchedAgentLink],
-      agentKey: agentDev.homeSigning,
-    })
-    const mismatchedResult = await verifySignInWithHome(challenge, mismatchedSignIn, { nowMs: now, expectedRp: RP })
-    expect(mismatchedResult.ok).toBe(false)
-    if (!mismatchedResult.ok) expect(mismatchedResult.reason).toBe('agent_delegation_invalid')
+      signAgentSignIn({ challenge, chain: { version: 1, parent, links: [rewrittenIssuer] }, agentKey: agentDev.homeSigning }),
+      { nowMs: now, expectedRp: RP, verifyNamedDevice },
+    )
+    expect(rewrittenResult).toEqual({ ok: false, reason: 'agent_delegation_invalid' })
+
+    // 3. Challenge signed by decoyAgentDev while link names agentDev is refused!
+    const validChain: StandingAgentChain = { version: 1, parent, links: [validRef] }
+    const legitSignIn = signAgentSignIn({ challenge, chain: validChain, agentKey: agentDev.homeSigning })
+    const mismatchedResult = await verifySignInWithHome(
+      challenge,
+      { ...legitSignIn, agentPublicKeyHex: bytesToHex(decoyAgentDev.homeSigning.publicKey) },
+      { nowMs: now, expectedRp: RP, verifyNamedDevice },
+    )
+    expect(mismatchedResult).toEqual({ ok: false, reason: 'agent_key_mismatch' })
 
     roll.release()
   })
 
-  it('enforces actFor capability on human facet devices and intermediate agents', async () => {
+  it('enforces lends: 0 on root powers and intermediate agents via rights.wasm', async () => {
     const now = Date.now()
-    const place = 'space:sec-actfor'
-    const roll = MembershipRoll.create('roll-sec-actfor')
+    const place = 'space/sec-lends'
+    const roll = MembershipRoll.create('roll-sec-lends')
     const aliceDev = createDeviceIdentity('AliceLaptop')
     const agentDev = createDeviceIdentity('Agent0')
     const helperDev = createDeviceIdentity('Helper1')
@@ -270,92 +225,71 @@ describe('Sign in with Home security regressions', () => {
       trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
       nowMs: now,
     })
-    const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, {
+    const parent: NamedStandingParent = {
+      kind: 'named',
+      rollLogId: roll.rollLogId,
       accountId: alice.home.accountId,
-      subjectSalt: aliceSalt,
-    })!
+      devicePublicKeyHex: bytesToHex(aliceDev.homeSigning.publicKey),
+    }
 
-    // 1. Human device WITHOUT actFor cannot delegate even a read-only agent
-    const noActForCaps: FacetCaps = { read: true, write: true, share: false, actFor: false, cas: false, push: false }
-    const parentNoActFor = signNamedSignIn({
-      challenge,
-      accountId: alice.home.accountId,
-      handle: alice.home.handle,
-      rollPoint: opened.point,
-      seatProof: opened.shown,
-      deviceKey: aliceDev.homeSigning,
-      caps: noActForCaps,
-      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
-    })
-    const link0 = signFacetAgentDelegation({
+    // 1. Human device with `lends: 0` cannot delegate even a read-only agent
+    const link0 = signAgentPowerLink({
       issuerKey: aliceDev.homeSigning,
-      parentKind: 'human_facet',
-      place,
+      parent,
       agentPublicKey: agentDev.homeSigning.publicKey,
-      agentKeyIdHex: agentDev.homeSigning.keyIdHex,
       label: 'Unauthorized Agent',
-      depth: 0,
-      caps: READ_ONLY_FACET_CAPS,
+      powers: [lend(['read'], place, { until: now + HOUR })],
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
     const res1 = await verifySignInWithHome(
       challenge,
-      signAgentFacetSignIn({ challenge, parent: parentNoActFor, chain: [link0], agentKey: agentDev.homeSigning }),
-      { nowMs: now, expectedRp: RP },
+      signAgentSignIn({ challenge, chain: { version: 1, parent, links: [link0] }, agentKey: agentDev.homeSigning }),
+      {
+        nowMs: now,
+        expectedRp: RP,
+        verifyNamedDevice: () => ({ validUntilMs: now + 30 * DAY, powers: [give(['read', 'write'], place, { lends: 0 })] }),
+      },
     )
-    expect(res1.ok).toBe(false)
-    if (!res1.ok) expect(res1.reason).toBe('agent_delegation_not_permitted')
+    expect(res1).toEqual({ ok: false, reason: 'agent_power_escalation' })
 
-    // 2. Intermediate agent WITHOUT actFor cannot spawn a sub-helper
-    const parentWithActFor = signNamedSignIn({
-      challenge,
-      accountId: alice.home.accountId,
-      handle: alice.home.handle,
-      rollPoint: opened.point,
-      seatProof: opened.shown,
-      deviceKey: aliceDev.homeSigning,
-      caps: FULL_FACET_CAPS,
-      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
-    })
-    const agentLinkNoActFor = signFacetAgentDelegation({
+    // 2. Intermediate agent with `lends: 0` can act itself, but cannot spawn a sub-helper
+    const leafLink = signAgentPowerLink({
       issuerKey: aliceDev.homeSigning,
-      parentKind: 'human_facet',
-      place,
+      parent,
       agentPublicKey: agentDev.homeSigning.publicKey,
-      agentKeyIdHex: agentDev.homeSigning.keyIdHex,
       label: 'Leaf Agent',
-      depth: 0,
-      caps: noActForCaps, // actFor: false!
+      powers: [lend(['read', 'write'], place, { until: now + HOUR, lends: 0 })],
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
-    const helperLink = signFacetAgentDelegation({
+    const leafId = linkPowerIdHex(leafLink, parent)
+    const helperLink = signAgentPowerLink({
       issuerKey: agentDev.homeSigning,
-      parentKind: 'agent',
-      place,
+      parent: { powerIdHex: leafId },
       agentPublicKey: helperDev.homeSigning.publicKey,
-      agentKeyIdHex: helperDev.homeSigning.keyIdHex,
       label: 'Illegal Sub-Helper',
-      depth: 1,
-      caps: READ_ONLY_FACET_CAPS,
+      powers: [lend(['read'], place, { until: now + HOUR })],
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
+    const resLeaf = await verifySignInWithHome(
+      challenge,
+      signAgentSignIn({ challenge, chain: { version: 1, parent, links: [leafLink] }, agentKey: agentDev.homeSigning }),
+      { nowMs: now, expectedRp: RP, verifyNamedDevice: () => ({ validUntilMs: now + 30 * DAY }) },
+    )
+    expect(resLeaf.ok).toBe(true)
+
     const res2 = await verifySignInWithHome(
       challenge,
-      signAgentFacetSignIn({ challenge, parent: parentWithActFor, chain: [agentLinkNoActFor, helperLink], agentKey: helperDev.homeSigning }),
-      { nowMs: now, expectedRp: RP },
+      signAgentSignIn({ challenge, chain: { version: 1, parent, links: [leafLink, helperLink] }, agentKey: helperDev.homeSigning }),
+      { nowMs: now, expectedRp: RP, verifyNamedDevice: () => ({ validUntilMs: now + 30 * DAY }) },
     )
-    expect(res2.ok).toBe(false)
-    if (!res2.ok) expect(res2.reason).toBe('agent_delegation_not_permitted')
+    expect(res2).toEqual({ ok: false, reason: 'agent_power_escalation' })
 
     roll.release()
   })
 
   it('prevents Named sign-in accountId impersonation and handle tampering', async () => {
     const now = Date.now()
-    const place = 'space:sec-named'
+    const place = 'space/sec-named'
     const roll = MembershipRoll.create('roll-sec-named')
     const aliceDev = createDeviceIdentity('Alice')
     const bobDev = createDeviceIdentity('Bob')
@@ -424,7 +358,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: bobOpened.point,
       seatProof: bobOpened.shown,
       deviceKey: bobDev.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const res1 = await verifySignInWithHome(challenge, spoof1, { nowMs: now, expectedRp: RP })
     expect(res1.ok).toBe(false)
@@ -438,7 +372,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: bobOpened.point,
       seatProof: { ...bobOpened.shown, accountId: alice.home.accountId },
       deviceKey: bobDev.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const res2 = await verifySignInWithHome(challenge, spoof2, { nowMs: now, expectedRp: RP })
     expect(res2.ok).toBe(false)
@@ -456,7 +390,7 @@ describe('Sign in with Home security regressions', () => {
         slotsHex: aliceOpened.shown.slotsHex,
       },
       deviceKey: bobDev.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const res3 = await verifySignInWithHome(challenge, spoof3, { nowMs: now, expectedRp: RP })
     expect(res3.ok).toBe(false)
@@ -470,7 +404,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: aliceOpened.point,
       seatProof: aliceOpened.shown,
       deviceKey: bobDev.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const res4 = await verifySignInWithHome(challenge, spoof4, { nowMs: now, expectedRp: RP })
     expect(res4.ok).toBe(false)
@@ -484,19 +418,19 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: aliceOpened.point,
       seatProof: aliceOpened.shown,
       deviceKey: aliceDev.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const mitmHandle = await verifySignInWithHome(challenge, { ...validAlice, handle: 'admin' }, { nowMs: now, expectedRp: RP })
     expect(mitmHandle.ok).toBe(false)
     if (!mitmHandle.ok) expect(mitmHandle.reason).toBe('invalid_device_signature')
 
-    // Legitimate Alice succeeds and reports handleAttested=false (no handle committed on the Roll)
+    // Legitimate Alice succeeds and reports handle=null (no handle committed on the Roll)
     const validRes = await verifySignInWithHome(challenge, validAlice, { nowMs: now, expectedRp: RP })
     expect(validRes.ok).toBe(true)
     if (validRes.ok) {
       expect(validRes.identity.subjectId).toBe(alice.home.accountId)
       expect(validRes.identity.responsibleId).toBe(alice.home.accountId)
-      expect(validRes.identity.handleAttested).toBe(false)
+      expect(validRes.identity.handle).toBeNull()
     }
 
     // Roll-attested handle: when admitted with salted `handleCommitment`, handle_slot binds it under authorityRoot
@@ -548,11 +482,11 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: carolOpened.point,
       seatProof: carolOpened.shown,
       deviceKey: carolDev.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const carolRes = await verifySignInWithHome(challenge, carolAssertion, { nowMs: now, expectedRp: RP })
     expect(carolRes.ok).toBe(true)
-    if (carolRes.ok) expect(carolRes.identity.handleAttested).toBe(true)
+    if (carolRes.ok) expect(carolRes.identity.handle).toBe('carol')
 
     // Carol cannot spoof an attested handle of 'admin' or swap salts even with her own device key!
     const carolSpoofHandle = signNamedSignIn({
@@ -562,7 +496,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: carolOpened.point,
       seatProof: { ...carolOpened.shown, handle: 'admin' },
       deviceKey: carolDev.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const carolSpoofRes = await verifySignInWithHome(challenge, carolSpoofHandle, { nowMs: now, expectedRp: RP })
     expect(carolSpoofRes.ok).toBe(false)
@@ -575,7 +509,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: carolOpened.point,
       seatProof: { ...carolOpened.shown, handleSaltHex: '00'.repeat(32) },
       deviceKey: carolDev.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const carolBadSaltRes = await verifySignInWithHome(challenge, carolBadSalt, { nowMs: now, expectedRp: RP })
     expect(carolBadSaltRes.ok).toBe(false)
@@ -587,7 +521,7 @@ describe('Sign in with Home security regressions', () => {
   it('rejects stale RollPoints, stale validAtMinute, and unbounded seasonEndMs on ZK credentials', async () => {
     const oldTime = Date.now() - 60 * DAY
     const now = oldTime + 60 * DAY
-    const place = 'space:sec-freshness'
+    const place = 'space/sec-freshness'
     const season = '2026-W40'
 
     const roll = MembershipRoll.create('roll-sec-freshness')
@@ -634,7 +568,7 @@ describe('Sign in with Home security regressions', () => {
     })
 
     const facet = alice.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', slot: 0, atMs: oldTime })
-    alice.home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: facet.facetId, role: 'prover', caps: FULL_FACET_CAPS, atMs: oldTime })
+    alice.home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: facet.facetId, role: 'prover', powers: DEFAULT_FACET_POWERS, atMs: oldTime })
     const facetKey = deriveFacetDeviceKey(laptop.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season })
 
     // 1. Credential minted 60 days ago with seasonEndMs still in the future relative to `now`
@@ -728,7 +662,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: oldNamedOpened.point,
       seatProof: oldNamedOpened.shown,
       deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const staleNamedRes = await verifySignInWithHome(chNow, staleNamedAssertion, { nowMs: now, expectedRp: RP })
     expect(staleNamedRes.ok).toBe(false)
@@ -737,116 +671,158 @@ describe('Sign in with Home security regressions', () => {
     roll.release()
   }, 30_000)
 
-  it('gives an agent nothing that signs the person in, and refuses malformed or nested assertions', async () => {
+  it('refuses malformed assertions, NaN power fields, and nested/corrupted chains without throwing', async () => {
     const now = Date.now()
-    const place = 'space:sec-unwrap'
+    const place = 'space/sec-unwrap'
     const roll = MembershipRoll.create('roll-sec-unwrap')
-    const aliceDev = createDeviceIdentity('Laptop'), agentDev = createDeviceIdentity('Agent'), otherDev = createDeviceIdentity('Other')
+    const aliceDev = createDeviceIdentity('Laptop'), agentDev = createDeviceIdentity('Agent')
     const alice = HomeIdentity.create({ homeLogId: 'home-alice', accountId: 'ffffffff-ffff-4fff-8fff-ffffffffffff', rollLogId: roll.rollLogId, seat: 0, primaryDevice: aliceDev, atMs: now })
     const aliceSalt = salt(9)
     roll.admitMember({ subjectCommitment: rollSubjectCommitment(alice.home.accountId, aliceSalt), deviceKeyIdHex: aliceDev.homeSigning.keyIdHex, changingDigest: alice.changingDigest, lastingDigest: alice.lastingDigest, paidUntilMs: now + 30 * DAY, atMs: now })
     const challenge = createSignInChallenge({ rp: RP, place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now })
     const opened = roll.openNamedRight(0, aliceDev.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: alice.home.accountId, subjectSalt: aliceSalt })!
-    const named = { challenge, accountId: alice.home.accountId, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: aliceDev.homeSigning, caps: FULL_FACET_CAPS }
-    const link = (agent: typeof agentDev, caps: FacetCaps = READ_ONLY_FACET_CAPS): SignedFacetAgentDelegation => signFacetAgentDelegation({
-      issuerKey: aliceDev.homeSigning, parentKind: 'human_facet', place, agentPublicKey: agent.homeSigning.publicKey, agentKeyIdHex: agent.homeSigning.keyIdHex,
-      label: 'Agent', depth: 0, caps, issuedAtMs: now, expiresAtMs: now + HOUR,
+    const namedAssertion = signNamedSignIn({ challenge, accountId: alice.home.accountId, handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: aliceDev.homeSigning, powers: DEFAULT_FACET_POWERS })
+    const parent: NamedStandingParent = { kind: 'named', rollLogId: roll.rollLogId, accountId: alice.home.accountId, devicePublicKeyHex: bytesToHex(aliceDev.homeSigning.publicKey) }
+    const link0 = signAgentPowerLink({
+      issuerKey: aliceDev.homeSigning,
+      parent,
+      agentPublicKey: agentDev.homeSigning.publicKey,
+      label: 'Agent',
+      powers: [lend(['read'], place, { until: now + HOUR })],
+      issuedAtMs: now,
     })
+    const signedIn = signAgentSignIn({ challenge, chain: { version: 1, parent, links: [link0] }, agentKey: agentDev.homeSigning })
     const check = async (assertion: unknown): Promise<string> => {
-      const said = await verifySignInWithHome(challenge, assertion as Parameters<typeof verifySignInWithHome>[1], { nowMs: now, expectedRp: RP })
+      const said = await verifySignInWithHome(challenge, assertion as Parameters<typeof verifySignInWithHome>[1], {
+        nowMs: now,
+        expectedRp: RP,
+        verifyNamedDevice: () => ({ validUntilMs: now + 30 * DAY }),
+      })
       return said.ok ? said.identity.actorKind : said.reason
     }
 
-    const parent = signNamedSignIn({ ...named, forAgentKeyIdHex: agentDev.homeSigning.keyIdHex })
-    const signedIn = signAgentFacetSignIn({ challenge, parent, chain: [link(agentDev)], agentKey: agentDev.homeSigning })
+    expect(await check(namedAssertion)).toBe('human')
     expect(await check(signedIn)).toBe('agent')
-    // The agent takes the parent out and presents it as the person
-    expect(await check(signedIn.parent)).toBe('invalid_device_signature')
-    // Another agent of hers stands behind nothing that was signed for this one, nor behind her own sign-in
-    expect(await check(signAgentFacetSignIn({ challenge, parent, chain: [link(otherDev)], agentKey: otherDev.homeSigning }))).toBe('parent_invalid_device_signature')
-    expect(await check(signNamedSignIn(named))).toBe('human')
-    expect(await check(signAgentFacetSignIn({ challenge, parent: signNamedSignIn(named), chain: [link(agentDev)], agentKey: agentDev.homeSigning }))).toBe('parent_invalid_device_signature')
 
-    // An agent is no parent, and what isn't an assertion is refused and doesn't throw
-    expect(await check({ ...signedIn, parent: signedIn })).toBe('malformed_assertion')
-    for (const broken of [null, {}, { ...parent, kind: 'other' }, { ...parent, caps: null }, { ...parent, rollPoint: undefined }, { ...signedIn, chain: [null] }]) {
+    for (const broken of [
+      null,
+      {},
+      { ...namedAssertion, kind: 'other' },
+      { ...namedAssertion, powers: null },
+      { ...namedAssertion, rollPoint: undefined },
+      { ...signedIn, chain: null },
+      { ...signedIn, chain: { version: 1, parent: { kind: 'unknown' }, links: [link0] } },
+      { ...signedIn, chain: { version: 1, parent, links: [null] } },
+    ]) {
       expect(await check(broken)).toBe('malformed_assertion')
     }
-    // NaN is over no limit, so it would be a way around one
-    const limited: FacetCaps = { ...FULL_FACET_CAPS, spendPerDayKu: 5 }
-    expect(verifyFacetAgentDelegationLink({ ...link(agentDev, limited), caps: { ...limited, spendPerDayKu: Number.NaN } }, now)).toBe(false)
-    expect(await check({ ...signedIn, chain: [{ ...signedIn.chain[0]!, caps: { ...limited, spendPerDayKu: Number.NaN } }] })).toBe('malformed_assertion')
+
+    // NaN in `until` or `lends` is refused by `powerProblem`, never bypassed
+    expect(await check({
+      ...signedIn,
+      chain: { version: 1, parent, links: [{ ...link0, powers: [lend(['read'], place, { until: Number.NaN })] }] },
+    })).toBe('invalid_power')
+    expect(await check({
+      ...signedIn,
+      chain: { version: 1, parent, links: [{ ...link0, powers: [lend(['read'], place, { until: now + HOUR, lends: Number.NaN })] }] },
+    })).toBe('invalid_power')
+
     roll.release()
   })
 
-  it('ends an agent before its delegation does, by a key above it, and takes no delegation that lasts too long', async () => {
+  it('ends an agent before its power expires via SignedPowerRevocation, and enforces maxAgentDelegationMs', async () => {
     const now = Date.now()
-    const place = 'space:sec-agent-end'
+    const place = 'space/sec-agent-end'
     const roll = MembershipRoll.create('roll-sec-agent-end')
     const [laptop, agent, helper, stranger] = ['Laptop', 'Agent', 'Helper', 'Stranger'].map(label => createDeviceIdentity(label).homeSigning) as [MlDsaKeyPair, MlDsaKeyPair, MlDsaKeyPair, MlDsaKeyPair]
     const digest = (n: number): Uint8Array => new Uint8Array(32).fill(n)
     const aliceSalt = salt(10)
     roll.admitMember({ subjectCommitment: rollSubjectCommitment('alice', aliceSalt), deviceKeyIdHex: laptop.keyIdHex, changingDigest: digest(1), lastingDigest: digest(2), paidUntilMs: now + 300 * DAY, atMs: now })
     const opened = roll.openNamedRight(0, laptop.keyIdHex, AUDIENCE_CURRENT_MEMBER, { accountId: 'alice', subjectSalt: aliceSalt })!
-    const link = (issuerKey: MlDsaKeyPair, to: MlDsaKeyPair, depth: number, times: { readonly issuedAtMs?: number; readonly expiresAtMs?: number } = {}): SignedFacetAgentDelegation => signFacetAgentDelegation({
-      issuerKey, parentKind: depth === 0 ? 'human_facet' : 'agent', place, agentPublicKey: to.publicKey, agentKeyIdHex: to.keyIdHex, label: 'Agent', depth, caps: FULL_FACET_CAPS, issuedAtMs: now, expiresAtMs: now + 30 * DAY, ...times,
+    const parent: NamedStandingParent = { kind: 'named', rollLogId: roll.rollLogId, accountId: 'alice', devicePublicKeyHex: bytesToHex(laptop.publicKey) }
+    const makeLink = (
+      issuerKey: MlDsaKeyPair,
+      parentCtx: NamedStandingParent | { readonly powerIdHex: string },
+      to: MlDsaKeyPair,
+      times: { readonly issuedAtMs?: number; readonly until?: number } = {},
+    ): SignedAgentPowerLink => signAgentPowerLink({
+      issuerKey,
+      parent: parentCtx,
+      agentPublicKey: to.publicKey,
+      label: 'Agent',
+      powers: [lend(['*'], place, { until: times.until ?? (now + 30 * DAY) })],
+      issuedAtMs: times.issuedAtMs ?? now,
     })
-    // What the place was handed: it keeps whatever is signed, and asks by whom when the key signs in
-    const kept: SignedFacetKeyRevocation[] = []
-    const asked: SignInKey[] = []
-    const isKeyRevoked = (key: SignInKey): boolean => {
-      asked.push(key)
-      return kept.some(r => r.targetKeyIdHex === key.keyIdHex && key.endedBy.includes(r.issuerKeyIdHex))
+
+    const kept: SignedPowerRevocation[] = []
+    const asked: RevocationQuery[] = []
+    const isRevoked = (query: RevocationQuery): boolean => {
+      asked.push(query)
+      if (query.targetKind === 'made_by') return false
+      return kept.some(r => r.targetKind === query.targetKind && r.targetIdHex === query.targetIdHex && verifyPowerRevocation(r, { endedBy: query.endedBy }).ok)
     }
-    const signIn = async (chain: readonly SignedFacetAgentDelegation[], agentKey: MlDsaKeyPair, limits: { readonly maxAgentDelegationMs?: number } = {}): Promise<string> => {
+    const signIn = async (links: readonly SignedAgentPowerLink[], agentKey: MlDsaKeyPair, limits: { readonly maxAgentDelegationMs?: number | null } = {}): Promise<string> => {
       const challenge = createSignInChallenge({ rp: RP, place, rollLogId: roll.rollLogId, trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex, nowMs: now, ...limits })
-      const named = { challenge, accountId: 'alice', handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop, caps: FULL_FACET_CAPS }
-      const assertion = chain.length === 0 ? signNamedSignIn(named)
-        : signAgentFacetSignIn({ challenge, parent: signNamedSignIn({ ...named, forAgentKeyIdHex: chain[0]!.agentKeyIdHex }), chain, agentKey })
-      const said = await verifySignInWithHome(challenge, assertion, { nowMs: now, expectedRp: RP, isKeyRevoked })
+      const assertion = links.length === 0
+        ? signNamedSignIn({ challenge, accountId: 'alice', handle: null, rollPoint: opened.point, seatProof: opened.shown, deviceKey: laptop, powers: DEFAULT_FACET_POWERS })
+        : signAgentSignIn({ challenge, chain: { version: 1, parent, links }, agentKey })
+      const said = await verifySignInWithHome(challenge, assertion, {
+        nowMs: now,
+        expectedRp: RP,
+        verifyNamedDevice: () => ({ validUntilMs: now + 300 * DAY }),
+        isRevoked,
+      })
       return said.ok ? said.identity.actorKind : said.reason
     }
-    const end = (issuerKey: MlDsaKeyPair, target: MlDsaKeyPair): void => {
-      const revocation = signFacetKeyRevocation({ issuerKey, place, targetKeyIdHex: target.keyIdHex, revokedAtMs: now })
-      expect(verifyFacetKeyRevocation(revocation, place)).toBe(true)
-      expect(verifyFacetKeyRevocation(revocation, 'space:another')).toBe(false)
-      expect(verifyFacetKeyRevocation({ ...revocation, targetKeyIdHex: stranger.keyIdHex }, place)).toBe(false)
-      expect(verifyFacetKeyRevocation({ ...revocation, issuerKeyIdHex: (issuerKey === stranger ? laptop : stranger).keyIdHex }, place)).toBe(false)
+    const endKey = (issuerKey: MlDsaKeyPair, target: MlDsaKeyPair): void => {
+      const revocation = signPowerRevocation({ issuerKey, targetKind: 'key', targetIdHex: target.keyIdHex, revokedAtMs: now })
+      expect(verifyPowerRevocation(revocation).ok).toBe(true)
+      expect(verifyPowerRevocation({ ...revocation, targetIdHex: stranger.keyIdHex }).ok).toBe(false)
+      expect(verifyPowerRevocation({ ...revocation, issuerPublicKeyHex: bytesToHex((issuerKey === stranger ? laptop : stranger).publicKey) }).ok).toBe(false)
       kept.push(revocation)
     }
-    const toAgent = link(laptop, agent, 0), toHelper = link(agent, helper, 1)
+
+    const toAgent = makeLink(laptop, parent, agent)
+    const agentPowerId = linkPowerIdHex(toAgent, parent)
+    const toHelper = makeLink(agent, { powerIdHex: agentPowerId }, helper)
+    const helperPowerId = linkPowerIdHex(toHelper, agentPowerId)
 
     expect(await signIn([toAgent, toHelper], helper)).toBe('agent')
     expect(asked).toEqual([
-      { kind: 'device', place, keyIdHex: laptop.keyIdHex, responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex] },
-      { kind: 'agent', place, keyIdHex: agent.keyIdHex, responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex, agent.keyIdHex] },
-      { kind: 'agent', place, keyIdHex: helper.keyIdHex, responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex, agent.keyIdHex, helper.keyIdHex] },
+      { targetKind: 'key', targetIdHex: laptop.keyIdHex, place, role: 'device', responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex] },
+      { targetKind: 'made_by', responsibleId: 'alice', issuedAtMs: now, place, markHex: null },
+      { targetKind: 'power', targetIdHex: agentPowerId, place, responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex, agent.keyIdHex] },
+      { targetKind: 'key', targetIdHex: agent.keyIdHex, place, role: 'agent', responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex, agent.keyIdHex] },
+      { targetKind: 'made_by', responsibleId: 'alice', issuedAtMs: now, place, markHex: null },
+      { targetKind: 'power', targetIdHex: helperPowerId, place, responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex, agent.keyIdHex, helper.keyIdHex] },
+      { targetKind: 'key', targetIdHex: helper.keyIdHex, place, role: 'agent', responsibleId: 'alice', markHex: null, endedBy: [laptop.keyIdHex, agent.keyIdHex, helper.keyIdHex] },
     ])
+
     // Neither a stranger nor somebody below may end a key
-    end(stranger, agent)
-    end(helper, agent)
+    endKey(stranger, agent)
+    endKey(helper, agent)
     expect(await signIn([toAgent, toHelper], helper)).toBe('agent')
     // The person ends the helper over the agent's head, and the agent goes on
-    end(laptop, helper)
+    endKey(laptop, helper)
     expect(await signIn([toAgent, toHelper], helper)).toBe('agent_revoked')
     expect(await signIn([toAgent], agent)).toBe('agent')
     // With the agent all below it ends
-    end(laptop, agent)
+    endKey(laptop, agent)
     expect(await signIn([toAgent], agent)).toBe('agent_revoked')
-    expect(await signIn([toAgent, link(agent, stranger, 1)], stranger)).toBe('agent_revoked')
+    expect(await signIn([toAgent, makeLink(agent, { powerIdHex: agentPowerId }, stranger)], stranger)).toBe('agent_revoked')
     // And with the device everything, also in a named sign-in
     expect(await signIn([], laptop)).toBe('human')
-    end(laptop, laptop)
+    endKey(laptop, laptop)
     expect(await signIn([], laptop)).toBe('facet_device_revoked')
-    expect(await signIn([toAgent], agent)).toBe('parent_facet_device_revoked')
+    expect(await signIn([toAgent], agent)).toBe('parent_device_revoked')
 
     kept.length = 0
-    expect(await signIn([link(laptop, agent, 0, { expiresAtMs: now + 32 * DAY })], agent)).toBe('agent_delegation_too_long')
+    expect(await signIn([makeLink(laptop, parent, agent, { until: now + 32 * DAY })], agent)).toBe('agent_delegation_too_long')
     expect(await signIn([toAgent], agent, { maxAgentDelegationMs: DAY })).toBe('agent_delegation_too_long')
-    expect(await signIn([link(laptop, agent, 0, { expiresAtMs: now + 40 * DAY })], agent, { maxAgentDelegationMs: 40 * DAY })).toBe('agent')
+    expect(await signIn([makeLink(laptop, parent, agent, { until: now + 40 * DAY })], agent, { maxAgentDelegationMs: 40 * DAY })).toBe('agent')
     // Dated ahead, it would last longer than it says
-    expect(await signIn([link(laptop, agent, 0, { issuedAtMs: now + 20 * DAY, expiresAtMs: now + 50 * DAY })], agent)).toBe('agent_delegation_invalid')
-    expect(() => link(laptop, agent, 0, { expiresAtMs: now })).toThrow(/HOME_DELEGATE/)
+    expect(await signIn([makeLink(laptop, parent, agent, { issuedAtMs: now + 20 * DAY, until: now + 50 * DAY })], agent)).toBe('agent_delegation_invalid')
+    expect(() => makeLink(laptop, parent, agent, { until: now })).toThrow(/AGENT_LINK/)
     roll.release()
   })
 
@@ -928,7 +904,7 @@ describe('Sign in with Home security regressions', () => {
 
   it('takes no minute for another, and lets no credential outlast its grant', async () => {
     const now = Date.now()
-    const place = 'space:sec-minutes'
+    const place = 'space/sec-minutes'
     const roll = MembershipRoll.create('roll-sec-minutes')
     const dev = createDeviceIdentity('Laptop')
     const alice = HomeIdentity.create({ homeLogId: 'home-alice', accountId: 'abababab-abab-4bab-8bab-abababababab', rollLogId: roll.rollLogId, seat: 0, primaryDevice: dev, atMs: now })
@@ -997,7 +973,7 @@ describe('Sign in with Home security regressions', () => {
 
   it('rejects unrecognized audiences, missing trusted signer keys, and malformed hex without throwing', async () => {
     const now = Date.now()
-    const place = 'space:sec-hygiene'
+    const place = 'space/sec-hygiene'
     const roll = MembershipRoll.create('roll-sec-hygiene')
     const laptop = createDeviceIdentity('Laptop')
 
@@ -1061,21 +1037,24 @@ describe('Sign in with Home security regressions', () => {
       ),
     ).toBeNull()
 
-    const validLink = signFacetAgentDelegation({
+    const parent: NamedStandingParent = {
+      kind: 'named',
+      rollLogId: roll.rollLogId,
+      accountId: alice.home.accountId,
+      devicePublicKeyHex: bytesToHex(laptop.homeSigning.publicKey),
+    }
+    const validLink = signAgentPowerLink({
       issuerKey: laptop.homeSigning,
-      parentKind: 'human_facet',
-      place,
+      parent,
       agentPublicKey: laptop.homeSigning.publicKey,
-      agentKeyIdHex: laptop.homeSigning.keyIdHex,
       label: 'Self',
-      depth: 0,
-      caps: READ_ONLY_FACET_CAPS,
+      powers: [lend(['read'], place, { until: now + HOUR })],
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
-    expect(verifyFacetAgentDelegationLink({ ...validLink, issuerPublicKeyHex: 'xyz' }, now)).toBe(false)
-    expect(verifyFacetAgentDelegationLink({ ...validLink, agentPublicKeyHex: 'xyz' }, now)).toBe(false)
-    expect(verifyFacetAgentDelegationLink({ ...validLink, signatureHex: 'xyz' }, now)).toBe(false)
+    const parentCtx = standingParentIdHex(parent)
+    expect(verifyAgentPowerLinkSignature({ ...validLink, issuerPublicKeyHex: 'xyz' }, parentCtx).ok).toBe(false)
+    expect(verifyAgentPowerLinkSignature({ ...validLink, agentPublicKeyHex: 'xyz' }, parentCtx).ok).toBe(false)
+    expect(verifyAgentPowerLinkSignature({ ...validLink, signatureHex: 'xyz' }, parentCtx).ok).toBe(false)
 
     const ch = createSignInChallenge({
       rp: RP,
@@ -1092,7 +1071,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: opened.point,
       seatProof: opened.shown,
       deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     const badNamedHex = await verifySignInWithHome(
       ch,
@@ -1102,6 +1081,7 @@ describe('Sign in with Home security regressions', () => {
     expect(badNamedHex.ok).toBe(false)
     if (!badNamedHex.ok) expect(badNamedHex.reason).toBe('malformed_hex')
 
+    const confinedPowers = [give(['*'], place)]
     const badZkAudience = await verifyZkFacetCredential(
       {
         version: 1,
@@ -1115,8 +1095,8 @@ describe('Sign in with Home security regressions', () => {
         pseudonymUuid: 'not-a-uuid',
         deviceFacetPublicKeyHex: 'zz',
         deviceFacetKeyIdHex: 'zz',
-        caps: FULL_FACET_CAPS,
-        capsHash: '00',
+        powers: confinedPowers,
+        powersHash: '00',
         validAtMinute: Math.floor(now / 60_000),
         secretBeforeMinute: 0xffff_ffff,
         memberSinceMaxMinute: 0xffff_ffff,
@@ -1147,8 +1127,8 @@ describe('Sign in with Home security regressions', () => {
         pseudonymUuid: 'not-a-uuid',
         deviceFacetPublicKeyHex: 'zz-not-hex',
         deviceFacetKeyIdHex: 'zz-not-hex',
-        caps: FULL_FACET_CAPS,
-        capsHash: validLink.capsHash,
+        powers: confinedPowers,
+        powersHash: hashPowers(confinedPowers),
         validAtMinute: Math.floor(now / 60_000),
         secretBeforeMinute: 0xffff_ffff,
         memberSinceMaxMinute: 0xffff_ffff,
@@ -1220,7 +1200,7 @@ describe('Sign in with Home security regressions', () => {
 
   it('forbids COHORT_AGENT in-circuit for human ZK sign-in/revocation and rejects validAtMinute backdated before RollPoint', async () => {
     const now = Date.now()
-    const place = 'space:sec-agent-cohort'
+    const place = 'space/sec-agent-cohort'
     const season = '2026-W52'
     const seasonEndMs = now + 20 * DAY
     const roll = MembershipRoll.create('roll-sec-agent-cohort')
@@ -1266,11 +1246,11 @@ describe('Sign in with Home security regressions', () => {
     })
 
     const humanFacet = human.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', slot: 0, atMs: now })
-    human.home.grantDeviceFacet({ deviceId: humanDev.deviceId, facetId: 'anon', role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
+    human.home.grantDeviceFacet({ deviceId: humanDev.deviceId, facetId: 'anon', role: 'prover', powers: DEFAULT_FACET_POWERS, atMs: now })
     const humanKey = deriveFacetDeviceKey(humanDev.masterSeed, { facetSalt: hexToBytes(humanFacet.saltHex), place, season })
 
     const agentFacet = agentHome.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', slot: 0, atMs: now })
-    agentHome.home.grantDeviceFacet({ deviceId: agentSeatDev.deviceId, facetId: 'anon', role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
+    agentHome.home.grantDeviceFacet({ deviceId: agentSeatDev.deviceId, facetId: 'anon', role: 'prover', powers: DEFAULT_FACET_POWERS, atMs: now })
     const agentKey = deriveFacetDeviceKey(agentSeatDev.masterSeed, { facetSalt: hexToBytes(agentFacet.saltHex), place, season })
 
     const humanWit = roll.openZkSeatWitness(0)
@@ -1445,7 +1425,7 @@ describe('Sign in with Home security regressions', () => {
         place,
         facetSlot: agentFacet.slot,
         devicePublicKeyHash: agentKey.keyIdHex,
-        capsHash: agentCred.capsHash,
+        capsHash: agentCred.powersHash,
         seasonEndMs,
       })
       const validAtMinute = Math.floor(now / 60_000)
@@ -1528,7 +1508,7 @@ describe('Sign in with Home security regressions', () => {
     const now = Date.now()
     const rpNamlu = 'https://namlu.example'
     const rpEvil = 'https://evil.example'
-    const place = 'space:shared-place'
+    const place = 'space/shared-place'
     const season = '2027-W01'
 
     // 1. Relying origin normalization and HTTPS / loopback rules
@@ -1556,14 +1536,14 @@ describe('Sign in with Home security regressions', () => {
       'http://evil.localhost.attacker.com',
       'http://127.evil.com',
       'javascript:alert(1)',
-      'space:shared-place',
+      'space/shared-place',
       ' https://namlu.example',
     ]) {
       expect(isValidRelyingOrigin(invalid)).toBe(false)
     }
 
     // URL place vs rp checks
-    expect(placeMatchesRelyingOrigin('space:shared-place', rpNamlu)).toBe(true)
+    expect(placeMatchesRelyingOrigin('space/shared-place', rpNamlu)).toBe(true)
     expect(placeMatchesRelyingOrigin('https://namlu.example', rpNamlu)).toBe(true)
     expect(placeMatchesRelyingOrigin('https://namlu.example/login', rpNamlu)).toBe(true)
     expect(placeMatchesRelyingOrigin('https://namlu.example', rpEvil)).toBe(false)
@@ -1637,7 +1617,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: opened.point,
       seatProof: opened.shown,
       deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     expect(await verifySignInWithHome(chEvil, namedEvil, { nowMs: now, expectedRp: rpEvil })).toMatchObject({
       ok: true,
@@ -1660,7 +1640,7 @@ describe('Sign in with Home security regressions', () => {
 
     // 3b. ZK Pseudonym assertion signed for rpEvil cannot verify for rpNamlu
     const facet = alice.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', slot: 0, atMs: now })
-    alice.home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: 'anon', role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
+    alice.home.grantDeviceFacet({ deviceId: laptop.deviceId, facetId: 'anon', role: 'prover', powers: DEFAULT_FACET_POWERS, atMs: now })
     const facetKey = deriveFacetDeviceKey(laptop.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season })
     const runtime = { statementBytes: 179, proveRaw: () => new Uint8Array(1), checkRaw: () => true, memoryBytes: () => 0 }
     const cred = await alice.home.mintZkFacetCredential({
@@ -1686,56 +1666,34 @@ describe('Sign in with Home security regressions', () => {
       reason: 'invalid_device_signature',
     })
 
-    // 3c. Agent assertion: BOTH parent AND leaf agent signatures bind rp
-    const link = signFacetAgentDelegation({
+    // 3c. Agent assertion: leaf agent signature binds rp
+    const standingParent: NamedStandingParent = {
+      kind: 'named',
+      rollLogId: roll.rollLogId,
+      accountId: alice.home.accountId,
+      devicePublicKeyHex: bytesToHex(laptop.homeSigning.publicKey),
+    }
+    const link = signAgentPowerLink({
       issuerKey: laptop.homeSigning,
-      parentKind: 'human_facet',
-      place,
+      parent: standingParent,
       agentPublicKey: agentDev.homeSigning.publicKey,
-      agentKeyIdHex: agentDev.homeSigning.keyIdHex,
       label: 'Agent',
-      depth: 0,
-      caps: READ_ONLY_FACET_CAPS,
+      powers: [lend(['read'], place, { until: now + HOUR })],
       issuedAtMs: now,
-      expiresAtMs: now + HOUR,
     })
-    const parentEvil = signNamedSignIn({
-      challenge: chEvil,
-      accountId: alice.home.accountId,
-      handle: null,
-      rollPoint: opened.point,
-      seatProof: opened.shown,
-      deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
-      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
-    })
-    const parentNamlu = signNamedSignIn({
-      challenge: chNamlu,
-      accountId: alice.home.accountId,
-      handle: null,
-      rollPoint: opened.point,
-      seatProof: opened.shown,
-      deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
-      forAgentKeyIdHex: agentDev.homeSigning.keyIdHex,
-    })
-    const agentEvil = signAgentFacetSignIn({ challenge: chEvil, parent: parentEvil, chain: [link], agentKey: agentDev.homeSigning })
-    expect(await verifySignInWithHome(chEvil, agentEvil, { nowMs: now, expectedRp: rpEvil })).toMatchObject({
+    const agentChain: StandingAgentChain = { version: 1, parent: standingParent, links: [link] }
+    const agentEvil = signAgentSignIn({ challenge: chEvil, chain: agentChain, agentKey: agentDev.homeSigning })
+    const verifyNamedDevice = () => ({ validUntilMs: now + 30 * DAY })
+    expect(await verifySignInWithHome(chEvil, agentEvil, { nowMs: now, expectedRp: rpEvil, verifyNamedDevice })).toMatchObject({
       ok: true,
       identity: { rp: rpEvil, actorKind: 'agent' },
     })
-    expect(await verifySignInWithHome(chNamlu, agentEvil, { nowMs: now, expectedRp: rpNamlu })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    expect(await verifySignInWithHome(chNamlu, agentEvil, { nowMs: now, expectedRp: rpNamlu, verifyNamedDevice })).toEqual({ ok: false, reason: 'rp_mismatch' })
+    // Rewriting assertion.rp from rpEvil to rpNamlu fails leaf agent signature check!
     expect(await verifySignInWithHome(chNamlu, {
       ...agentEvil,
       rp: rpNamlu,
-      parent: { ...parentEvil, rp: rpNamlu },
-    }, { nowMs: now, expectedRp: rpNamlu })).toEqual({ ok: false, reason: 'parent_invalid_device_signature' })
-    // Even with a valid parent signed for rpNamlu, leaf signature signed for rpEvil MUST fail!
-    expect(await verifySignInWithHome(chNamlu, {
-      ...agentEvil,
-      rp: rpNamlu,
-      parent: parentNamlu,
-    }, { nowMs: now, expectedRp: rpNamlu })).toEqual({ ok: false, reason: 'invalid_agent_signature' })
+    }, { nowMs: now, expectedRp: rpNamlu, verifyNamedDevice })).toEqual({ ok: false, reason: 'invalid_agent_signature' })
 
     // 4. Forged challenge with URL place !== rp is refused by signer AND by verifier even with a hand-crafted valid signature!
     const forgedCh: HomeSignInChallenge = { ...chEvil, place: 'https://namlu.example' }
@@ -1746,7 +1704,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: opened.point,
       seatProof: opened.shown,
       deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })).toThrow(/HOME_PLACE_RP_MISMATCH/)
     const forgedPayload = encodeCanonicalCbor([
       'named',
@@ -1757,7 +1715,7 @@ describe('Sign in with Home security regressions', () => {
       alice.home.accountId,
       null,
       laptop.homeSigning.keyIdHex,
-      hashFacetCaps(FULL_FACET_CAPS),
+      hashPowers(DEFAULT_FACET_POWERS),
     ])
     const forgedNamed: NamedSignInAssertion = {
       ...namedEvil,
@@ -1787,7 +1745,7 @@ describe('Sign in with Home security regressions', () => {
       rollPoint: opened.point,
       seatProof: opened.shown,
       deviceKey: laptop.homeSigning,
-      caps: FULL_FACET_CAPS,
+      powers: DEFAULT_FACET_POWERS,
     })
     expect(await verifySignInWithHome(originCh, originAssertion, { nowMs: now, expectedRp: rpNamlu })).toMatchObject({
       ok: true,
@@ -2490,13 +2448,13 @@ describe('Sign in with Home security regressions', () => {
 
     // 6. Sign-in challenge with memberSinceMaxMinute refuses credential that omitted tenure (NOT_ASKED)
     const facet = alice.home.createZkPseudonymFacet({ facetId: 'vote', label: 'Voter', slot: 0, atMs: tLapsed })
-    alice.home.grantDeviceFacet({ deviceId: aliceDev.deviceId, facetId: 'vote', role: 'prover', caps: FULL_FACET_CAPS, atMs: tLapsed })
-    const voterKey = deriveFacetDeviceKey(aliceDev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place: 'space:gov', season: 's' })
+    alice.home.grantDeviceFacet({ deviceId: aliceDev.deviceId, facetId: 'vote', role: 'prover', powers: DEFAULT_FACET_POWERS, atMs: tLapsed })
+    const voterKey = deriveFacetDeviceKey(aliceDev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place: 'space/gov', season: 's' })
     const fakeRuntime = { statementBytes: 179, proveRaw: () => new Uint8Array(1), checkRaw: () => true, memoryBytes: () => 0 }
     const credNoTenure = await alice.home.mintZkFacetCredential({
       facetId: 'vote',
       targetDevice: { deviceId: aliceDev.deviceId, facetKeyPair: voterKey },
-      place: 'space:gov',
+      place: 'space/gov',
       season: 's',
       seasonEndMs: tLapsed + 7 * DAY,
       audience: AUDIENCE_VOTING_MEMBER,
@@ -2508,7 +2466,7 @@ describe('Sign in with Home security regressions', () => {
     })
     const tenureChallenge = createSignInChallenge({
       rp: RP,
-      place: 'space:gov',
+      place: 'space/gov',
       audience: AUDIENCE_VOTING_MEMBER,
       rollLogId: roll.rollLogId,
       trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,

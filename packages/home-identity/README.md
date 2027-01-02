@@ -1,6 +1,6 @@
 # `@chronolog/home-identity`
 
-Design S faceted Home identity, keyless zero-knowledge pseudonyms, device delegation matrix, signed `MembershipRoll`, and the Sign in with Home protocol (`chronolog/home-signin/v1`).
+Design S faceted Home identity, keyless zero-knowledge pseudonyms, device delegation matrix, signed `MembershipRoll`, standing agent power chains over `@chronolog/authority` (`rights.wasm`), and the Sign in with Home protocol (`chronolog/home-signin/v1`).
 
 External consumers import it directly via `@chronolog/peer-session/home-identity`.
 
@@ -28,55 +28,47 @@ External consumers import it directly via `@chronolog/peer-session/home-identity
 
 ### Faceted Home identity & device delegation (`home-facets.ts`)
 
-- `HomeIdentity` — manages devices, named/ZK-pseudonym facets, capability grants, and delegation bundles:
+- `HomeIdentity` — manages devices, named/ZK-pseudonym facets, `Power[]` grants, and delegation bundles:
   - Setup & queries: `HomeIdentity.create`, `exportState`, `setHandle`, `listDevices`, `listFacets`, `listGrants`, `getFacet`, `getActiveGrant`, `deviceSecurityTier`, `canDeviceProveDirectly`, `listAuthorizedFacetsForDevice`.
   - Mutations: `addDevice`, `revokeDevice`, `createZkPseudonymFacet`, `grantDeviceFacet`.
   - Proving & delegation: `computeFacetMark`, `mintZkFacetCredential`, `sealDelegationForDevice`, `openDelegatedFacet`, `createZkDeviceRevocation`.
-- Capability attenuation & vault helpers: `FULL_FACET_CAPS`, `READ_ONLY_FACET_CAPS`, `isFacetCaps`, `hashFacetCaps`, `facetCapsAttenuate`, `exportHomeVaultState`, `importHomeVaultState`, `rotateVaultChangingSecret`, `rotateVaultLastingSecret`.
-- Delegated agent chains: `signFacetAgentDelegation`, `verifyFacetAgentDelegationLink`. A key of such a chain is ended early with `signFacetKeyRevocation`, `verifyFacetKeyRevocation`.
+- Power helpers & vault helpers: `DEFAULT_FACET_POWERS`, `hashPowers`, `givenPowersProblem`, `canonicalPowerCbor`, `CLOCK_SKEW_MS`, `exportHomeVaultState`, `importHomeVaultState`, `rotateVaultChangingSecret`, `rotateVaultLastingSecret`.
 - Security tiers: `'vault_prover'` (standing device holding `s_lasting`) vs `'daily_delegated'` (restricted device that receives sealed seasonal `ZkFacetCredential` envelopes and never holds `s_lasting`).
+
+### Standing Agent Power Chains (`agent-chain.ts`)
+
+- `StandingParent`: `NamedStandingParent` (`named`, verified live against the Roll via `verifyNamedDevice` while the human is offline), `ZkPseudonymStandingParent` (`zk_pseudonym`, backed by a `ZkFacetCredential` confined to its `place`), or `VouchedStandingParent` (`vouched`, issued by a trusted ML-DSA-65 vouch key).
+- `SignedAgentPowerLink` (`chronolog/agent-power-link/v1:`): carries `@chronolog/authority` `Power[]` (`who: '@guest'`, `from: 'me'`, validated with `powerProblem(p, 'lends')`), stable `agentAccountId`, and append-only `rekeys`. Helpers: `signAgentPowerLink`, `standingParentIdHex`, `linkPowerIdHex`, `chainPowerIds`, `powerIdToUuid`, `activeKeyOfLink`, `evaluateStandingAgentChain`.
+- `SignedAgentRekey` (`chronolog/agent-rekey/v1:` + `chronolog/agent-rekey-accept/v1:`): dual-signed offline self-rekey preserving `agentAccountId` and pre-existing helpers while retiring the old key. Helpers: `signAgentRekey`, `verifyAgentRekey`, `appendAgentRekey`.
+- `SignedPowerRevocation` (`chronolog/power-revocation/v1:`): instant revocation of a `key` or `power` signed by an ancestor key, the target key itself, or a trusted vouch issuer. Helpers: `signPowerRevocation`, `verifyPowerRevocation`.
 
 ### Adding and removing a holder of the vault
 
 The secrets of a seat (`RollSecrets`) live in a `HomeVaultState`. The package doesn't send it to anybody: the Home keeps it where only vault devices can read it.
 
 - **Add a device:** `home.addDevice(device, true)` makes a `vault_prover`, and `home.addDevice(device)` a `daily_delegated` device. Then `home.grantDeviceFacet({ deviceId, facetId, role })`. Only a standing device gets `role: 'prover'`. For named sign-in the Roll has to list the device too (`roll.addDevice(seat, keyIdHex)`). A device keeps its tier until it is revoked and added again.
-- **Remove a `daily_delegated` device:** `home.revokeDevice(deviceId)` ends its grants and drops what was sealed to it. `rotateVaultChangingSecret(vault)` and `roll.rotateChangingSecret(seat, newChangingDigest, keyIdHex)` take it off the seat, and pseudonym marks stay as they are. A credential it already holds lasts to `seasonEndMs`: `home.createZkDeviceRevocation` makes a proof that ends it earlier for a relying party, which checks it with `verifyZkDeviceRevocation` and answers `isKeyRevoked` of `verifySignInWithHome` from then on.
+- **Remove a `daily_delegated` device:** `home.revokeDevice(deviceId)` ends its grants and drops what was sealed to it. `rotateVaultChangingSecret(vault)` and `roll.rotateChangingSecret(seat, newChangingDigest, keyIdHex)` take it off the seat, and pseudonym marks stay as they are. A credential it already holds lasts to `seasonEndMs`: `home.createZkDeviceRevocation` makes a proof that ends it earlier for a relying party, which checks it with `verifyZkDeviceRevocation` and answers `isRevoked` of `verifySignInWithHome` from then on.
 - **Remove a `vault_prover`:** `home.revokeDevice(deviceId)` as well. It held `s_lasting`, so rotate both: `rotateVaultLastingSecret(vault)` and `roll.rotateLastingSecret(seat, newChangingDigest, newLastingDigest, keyIdHex)`. Pseudonym marks change.
 
-### Ending a key at a place
+### Ending a key or power at a relying party
 
-`verifySignInWithHome` asks `isKeyRevoked(key)` for every key that a sign-in rests on: the device, then each agent of the chain. Whoever is revoked takes all below them along. The place keeps what it is handed and answers from that:
-
-```js
-// Handed in: kept under its target, whoever it is from
-if (verifyFacetKeyRevocation(revocation, place)) keep(revocation)
-// Asked at each sign-in: only a key above it, or the key itself, ends one
-isKeyRevoked: key => kept(key.keyIdHex).some(r => key.endedBy.includes(r.issuerKeyIdHex)) || endedByMark(key.markHex, key.keyIdHex)
-```
-
-| Who ends it | With |
-|---|---|
-| whoever delegated to the agent, or somebody above them | `signFacetKeyRevocation({ issuerKey, place, targetKeyIdHex })` |
-| a person behind a pseudonym, from any prover | `home.createZkDeviceRevocation`, whose target may be an agent's key too. The place keeps it by `markHex` and key |
-| a person by name, from another device | a sign-in of their own. The place ends keys for the same `responsibleId` |
-
-The place keeps what it was handed: a revoked key stays revoked there, and an agent that is to go on gets a new key. A delegation lasts at most `maxAgentDelegationMs` of the challenge from `issuedAtMs` on (`DEFAULT_MAX_AGENT_DELEGATION_MS`, 31 days).
+`verifySignInWithHome` asks `isRevoked(query: RevocationQuery)` across the parent device key, every link's `made_by` cutoff, every link's `powerIdHex`, and every key (including superseded rekey keys). Revoking any ancestor key or power immediately terminates everything below it.
 
 ### Sign in with Home (`signin-with-home.ts`)
 
-- `SIGNIN_PROTOCOL` (`'chronolog/home-signin/v1'`), `MAX_AGENT_DEPTH` (`8`), `DEFAULT_MAX_ROLL_AGE_MS`, `DEFAULT_MAX_SEASON_DURATION_MS`, `DEFAULT_MAX_AGENT_DELEGATION_MS`.
+- `SIGNIN_PROTOCOL` (`'chronolog/home-signin/v1'`), `MAX_AGENT_DEPTH` (`8`, equal to `MAX_LOANS`), `DEFAULT_MAX_ROLL_AGE_MS`, `DEFAULT_MAX_SEASON_DURATION_MS`, `DEFAULT_MAX_AGENT_DELEGATION_MS`.
 - Relying-origin binding: every challenge, assertion (`named`, `zk_pseudonym`, `agent`), signed payload (`['rp', rp]`), and `VerifiedHomeIdentity` carries the normalized relying-party origin `rp` (`isValidRelyingOrigin`: `https://...` or loopback `http://...`). For `http:`/`https:` URL places, `placeMatchesRelyingOrigin` requires `new URL(place).origin === rp`. `VerifySignInOptions.expectedRp` is required so verifiers always pin their own origin explicitly.
-- Challenge & assertion builders: `createSignInChallenge`, `signNamedSignIn`, `signZkPseudonymSignIn`, `signAgentFacetSignIn`.
-- The parent assertion behind an agent is signed for that agent alone: pass `forAgentKeyIdHex` (the key id of the first link of its chain) to `signNamedSignIn` or `signZkPseudonymSignIn`. It signs nobody in by itself, so an agent that holds it can't present it as the person.
-- Verifiers: `verifySignInWithHome` (returns `VerifiedHomeIdentity` for named, ZK-pseudonym, or delegated agent sign-ins), `verifyZkFacetCredential`, `verifyZkDeviceRevocation`.
+- Standing (`Power.until` omitted) agent chains are accepted ONLY when `challenge.maxAgentDelegationMs === null` AND `options.isRevoked` is supplied (fail-closed otherwise).
+- Challenge & assertion builders: `createSignInChallenge`, `signNamedSignIn`, `signZkPseudonymSignIn`, `signAgentSignIn`.
+- Verifiers: `verifySignInWithHome` (returns `VerifiedHomeIdentity` with `authMode: 'named' | 'zk_pseudonym' | 'agent'`, `powers`, `powerIdHex`, `powerUuid`, `ancestorPowerIds`, `ancestorKeyIds`, and evaluated `rights: ChainRights`), `verifyZkFacetCredential`, `verifyZkDeviceRevocation`.
 
 ### Re-exported helpers
 
-Re-exports `bytesToHex`, `hexToBytes` (`@chronolog/canonical`), `memberChanging`, `memberLasting` (`@chronolog/crypto`), `UnnamedSeat` (`@chronolog/authority/seats`), and `facetPurposeHash`, `facetScopeHash`, `govPurposeHash`, `installZkSeatWasm`, `loadZkSeat`, `markToUuid`, `proveSeat`, `verifySeatProof`, `GovPurposeAction`, `GovPurposeFields`, `SeatsListWitness`, `ZkSeatRuntime` (`@chronolog/zk-seat`).
+Re-exports `bytesToHex`, `hexToBytes`, `nameInKey` (`@chronolog/canonical`), `memberChanging`, `memberLasting` (`@chronolog/crypto`), `Power`, `powerProblem`, `readPower`, `isPlace`, `isAtOrBelow`, `wayTo`, `depthOf`, `lowestAbove`, `GUEST`, `MAX_LOANS`, `NEVER`, `NOT_HELD` (`@chronolog/authority`), `ChainRights`, `evaluatePowers`, `installRights`, `preloadRights`, `DeclaredWord`, `DeclaredWords` (`@chronolog/authority/chain-rights`), `UnnamedSeat` (`@chronolog/authority/seats`), and `facetPurposeHash`, `facetScopeHash`, `govPurposeHash`, `installZkSeatWasm`, `loadZkSeat`, `markToUuid`, `proveSeat`, `verifySeatProof`, `GovPurposeAction`, `GovPurposeFields`, `SeatsListWitness`, `ZkSeatRuntime` (`@chronolog/zk-seat`).
 
 ## Further reading
 
+- [One authority model](../../docs/AUTHORITY_MODEL.md)
 - [Proofs by design](../../docs/PROOFS_BY_DESIGN.md)
 - [`@chronolog/zk-seat`](../zk-seat/README.md)
 - [`@chronolog/state-tree`](../state-tree/README.md)

@@ -1,9 +1,39 @@
 export * from './device-keys.js'
 export * from './membership-roll.js'
 export * from './home-facets.js'
+export * from './agent-chain.js'
 export * from './signin-with-home.js'
-export { bytesToHex, hexToBytes } from '@chronolog/canonical'
+export { bytesToHex, hexToBytes, nameInKey } from '@chronolog/canonical'
 export { memberChanging, memberLasting } from '@chronolog/crypto'
+export {
+  GUEST,
+  MAX_LOANS,
+  NEVER,
+  NOT_HELD,
+  depthOf,
+  isAtOrBelow,
+  isPlace,
+  lowestAbove,
+  powerProblem,
+  readPower,
+  wayTo,
+  type May,
+  type Place,
+  type Power,
+  type PowerIn,
+  type RowId,
+} from '@chronolog/authority'
+export {
+  ChainRights,
+  evaluatePowers,
+  installRights,
+  preloadRights,
+  type ChainPowerLink,
+  type ChainVia,
+  type DeclaredWord,
+  type DeclaredWords,
+  type EvaluatePowersInput,
+} from '@chronolog/authority/chain-rights'
 export type { UnnamedSeat } from '@chronolog/authority/seats'
 export {
   facetPurposeHash,
