@@ -131,7 +131,7 @@ describe('adversarial multi-host defenses (U-5)', () => {
   it('refuses unknown keys in the hosts option bag and makes zero calls to Host 2 on healthy first load', async () => {
     const p = await adversarialPage()
     await expect(p.openAt(p.writer, new MemoryBytesStore(), {
-      hosts: { patienceMs: 60, bogusOption: true } as unknown as OpenLogApplicationOptions['hosts'],
+      hosts: { patienceMs: 60, bogusOption: true } as unknown as NonNullable<OpenLogApplicationOptions['hosts']>,
     })).rejects.toThrow('OPTION_UNKNOWN:bogusOption (LogApplicationSession.open hosts)')
 
     // Healthy cold open + write + sync: Host 2 receives zero requests on first load
