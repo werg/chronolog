@@ -141,7 +141,7 @@ A place governs itself if it has a rule about `govern`. The rule is in the entry
 
 Whoever must not depend on a log's root has a log of their own, and the two talk as any two logs do: by rows shown under a final root, `from:` audiences and messages. That gives it its own closing, signers, governing history and export, which no place inside a log can have: whoever closes a shared authority can stall every ledger in it.
 
-`mount {at, log}` gives such a log a name in the tree, by the hash of its genesis. It takes `introduce` and a free name. Names below resolve there, and hosting, sync and backup may go along. It is a name and no power: no row of this log speaks of anything below it, and a name that was a mount is never another thing later.
+`mount {at, log}` gives such a log a name in the tree, by the hash of its genesis. It takes `govern` there and a free name: whoever may write may introduce, and no rule sees what a command introduces, so else any writer could close a neighbour's name. Names below resolve there, and hosting, sync and backup may go along. It is a name and no power: no row of this log speaks of anything below it, and a name that was a mount is never another thing later.
 
 ### 3.2 What must not happen
 
@@ -266,15 +266,18 @@ The owner, 2027-01-01: an agent is its own user, with robust delegated rights, a
 
 ## 7. Limits
 
-*Not built (step 5).*
+*Being built (step 5): room, periods and what stays taken are in `grants`, proved; nothing calls them yet.*
 
 `limits: [{ n, per?, each?: 'key' | 'person' }]`: so many uses in so long, or in all, for each or together. A use needs room in every one. An amount is the same, with `n` counted by what the command says.
 
-- With `per` it counts what was **tried**, as for guests, or a program that always refuses would cost nothing. Without, what was **done**: all are spent before the command runs, and those get it back if it doesn't count.
+- With `per` a use counts what was **tried**, as for guests, or a program that always refuses would cost nothing. Without, what was **done**: it is taken before what it guards, and given back if the command doesn't count. An amount is always given back: a payment that fails spends no money.
+- **In a command, a yes about its author takes the use,** also from `ctx.can`: else a program that only asks would never reach the limit.
+- Periods are fixed windows, so up to twice `n` can lie close together around a boundary.
 - **A use counts on every limited power up the line, all or nothing.** Lending the same ten to ten people makes no more than ten. The count belongs to the power's id and moves only by `instead`.
 - **One history.** Domains have no common order, so no exact count over several exists. A power with a limit is counted in the history of its place, and gives nothing in a domain that begins below. Across domains or shards, give each a part.
-- Each look at a count is a recorded read, also by `can`, which spends nothing. A count goes with the first entry judged by rules in which its power is gone.
-- People are counted and not keys, unless it says `key`. A person's agents count with them.
+- **The log's own judging sees no limited line,** as it sees no narrowed one: such a power admits nobody and gives no vote, and its word isn't given on by it. It is lent, and the uses of a loan count on it.
+- Each look at a count is a recorded read, also by `can`, which spends nothing. A count whose power is gone goes when another count begins.
+- People are counted and not keys, unless it says `key`. A person's agents count with them. Keys are free to make, so for `@anyone` only a limit on all together bounds strangers.
 - A limit high up puts all uses below it in one line. Give parts where many write side by side.
 - Entries for a batch program aren't counted (§9).
 
@@ -329,7 +332,7 @@ The statements are judged by four files, one each for powers and rules (`judge-p
 
 **Ledger.** `voters.ts`, the half of `notice.ts` that reads rules, and the wrappers around proposals become calls at a place. A ledger may be a subtree of a log whose governors its people accept as its root. One that others rely on is a log of its own, as is an L2 beside its home: if the L2's people can influence home's order, its watch protects nothing.
 
-- One crate `rust/core/grants` (no `alloc`, translatable by Aeneas) has votes, limits, lines, waits and rules. The rights module, `account`, `agent` and `runway` all call it, and none has a second version. *Built:* the functions of lines and of rules, called by the rights module, with tests and with laws proved over that Rust ([`proof/`](../rust/core/grants/proof/GrantsProof.lean), `pnpm verify:grants`). Votes and limits aren't in it.
+- One crate `rust/core/grants` (no `alloc`, translatable by Aeneas) has votes, limits, lines, waits and rules. The rights module, `account`, `agent` and `runway` all call it, and none has a second version. *Built:* the functions of lines and of rules, called by the rights module, with tests and with laws proved over that Rust ([`proof/`](../rust/core/grants/proof/GrantsProof.lean), `pnpm verify:grants`). Votes aren't in it.
 - **`agent` loses its own table of roles and its own amendments.** Its roles become powers and rules, its amendments the general waiting act (§5), and graduating replaces one bundle by another in one act. Reserves, payees and its life cycle stay: they are about money and state.
 - Members' rules may exchange the program that speaks for an account's money, after their notice (the owner, 2027-01-01). Whoever pays in sees that, and a law can forbid it.
 - The share for each person stays as Spec 28 §5 has it: counted up a line, every entry would wait for the one before.
@@ -342,9 +345,9 @@ The statements are judged by four files, one each for powers and rules (`judge-p
 - A machine is the place `os/<name>`, with its drive, processes, database and votes below it, self-governing and in one domain with its page, since one command writes several of them at once.
 - An ended power takes effect at the next step and never inside one.
 - An agent is a user of the machine: its own uid and home, in its person's group, so that both can work on the same files. 
-- **`sudo` is a word like any other,** held at a machine and lent to agents as a matter of course (the owner, 2027-01-01): for good, for a while, so many times, or for named commands (`only`). Whoever has it runs the command as root at once, without a vote. 
-- **There is no vote on `sudo` as a thing of its own.** The OS has one today: its own ballots, quorum, kinds of voters, deadlines and states (`os-services-topic.ts`), beside Chronolog's. All of that goes. What a machine wants is an ordinary rule at its place, `rule { at: os/<name>, may: ['sudo'], ways }`, with any `E` of §5: nobody asked, one of the admins, two people, two thirds after a day, a set from state, agents among them or not. Whoever may `govern` there changes it. Without a rule, having the word is enough and nothing is voted on.
-- A request by somebody without the word is the ordinary question of §6.1 or a proposal, whichever the rule asks for, and is shown, answered, stopped and carried out like any other. What is carried out is the exact command and directory.
+- **`os.sudo` is a word like any other,** held at a machine and lent to agents as a matter of course (the owner, 2027-01-01): for good, for a while, so many times, or for named commands (`only`). Whoever has it runs the command as root at once, without a vote. 
+- **There is no vote on `os.sudo` as a thing of its own.** The OS has one today: its own ballots, quorum, kinds of voters, deadlines and states (`os-services-topic.ts`), beside Chronolog's. All of that goes. What a machine wants is an ordinary rule at its place, `rule { at: os/<name>, may: ['os.sudo'], ways }`, with any `E` of §5: nobody asked, one of the admins, two people, two thirds after a day, a set from state, agents among them or not. Whoever may `govern` there changes it. Without a rule, having the word is enough and nothing is voted on.
+- A request by somebody without the word is the ordinary question of §6.1 or a proposal, whichever the rule asks for, and is shown, answered, stopped and carried out like any other. A proposal holds statements of the authority, so what is agreed on is a short power for that exact command and directory (`only`, by its digest); "once" comes with limits.
 - The same holds for installs for everybody, releases and moderation: the OS, as every app, brings no machinery of its own for agreeing.
 - Each `sudo` is a run of one command, so the signer of each is known. A program that somebody with the word runs can call `sudo` as on any Linux, so a setup script just works. To keep a program from it, leave `sudo` out of its table of names.
 - **Setting up one's tools needs no root.** Everybody who may run programs, agents included, has a profile of their own: `pkg add`, `nix profile install` and a project's environment change what *they* find under a name, also a name that others or the image use, from a one-shot run or from inside a running shell. Root is for what everybody gets.
@@ -356,12 +359,12 @@ The statements are judged by four files, one each for powers and rules (`judge-p
 
 ### 12.1 Proofs move with the design
 
-The owner, 2027-01-01: migrate proofs, and don't limit the architecture by them. So no row, path, table or crate keeps its shape because something is proved about it. What is owed instead: **no theorem is lost without one at least as strong in its place,** in the same commit. The crate `grants` has no proofs yet: what holds of it is tested, and the model `PowersModel` says what lines and powers must keep.
+The owner, 2027-01-01: migrate proofs, and don't limit the architecture by them. So no row, path, table or crate keeps its shape because something is proved about it. What is owed instead: **no theorem is lost without one at least as strong in its place,** in the same commit. The laws of `grants` (rules, lines, limits) are proved over its Rust. The rights module around it has no proofs yet: what holds of it is tested, and the model `PowersModel` says what lines and powers must keep.
 
 | Proved today | Afterwards |
 |---|---|
 | Theorems about the `agent`'s fixed table (`silence_is_no_consent`, `a_sovereign_one_changes_by_amendment`, …) | the same said of the general evaluator, for every bundle that a decidable check `sound` accepts; the agent's presets pass it by computation. So they hold for changed bundles too, which a fixed table could never say |
-| `never_more_than_the_total`, `never_more_in_a_period` for one right | for a whole line, over any order of uses by anybody below |
+| `never_more_than_the_total`, `never_more_in_a_period` for one right | for a counter, over any order of uses (`grants`: done). That every counter of a line is named at a use is the fold's, and tested |
 | `runway`'s own counters | reproved over `grants` |
 | Nothing about the rights module | its judge is rewritten so that Aeneas can translate it, and `NoEscalation` and the closure of §8 are proved over the Rust that runs |
 | Seat and audience proofs, sealed bound-code, zk statements and vectors | made again for the new rows |
@@ -400,9 +403,5 @@ Each guard of this text that the review of 2027-01-01 asked for has a mutant wit
 No component is used as it is: Biscuit, Keyhive and p2panda need classical signatures, UCAN calls others off spec, macaroons can be checked only by whoever has the secret, and Cedar has no lending, limits or counting. Ideas: Keyhive's Keyline (one row ends a subtree, nothing is un-ended), seL4 (the tree of derived rights), MetaMask's DelegationManager (a use counts on every link), cgroups (caps against shares), Hats and hierarchical namespaces (who above may do what), Kubernetes RBAC (naming is giving), SPKI (k of n as a subject), OpenGov (stopping is easier than deciding), ERA (closing for removals), Cedar and Zanzibar (explaining and comparing).
 
 ## 15. Open
-
-For the owner, with what is built unless they say otherwise:
-
-- **Who appoints keyholders** ([HOMOMORPHIC.md](HOMOMORPHIC.md)): nothing here assumes an answer.
 
 To be measured: a line of 8 over the largest roster; asking per question instead of by table. To be tried: whether Charon follows a dependency.

@@ -1,7 +1,7 @@
 //! The detours by which somebody could get what nobody may give them, each with the nearest change that is allowed.
-use crate::{gained::{self, Change, Fact, Verdict, Why}, index, lines::{Chain, Narrowed, Sought, MAX_LINES}, may::{Counting, Given, Use}, rows::*, state::*, voters::{Poll, Seen}};
+use crate::{gained::{self, Change, Fact, Verdict, Why}, index, lines::{Chain, Narrowed, Sought, MAX_LINES}, may::{Counting, Given, Use}, rows::*, small, state::*, voters::{Poll, Seen}};
 use chronolog_grants::{self as grants, Lend, Line, Link, ANY, MAX_LOANS};
-use std::{cell::{Cell, RefCell}, collections::{hash_map::DefaultHasher, BTreeMap}, hash::{Hash, Hasher}, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet}, hash::{Hash, Hasher}, rc::Rc};
 
 #[derive(Default, Clone)]
 struct Map(BTreeMap<Vec<u8>, Vec<u8>>);
@@ -81,7 +81,9 @@ fn full(state: &dyn State, edits: &Edits) -> Edits {
         let may = |b: &[u8]| Row::read(b).expect("a row").may;
         let now = v.as_deref().map(may).unwrap_or_default();
         for id in state.get(k).as_deref().map(may).unwrap_or_default().iter().filter(|id| !now.contains(id)) {
-            all.entry(Power::key(id)).or_insert(None);
+            if all.get(&Power::key(id)).is_none() {
+                all.insert(Power::key(id), None)
+            }
         }
     }
     all
@@ -2618,4 +2620,107 @@ fn rows_have_one_form() {
     let bytes = [&[9u8, 3][..], &[1; 32], &[2, 0, 40, 0, 0, 0, 0, 41, 0, 0, 0, 2]].concat();
     assert_eq!((owned.write(), Topic::read(&bytes)), (bytes, Some(owned)));
     assert_eq!(Topic { sets: true, ..Topic::default() }.write(), vec![2, 0, 0]);
+}
+
+// The lists that stand in place of the library's (`small.rs`)
+
+/// Each has its number beside what it is sorted by, so ties that change places are seen.
+#[test]
+fn a_sort_gives_what_the_librarys_gives() {
+    let mut d = Dice(0x9e37_79b9_7f4a_7c15);
+    for n in (0..70).chain([127, 128, 129, 1000, 4097]) {
+        for most in [1, 2, 5, 50, 1 << 40] {
+            let mut all: Vec<(u64, usize)> = (0..n).map(|i| (d.below(most), i)).collect();
+            let mut same = all.clone();
+            same.sort_by(|a, b| a.0.cmp(&b.0));
+            small::sort_by(&mut all, |a, b| a.0.cmp(&b.0));
+            assert_eq!(all, same, "{n} below {most}");
+            // In order already, and the other way round
+            small::sort_by(&mut all, |a, b| a.0.cmp(&b.0));
+            assert_eq!(all, same, "{n} below {most}");
+            same.sort_by(|a, b| b.0.cmp(&a.0));
+            small::sort_by(&mut all, |a, b| b.0.cmp(&a.0));
+            assert_eq!(all, same, "{n} below {most}");
+        }
+    }
+}
+
+/// Of two values for one key the last stays, also where many are collected at once.
+#[test]
+fn a_map_does_what_the_librarys_does() {
+    let mut d = Dice(7);
+    for most in [1, 3, 20, 400] {
+        let some = |d: &mut Dice| -> Vec<(Vec<u8>, u64)> { (0..d.below(2 * most)).map(|_| (d.below(most).to_be_bytes().to_vec(), d.below(1000))).collect() };
+        let same = |mine: &small::Map<Vec<u8>, u64>, tree: &BTreeMap<Vec<u8>, u64>| {
+            assert_eq!(mine.clone().into_vec(), tree.clone().into_iter().collect::<Vec<_>>());
+            assert!(mine.keys().eq(tree.keys()));
+        };
+        for _ in 0..50 {
+            let all = some(&mut d);
+            let (mut mine, mut tree) = (small::Map::from(all.clone()), all.into_iter().collect::<BTreeMap<_, _>>());
+            same(&mine, &tree);
+            for _ in 0..100 {
+                let (k, v) = (d.below(most).to_be_bytes().to_vec(), d.below(1000));
+                match d.below(5) {
+                    0 => assert_eq!(mine.remove(&k[..]), tree.remove(&k[..])),
+                    1 => {
+                        *mine.or_default(k.clone()) += v;
+                        *tree.entry(k).or_default() += v
+                    }
+                    2 => assert_eq!(mine.get(&k[..]), tree.get(&k[..])),
+                    _ => {
+                        mine.insert(k.clone(), v);
+                        tree.insert(k, v);
+                    }
+                }
+            }
+            same(&mine, &tree);
+            let more = some(&mut d);
+            mine.extend(more.clone());
+            tree.extend(more);
+            same(&mine, &tree);
+            mine.retain(|_, v| *v % 3 != 0);
+            tree.retain(|_, v| *v % 3 != 0);
+            same(&mine, &tree);
+        }
+    }
+}
+
+#[test]
+fn a_set_does_what_the_librarys_does() {
+    let mut d = Dice(11);
+    for most in [1, 3, 20, 400] {
+        let some = |d: &mut Dice| -> Vec<u64> { (0..d.below(2 * most)).map(|_| d.below(most)).collect() };
+        let mut before: Option<(small::Set<u64>, BTreeSet<u64>)> = None;
+        for _ in 0..50 {
+            let all = some(&mut d);
+            let (mut mine, mut tree) = (small::Set::from(all.clone()), all.into_iter().collect::<BTreeSet<_>>());
+            for _ in 0..100 {
+                let k = d.below(most);
+                match d.below(3) {
+                    0 => assert_eq!(mine.remove(&k), tree.remove(&k)),
+                    1 => assert_eq!(mine.contains(&k), tree.contains(&k)),
+                    _ => assert_eq!(mine.insert(k), tree.insert(k)),
+                }
+            }
+            let more = some(&mut d);
+            mine.extend(more.clone());
+            tree.extend(more);
+            mine.retain(|k| *k % 3 != 0);
+            tree.retain(|k| *k % 3 != 0);
+            assert!(mine.iter().eq(tree.iter()));
+            // Which of two comes first is said alike (`Side::find` compares what is asked)
+            if let Some((m, t)) = &before {
+                assert_eq!(mine.cmp(m), tree.cmp(t))
+            }
+            before = Some((mine, tree))
+        }
+    }
+}
+
+#[test]
+fn a_list_is_what_collect_gives() {
+    let sevens = || (0..100u32).filter(|n| *n % 7 == 0);
+    assert_eq!(small::list(sevens()), sevens().collect::<Vec<_>>());
+    assert_eq!(small::list(["a", "bc"].iter().map(|s| s.len())), vec![1, 2]);
 }

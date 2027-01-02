@@ -1,7 +1,8 @@
 //! What the module asks of its runner, and the state as a change would leave it.
 use crate::may::Reach;
 use crate::rows::{self, Id, Power, Row, Rule, Topic, Who, Word, FIRST_APP, NOT_HELD};
-use alloc::{collections::{BTreeMap, BTreeSet}, rc::Rc, vec::Vec};
+use crate::small::{Map, Set};
+use alloc::{rc::Rc, vec::Vec};
 use chronolog_grants::Lend;
 use core::cell::RefCell;
 
@@ -13,7 +14,7 @@ pub trait State {
 }
 
 /// New rows by key; `None` takes one out.
-pub type Edits = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+pub type Edits = Map<Vec<u8>, Option<Vec<u8>>>;
 
 /// A tied loan, and a place where somebody was let in by it.
 type Tie = (Id, Vec<u8>);
@@ -28,34 +29,40 @@ enum Work {
 /// other in a row cost a thousand steps or so, and not a thousand times a thousand.
 #[derive(Default)]
 struct Ties {
-    sure: BTreeMap<Tie, i64>,
-    open: BTreeMap<Tie, i64>,
+    sure: Map<Tie, i64>,
+    open: Map<Tie, i64>,
     /// Those of the next round.
-    next: BTreeSet<Tie>,
+    next: Set<Tie>,
     /// What is being worked out, the innermost last. None: no round is on.
     on: Vec<Work>,
     /// What went by this one.
-    used_by: BTreeMap<Work, BTreeSet<Work>>,
+    used_by: Map<Work, Set<Work>>,
 }
 impl Ties {
     /// Note that what is being worked out goes by this.
     fn used(&mut self, what: impl FnOnce() -> Work) {
         if let Some(by) = self.on.last() {
-            self.used_by.entry(what()).or_default().insert(by.clone());
+            self.used_by.or_default(what()).insert(by.clone());
         }
     }
 }
+
+/// What is read once. In the module nobody gives it back: the memory goes as a whole when the call is over (`wasm.rs`), and what would free it is code.
+#[cfg(target_arch = "wasm32")]
+type Kept<T> = core::mem::ManuallyDrop<RefCell<T>>;
+#[cfg(not(target_arch = "wasm32"))]
+type Kept<T> = RefCell<T>;
 
 /// One side of a change: the state, with the new rows over it or without them. What was read once is kept.
 pub struct Side<'a> {
     state: &'a dyn State,
     over: Option<&'a Edits>,
-    rows: RefCell<BTreeMap<Who, Rc<Row>>>,
-    rules: RefCell<BTreeMap<Vec<u8>, Rc<Vec<Rule>>>>,
-    powers: RefCell<BTreeMap<Id, Option<Rc<Power>>>>,
-    topics: RefCell<BTreeMap<Vec<u8>, Option<Rc<Topic>>>>,
-    reaches: RefCell<BTreeMap<Who, Rc<Reach>>>,
-    ties: RefCell<Ties>,
+    rows: Kept<Map<Who, Rc<Row>>>,
+    rules: Kept<Map<Vec<u8>, Rc<Vec<Rule>>>>,
+    powers: Kept<Map<Id, Option<Rc<Power>>>>,
+    topics: Kept<Map<Vec<u8>, Option<Rc<Topic>>>>,
+    reaches: Kept<Map<Who, Rc<Reach>>>,
+    ties: Kept<Ties>,
 }
 impl<'a> Side<'a> {
     /// `over`: the new rows with all that follows from them (`index::follow`).
@@ -69,11 +76,11 @@ impl<'a> Side<'a> {
         }
     }
     pub fn list(&self, prefix: &[u8]) -> Vec<Vec<u8>> {
-        let mut keys: BTreeSet<Vec<u8>> = self.state.list(prefix).into_iter().collect();
-        for (k, v) in self.over.into_iter().flatten().filter(|(k, _)| k.starts_with(prefix)) {
+        let mut keys = Set::from(self.state.list(prefix));
+        for (k, v) in self.over.into_iter().flat_map(|over| over.iter()).filter(|(k, _)| k.starts_with(prefix)) {
             if v.is_some() { keys.insert(k.clone()) } else { keys.remove(k) };
         }
-        keys.into_iter().collect()
+        keys.into_vec()
     }
     /// A row that can't be read is one that this module never wrote: nothing may be concluded from it.
     pub fn row(&self, who: &Who) -> Rc<Row> {
@@ -175,7 +182,7 @@ impl<'a> Side<'a> {
                 let until = self.lets_in(&tie.0, &tie.1);
                 let mut ties = self.ties.borrow_mut();
                 ties.on.pop();
-                if until > ties.open[&tie] {
+                if ties.open.get(&tie).is_some_and(|before| until > *before) {
                     ties.open.insert(tie.clone(), until);
                     longer.push(Work::Tie(tie))
                 }
@@ -198,8 +205,8 @@ impl<'a> Side<'a> {
         }
         let mut ties = self.ties.borrow_mut();
         let ties = &mut *ties;
-        ties.used_by.clear();
-        ties.sure.append(&mut ties.open);
-        ties.sure[&key]
+        ties.used_by = Map::new();
+        ties.sure.extend(core::mem::take(&mut ties.open));
+        ties.sure.get(&key).copied().unwrap_or(NOT_HELD)
     }
 }

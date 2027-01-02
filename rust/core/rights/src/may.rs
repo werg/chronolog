@@ -2,9 +2,10 @@
 use crate::index::theirs;
 use crate::lines::{Chain, Narrowed, Sought};
 use crate::rows::*;
+use crate::small::{sort_by, Set};
 use crate::state::Side;
 use crate::voters::uses;
-use alloc::{collections::BTreeSet, rc::Rc, vec::Vec};
+use alloc::{rc::Rc, vec::Vec};
 use chronolog_grants::{self as grants, is_above, Asked};
 use core::cmp::Reverse;
 
@@ -171,7 +172,7 @@ pub struct Found {
     /// Until when they have it, if nothing is asked.
     pub until: i64,
     /// The rules that have to agree to it yet.
-    pub asks: BTreeSet<Seat>,
+    pub asks: Set<Seat>,
     /// The line of powers by which they have it, or would. None by a decision, and by what everybody has.
     pub links: Vec<Id>,
 }
@@ -194,8 +195,8 @@ impl Asking {
         self.of(given).all(|(place, rule)| self.meets(place, rule, given, governs, counting))
     }
     /// What else has to agree before it does, or `None` where no agreement helps.
-    fn needs(&self, given: Depth, governs: bool, g: &Given) -> Option<BTreeSet<Seat>> {
-        let (mut met, mut all) = (g.met.to_vec(), BTreeSet::new());
+    fn needs(&self, given: Depth, governs: bool, g: &Given) -> Option<Set<Seat>> {
+        let (mut met, mut all) = (g.met.to_vec(), Set::new());
         for (place, rule) in self.of(given) {
             if self.meets(place, rule, given, governs, &Counting::Met(&met)) {
                 continue;
@@ -456,7 +457,7 @@ impl Side<'_> {
             let s = Sought { but: q.apps, named: i > 0, laws: matches!(q.by, Use::Give(_) | Use::Line(_) | Use::PassOn(_)), only: q.only, ..Sought::of(*word, q.at) };
             lines.extend(self.lines(r, &s).into_iter().filter(|c| q.takes(c)))
         }
-        lines.sort_by(|a, b| a.rank().cmp(&b.rank()));
+        by_rank(&mut lines);
         let mut ways: Vec<Found> =
             lines.into_iter().filter_map(|c| Some(Found { until: c.line.until, asks: asking.needs(c.line.first, c.line.governs, g)?, links: c.links })).collect();
         let decides = |place: &[u8], rule: &Rule| q.is_decided() && rule.counts() && q.words.iter().any(|w| rule.about(*w)) && q.reaches(depth(place));
@@ -473,12 +474,12 @@ impl Side<'_> {
             }
         }
         let sure = ways.iter().filter(|w| w.asks.is_empty()).map(|w| w.until).max().unwrap_or(NOT_HELD);
-        let here = |links: Vec<Id>| Found { until: sure, asks: BTreeSet::new(), links };
+        let here = |links: Vec<Id>| Found { until: sure, asks: Set::new(), links };
         if sure >= q.least {
             return here(ways.into_iter().find(|w| w.asks.is_empty() && w.until >= q.least).map(|w| w.links).unwrap_or_default());
         }
         ways.retain(|w| w.until >= q.least);
-        let first = ways.iter().flat_map(|w| &w.asks).min_by_key(|s| (Some(&s.place[..]) != g.from, Reverse(s.depth), s.id)).cloned();
+        let first = ways.iter().flat_map(|w| w.asks.iter()).min_by_key(|s| (Some(&s.place[..]) != g.from, Reverse(s.depth), s.id)).cloned();
         let Some(first) = first else { return here(Vec::new()) };
         ways.retain(|w| w.asks.contains(&first));
         // The one that takes the fewest others, and then the one that holds longest
@@ -490,9 +491,13 @@ impl Side<'_> {
         let asked = self.asked(w, at);
         let mut all = self.lines(r, &Sought { laws: true, only, ..Sought::of(w, at) });
         all.retain(|c| grants::lives(c.line, now) && asked.passes(c.line.first, c.line.governs, &Counting::Aside));
-        all.sort_by(|a, b| a.rank().cmp(&b.rank()));
+        by_rank(&mut all);
         all
     }
+}
+/// In the order in which they are used (`Chain::rank`).
+fn by_rank(lines: &mut [Chain]) {
+    sort_by(lines, |a, b| a.rank().cmp(&b.rank()))
 }
 /// Until when the line lasts that lasts longest, of those that pass what is asked.
 pub fn latest(lines: &[Chain], asked: &Asking, counting: &Counting) -> i64 {
@@ -517,10 +522,10 @@ pub fn reads(side: &Side, set: u32, at: i64) -> bool {
 /// place on its line on, be that the loan's or one of whoever lent. What the owner of a topic has is found at the topic alone. `only`: for whom narrowed lines count.
 pub fn given(side: &Side, r: &Reach, w: Word, only: Narrowed) -> Vec<(Vec<u8>, i64, Vec<u8>)> {
     let at = |r: &Reach| -> Vec<Vec<u8>> { r.has.iter().filter(|h| h.power.gives(w)).map(|h| h.power.place.clone()).collect() };
-    let mut places: BTreeSet<Vec<u8>> = at(r).into_iter().collect();
+    let mut places = at(r);
     places.extend(side.lenders(r).iter().flat_map(|who| at(&side.reach(who))));
     let mut all = Vec::new();
-    for place in places {
+    for place in Set::from(places) {
         let asked = side.asked(w, &place);
         let here = |c: &Chain| c.links.iter().filter_map(|id| side.power(id)).any(|p| p.place == place);
         for c in side.lines(r, &Sought { only, ..Sought::of(w, &place) }) {
@@ -533,14 +538,14 @@ pub fn given(side: &Side, r: &Reach, w: Word, only: Narrowed) -> Vec<(Vec<u8>, i
 }
 /// Each word that somebody has at a place, and until when. `only`: for whom narrowed lines count.
 pub fn words(side: &Side, r: &Reach, at: &[u8], only: Narrowed) -> Vec<(Word, i64)> {
-    let mut all: BTreeSet<Word> = BTreeSet::from([DEVICE]);
+    let mut all = Set::from(Vec::from([DEVICE]));
     let mut declared = false;
     let mut add = |r: &Reach| {
         for h in r.has.iter().filter(|h| above(&h.power.place, at)) {
             all.extend(h.power.each());
             if h.power.all && !declared {
                 let words: Vec<Word> = way(at).iter().filter_map(|p| side.topic(p)).flat_map(|t| t.words.iter().map(|d| d.0).collect::<Vec<_>>()).collect();
-                all.extend(&words);
+                all.extend(words);
                 declared = true
             }
         }

@@ -404,13 +404,15 @@ impl Topic {
     }
     pub fn write(&self) -> Vec<u8> {
         let mut o = alloc::vec![self.own as u8 | (self.sets as u8) << 1 | (self.program.is_some() as u8) << 2 | (self.owner.is_some() as u8) << 3];
-        o.extend(self.program.iter().flatten());
+        if let Some(program) = &self.program {
+            o.extend_from_slice(program)
+        }
         if let Some(who) = &self.owner {
             o.extend(&who.key()[1..])
         }
-        o.extend((self.words.len() as u16).to_le_bytes());
+        o.extend_from_slice(&(self.words.len() as u16).to_le_bytes());
         for (w, lend) in &self.words {
-            o.extend(w.to_le_bytes());
+            o.extend_from_slice(&w.to_le_bytes());
             o.push(match lend { grants::Lend::Any => 0, grants::Lend::Once => 1, grants::Lend::Never => 2 })
         }
         o
@@ -429,7 +431,7 @@ impl Who {
         match self {
             Who::Set(n) => {
                 k.push(1);
-                k.extend(n.to_le_bytes())
+                k.extend_from_slice(&n.to_le_bytes())
             }
             Who::Person(id) => {
                 k.push(2);
@@ -519,24 +521,24 @@ impl<'a> Reader<'a> {
     }
 }
 fn put(out: &mut Vec<u8>, b: &[u8]) {
-    out.extend((b.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(b.len() as u16).to_le_bytes());
     out.extend(b)
 }
 pub fn put_ids(out: &mut Vec<u8>, ids: &[Id]) {
-    out.extend((ids.len() as u16).to_le_bytes());
-    out.extend(ids.iter().flatten())
+    out.extend_from_slice(&(ids.len() as u16).to_le_bytes());
+    out.extend_from_slice(ids.as_flattened())
 }
 pub fn put_narrowings(out: &mut Vec<u8>, only: &[Rc<Narrowing>]) {
-    out.extend((only.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(only.len() as u16).to_le_bytes());
     for n in only {
         put(out, &n.of);
         put(out, &n.any)
     }
 }
 fn put_words(out: &mut Vec<u8>, words: &[Word]) {
-    out.extend((words.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(words.len() as u16).to_le_bytes());
     for w in words {
-        out.extend(w.to_le_bytes())
+        out.extend_from_slice(&w.to_le_bytes())
     }
 }
 
@@ -575,22 +577,24 @@ impl Row {
     }
     pub fn write(&self) -> Vec<u8> {
         let mut o = Vec::new();
-        o.extend(self.flags.to_le_bytes());
+        o.extend_from_slice(&self.flags.to_le_bytes());
         o.push(self.whose.is_some() as u8 | (self.came.is_some() as u8) << 1);
-        o.extend(self.whose.iter().flatten());
+        if let Some(whose) = &self.whose {
+            o.extend_from_slice(whose)
+        }
         if let Some((through, at)) = &self.came {
             o.extend(through);
-            o.extend(at.to_le_bytes())
+            o.extend_from_slice(&at.to_le_bytes())
         }
-        o.extend((self.inside.len() as u16).to_le_bytes());
+        o.extend_from_slice(&(self.inside.len() as u16).to_le_bytes());
         for (place, tie) in &self.inside {
             put(&mut o, place);
             o.extend(tie)
         }
-        o.extend((self.sets.len() as u16).to_le_bytes());
+        o.extend_from_slice(&(self.sets.len() as u16).to_le_bytes());
         for (s, u) in &self.sets {
-            o.extend(s.to_le_bytes());
-            o.extend(u.to_le_bytes())
+            o.extend_from_slice(&s.to_le_bytes());
+            o.extend_from_slice(&u.to_le_bytes())
         }
         put_ids(&mut o, &self.may);
         o
@@ -634,10 +638,10 @@ impl Power {
         };
         o.push(self.all as u8 | from | (tied as u8) << 3 | (self.ends as u8) << 4 | (self.role as u8) << 5);
         o.push(self.lends);
-        o.extend(self.until.to_le_bytes());
-        o.extend(self.words.to_le_bytes());
+        o.extend_from_slice(&self.until.to_le_bytes());
+        o.extend_from_slice(&self.words.to_le_bytes());
         put_words(&mut o, &self.apps);
-        o.extend(self.but.to_le_bytes());
+        o.extend_from_slice(&self.but.to_le_bytes());
         put_words(&mut o, &self.but_apps);
         put(&mut o, &self.place);
         if let Some(loan) = &self.loan {
@@ -719,13 +723,13 @@ pub fn write_rules(rules: &[Rule]) -> Vec<u8> {
     let mut o = alloc::vec![rules.len() as u8];
     for rule in rules {
         let some: &[Word] = if let Apps::These(some) = &rule.apps { some } else { &[] };
-        o.extend(rule.id);
+        o.extend_from_slice(&rule.id);
         o.push(rule.fixed as u8 | ((rule.apps == Apps::All) as u8) << 1);
-        o.extend(rule.words.to_le_bytes());
-        o.extend(rule.to.to_le_bytes());
+        o.extend_from_slice(&rule.words.to_le_bytes());
+        o.extend_from_slice(&rule.to.to_le_bytes());
         o.push(some.len() as u8);
         for w in some {
-            o.extend(w.to_le_bytes())
+            o.extend_from_slice(&w.to_le_bytes())
         }
         o.push(rule.ways.len() as u8);
         for way in &rule.ways {
@@ -736,9 +740,9 @@ pub fn write_rules(rules: &[Rule]) -> Vec<u8> {
                 Way::Agree(a) => {
                     o.push(2);
                     for n in [a.need, a.of, a.least, a.least_of] {
-                        o.extend(n.to_le_bytes())
+                        o.extend_from_slice(&n.to_le_bytes())
                     }
-                    o.extend([a.keys, a.says]);
+                    o.extend_from_slice(&[a.keys, a.says]);
                     for some in way.voices() {
                         o.push(some.len() as u8);
                         for whom in some {
@@ -747,7 +751,7 @@ pub fn write_rules(rules: &[Rule]) -> Vec<u8> {
                                 Whom::Word(w) => (1, w),
                             };
                             o.push(kind);
-                            o.extend(n.to_le_bytes())
+                            o.extend_from_slice(&n.to_le_bytes())
                         }
                     }
                 }

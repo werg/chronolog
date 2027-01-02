@@ -13,8 +13,9 @@ use crate::index::{given, go_through, theirs};
 use crate::lines::Sought;
 use crate::may::{lacks, latest, Counting, Reach};
 use crate::rows::*;
+use crate::small::{list, Map, Set};
 use crate::state::Side;
-use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
+use alloc::vec::Vec;
 use chronolog_grants as grants;
 
 /// Somebody as a rule looks at them.
@@ -115,13 +116,15 @@ fn out(side: &Side, who: &Who) -> bool {
 /// All agents that a person answers for, and with `DEPUTY` the keys that loans let in for them.
 fn workers(side: &Side, person: &Who, kinds: u16) -> Vec<Who> {
     let Who::Person(p) = person else { return Vec::new() };
-    theirs(side, p).into_iter().filter(|w| side.row(w).flags & kinds != 0).collect()
+    list(theirs(side, p).into_iter().filter(|w| side.row(w).flags & kinds != 0))
 }
 /// Who counts as the author of what this key asks for: they, who answers for them, and all that this person answers for.
-fn authors(side: &Side, key: &[u8; 32]) -> BTreeSet<Who> {
+fn authors(side: &Side, key: &[u8; 32]) -> Set<Who> {
     let author = voice(side, &Who::Key(*key));
     let person = boss(side, &author).unwrap_or_else(|| author.clone());
-    workers(side, &person, AGENT | DEPUTY).into_iter().chain([author, person]).collect()
+    let mut all = workers(side, &person, AGENT | DEPUTY);
+    all.extend([author, person]);
+    Set::from(all)
 }
 
 /// An `agree` of a rule, at its place and at a time. The rule need not be in force: those whom it names have to be in its sets.
@@ -150,15 +153,15 @@ impl Poll<'_> {
             }
     }
     /// Everybody who counts, each once: people, and agents that the rule names or counts by the head. `author`: the key that asks for it.
-    pub fn voters(&self, author: Option<&[u8; 32]>) -> BTreeSet<Who> {
+    pub fn voters(&self, author: Option<&[u8; 32]>) -> Set<Who> {
         let side = self.side;
-        let (mut sets, mut some, mut all) = (Vec::new(), Vec::new(), BTreeSet::new());
+        let (mut sets, mut some, mut all) = (Vec::new(), Vec::new(), Set::new());
         for whom in &self.agree.counted {
             match whom {
                 Whom::Set(set) => sets.push(*set),
                 Whom::Word(word) => {
                     let own = side.asked(*word, self.place).own;
-                    let places: Vec<Vec<u8>> = way(self.place).into_iter().filter(|p| grants::has_voice(own, depth(p))).collect();
+                    let places = list(way(self.place).into_iter().filter(|p| grants::has_voice(own, depth(p))));
                     let (more, by_name) = given(side, *word, &places);
                     sets.extend(more);
                     some.extend(by_name)
@@ -180,7 +183,7 @@ impl Poll<'_> {
             }
         }
         if self.agree.is(EACH_AGENT) {
-            let agents: Vec<Who> = all.iter().flat_map(|p| workers(side, p, AGENT)).filter(|w| !out(side, w) && self.knows(w)).collect();
+            let agents = list(all.iter().flat_map(|p| workers(side, p, AGENT)).filter(|w| !out(side, w) && self.knows(w)));
             all.extend(agents)
         }
         if let Some(key) = author.filter(|_| self.agree.is(NOT_AUTHOR)) {
@@ -251,19 +254,19 @@ impl Poll<'_> {
         }
         let all = self.voters(None);
         // Each voice that there is a key for, and whose it is
-        let mut voices: BTreeMap<Who, Who> = BTreeMap::new();
+        let mut voices: Map<Who, Who> = Map::new();
         for key in all.iter().flat_map(|w| keys(self.side, w)) {
             if let Some(whose) = self.speaks_once(&key, false, true) {
                 let key = Who::Key(key);
                 voices.insert(if self.agree.is(TOGETHER) && self.names(&key) { key } else { whose.clone() }, whose);
             }
         }
-        let without = |own: &BTreeSet<Who>| {
+        let without = |own: &Set<Who>| {
             let people = all.iter().filter(|w| !own.contains(w)).count() as u64;
-            voices.values().filter(|w| !own.contains(w)).count() as u64 >= self.fewest(people)
+            voices.iter().filter(|(_, whose)| !own.contains(whose)).count() as u64 >= self.fewest(people)
         };
         if !self.agree.is(NOT_AUTHOR) {
-            return without(&BTreeSet::new());
+            return without(&Set::new());
         }
         // Whoever was let in may ask for it
         self.side.list(&[WHO, 3]).iter().filter_map(|k| Who::read(k)).any(|who| {
@@ -282,7 +285,7 @@ fn keys(side: &Side, who: &Who) -> Vec<[u8; 32]> {
         }).collect(),
         _ => Vec::from([who.clone()]),
     };
-    all.iter().filter_map(|w| match w { Who::Key(k) => Some(*k), _ => None }).collect()
+    list(all.iter().filter_map(|w| match w { Who::Key(k) => Some(*k), _ => None }))
 }
 /// Whether anybody could ever meet this rule, to write or to end a rule at its place.
 pub fn can_pass(side: &Side, place: &[u8], rule: &Rule, now: i64) -> bool {

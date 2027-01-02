@@ -7,6 +7,7 @@ pub mod index;
 pub mod lines;
 pub mod may;
 pub mod rows;
+pub mod small;
 pub mod state;
 pub mod voters;
 #[cfg(target_arch = "wasm32")]

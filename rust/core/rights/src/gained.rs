@@ -21,9 +21,10 @@ use crate::index::{self, empty, go_through, held_at, is_held, on_the_way, signs_
 use crate::lines::{Chain, Narrowed, Sought};
 use crate::may::{in_at, latest, named, reads, Asking, Counting, Found, Given, Has, Question, Reach, Seat, Use};
 use crate::rows::*;
+use crate::small::{list, sort_by, Set};
 use crate::state::{Edits, Side, State};
 use crate::voters::{uses, voice, Seen};
-use alloc::{collections::BTreeSet, rc::Rc, vec, vec::Vec};
+use alloc::{rc::Rc, vec, vec::Vec};
 use chronolog_grants as grants;
 use core::cell::RefCell;
 
@@ -115,12 +116,12 @@ struct Judge<'a> {
     me: Reach,
     /// The rules that are met, and those that were found to be asked: what one agreement gives isn't asked for twice.
     met: RefCell<Vec<Id>>,
-    asks: RefCell<BTreeSet<Seat>>,
+    asks: RefCell<Set<Seat>>,
     /// Rules that hold fast and that the author ends from above, while the place where they stand is judged. What they held back is had as if without them.
     lifted: RefCell<Vec<Id>>,
     /// Look at all places, as the tests do to compare.
     everywhere: bool,
-    used: RefCell<BTreeSet<Id>>,
+    used: RefCell<Set<Id>>,
     /// Keyrings that stand in the place of one which goes by this change, each with how that one came in.
     heirs: Vec<Heir>,
 }
@@ -140,22 +141,23 @@ pub fn walked(state: &dyn State, c: &Change) -> Verdict {
 }
 fn judged(state: &dyn State, c: &Change, everywhere: bool) -> Verdict {
     // (with what follows from the new rows, or nobody would find them)
-    let mut all = index::follow(state, &c.edits).0;
-    all.extend(c.edits.iter().map(|(k, v)| (k.clone(), v.clone())));
-    let under = |met: Vec<Id>| -> Result<(BTreeSet<Seat>, BTreeSet<Id>), Refusal> {
+    let mut all = index::follow(state, &c.edits).0.into_vec();
+    all.extend(c.edits.iter().cloned());
+    let all = Edits::from(all);
+    let under = |met: Vec<Id>| -> Result<(Set<Seat>, Set<Id>), Refusal> {
         let (before, after) = (Side::new(state, None), Side::new(state, Some(&all)));
         let me = Reach::clone(&before.reach(&Who::Key(c.author))).limited(&c.by);
         let mut j = Judge { c, before, after, me, met: RefCell::new(met), asks: RefCell::default(), lifted: RefCell::default(), everywhere, used: RefCell::default(), heirs: Vec::new() };
         j.judge().map(|()| (j.asks.take(), j.used.take()))
     };
-    let met = |asks: &BTreeSet<Seat>| -> Vec<Id> { c.met.iter().copied().chain(asks.iter().map(|s| s.id)).collect() };
-    let worked_out = || -> Result<(BTreeSet<Seat>, BTreeSet<Id>), Refusal> {
+    let met = |asks: &Set<Seat>| list(c.met.iter().copied().chain(asks.iter().map(|s| s.id)));
+    let worked_out = || -> Result<(Set<Seat>, Set<Id>), Refusal> {
         let (mut asks, mut used) = under(c.met.clone())?;
         // What one row asks for is met for the next, and the rows of sets stand in the order of numbers that each device gives by itself. So whatever hangs on that order goes: first
         // the rules that the others make needless, those from above first (as `find` prefers the nearest), and then the powers that one row used before another one asked
         if asks.len() > 1 {
-            let mut order: Vec<Seat> = asks.iter().cloned().collect();
-            order.sort_by(|a, b| (Some(&a.place) == c.from.as_ref(), a.depth, b.id).cmp(&(Some(&b.place) == c.from.as_ref(), b.depth, a.id)));
+            let mut order = asks.clone().into_vec();
+            sort_by(&mut order, |a, b| (Some(&a.place) == c.from.as_ref(), a.depth, b.id).cmp(&(Some(&b.place) == c.from.as_ref(), b.depth, a.id)));
             for seat in order {
                 let mut others = asks.clone();
                 others.remove(&seat);
@@ -171,13 +173,13 @@ fn judged(state: &dyn State, c: &Change, everywhere: bool) -> Verdict {
     };
     match worked_out() {
         Err(refused) => Verdict { refused: Some(refused), asks: Vec::new(), used: Vec::new() },
-        Ok((asks, used)) => Verdict { refused: None, asks: asks.into_iter().map(|s| s.id).collect(), used: used.into_iter().collect() },
+        Ok((asks, used)) => Verdict { refused: None, asks: list(asks.iter().map(|s| s.id)), used: used.into_vec() },
     }
 }
 
 /// Somebody's or a set's own powers alone.
 fn alone(has: impl IntoIterator<Item = Has>) -> Reach {
-    Reach { has: has.into_iter().collect(), ..Reach::default() }
+    Reach { has: list(has), ..Reach::default() }
 }
 /// Whether the first power counts as the same under another name, as far as its words and its end go: nothing else makes it less than the second.
 fn stands_for(o: &Has, p: &Has) -> bool {
@@ -189,7 +191,7 @@ fn use_of(p: &Power) -> Use<'_> {
 }
 /// The words that a power gives and that one of these rules is about. Of all that it has of apps by `*` those that a rule names are told too.
 fn held_back(rules: &[Rule], w: Word, p: &Power) -> Vec<Word> {
-    let mut all: Vec<Word> = rules.iter().any(|r| r.about(w)).then_some(w).into_iter().collect();
+    let mut all = list(rules.iter().any(|r| r.about(w)).then_some(w));
     if w == EVERY {
         for r in rules.iter().filter(|r| r.to == 0) {
             if let Apps::These(some) = &r.apps {
@@ -211,7 +213,7 @@ impl Judge<'_> {
     fn judge(&mut self) -> Result<(), Refusal> {
         let c = self.c;
         let mut who = index::touched(&c.edits, &self.before, &self.after);
-        let places: Vec<&[u8]> = c.edits.keys().filter(|k| k[0] == CONDITION).map(|k| &k[1..]).collect();
+        let places = list(c.edits.keys().filter(|k| k[0] == CONDITION).map(|k| &k[1..]));
         self.heirs = self.heirs(&who);
         for name in c.edits.keys().filter(|k| k[0] == TOPIC) {
             self.topic(&name[1..])?
@@ -307,7 +309,7 @@ impl Judge<'_> {
         }
         match q.by {
             Use::Give(_) => {
-                let mut lines: Vec<Chain> = q.words.iter().flat_map(|w| self.before.lines(r, &Sought { but: q.apps, only: q.only, ..Sought::of(*w, q.at) })).collect();
+                let mut lines = list(q.words.iter().flat_map(|w| self.before.lines(r, &Sought { but: q.apps, only: q.only, ..Sought::of(*w, q.at) })));
                 lines.retain(|c| c.line.until >= q.least);
                 if lines.iter().any(|c| grants::may_give(c.line)) {
                     Why::Laws
@@ -336,7 +338,7 @@ impl Judge<'_> {
         self.door_by(Use::Decide, words, at, who)
     }
     fn door_by(&self, by: Use, words: &[Word], at: &[u8], who: Option<&Who>) -> Result<(), Refusal> {
-        let any: Vec<Question> = words.iter().map(|w| Question { by, ..Question::of(*w, at, self.c.at) }).collect();
+        let any = list(words.iter().map(|w| Question { by, ..Question::of(*w, at, self.c.at) }));
         if self.has(&any) { Ok(()) } else { self.refused(Why::Door, who, words[0], at, &any) }
     }
     /// To take a word from somebody at a place: whoever could give it may, and whoever governs there and passes what is asked for the word.
@@ -445,7 +447,7 @@ impl Judge<'_> {
     fn others(&self) -> bool {
         let several = |w: &Way| matches!(w, Way::Agree(a) if a.need > 1 || a.of > 0);
         let rules = self.before.rules(ROOT);
-        let them: Vec<&Rule> = rules.iter().filter(|r| (r.about(ADMIT) || r.about(GOVERN)) && r.counts() && r.ways.iter().all(several)).collect();
+        let them = list(rules.iter().filter(|r| (r.about(ADMIT) || r.about(GOVERN)) && r.counts() && r.ways.iter().all(several)));
         if them.iter().any(|r| self.is_met(ROOT, r)) {
             return true;
         }
@@ -496,7 +498,7 @@ impl Judge<'_> {
         }
         gone.retain(|(id, o)| !self.after.power(id).is_some_and(|p| self.goes_along(o, &p)));
         come.retain(|(id, p)| !self.before.power(id).is_some_and(|o| self.goes_along(&o, p)));
-        (gone.into_iter().map(own).collect(), come.into_iter().map(own).collect())
+        (list(gone.into_iter().map(own)), list(come.into_iter().map(own)))
     }
     /// Whether a loan only hangs on another power now, which takes the place of the one that is gone. Where nothing does, it names one that isn't there and gives
     /// nothing: no id is used twice.
@@ -531,15 +533,15 @@ impl Judge<'_> {
             _ => None,
         });
         let moved = self.c.facts.iter().filter_map(|f| match f {
-            Fact::Vouched { key, person } if *who == Who::Person(*person) => Some(self.before.powers_of(&Who::Key(*key)).into_iter().filter(|(id, _)| self.after.power(id).is_none()).collect::<Vec<_>>()),
+            Fact::Vouched { key, person } if *who == Who::Person(*person) => Some(list(self.before.powers_of(&Who::Key(*key)).into_iter().filter(|(id, _)| self.after.power(id).is_none()))),
             _ => None,
         });
-        let mut left: Vec<Rc<Power>> = taken.flatten().chain(moved.flatten()).map(|(_, p)| p).collect();
+        let mut left = list(taken.flatten().chain(moved.flatten()).map(|(_, p)| p));
         let brought = |h: &Has, left: &mut Vec<Rc<Power>>| {
             let fits = |o: &Rc<Power>| h.power.within(o) && o.until >= h.until;
             left.iter().position(|o| h.power.same(o)).or_else(|| left.iter().position(fits)).map(|i| left.swap_remove(i)).is_some()
         };
-        come.iter().filter(|h| h.power.given() && !brought(h, &mut left)).cloned().collect()
+        list(come.iter().filter(|h| h.power.given() && !brought(h, &mut left)).cloned())
     }
     /// Whether nothing changes about somebody but what is shown of them. Then nobody is asked who they are; whatever else the same entry says of them is judged as if nothing
     /// were shown. `key`: what is shown is whose this key is, and what it had goes to them.
@@ -731,7 +733,7 @@ impl Judge<'_> {
     }
     /// Where somebody is let in by this row, or isn't any more.
     fn places_of(old: &Row, new: &Row) -> (Places, Places) {
-        let left = |a: &Row, b: &Row| a.inside.iter().filter(|i| !b.inside.contains(i)).cloned().collect();
+        let left = |a: &Row, b: &Row| list(a.inside.iter().filter(|i| !b.inside.contains(i)).cloned());
         (left(new, old), left(old, new))
     }
 
@@ -833,13 +835,13 @@ impl Judge<'_> {
 
         // What an invitation gives is no gift of the author's
         let (gone, come) = self.exchanged(who);
-        let lent: Vec<Has> = come.iter().filter(|h| !h.power.given()).cloned().collect();
+        let lent = list(come.iter().filter(|h| !h.power.given()).cloned());
         let given = self.given_besides(who, &come);
         let evidence = vouched || !shown.is_empty();
         // Whoever was removed and shows what brings them back has again what everybody has by signing in: nobody gives them that
         let brings = |set: u32| new.sets.iter().any(|s| s.0 == set) || self.before.row(&Who::Set(set)).flags & INVITATION != 0;
         let returns = old.flags & (GONE | BANNED) == GONE && self.c.facts.iter().any(|f| matches!(f, Fact::Shown { who: w, set } if w == who && brings(*set)));
-        let freely: Vec<Id> = gone.iter().filter(|h| self.ends_freely(h)).map(|h| h.id).collect();
+        let freely = list(gone.iter().filter(|h| self.ends_freely(h)).map(|h| h.id));
         let (comes, leaves) = Self::places_of(&old, &new);
 
         // Whether the author may touch it at all
@@ -855,7 +857,7 @@ impl Judge<'_> {
             let person = new.whose.map(Who::Person);
             let may = |place: &[u8]| self.has(&[Question { by: Use::Device(person.as_ref()), ..Question::of(DEVICE, place, at) }]);
             // (it is let in nowhere by itself: then the loan may stand at any place)
-            let there: Vec<&[u8]> = self.me.has.iter().filter(|h| !h.power.given() && h.power.gives(DEVICE)).map(|h| &h.power.place[..]).collect();
+            let there = list(self.me.has.iter().filter(|h| !h.power.given() && h.power.gives(DEVICE)).map(|h| &h.power.place[..]));
             let fits = old.whose.is_none() && new.flags & (ACTS | KEYRING) == 0 && person.is_some();
             if !fits || !(if comes.is_empty() { there.into_iter().any(may) } else { comes.iter().all(|i| may(&i.0)) }) {
                 return no(Why::Theirs, Some(who), DEVICE, comes.first().map_or(ROOT, |i| &i.0[..]));
@@ -882,7 +884,7 @@ impl Judge<'_> {
                 };
                 // (by a tied loan somebody lets in for as long as it lasts)
                 let into = comes.iter().chain(&theirs).map(|(place, tie)| (&place[..], if *tie == NO_TIE { Use::Decide } else { Use::Tie(tie) }));
-                let mut doors: Vec<(&[u8], Use)> = into.chain(given.iter().map(|h| (&h.power.place[..], Use::Decide))).collect();
+                let mut doors = list(into.chain(given.iter().map(|h| (&h.power.place[..], Use::Decide))));
                 if doors.is_empty() || ends || (key && old.whose != new.whose) {
                     doors = vec![(ROOT, Use::Decide)]
                 }
@@ -1015,9 +1017,9 @@ impl Judge<'_> {
             return Ok(());
         }
         // What goes with a set that it is shown they left, and what those have whom the log doesn't name, once an invitation or a key of theirs brings them something there
-        let mut left: Vec<(u32, i64)> = old.sets.iter().filter(|s| !new.sets.contains(s) && self.shows(who, **s)).copied().collect();
+        let mut left = list(old.sets.iter().filter(|s| !new.sets.contains(s) && self.shows(who, **s)).copied());
         self.before.go_up(&mut left);
-        let named: Vec<Rc<Power>> = self.after.powers_of(who).into_iter().filter(|(id, p)| evidence && p.given() && !old.may.contains(id) && !given.iter().any(|h| h.id == *id)).map(|(_, p)| p).collect();
+        let named = list(self.after.powers_of(who).into_iter().filter(|(id, p)| evidence && p.given() && !old.may.contains(id) && !given.iter().any(|h| h.id == *id)).map(|(_, p)| p));
         let follows = |h: &Has| left.iter().any(|s| s.0 == h.via) || (h.via == VISITORS && named.iter().any(|p| above(&p.place, &h.power.place)));
         // The founder's rights are theirs: by the key that made the log, and once that is gone by any other of theirs
         let made = |k: &[u8; 32]| self.before.row(&Who::Key(*k)).flags & (FOUNDER | GONE) == FOUNDER;
@@ -1039,7 +1041,7 @@ impl Judge<'_> {
             if w == ADMIT && place == ROOT && !self.surely(&governs) {
                 let mut any = keyring;
                 if let Who::Set(n) = who {
-                    go_through(&self.before, vec![*n], Vec::new(), |k| {
+                    go_through(&self.before, vec![*n], Vec::new(), &mut |k| {
                         any |= matches!(k, Who::Key(_)) && anothers(&self.before.row(&k)) && self.after.until(&self.after.reach(&k), ADMIT, ROOT, &Counting::Aside) < self.before.until(&self.before.reach(&k), ADMIT, ROOT, &Counting::Aside);
                         any
                     });
@@ -1063,7 +1065,7 @@ impl Judge<'_> {
         for h in &gone {
             self.more(&self.before, &alone(come.iter().filter(|o| stands_for(o, h)).cloned()), &alone([h.clone()]), &[], &|_| at, &mut each)?
         }
-        let unshown = Row { sets: old.sets.iter().filter(|s| new.sets.contains(s) || !self.shows(who, **s)).copied().collect(), ..Row::default() };
+        let unshown = Row { sets: list(old.sets.iter().filter(|s| new.sets.contains(s) || !self.shows(who, **s)).copied()), ..Row::default() };
         self.more(&self.before, &Reach::default(), &self.by_new_sets(&self.before, &new, &unshown), &[], &|_| at, &mut each)?;
         // (an agent may rest since somebody else is gone)
         if agent && !is.gone {
@@ -1166,7 +1168,7 @@ impl Judge<'_> {
 
     /// The words that a rule is about, as far as anybody was given one on the way there.
     fn words_of(&self, r: &Rule, place: &[u8]) -> Vec<Word> {
-        let mut words: Vec<Word> = (0..32).filter(|w| r.about(*w)).collect();
+        let mut words = list((0..32).filter(|w| r.about(*w)));
         match &r.apps {
             _ if r.to != 0 => {}
             Apps::These(some) => words.extend(some),
@@ -1177,14 +1179,12 @@ impl Judge<'_> {
             }
         }
         words.retain(|w| way(place).iter().any(|p| is_held(&self.before, p, *w)));
-        words.sort_unstable();
-        words.dedup();
-        words
+        Set::from(words).into_vec()
     }
     /// The words that a rule names, as far as they are given: everybody has `device` for themselves, by no decision. For all of an app's goes `govern`, by which they
     /// are given.
     fn named_by(r: &Rule) -> Vec<Word> {
-        let mut words: Vec<Word> = (0..EVERY).filter(|w| *w != DEVICE && r.names(*w)).collect();
+        let mut words = list((0..EVERY).filter(|w| *w != DEVICE && r.names(*w)));
         match &r.apps {
             Apps::These(some) => words.extend(some),
             Apps::All if !words.contains(&GOVERN) => words.push(GOVERN),
@@ -1217,7 +1217,7 @@ impl Judge<'_> {
             self.door_by(Use::Act, &[GOVERN], name, None)?
         } else {
             let words: &[Word] = if runs(&old) != runs(&new) || new.is_none() { &[BIND] } else { &[INTRODUCE, BIND] };
-            let any: Vec<Question> = words.iter().map(|w| Question::of(*w, name, self.c.at)).collect();
+            let any = list(words.iter().map(|w| Question::of(*w, name, self.c.at)));
             if !self.has(&any) {
                 return no(Why::Door, None, words[0], name);
             }
@@ -1262,9 +1262,13 @@ impl Judge<'_> {
         let at = self.c.at;
         let fast = |r: &Rule| grants::holds_fast(r.sealed(), r.fixed);
         let (old, new) = (self.before.rules(place), self.after.rules(place));
-        let (mut gone, come): (Vec<&Rule>, Vec<&Rule>) = (old.iter().filter(|r| !new.contains(r)).collect(), new.iter().filter(|r| !old.contains(r)).collect());
+        let come = list(new.iter().filter(|r| !old.contains(r)));
         // First those that hold fast: who stands above them goes by none of what they say
-        gone.sort_by_key(|r| !fast(r));
+        let (mut gone, mut others) = (Vec::new(), Vec::new());
+        for r in old.iter().filter(|r| !new.contains(r)) {
+            if fast(r) { gone.push(r) } else { others.push(r) }
+        }
+        gone.append(&mut others);
         // Holding people back at the door is for whoever lets them in
         let enters = |r: &Rule| place == ROOT && r.to == 0 && !r.fixed && !r.sealed() && r.words == 1 << ENTER && r.apps == Apps::These(Vec::new());
         let fewer = |a: &Rule, b: &Rule| enters(a) && enters(b) && a.ways.iter().all(|w| b.ways.contains(w));
@@ -1335,14 +1339,13 @@ impl Judge<'_> {
         }
         // Whom it lets through now, and whom it doesn't any more, of those who were given something on the way here. What was given below was given by
         // whoever has it there
-        let mut words: Vec<Word> = gone.iter().chain(&come).flat_map(|r| self.words_of(r, place)).collect();
+        let mut words = list(gone.iter().chain(&come).flat_map(|r| self.words_of(r, place)));
         if governs(&new) != governs(&old) {
             for p in way(place) {
                 words.extend(self.before.rules(&p).iter().flat_map(|r| self.words_of(r, place)))
             }
         }
-        words.sort_unstable();
-        words.dedup();
+        words = Set::from(words).into_vec();
         words.retain(|w| !self.surely(&self.to_give(*w, place, NEVER, Use::Decide, &[], Narrowed::NONE)));
         if words.is_empty() {
             return Ok(());
@@ -1366,17 +1369,17 @@ impl Judge<'_> {
     }
 
     /// The places of the rules in which somebody may have got a voice by this change, or lost one.
-    fn heard(&self, who: &Who, was: &Seen, is: &Seen, other: bool) -> BTreeSet<Vec<u8>> {
+    fn heard(&self, who: &Who, was: &Seen, is: &Seen, other: bool) -> Set<Vec<u8>> {
         if self.everywhere {
-            return self.before.ruled(ROOT).into_iter().collect();
+            return Set::from(self.before.ruled(ROOT));
         }
-        let mut places = BTreeSet::new();
+        let mut places = Vec::new();
         for set in was.own().chain(is.own()) {
             places.extend(index::counting_set(&self.before, set))
         }
         // Whoever has another key has no other voice, but for the one that this key had or has alone
         if was.voice == is.voice && is.voice != *who {
-            return places;
+            return Set::from(places);
         }
         let (was, is) = (&was.reach, &is.reach);
         for (set, _) in was.sets.iter().chain(&is.sets).filter(|s| other || !was.sets.contains(s) || !is.sets.contains(s)) {
@@ -1385,11 +1388,11 @@ impl Judge<'_> {
         // (what is lent is no voice)
         let same = |r: &Reach, h: &Has| r.has.iter().any(|o| o.until == h.until && o.power.same(&h.power));
         let moved = was.has.iter().filter(|h| other || !same(is, h)).chain(is.has.iter().filter(|h| other || !same(was, h))).filter(|h| h.power.given());
-        let given: BTreeSet<(Word, &[u8])> = moved.flat_map(|h| h.power.each().map(move |w| (w, &h.power.place[..]))).collect();
+        let given = Set::from(list(moved.flat_map(|h| h.power.each().map(move |w| (w, &h.power.place[..])))));
         for (w, place) in given {
             places.extend(index::counting_word(&self.before, w, place))
         }
-        places
+        Set::from(places)
     }
     /// Who counts where people have to agree, and who may stop it or takes the place of those who count.
     fn voices(&self, changed: &[Who]) -> Result<(), Refusal> {
@@ -1486,7 +1489,7 @@ impl Judge<'_> {
                         Apps::These(some) => &some[..],
                         Apps::All => &[],
                     };
-                    let words: BTreeSet<Word> = h.power.each().filter(|w| rule.names(ADMIT) || rule.names(*w)).chain(apps.iter().copied().filter(|w| h.power.gives(*w))).collect();
+                    let words = Set::from(list(h.power.each().filter(|w| rule.names(ADMIT) || rule.names(*w)).chain(apps.iter().copied().filter(|w| h.power.gives(*w)))));
                     for w in words {
                         let had = all.iter().map(|n| self.before.reach(&Who::Set(*n))).chain([was.clone()]).map(|r| Self::until(&self.before, &r, w, place, h, &Counting::Below)).max();
                         if Some(Self::until(&self.after, &is, w, place, h, &Counting::Below)) > had && !self.takes(ADMIT, place, &q, &rule) {
@@ -1498,7 +1501,7 @@ impl Judge<'_> {
         }
         for place in places {
             let (old, new) = (self.before.rules(place), self.after.rules(place));
-            let lifted: Vec<&Rule> = old.iter().filter(|r| !new.contains(r)).collect();
+            let lifted = list(old.iter().filter(|r| !new.contains(r)));
             if lifted.is_empty() {
                 continue;
             }
@@ -1512,7 +1515,7 @@ impl Judge<'_> {
                         let (asked, sought) = (s.asked(w, place), Sought { only: Narrowed::Any, ..Sought::of(w, place) });
                         all.iter().flat_map(|r| s.lines(r, &sought)).filter(|c| asked.passes(c.line.first, c.line.governs, &Counting::Below)).collect()
                     };
-                    let words: BTreeSet<Word> = is.iter().flat_map(|r| &r.has).filter(|h| above(&h.power.place, place)).flat_map(|h| h.power.each()).collect();
+                    let words = Set::from(list(is.iter().flat_map(|r| &r.has).filter(|h| above(&h.power.place, place)).flat_map(|h| h.power.each())));
                     // Each line by itself: one with other narrowings that lasts as long is another thing that they get
                     let gets = |w: Word| {
                         let (had, has) = (lines(&self.before, &was, w), lines(&self.after, &is, w));
@@ -1547,7 +1550,7 @@ impl Judge<'_> {
             _ => return vec![to],
         };
         let group = [&[IN], &to.to_le_bytes()[..]].concat();
-        let mut all: Vec<u32> = self.before.list(&group).iter().filter_map(|k| Some(u32::from_le_bytes(k[group.len() + 1..].try_into().ok()?))).collect();
+        let mut all = list(self.before.list(&group).iter().filter_map(|k| Some(u32::from_le_bytes(k[group.len() + 1..].try_into().ok()?))));
         all.extend(new.filter(|n| self.after.row(&Who::Set(*n)).flags & kind != 0 && !all.contains(n)));
         all
     }

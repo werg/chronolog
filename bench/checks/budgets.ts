@@ -126,6 +126,9 @@ export const BUDGET = {
    * that every page runs, for `worker` and `open`: 1 KB more for that.
    * Protocol 10 SQLite builtin carry, runtime hardening, and 0.22.0 laws/`zk_verify`/`batch-binding` additions
    * (2026-12-31) brought `worker` to 742.7 KB and `open` to 803.2 KB gzipped (+1.3 KB / +1.8 KB CI headroom).
+   * Powers (2027-01-02: one primitive for who may do what, with loans, rules and narrowed powers) made the rights
+   * module 75 KB to 116 KB gzipped, shrunk from 180 KB (rust/core/rights/src/small.rs), and added the code that
+   * speaks to it: `worker` 742.7 KB to 831.7 KB, `open` 803.2 KB to 893.6 KB. Budgets at that plus 1%.
    */
-  pageSize: { tab: 33_600, worker: 744_000, open: 805_000 },
+  pageSize: { tab: 33_600, worker: 840_100, open: 902_600 },
 } as const

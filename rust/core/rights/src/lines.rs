@@ -8,8 +8,9 @@
 //! No rule is asked here: whether a loan lives goes by powers alone, and rules look at the lines that come out (`may.rs`).
 use crate::may::{Has, Reach};
 use crate::rows::*;
+use crate::small::{sort_by, Map, Set};
 use crate::state::Side;
-use alloc::{collections::{BTreeMap, BTreeSet}, rc::Rc, vec::Vec};
+use alloc::{rc::Rc, vec::Vec};
 use chronolog_grants::{self as grants, Line, Link, MAX_LOANS};
 use core::cmp::Reverse;
 
@@ -136,14 +137,12 @@ impl Chain {
         let mut laws = self.laws.clone();
         if s.laws {
             laws.extend(h.power.laws.iter());
-            laws.sort_unstable();
-            laws.dedup()
+            laws = Set::from(laws).into_vec()
         }
         let mut only = self.only.clone();
         if !h.power.only.is_empty() {
             only.extend(h.power.only.iter().cloned());
-            only.sort_unstable();
-            only.dedup()
+            only = Set::from(only).into_vec()
         }
         let mut links = self.links.clone();
         links.push(h.id);
@@ -180,7 +179,7 @@ pub fn is_full(lines: &[Chain]) -> bool {
 /// million lines: what is left differs by where it was given, its end, and how far it goes. At most `MAX_LINES` where laws or narrowings keep them apart. By the same order as in `best`.
 fn of_all<'c>(lines: &'c [Chain], s: &Sought) -> Vec<&'c Chain> {
     let mut all: Vec<&Chain> = lines.iter().collect();
-    all.sort_by(|a, b| a.order().cmp(&b.order()));
+    sort_by(&mut all, |a, b| a.order().cmp(&b.order()));
     let mut out: Vec<&Chain> = Vec::new();
     for c in all {
         if (!c.is_apart(s) || out.len() < MAX_LINES) && !out.iter().any(|o| o.beats(c, s)) {
@@ -220,15 +219,15 @@ fn lacks(r: &Reach, w: Word) -> bool {
 }
 
 /// Those of them that say something beside the others and beside `kept`, which are added there, by the id of their last power. They are the same whatever order they come in.
-fn best(mut new: Vec<Chain>, kept: &mut BTreeMap<Id, Vec<Chain>>, s: &Sought) -> Vec<Chain> {
-    new.sort_by(|a, b| (a.last(), a.order()).cmp(&(b.last(), b.order())));
+fn best(mut new: Vec<Chain>, kept: &mut Map<Id, Vec<Chain>>, s: &Sought) -> Vec<Chain> {
+    sort_by(&mut new, |a, b| (a.last(), a.order()).cmp(&(b.last(), b.order())));
     let mut out: Vec<Chain> = Vec::new();
     let (mut last, mut some) = (NO_POWER, 0);
     for c in new {
         if c.last() != last {
             (last, some) = (c.last(), 0)
         }
-        let others = kept.entry(last).or_default();
+        let others = kept.or_default(last);
         if (c.is_apart(s) && some >= MAX_LINES) || others.iter().any(|o| o.beats(&c, s)) {
             continue;
         }
@@ -256,24 +255,24 @@ impl Side<'_> {
             return nodes.remove(0).lines;
         }
         // Everybody who lent something on the way, as many loans up as a line can have
-        let mut of: BTreeMap<Who, usize> = BTreeMap::new();
+        let mut of: Map<Who, usize> = Map::new();
         let mut from = 0;
         for _ in 0..MAX_LOANS {
             let to = nodes.len();
             for i in from..to {
                 let lenders: Vec<Who> = nodes[i].loans().map(|(_, loan)| loan.lender.clone()).collect();
                 for who in lenders {
-                    of.entry(who).or_insert_with_key(|who| {
-                        nodes.push(Node::of(self, &self.reach(who), s));
-                        nodes.len() - 1
-                    });
+                    if of.get(&who).is_none() {
+                        nodes.push(Node::of(self, &self.reach(&who), s));
+                        of.insert(who, nodes.len() - 1)
+                    }
                 }
             }
             from = to
         }
-        let mut kept: Vec<BTreeMap<Id, Vec<Chain>>> = Vec::new();
+        let mut kept: Vec<Map<Id, Vec<Chain>>> = Vec::new();
         for n in &mut nodes {
-            let mut all = BTreeMap::new();
+            let mut all = Map::new();
             n.lines = best(core::mem::take(&mut n.lines), &mut all, s);
             kept.push(all)
         }
@@ -287,10 +286,14 @@ impl Side<'_> {
                 nodes[i].lines = best(new, &mut kept[i], s)
             }
         }
-        kept.swap_remove(0).into_values().flatten().collect()
+        let mut all = Vec::new();
+        for (_, some) in kept.swap_remove(0) {
+            all.extend(some)
+        }
+        all
     }
     /// The lines of each lender in the last round, one loan further. `all`: of each what is lent with all that they have (`of_all`).
-    fn follow_loans(&self, n: &Node, nodes: &[Node], all: &[Vec<&Chain>], of: &BTreeMap<Who, usize>, s: &Sought) -> Vec<Chain> {
+    fn follow_loans(&self, n: &Node, nodes: &[Node], all: &[Vec<&Chain>], of: &Map<Who, usize>, s: &Sought) -> Vec<Chain> {
         let mut new = Vec::new();
         for (h, loan) in n.loans() {
             let Some(i) = of.get(&loan.lender) else { continue };
@@ -308,9 +311,9 @@ impl Side<'_> {
         new
     }
     /// Everybody who lent something that somebody has, or that one of these has, as many loans up as a line can have.
-    pub fn lenders(&self, r: &Reach) -> BTreeSet<Who> {
+    pub fn lenders(&self, r: &Reach) -> Set<Who> {
         let of = |r: &Reach| -> Vec<Who> { r.has.iter().filter_map(|h| Some(h.power.loan.as_ref()?.lender.clone())).collect() };
-        let (mut all, mut next) = (BTreeSet::new(), of(r));
+        let (mut all, mut next) = (Set::new(), of(r));
         for _ in 0..MAX_LOANS {
             let new: Vec<Who> = next.into_iter().filter(|who| all.insert(who.clone())).collect();
             next = new.iter().flat_map(|who| of(&self.reach(who))).collect()

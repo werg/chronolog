@@ -13,7 +13,9 @@ import { lockedFor } from './lib/crate-lock.ts'
 import { packedMatches, packedSource } from './lib/packed-wasm.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..'), core = join(root, 'rust/core')
-const FLAGS = '-C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=65536'
+// Every page that opens a log downloads the module, so the calls in it are written short, and less is inlined than `s` would: both cost no time that shows.
+// `opt-level = "z"` would save a fifth more, and judging would take a quarter longer
+const FLAGS = '-C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=65536 -C link-arg=--compress-relocations -C llvm-args=-inline-threshold=25'
 const WORDS = ['answer', 'drop', 'get', 'list', 'set', 'topic']
 const target = process.env.CARGO_TARGET_DIR ?? join(core, 'target/rights')
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')

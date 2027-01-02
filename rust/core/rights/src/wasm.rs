@@ -102,7 +102,7 @@ fn path(key: &[u8]) -> Vec<u8> {
     }
     let mut out = Vec::from((steps.len() as u32).to_le_bytes());
     for (kind, bytes) in steps {
-        out.extend((bytes.len() as u32 + 1).to_le_bytes());
+        out.extend_from_slice(&(bytes.len() as u32 + 1).to_le_bytes());
         out.push(kind);
         out.extend(bytes)
     }
@@ -217,13 +217,13 @@ fn change(r: &mut Reader) -> Change {
             _ => core::arch::wasm32::unreachable(),
         })
         .collect();
-    let edits = (0..r.u32())
+    let edits: Vec<_> = (0..r.u32())
         .map(|_| {
             let key = r.bytes().to_vec();
             (key, (r.u8() == 1).then(|| { let n = r.u32() as usize; r.take(n).to_vec() }))
         })
         .collect();
-    Change { author, by, at, along, facts, edits, met: r.ids(), from: from(r), proposed: r.u8() == 1 }
+    Change { author, by, at, along, facts, edits: Edits::from(edits), met: r.ids(), from: from(r), proposed: r.u8() == 1 }
 }
 /// One `agree` of a rule at a time, which need not be in force: its place (size u16, name), `at` i64, which of the rule's ways it is (u8), and the rule as a place
 /// would have it alone (size u32, `read_rules`).
@@ -280,35 +280,35 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
             let side = Side::new(&state, None);
             let (who, word, place, kinds) = (asker(&mut r, &side), r.u32(), r.bytes(), kinds(&mut r));
             let sought = Sought { only: Narrowed::Read(&kinds), ..Sought::of(word, place) };
-            out.extend(side.until_by(&who, &sought, &Counting::Aside).to_le_bytes())
+            out.extend_from_slice(&side.until_by(&who, &sought, &Counting::Aside).to_le_bytes())
         }
         2 => {
             let (word, at, place) = (r.u32(), r.i64(), r.bytes());
             for (who, until) in index::holders(&Side::new(&state, None), word, place, at) {
                 out.extend(&who.key()[1..]);
-                out.extend(until.to_le_bytes())
+                out.extend_from_slice(&until.to_le_bytes())
             }
         }
         5 => {
             let side = Side::new(&state, None);
             let (who, place, kinds) = (asker(&mut r, &side), r.bytes(), kinds(&mut r));
             for (word, until) in words(&side, &who, place, Narrowed::Read(&kinds)) {
-                out.extend(word.to_le_bytes());
-                out.extend(until.to_le_bytes())
+                out.extend_from_slice(&word.to_le_bytes());
+                out.extend_from_slice(&until.to_le_bytes())
             }
         }
         6 => {
             let side = Side::new(&state, None);
             let (who, word, place, at, kinds) = (asker(&mut r, &side), r.u32(), r.bytes(), r.i64(), kinds(&mut r));
             let lines = side.via(&who, word, place, at, Narrowed::Read(&kinds));
-            out.extend((lines.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(lines.len() as u16).to_le_bytes());
             for c in &lines {
-                out.extend(c.tie());
-                out.extend(c.line.until.to_le_bytes());
-                out.extend((c.first.len() as u16).to_le_bytes());
+                out.extend_from_slice(&c.tie());
+                out.extend_from_slice(&c.line.until.to_le_bytes());
+                out.extend_from_slice(&(c.first.len() as u16).to_le_bytes());
                 out.extend(&c.first);
                 let head = side.head(c, place);
-                out.extend([c.line.loans, c.line.tied as u8, head.is_some() as u8]);
+                out.extend_from_slice(&[c.line.loans, c.line.tied as u8, head.is_some() as u8]);
                 if let Some(head) = head {
                     out.extend(&head.key()[1..])
                 }
@@ -319,18 +319,18 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
         }
         7 => {
             for (set, until) in asker(&mut r, &Side::new(&state, None)).sets {
-                out.extend(set.to_le_bytes());
-                out.extend(until.to_le_bytes())
+                out.extend_from_slice(&set.to_le_bytes());
+                out.extend_from_slice(&until.to_le_bytes())
             }
         }
         8 => {
             let side = Side::new(&state, None);
             let (who, word, kinds) = (asker(&mut r, &side), r.u32(), kinds(&mut r));
             for (place, until, first) in given(&side, &who, word, Narrowed::Read(&kinds)) {
-                out.extend(until.to_le_bytes());
+                out.extend_from_slice(&until.to_le_bytes());
                 for name in [place, first] {
-                    out.extend((name.len() as u16).to_le_bytes());
-                    out.extend(name)
+                    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                    out.extend(&name)
                 }
             }
         }
@@ -356,7 +356,7 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
             let line = (!r.done()).then(|| r.ids());
             let by = line.as_ref().map_or(Use::Act, |links| Use::Line(links));
             let (until, asks) = side.may_by(&who, word, &acts, place, &Given { met: &met, from: from.as_deref(), proposed }, at, by);
-            out.extend(until.to_le_bytes());
+            out.extend_from_slice(&until.to_le_bytes());
             put_ids(&mut out, &asks)
         }
         11 | 12 => {
@@ -366,7 +366,7 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
             let poll = Poll { side: &side, rule: &rule, agree, place: &place, now };
             let some: Vec<Who> = if kind == 11 {
                 let author = (r.u8() == 1).then(|| r.id());
-                poll.voters(author.as_ref()).into_iter().collect()
+                poll.voters(author.as_ref()).into_vec()
             } else {
                 let key = r.id();
                 poll.speaks(&key, r.u8() == 1).into_iter().collect()
@@ -403,8 +403,8 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
                     out.push(no.why as u8);
                     let who = no.who.map(|w| w.key()[1..].to_vec()).unwrap_or_default();
                     out.push(who.len() as u8);
-                    out.extend(who);
-                    out.extend(no.word.to_le_bytes());
+                    out.extend(&who);
+                    out.extend_from_slice(&no.word.to_le_bytes());
                     out.extend(&no.place)
                 }
             }
@@ -429,7 +429,7 @@ fn make(state: &Runner, edits: &Edits) {
             }
         }
     };
-    for (key, value) in edits.iter().chain(&more) {
+    for (key, value) in edits.iter().chain(more.iter()) {
         put(key, value.as_ref().map(|v| [&head(2, v.len())[..], v].concat()))
     }
     for (key, by) in counts {
