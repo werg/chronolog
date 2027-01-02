@@ -148,7 +148,7 @@ export const TAKES: { readonly [R in AuthorityAssertion['relation']]: Line<R> } 
   group_epoch: '`courier` on the group, where its keys are', group_pseudonyms: '`courier` on the group, where its keys are', circle: 'of who is in the circle',
   propose: 'of whoever was let in: what it proposes is judged by itself', voice: 'of whom its ballots name', carry_out: 'of whoever was let in: the ballots decide',
   withdraw_proposal: 'of its maker',
-  law_commit: 'of a checker', law_show: 'of a checker, or a proof that anybody can show', law_convict: 'of enough checkers',
+  law_commit: 'of a checker of the place', law_show: 'of enough checkers of the place, or a proof by who may `bind` or `govern` there', law_convict: 'of enough checkers of the place',
 }
 /** What `a` takes (`TAKES`), or null: that doesn't follow from it alone. `before`: as it was before the entry, whose rules are the ones that are asked. */
 export function takenBy(a: AuthorityAssertion, regs: AuthorityRegisters, before = regs): readonly Taken[] | null {

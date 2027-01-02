@@ -121,8 +121,8 @@ export interface LogRules extends WhoMay {
   signers?(): { readonly log: Uint8Array; readonly signers: unknown }
   /** Whether a STARK proof holds that the domain's registry lists a verifier for. */
   proven?(verifier: string, statement: Uint8Array, stark: Uint8Array): boolean | 'unlisted' | 'not-loaded'
-  /** Whether `program` is shown to keep `law`, and not convicted since: how, and since when. */
-  lawShown?(program: string, law: string): LawStands | null
+  /** Whether `program` is shown to keep `law` at the place of `topic`, and not convicted since: how, and since when. */
+  lawShown?(program: string, law: string, topic: string): LawStands | null
   /** Whether `topic` is held to a law that isn't shown of the program with this hash, or of which that was convicted. Then the program doesn't answer. */
   unshown?(topic: string, programHash: string): boolean
 }

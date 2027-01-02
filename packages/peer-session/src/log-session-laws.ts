@@ -6,8 +6,8 @@ import { preloadStateTree } from '@chronolog/state-tree'
 import type { ZkSeatRuntime } from '@chronolog/zk-seat'
 import { readStatement } from './authority-relations.js'
 import { type AuthorityCheck, needsLawProof, needsSources } from './authority-sources.js'
-import { type AuthorityAssertion, type FoldsOnto, holdsOrder, lawPolicyAt, needsMore, setsMore, setsOrder } from './datalog-authority.js'
-import { isLawShown as lawShownIn, type Law, type LawClaim, lawCommit, type LawPolicy, type LawProofCheckResult, lawProofKey, shownId, type ShownRecord } from './laws.js'
+import { type AuthorityAssertion, type FoldsOnto, holdsOrder, lawCommitsAt, lawPolicyAt, lawShownAt, needsMore, setsMore, setsOrder, shownAt } from './datalog-authority.js'
+import { type Law, type LawClaim, lawCommit, type LawPolicy, type LawProofCheckResult, lawProofKey, shownId, type ShownRecord } from './laws.js'
 import type { SessionAuthority } from './log-session-authority-state.js'
 import type { SessionChanges, SubmitAuthorityOptions } from './log-session-changes.js'
 import type { SessionContent } from './log-session-content.js'
@@ -46,49 +46,44 @@ export class SessionLaws {
     return registers === undefined ? null : lawPolicyAt(registers, at)
   }
 
-  /** The `ShownRecord` for `(program, law)`, or null if never shown. */
-  shownLaw(program: string, law: string): ShownRecord | null {
+  /** The `ShownRecord` for `(program, law)` that counts for what stands at `at`, said there or above, or null if never shown. */
+  shownLaw(program: string, law: string, at: Place = '/'): ShownRecord | null {
     this.#parts.life.assertOpen_()
-    return this.#parts.authority.view_?.latest().registers.shown.get(shownId(program, law)) ?? null
+    const registers = this.#parts.authority.view_?.latest().registers
+    return registers === undefined ? null : shownAt(registers, at).get(shownId(program, law)) ?? null
   }
 
-  /** Whether `program` is currently shown to keep `law`, accounting for convictions and transitive lemmas. */
-  isLawShown(program: string, law: string): boolean {
+  /** Whether `program` is currently shown to keep `law` for what stands at `at`, accounting for convictions and transitive lemmas. */
+  isLawShown(program: string, law: string, at: Place = '/'): boolean {
     this.#parts.life.assertOpen_()
-    const shown = this.#parts.authority.view_?.latest().registers.shown
-    return shown !== undefined && lawShownIn(shown, program, law)
+    const registers = this.#parts.authority.view_?.latest().registers
+    return registers !== undefined && lawShownAt(registers, program, law, at)
   }
 
-  /** Enumerate authority `shown` law rows, optionally filtered by `program`, `law`, and/or `standingOnly`. */
-  shownLaws(filter: { readonly program?: string; readonly law?: string; readonly standingOnly?: boolean } = {}): readonly ShownRecord[] {
+  /** The `shown` law rows that count for what stands at `at`, one for each program and law, optionally filtered by `program`, `law`, and/or `standingOnly`. */
+  shownLaws({ at = '/', ...filter }: { readonly at?: Place; readonly program?: string; readonly law?: string; readonly standingOnly?: boolean } = {}): readonly ShownRecord[] {
     this.#parts.life.assertOpen_()
-    const shown = this.#parts.authority.view_?.latest().registers.shown
-    if (shown === undefined) return []
-    const out: ShownRecord[] = []
-    for (const record of shown.values()) {
+    const registers = this.#parts.authority.view_?.latest().registers
+    if (registers === undefined) return []
+    const out: ShownRecord[] = [], rows = shownAt(registers, at)
+    for (const id of new Set([...registers.shown.values()].map(({ program, law }) => shownId(program, law)))) {
+      const record = rows.get(id)
+      if (record === undefined) continue
       if (filter.program !== undefined && record.program !== filter.program) continue
       if (filter.law !== undefined && record.law !== filter.law) continue
-      if (filter.standingOnly === true && !lawShownIn(shown, record.program, record.law)) continue
+      if (filter.standingOnly === true && !lawShownAt(registers, record.program, record.law, at)) continue
       out.push(record)
     }
     return out
   }
 
-  /** Enumerate phase-1 anti-copying commitments (`law_commit`), optionally filtered by `(program, law)`. */
-  lawCommits(filter: { readonly program?: string; readonly law?: string } = {}): readonly { readonly shownKey: string; readonly checker: string; readonly commit: string }[] {
+  /** Enumerate phase-1 anti-copying commitments (`law_commit`) made at `at`, optionally filtered by `(program, law)`. */
+  lawCommits({ at = '/', ...filter }: { readonly at?: Place; readonly program?: string; readonly law?: string } = {}): readonly { readonly shownKey: string; readonly checker: string; readonly commit: string }[] {
     this.#parts.life.assertOpen_()
-    const commits = this.#parts.authority.view_?.latest().registers.lawCommits
-    if (commits === undefined) return []
+    const registers = this.#parts.authority.view_?.latest().registers
+    if (registers === undefined) return []
     const wantKey = filter.program !== undefined && filter.law !== undefined ? shownId(filter.program, filter.law) : undefined
-    const out: { readonly shownKey: string; readonly checker: string; readonly commit: string }[] = []
-    for (const [key, commit] of commits.entries()) {
-      const sep = key.indexOf(':')
-      if (sep < 0) continue
-      const shownKey = key.slice(0, sep), checker = key.slice(sep + 1)
-      if (wantKey !== undefined && shownKey !== wantKey) continue
-      out.push({ shownKey, checker, commit })
-    }
-    return out
+    return lawCommitsAt(registers, at).filter(({ shownKey }) => wantKey === undefined || shownKey === wantKey)
   }
 
   /** Say who checks the laws that are asked at `at` and below, and how many of them may lie (`law_policy`); null: whoever stands above does. */
@@ -96,17 +91,18 @@ export class SessionLaws {
     return this.#parts.changes.submitAuthority([{ relation: 'law_policy', at, policy }], options)
   }
 
-  /** Phase-1 anti-copying commitment by an enrolled checker for `(program, law)` (`law_commit`). */
+  /** Phase-1 anti-copying commitment for `(program, law)` by a checker of the place `at` (`law_commit`). */
   async commitLawCheck(
-    params: { readonly program: string; readonly law: string; readonly proof: string; readonly marks: string },
+    params: { readonly at?: Place; readonly program: string; readonly law: string; readonly proof: string; readonly marks: string },
     options?: SubmitAuthorityOptions,
   ): Promise<AuthorityFactResult | BatchBindRefused> {
     const commitment = lawCommit(params.law, params.program, params.proof, this.#parts.identity.id, params.marks)
-    return this.#parts.changes.submitAuthority([{ relation: 'law_commit', program: params.program, law: params.law, commitment }], options)
+    return this.#parts.changes.submitAuthority([{ relation: 'law_commit', at: params.at ?? '/', program: params.program, law: params.law, commitment }], options)
   }
 
   /**
-   * Unified letting-in call for apps, contracts, and lemmas (`law_show`, Spec 28 §4.2 part 1).
+   * Unified letting-in call for apps, contracts, and lemmas (`law_show`, Spec 28 §4.2 part 1). It counts for what stands at `at` and below.
+   * A proof takes `bind` or `govern` there, claims those who check laws there.
    * - `by: 'proof'`: deterministically loads `LawChecker` from `lawSpec.checker` in CAS and executes
    *   every law-pinned WASI step against `(program, law, from)` on this device first (and on every
    *   syncing device during authority fold); checker arguments come strictly from the law, never
@@ -115,7 +111,7 @@ export class SessionLaws {
    * - `by: 'lemma'`: derives `(program, law)` from shown `(program, from)` and shown lemma `(from -> law)`.
    */
   async showLaw(
-    params:
+    params: { readonly at?: Place } & (
       | {
           readonly program: string
           readonly law: string
@@ -140,10 +136,12 @@ export class SessionLaws {
           readonly law: string
           readonly by: 'lemma'
           readonly from: string
-        },
+        }
+    ),
     options?: SubmitAuthorityOptions,
   ): Promise<ShownRecord> {
     this.#parts.life.assertOpen_()
+    const at = params.at ?? '/'
     let output = params.by === 'claims' ? params.output : undefined, bound: string | undefined
     if (params.by === 'proof') {
       const cas = this.#parts.modulePrograms?.options.cas
@@ -182,6 +180,7 @@ export class SessionLaws {
     const assertion: AuthorityAssertion = params.by === 'claims'
       ? {
           relation: 'law_show',
+          at,
           program: params.program,
           law: params.law,
           by: 'claims',
@@ -191,9 +190,10 @@ export class SessionLaws {
           ...(output === undefined ? {} : { output }),
         }
       : params.by === 'lemma'
-        ? { relation: 'law_show', program: params.program, law: params.law, by: 'lemma', from: params.from }
+        ? { relation: 'law_show', at, program: params.program, law: params.law, by: 'lemma', from: params.from }
         : {
             relation: 'law_show',
+            at,
             program: params.program,
             law: params.law,
             by: 'proof',
@@ -204,12 +204,13 @@ export class SessionLaws {
           }
     const res = await this.#parts.changes.submitAuthority([assertion], options)
     if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? res.reason : ''}`), { code: res.code })
-    return this.shownLaw(params.program, params.law)!
+    return this.shownLaw(params.program, params.law, at)!
   }
 
-  /** Permanently convict a false `shown` record by `L + 1` enrolled checkers (`law_convict`). */
+  /** Permanently convict what was falsely shown at `at` and below, by `L + 1` checkers of that place (`law_convict`). */
   async convictLaw(
-    params: {
+    { at = '/', ...params }: {
+      readonly at?: Place
       readonly program: string
       readonly law: string
       readonly proof: string
@@ -220,9 +221,10 @@ export class SessionLaws {
     options?: SubmitAuthorityOptions,
   ): Promise<ShownRecord> {
     this.#parts.life.assertOpen_()
-    const res = await this.#parts.changes.submitAuthority([{ relation: 'law_convict', ...params }], options)
+    const res = await this.#parts.changes.submitAuthority([{ relation: 'law_convict', at, ...params }], options)
     if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? res.reason : ''}`), { code: res.code })
-    return this.shownLaw(params.program, params.law)!
+    // It may stand below `at` alone
+    return [...this.#parts.authority.view_!.latest().registers.shown.values()].find(r => r.program === params.program && r.law === params.law && r.from === params.proof && r.convicted !== null)!
   }
 
   /** Judges what an entry brings of other logs (docs/SHOWN.md). Most pages have none, so its code comes with the first such entry (`readyFor`). */

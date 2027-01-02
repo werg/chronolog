@@ -31,7 +31,7 @@ export function released(topic: string, module: string, load: (code: string) => 
     return await loadWithTwin(new TextDecoder().decode(bytes), module, load, async () => {
       const { spec, law } = boundTo(app, topic).config as Asks, is = await queryReleased(app, topic), release = is?.program === program ? parseCasRef(is.release) : null
       // The page may ask for something else by now than when this was released. Only what was shown of this very release is said
-      const bytes = release !== null && app.session.isLawShown(release, law) ? await app.content.get(parseCasRef(spec)) ?? await bytesOf(app, topic, spec) : null
+      const bytes = release !== null && app.session.isLawShown(release, law, topic) ? await app.content.get(parseCasRef(spec)) ?? await bytesOf(app, topic, spec) : null
       return { module, release, theorems: bytes ? [theoremOf(bytes)] : [], here: false }
     })
   }
@@ -39,7 +39,7 @@ export function released(topic: string, module: string, load: (code: string) => 
     const is = await queryReleased(app, topic)
     if (!is) return null
     const asks = boundTo(app, topic).config as Partial<Asks> | null
-    if (asks?.law !== undefined && app.session.shownLaw(parseCasRef(is.release), asks.law)?.convicted != null) {
+    if (asks?.law !== undefined && app.session.shownLaw(parseCasRef(is.release), asks.law, topic)?.convicted != null) {
       throw new Error('This release was convicted under the log law')
     }
     if (last?.program !== is.program) last = { program: is.program, made: make(app, is.program) }
@@ -190,13 +190,14 @@ const put = async (app: LogApplicationSession, topic: string, bytes: Uint8Array)
 /** Show `(hash, appLaw(asks))` through Chronolog's unified `showLaw` FIRST; throws `app:not_proved`, or that `bind` at the topic is missing. */
 async function showAppRelease(app: LogApplicationSession, topic: string, hash: string, asks: Asks): Promise<string> {
   const law = asks.law ?? lawId(appLaw(asks))
-  const existing = app.session.isLawShown(hash, law) ? app.session.shownLaw(hash, law) : null
+  const existing = app.session.isLawShown(hash, law, topic) ? app.session.shownLaw(hash, law, topic) : null
   if (existing !== null && existing.output !== null) return existing.output
   const visibility = app.content.visibilityFor(app.session.domainOf(topic))
   const descriptors = asks.derive.descriptors.map(parseCasRef)
   await app.session.publishContent(visibility === 'public' ? [hash, asks.checkerSpec, ...descriptors] : [asks.checkerSpec, ...descriptors]).catch(() => undefined)
   try {
     const shown = await app.session.showLaw({
+      at: topic,
       program: hash,
       law,
       lawSpec: appLaw(asks),

@@ -10,10 +10,10 @@ import { staticSignerSegments, withStops, withWeights, type NamedEnd, type Resol
 import { FoldInterruptedError, type Ballot, type LawStands, type LogEntry, type LogRules, type Standing, type WhoMay } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { COMMAND_WORD, isLogWord, isWord, PROGRAM_WORD } from '@chronolog/protocol'
-import { isLawShown, shownId } from './laws.js'
-import { agreesOf, isSomebody, NOT_HELD, PAGE, targetKind, topicTarget } from '@chronolog/authority'
+import { shownId } from './laws.js'
+import { agreesOf, isSomebody, NOT_HELD, PAGE, placeOfName, targetKind, topicTarget, type Place } from '@chronolog/authority'
 import { can as canOn, capsOf, holdsWithin, isBindSealed, rulesAsked, withinUntil, type AuthorityState } from './authority-rights.js'
-import { domainFactKey, factsNamedIn, signedInAs, trusting,
+import { domainFactKey, factsNamedIn, lawShownAt, shownAt, signedInAs, trusting,
   AuthorityRegisters,
   applyAuthorityEntry,
   voterName,
@@ -622,21 +622,21 @@ export class LogAuthorityView {
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
   }
 
-  /** Whether `program` is shown to keep `law`, and not convicted since. */
-  lawShown(program: string, law: string, { position, placeMs }: Omit<RulesPlace, 'dateMs'>): LawStands | null {
+  /** Whether `program` is shown to keep `law` for what stands at `at`, and not convicted there since. */
+  lawShown(program: string, law: string, at: Place, { position, placeMs }: Omit<RulesPlace, 'dateMs'>): LawStands | null {
     const regs = this.atTime(position, placeMs).registers
-    if (!isLawShown(regs.shown, program, law)) return null
-    const { by, from, output, atMs } = regs.shown.get(shownId(program, law))!
+    if (!lawShownAt(regs, program, law, at)) return null
+    const { by, from, output, atMs } = shownAt(regs, at).get(shownId(program, law))!
     return { by, from, output, atMs }
   }
 
-  /** Whether a law that `topic` is held to isn't shown of the program that runs there (`LogRules.unshown`). */
+  /** Whether a law that `topic` is held to isn't shown, at its place, of the program that runs there (`LogRules.unshown`). */
   unshown(topic: string, programHash: string, { position, placeMs }: Omit<RulesPlace, 'dateMs'>): boolean {
     const regs = this.atTime(position, placeMs).registers, name = regs.templateOf(topic)
     const last = regs.bindingOf(topic) ?? (name === undefined ? undefined : regs.bindingOf(name))
     // Where the next program waits for its time, the one before goes on under the laws that it had
     const runs = last?.programHash === programHash ? last : last?.earlier?.findLast(b => b.programHash === programHash) ?? last
-    return runs?.laws?.some(law => !isLawShown(regs.shown, programHash, law)) === true
+    return runs?.laws?.some(law => !lawShownAt(regs, programHash, law, placeOfName(topic))) === true
   }
 
   /** By what right the author of `entry` writes `topic`, a topic of `domain`: a member's, a guest's, or none. */
@@ -698,7 +698,7 @@ export class LogAuthorityView {
       interpreter: name => (interpreterRefusal(regs, name, domain, timeMs + 1) === null ? registryAt(regs, name, timeMs + 1, placeOfDomain(domain))?.ref ?? null : null),
       source: name => regs.domainSources.get(domainSourceKey(domain, name)) ?? null,
       signers: () => ({ log: hexToBytes(logId), signers: signersOf(logId, regs) }),
-      lawShown: (program, law) => this.lawShown(program, law, place),
+      lawShown: (program, law, topic) => this.lawShown(program, law, placeOfName(topic), place),
       unshown: (topic, programHash) => this.unshown(topic, programHash, place),
     }
   }

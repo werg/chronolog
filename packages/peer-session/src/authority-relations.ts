@@ -396,11 +396,13 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     }, p => p.liars + 1 <= p.checkers.length)),
   }),
   law_commit: record({
+    at: must('at', place),
     program: must('program', hash),
     law: must('law', hash),
     commitment: must('commitment', hash),
   }),
   law_show: record({
+    at: must('at', place),
     program: must('program', hash),
     law: must('law', hash),
     by: must('by', one('proof', 'claims', 'lemma')),
@@ -431,6 +433,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
       && a.lawSpec !== undefined && isLaw(a.lawSpec) && lawId(a.lawSpec) === a.law
   }),
   law_convict: record({
+    at: must('at', place),
     program: must('program', hash),
     law: must('law', hash),
     proof: must('proof', hash),

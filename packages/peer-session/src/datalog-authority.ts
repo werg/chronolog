@@ -35,7 +35,6 @@ import {
   sealed,
   SIGNERS,
   governsItself,
-  depthOf,
   isAtOrBelow,
   lowestAbove,
   placeOfName,
@@ -1033,11 +1032,12 @@ export type AuthorityAssertion =
     }
   /** Who checks the laws that are asked at a place and below, and how many of them may lie (`govern` there, act `laws`; null: whoever stands above does). */
   | { readonly relation: 'law_policy'; readonly at: Place; readonly policy: LawPolicy | null }
-  /** Phase-1 anti-copying commitment by an enrolled checker for `(program, law)`. */
-  | { readonly relation: 'law_commit'; readonly program: string; readonly law: string; readonly commitment: string }
-  /** Let `(program, law)` in by verified proof, L+1 enrolled checker claims, or a proved lemma. */
+  /** Phase-1 anti-copying commitment by a checker of the place `at` for `(program, law)`. */
+  | { readonly relation: 'law_commit'; readonly at: Place; readonly program: string; readonly law: string; readonly commitment: string }
+  /** Let `(program, law)` in for what stands at `at` and below, by verified proof, L+1 claims of the checkers there, or a proved lemma. */
   | {
       readonly relation: 'law_show'
+      readonly at: Place
       readonly program: string
       readonly law: string
       readonly by: 'proof' | 'claims' | 'lemma'
@@ -1049,9 +1049,10 @@ export type AuthorityAssertion =
       /** With a proof of a program that a topic is bound to: the content that holds what `program` is the hash of (`programBytes`). */
       readonly bound?: string
     }
-  /** Permanently convict a false `shown` record for `(program, law)` by L+1 enrolled checkers. */
+  /** Permanently convict the false `shown` records for `(program, law)` at `at` and below, by L+1 checkers of that place. */
   | {
       readonly relation: 'law_convict'
+      readonly at: Place
       readonly program: string
       readonly law: string
       readonly proof: string
@@ -1119,12 +1120,26 @@ export function registryAt(regs: Pick<AuthorityRegistersRecord, 'registry' | 'do
 /** Who checks the laws that are asked at a place: what was said there or at the nearest place above it. */
 export const lawPolicyAt = (regs: Pick<AuthorityRegisters, 'lawPolicy'>, at: Place): LawPolicy | null => nearest(regs.lawPolicy, at) ?? null
 type Shown = Pick<AuthorityRegistersRecord, 'shown'>
-/** Under which key it stands what a program was shown to keep, by those whom `at` trusts. */
-const shownKey = (id: string, at: Place): string => (at === '/' ? id : `${id} ${at}`)
+/** What is said of a program and a law for what stands at `at`. */
+interface LawSaid { readonly program: string; readonly law: string; readonly at: Place }
+/** Under which key it stands what was said at `at` of the program and the law with this `shownId`. */
+const shownKeyAt = (id: string, at: Place): string => (at === '/' ? id : `${id} ${at}`)
+const shownKey = ({ program, law, at }: LawSaid): string => shownKeyAt(shownId(program, law), at)
+/** The place in such a key. */
+const placeOfShown = (key: string): Place => { const space = key.indexOf(' '); return space < 0 ? '/' : key.slice(space + 1) }
+/** Under which key it stands what `checker` committed to. */
+const lawCommitKey = (said: LawSaid, checker: string): string => `${shownKey(said)}:${checker}`
+/** What checkers committed to at `at` itself. */
+export function lawCommitsAt({ lawCommits }: Pick<AuthorityRegistersRecord, 'lawCommits'>, at: Place): readonly { readonly shownKey: string; readonly checker: string; readonly commit: string }[] {
+  return [...lawCommits].flatMap(([key, commit]) => {
+    const end = key.lastIndexOf(':'), row = key.slice(0, end)
+    return placeOfShown(row) === at ? [{ shownKey: row.split(' ', 1)[0]!, checker: key.slice(end + 1), commit }] : []
+  })
+}
 /** What was shown of programs for what stands at `at`, by `shownId`: there or at a place above it. Where one of them was convicted, it is. */
 export function shownAt({ shown }: Shown, at: Place): Pick<ReadonlyMap<string, ShownRecord>, 'get'> {
   const way = wayTo(at)
-  return { get: id => { const said = way.flatMap(place => shown.get(shownKey(id, place)) ?? []); return said.find(record => record.convicted !== null) ?? said.at(-1) } }
+  return { get: id => { const said = way.flatMap(place => shown.get(shownKeyAt(id, place)) ?? []); return said.find(record => record.convicted !== null) ?? said.at(-1) } }
 }
 /** Whether a program is shown to keep a law for what stands at `at`. */
 export const lawShownAt = (regs: Shown, program: string, law: string, at: Place): boolean => isLawShown(shownAt(regs, at) as ReadonlyMap<string, ShownRecord>, program, law)
@@ -1803,9 +1818,9 @@ export interface AuthorityRegistersRecord {
   readonly registry: ReadonlyMap<string, readonly RegistrySegment[]>
   /** Who checks laws, and how many of them may lie, by place (`law_policy`). */
   readonly lawPolicy: ReadonlyMap<Place, LawPolicy>
-  /** Phase-1 anti-copying commitments (`law_commit`), keyed by `${shownId(program, law)}:${checker}`. */
+  /** Phase-1 anti-copying commitments (`law_commit`), by `lawCommitKey`: each holds for the place it names. */
   readonly lawCommits: ReadonlyMap<string, string>
-  /** What programs were shown to keep (`law_show`, `law_convict`), by `shownId(program, law)`, with the place after it where checkers below `/` said so (`shownKey`). */
+  /** What programs were shown to keep (`law_show`, `law_convict`), by `shownId(program, law)`, with the place after it where that isn't `/` (`shownKey`). */
   readonly shown: ReadonlyMap<string, ShownRecord>
 }
 
@@ -2371,7 +2386,7 @@ export class AuthorityRegisters {
   readonly registry: Map<string, readonly RegistrySegment[]>
   /** Who checks laws, and how many of them may lie, by place (`law_policy`, `lawPolicyAt`). */
   readonly lawPolicy: Map<Place, LawPolicy>
-  /** Phase-1 anti-copying commitments (`law_commit`), keyed by `${shownId(program, law)}:${checker}`. */
+  /** Phase-1 anti-copying commitments (`law_commit`), by `lawCommitKey`. */
   readonly lawCommits: Map<string, string>
   /** What programs were shown to keep (`law_show`, `law_convict`), by `shownKey`. */
   readonly shown: Map<string, ShownRecord>
@@ -3800,9 +3815,10 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
       next.removedPeople.set(accountId, nowMs)
       return null
     }
-    const byDepth = (places: Iterable<Place>): readonly Place[] => [...places].sort((a, b) => depthOf(a) - depthOf(b) || (a < b ? -1 : 1))
-    /** The places that say who checks laws, from `/` down. */
-    const lawPlaces = list.some(a => a.relation === 'law_commit' || a.relation === 'law_show' || a.relation === 'law_convict') ? byDepth(next.lawPolicy.keys()) : []
+    /** Why nothing more is shown of this program for what stands at a place: it was convicted there or above, or is shown already. */
+    const settledLaw = ({ program, law, at: place }: LawSaid): AuthorityRejected | null =>
+      (shownAt(next, place).get(shownId(program, law))?.convicted ?? null) !== null ? reject('AUTHORITY_LAW_CONVICTED', 'this program was permanently convicted under this law')
+        : lawShownAt(next, program, law, place) ? reject('AUTHORITY_LAW_ALREADY_SHOWN', 'this program is already shown under this law') : null
     for (const [index, a] of list.entries()) {
       const byRule = BY_RULE.has(a.relation)
       if (byRule) parts.push([part, next.clone()])
@@ -4931,29 +4947,21 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           break
         }
         case 'law_commit': {
-          // By each place that trusts this checker
-          const trusts = lawPlaces.filter(place => lawCheckersMap(next.lawPolicy.get(place)!).has(author)), key = shownId(a.program, a.law)
-          if (lawPlaces.length === 0) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled')
-          if (trusts.length === 0) return reject('AUTHORITY_LAW_NOT_CHECKER', 'only an enrolled checker commits to a law check')
-          const stand = trusts.filter(place => (shownAt(next, place).get(key)?.convicted ?? null) === null)
-          if (stand.length === 0) return reject('AUTHORITY_LAW_CONVICTED', 'this program was convicted under this law')
-          if (stand.every(place => lawShownAt(next, a.program, a.law, place))) return reject('AUTHORITY_LAW_ALREADY_SHOWN', 'this program is already shown under this law')
-          const commitKey = `${key}:${author}`
+          const policy = lawPolicyAt(next, a.at)
+          if (policy === null) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled for this place')
+          if (!lawCheckersMap(policy).has(author)) return reject('AUTHORITY_LAW_NOT_CHECKER', 'only an enrolled checker commits to a law check')
+          const settled = settledLaw(a)
+          if (settled !== null) return settled
+          const commitKey = lawCommitKey(a, author)
           if (next.lawCommits.has(commitKey)) return reject('AUTHORITY_LAW_ALREADY_COMMITTED', 'this checker already committed for this program and law')
           next.lawCommits.set(commitKey, a.commitment)
           break
         }
         case 'law_show': {
-          const key = shownId(a.program, a.law)
-          /** Why it can't be shown for what stands at `place` any more. */
-          const settled = (place: Place): AuthorityRejected | null =>
-            (shownAt(next, place).get(key)?.convicted ?? null) !== null ? reject('AUTHORITY_LAW_CONVICTED', 'this program was permanently convicted under this law')
-              : lawShownAt(next, a.program, a.law, place) ? reject('AUTHORITY_LAW_ALREADY_SHOWN', 'this program is already shown under this law') : null
-          // A proof and what follows from others hold for the whole log, as far down as what they rest on
-          const all = settled('/')
-          if (all !== null) return all
+          const key = shownKey(a), target = targetOf(a.at) ?? PAGE, settled = settledLaw(a)
+          if (settled !== null) return settled
           if (a.by === 'proof') {
-            if (!holds('bind') && !holds('govern')) return reject('AUTHORITY_UNAUTHORIZED', 'showing a law by direct proof requires bind or govern')
+            if (!holds('bind', target) && !holds('govern', target)) return reject('AUTHORITY_UNAUTHORIZED', `showing a law by direct proof requires bind or govern at ${a.at}`)
             if (a.from === undefined || a.lawSpec === undefined || !isLaw(a.lawSpec)) {
               return reject('AUTHORITY_MALFORMED', 'showing a law by proof requires proof hash and lawSpec')
             }
@@ -4988,22 +4996,18 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           }
           if (a.by === 'lemma') {
             if (a.from === undefined || a.from === a.law) return reject('AUTHORITY_MALFORMED', 'a lemma must name another law')
-            if (!holds('read') && !holds('write') && !holds('bind') && !holds('govern')) return reject('AUTHORITY_UNAUTHORIZED', 'only a member may apply a lemma')
-            const from = a.from, rests = new Set<Place>(['/', ...[...next.shown.keys()].flatMap(id => (id.includes(' ') ? [id.slice(id.indexOf(' ') + 1)] : []))])
-            const holdsAt = byDepth(rests).filter(place => lawShownAt(next, a.program, from, place) && lawShownAt(next, lemmaProgramId(from, a.law), a.law, place)), where = holdsAt.find(place => settled(place) === null)
-            if (where === undefined) return (holdsAt[0] === undefined ? null : settled(holdsAt[0])) ?? reject('AUTHORITY_LAW_LEMMA_MISSING', 'both the source law for this program and the lemma must be shown')
-            next.shown.set(shownKey(key, where), {
+            if (!['read', 'write', 'bind', 'govern'].some(word => holds(word, target))) return reject('AUTHORITY_UNAUTHORIZED', 'only a member may apply a lemma')
+            if (!lawShownAt(next, a.program, a.from, a.at) || !lawShownAt(next, lemmaProgramId(a.from, a.law), a.law, a.at)) return reject('AUTHORITY_LAW_LEMMA_MISSING', 'both the source law for this program and the lemma must be shown')
+            next.shown.set(key, {
               program: a.program, law: a.law, by: 'lemma', from: a.from, atMs: nowMs,
               output: null, marks: null, claims: [], convicted: null,
             })
             break
           }
-          // by === 'claims': L + 1 distinct enrolled checkers, each committed first with matching marks, of the highest place that goes by all of them
-          if (lawPlaces.length === 0) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled')
-          const claims = a.claims ?? [], counts = lawPlaces.filter(place => { const policy = next.lawPolicy.get(place)!, by = lawCheckersMap(policy); return claims.length > policy.liars && claims.every(c => by.has(c.checker)) })
-          const where = counts.find(place => settled(place) === null) ?? counts[0] ?? lawPlaces.find(place => claims.some(c => lawCheckersMap(next.lawPolicy.get(place)!).has(c.checker))) ?? lawPlaces[0]!
-          const over = settled(where), policy = next.lawPolicy.get(where)!, need = policy.liars + 1
-          if (over !== null) return over
+          // by === 'claims': L + 1 distinct enrolled checkers, each committed first with matching marks for this place
+          const policy = lawPolicyAt(next, a.at)
+          if (policy === null) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled for this place')
+          const claims = a.claims ?? [], need = policy.liars + 1
           if (claims.length < need) return reject('AUTHORITY_LAW_TOO_FEW_CLAIMS', `need at least ${need} distinct enrolled checkers`)
           if (a.from === undefined || a.marks === undefined) return reject('AUTHORITY_MALFORMED', 'claims require proof and marks')
           const checkers = lawCheckersMap(policy), output = a.output ?? null
@@ -5012,30 +5016,30 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
             if (i > 0 && claims[i - 1]!.checker >= c.checker) return reject('AUTHORITY_MALFORMED', 'checker claims must be strictly sorted by id')
             const pubKey = checkers.get(c.checker)
             if (pubKey === undefined) return reject('AUTHORITY_LAW_NOT_CHECKER', `${c.checker} is not an enrolled checker`)
-            const committed = next.lawCommits.get(`${key}:${c.checker}`)
+            const committed = next.lawCommits.get(lawCommitKey(a, c.checker))
             if (committed === undefined) return reject('AUTHORITY_LAW_UNCOMMITTED', `${c.checker} did not commit first`)
             if (committed !== lawCommit(a.law, a.program, a.from, c.checker, a.marks)) return reject('AUTHORITY_LAW_INVALID_CLAIM', 'revealed marks or proof do not match commitment')
             if (!verifyLawClaim(pubKey, genesis.logId, { law: a.law, program: a.program, proof: a.from, marks: a.marks, output }, c.signatureHex)) {
               return reject('AUTHORITY_LAW_INVALID_CLAIM', 'checker claim signature is invalid')
             }
           }
-          next.shown.set(shownKey(key, where), {
+          next.shown.set(key, {
             program: a.program, law: a.law, by: 'claims', from: a.from, atMs: nowMs,
             output, marks: a.marks, claims: claims.map(c => c.checker), convicted: null,
           })
           break
         }
         case 'law_convict': {
-          if (lawPlaces.length === 0) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled')
-          // At each place that goes by these checkers, and below it
-          const where = lawPlaces.filter(place => { const policy = next.lawPolicy.get(place)!, by = lawCheckersMap(policy); return a.refuters.length > policy.liars && a.refuters.every(refuter => by.has(refuter)) })
-          const policy = next.lawPolicy.get(where[0] ?? lawPlaces.find(place => a.refuters.some(refuter => lawCheckersMap(next.lawPolicy.get(place)!).has(refuter))) ?? lawPlaces[0]!)!, need = policy.liars + 1
+          // For this place and all below it, whoever showed it there
+          const policy = lawPolicyAt(next, a.at)
+          if (policy === null) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled for this place')
+          const need = policy.liars + 1
           if (a.refuters.length < need || a.refuters.length !== a.signatures.length) return reject('AUTHORITY_LAW_TOO_FEW_CLAIMS', `need at least ${need} distinct enrolled checkers to convict`)
-          const id = shownId(a.program, a.law), said = [...next.shown].filter(([key]) => key.startsWith(id) && where.some(place => isAtOrBelow(key === id ? '/' : key.slice(id.length + 1), place)))
-          if (said.length === 0 && where.length > 0) return reject('AUTHORITY_LAW_NOT_SHOWN', 'no shown record exists for this program and law')
+          const id = shownId(a.program, a.law), said = [...next.shown].filter(([key]) => key.startsWith(id) && isAtOrBelow(placeOfShown(key), a.at))
+          if (said.length === 0) return reject('AUTHORITY_LAW_NOT_SHOWN', 'no shown record exists for this program and law at this place or below it')
           const open = said.filter(([, record]) => record.convicted === null), wrong = open.filter(([, record]) => record.by !== 'lemma' && record.from === a.proof)
-          if (said.length > 0 && open.length === 0) return reject('AUTHORITY_LAW_CONVICTED', 'this program is already convicted under this law')
-          if (said.length > 0 && wrong.length === 0) return reject('AUTHORITY_LAW_INVALID_CLAIM', 'refutation proof does not match the shown record')
+          if (open.length === 0) return reject('AUTHORITY_LAW_CONVICTED', 'this program is already convicted under this law')
+          if (wrong.length === 0) return reject('AUTHORITY_LAW_INVALID_CLAIM', 'refutation proof does not match the shown record')
           const checkers = lawCheckersMap(policy)
           for (let i = 0; i < a.refuters.length; i++) {
             const refuter = a.refuters[i]!, pubKey = checkers.get(refuter)
