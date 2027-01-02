@@ -4,8 +4,9 @@
  */
 import { b32, type Codec, decode, encode, HeFormatError, list, map, nullable, oneOf, type Of, pair, uint } from './codec.js'
 import { type CborValue, encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
+import { beacon, type BeaconOptions, type EpochBeacon } from './beacon.js'
 import { H } from './names.js'
-import { ENTRIES, type Entry, type EntryName, ROWS, type Rows } from './records.js'
+import { ENTRIES, type Entry, type EntryName, type HeEpoch, ROWS, type Rows } from './records.js'
 
 /** A subset in its ceremony: what it stands dealt with, or whose turn it is, or null if nobody is left. */
 export type Slot = { readonly dealer: number; readonly deal: number; readonly commit: Uint8Array } | { readonly dealer: number } | null
@@ -60,6 +61,10 @@ export class HeState {
   async ceremony(number: bigint): Promise<CeremonyState | null> { return decode(nullable(CeremonyState), await this.query('he/ceremony/1', encodeCanonicalCbor(number))) }
   /** What is settled of a key, label or job: by rank, or for a key's confirmations of its public key, the sum of round 1 and the relinearisation key. Null: it was not taken in. */
   async settled(name: Uint8Array, kind: SettledKind): Promise<readonly (Uint8Array | null)[] | null> { return decode(Settled, await this.query('he/settled/1', encodeCanonicalCbor([name, kind]))) }
+  /** Read and verify an epoch's ungrindable beacon at this finalized cut (`docs/HOMOMORPHIC.md §6`). */
+  beacon(domain: Uint8Array, epoch: HeEpoch, options: Omit<BeaconOptions, 'state'>): Promise<EpochBeacon> {
+    return beacon(domain, epoch, { ...options, state: this })
+  }
 }
 
 /** What is needed of a session of the log (`LogSession` of @chronolog/peer-session). */

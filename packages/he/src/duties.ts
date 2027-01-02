@@ -428,9 +428,19 @@ export class Duties {
   }
   private async *wanting(): AsyncGenerator<Due> {
     const { s, epoch } = this
+    if (this.dayOf(s.nowMs) >= epoch.startDay + BigInt(epoch.days + epoch.tailDays)) return
     for (const name of s.sealed) {
       const { domain, windowMs, day, window } = name
-      if (!this.inDays(day) || window >= DAY_MS / windowMs || await s.he.row('label', this.windowLabel(name)) !== null) continue
+      if (
+        !this.inDays(day)
+        || !Number.isInteger(windowMs)
+        || windowMs < 1
+        || DAY_MS % windowMs !== 0
+        || !Number.isInteger(window)
+        || window < 0
+        || window >= DAY_MS / windowMs
+        || await s.he.row('label', this.windowLabel(name)) !== null
+      ) continue
       // Without `f + 1` roots nobody can have sealed to it, and the program takes no want
       let roots = 0
       for (const seat of epoch.seats.keys()) if (await s.he.row('root', rootKey(domain, day, windowMs, seat)) !== null) roots++

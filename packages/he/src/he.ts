@@ -1,19 +1,19 @@
 /** What a person's device does (docs/HOMOMORPHIC.md §15.3): its own key, sealing, opening and contributions. */
 import { concatBytes, encodeCanonicalCbor, equalBytes, hostFaultIn } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
+import { beacon, type BeaconOptions, beaconRequest, type BeaconRequestOptions, beaconWindow, type EpochBeacon, type WindowAt } from './beacon.js'
 import { decode, encode, HeFormatError } from './codec.js'
 import { committeeOf } from './committee.js'
 import { Keyholder, type KeyholderSeat } from './keyholder.js'
 import { matchAnswer, type MatchBounds, matchBounds, matchOpen, matchQuery, type Opened } from './matching.js'
 import { type HeModule, loadModule } from './module.js'
 import { boxId, DAY_MS, windowLabelId } from './names.js'
-import { Ciphertext, type HeEpoch, type HeSet, LkemCt, type MatchShape, Plaintext, type Predicate, PublicKey, SealedContent, SealedPayload, SealInput, SETS } from './records.js'
+import { Ciphertext, type HeEpoch, type HeSet, type LabelRequest, LkemCt, type MatchShape, Plaintext, type Predicate, PublicKey, SealedContent, SealedPayload, SealInput, SETS } from './records.js'
 
 const NONCE = 24
 const randomBytes = (length: number): Uint8Array<ArrayBuffer> => globalThis.crypto.getRandomValues(new Uint8Array(length))
 
-/** Which window a time lies in, and its label. */
-export interface WindowAt { readonly domain: Uint8Array; readonly windowMs: number; readonly day: bigint; readonly window: number; readonly lid: Uint8Array }
+export type { WindowAt }
 /** A label's public key. `b` is packed, as content has it. */
 export interface LabelKey { readonly lid: Uint8Array; readonly b: Uint8Array; readonly pkid: Uint8Array }
 /** One subset's part of a window's key, and for `f + 1` of its members the root that each posted and the way to the part below it. */
@@ -138,6 +138,17 @@ export class He {
   /** The old label's seeds, from what its subsets sealed to the next one (§6.7), once that is open. */
   openResealed(next: Uint8Array, seeds: readonly Uint8Array[], sealed: readonly Uint8Array[]): readonly (Uint8Array | null)[] {
     return this.wasm.list<Uint8Array | null>('reseal_open', { lid: next, seeds, sealed })
+  }
+
+  // Epoch beacons (§6.8)
+
+  /** Read and verify an epoch's ungrindable beacon backed by a revealed label. */
+  beacon(domain: Uint8Array, epoch: HeEpoch, options: BeaconOptions): Promise<EpochBeacon> { return beacon(domain, epoch, options) }
+  /** Canonical `LabelRequest` for a named epoch beacon. */
+  beaconRequest(options: BeaconRequestOptions): LabelRequest { return beaconRequest(options) }
+  /** Window backing a window-based epoch beacon (defaults to the closing window of `epoch`). */
+  beaconWindow(epoch: HeEpoch, domain: Uint8Array, windowMs: number, at?: { readonly day: bigint; readonly window: number } | bigint): WindowAt {
+    return beaconWindow(epoch, domain, windowMs, at)
   }
 
   // Contributions

@@ -371,12 +371,16 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
   he: {
     name: '@chronolog/he',
     slug: 'chronolog-he',
-    description: 'Computing on encrypted data on Chronolog: sealed entries, threshold keys without a trusted dealer, and the duties of a keyholder',
+    description: 'Computing on encrypted data on Chronolog: sealed entries, ungrindable epoch beacons, threshold keys without a trusted dealer, and the duties of a keyholder',
     repositoryDirectory: 'packages/he',
     workspacePackageJson: 'packages/he/package.json',
     readmePath: 'packages/he/README.md',
-    entries: { index: 'packages/he/src/index.ts' },
-    portableEntries: ['index'],
+    entries: {
+      index: 'packages/he/src/index.ts',
+      beacon: 'packages/he/src/beacon.ts',
+      state: 'packages/he/src/state.ts',
+    },
+    portableEntries: ['index', 'beacon', 'state'],
     assets: [
       { src: 'packages/he/wasm/he.wasm', dest: 'wasm/he.wasm' },
       { src: 'packages/he/wasm/he.manifest.json', dest: 'wasm/he.manifest.json' },
@@ -385,18 +389,39 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       { src: 'packages/he/wasm/match.wasm', dest: 'wasm/match.wasm' },
       { src: 'packages/he/wasm/match.manifest.json', dest: 'wasm/match.manifest.json' },
     ],
-    extraExports: { './he.wasm': './wasm/he.wasm', './logic.wasm': './wasm/logic.wasm', './match.wasm': './wasm/match.wasm' },
+    extraExports: {
+      './he.wasm': './wasm/he.wasm',
+      './he.manifest.json': './wasm/he.manifest.json',
+      './logic.wasm': './wasm/logic.wasm',
+      './match.wasm': './wasm/match.wasm',
+    },
     extraInputs: [
       HE_CARGO_MANIFEST, HE_CARGO_MANIFEST.replace(/toml$/u, 'lock'), HE_LOGIC_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST.replace(/toml$/u, 'lock'), 'rust/he/match-program/Cargo.toml', 'rust/he/match-program/Cargo.lock', 'rust/core/tree/Cargo.toml', 'tools/lib/cargo-notices.ts',
     ],
     extraNotices: async root => (await Promise.all([HE_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST, 'rust/he/match-program/Cargo.toml'].map(manifest => cargoNotices(root, manifest, 'wasm32-unknown-unknown')))).join('\n'),
-    keywords: ['chronolog', 'homomorphic-encryption', 'bgv', 'threshold', 'post-quantum', 'wasm'],
+    keywords: ['chronolog', 'homomorphic-encryption', 'bgv', 'threshold', 'beacon', 'randomness', 'post-quantum', 'wasm'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { readFile } from 'node:fs/promises'
         import { fileURLToPath } from 'node:url'
-        import { loadHe } from '@chronolog/he'
+        import { HE_WASM_SHA256, loadHe } from '@chronolog/he'
+        import { beaconLabel, deriveBeacon, HE_CRYPTO_REVIEW_STATUS, HeBeaconError } from '@chronolog/he/beacon'
+        import { HeState, StateMovedError } from '@chronolog/he/state'
+        assert.equal(HE_CRYPTO_REVIEW_STATUS.reviewed, false)
+        assert.equal(typeof HeState, 'function')
+        assert.equal(typeof StateMovedError, 'function')
+        assert.equal(typeof HeBeaconError, 'function')
+        const manifest = JSON.parse(await readFile(fileURLToPath(import.meta.resolve('@chronolog/he/he.manifest.json')), 'utf8'))
+        assert.equal(manifest.wasmSha256, HE_WASM_SHA256)
+        const d = new Uint8Array(32).fill(1), e = new Uint8Array(32).fill(2), l = new Uint8Array(32).fill(3), o = new Uint8Array(32).fill(4)
+        assert.deepEqual(deriveBeacon(d, e, l, o), deriveBeacon(d, e, l, o))
+        assert.equal(beaconLabel(d, 1n).length, 32)
+        // Lightweight subpaths must stay free of the 963 KB embedded he.wasm payload
+        for (const sub of ['@chronolog/he/beacon', '@chronolog/he/state']) {
+          const src = await readFile(new URL(import.meta.resolve(sub)), 'utf8')
+          assert.ok(!src.includes(HE_WASM_SHA256), sub + ' should not bundle he.wasm')
+        }
         const given = new WebAssembly.Module(await readFile(fileURLToPath(import.meta.resolve('@chronolog/he/he.wasm'))))
         for (const he of [await loadHe(), await loadHe(given)]) {
           const { secretKey, publicKey } = he.keygen({ set: 'B12' })

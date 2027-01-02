@@ -7,6 +7,7 @@ import { batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { decode, encode, hex } from '../../he/src/codec.js'
+import { beacon, beaconFromLabelRow, beaconRequest, beaconWindow, HeBeaconError, settleBeaconReveals, windowEndMs } from '../../he/src/beacon.js'
 import { type Ask, type Due, Duties, type Situation } from '../../he/src/duties.js'
 import { type He, loadHe, type PartWithProofs, type WindowAt } from '../../he/src/he.js'
 import { MemoryStore } from '../../he/src/he.test-support.js'
@@ -136,6 +137,13 @@ class Log {
   async post(entry: Entry): Promise<string> {
     const before = this.refused.length
     await this.write(this.owner, entry)
+    await this.close()
+    return this.refused[before]?.code ?? 'accepted'
+  }
+  /** What came of it, posted by a specific seat. */
+  async postAs(seat: number, entry: Entry): Promise<string> {
+    const before = this.refused.length
+    await this.write(this.devices[seat]!, entry)
     await this.close()
     return this.refused[before]?.code ?? 'accepted'
   }
@@ -445,6 +453,100 @@ describe('keys, labels and jobs', () => {
     expect(await one!.duties.erasable(log.situation())).toBe(false)
     log.now += 1
     expect([await one!.duties.erasable(log.situation()), await log.ask(one!)]).toEqual([true, []])
+  })
+})
+
+describe('epoch beacons on a real log', () => {
+  it('refuses early or f-corrupt reveals on a Roll-bound named beacon, then settles uniquely after close', async () => {
+    const log = await ready()
+    const rollRoot = new Uint8Array(32).fill(0xaa), alteredRollRoot = new Uint8Array(32).fill(0xbb)
+    const closesAt = BigInt(NOON + WINDOW)
+    const request = beaconRequest({
+      epoch: log.epoch,
+      scope: { domain: log.team, topic: 'team/votes', program },
+      context: rollRoot,
+      cond: { kind: 'final', domain: log.team, at: closesAt },
+    })
+    const lid = labelId(request)
+    log.asks = [asked(log, 'label', 'beacon-1', encode(LabelRequest, request))]
+    log.closed = closesAt - 1n
+    await log.settle()
+
+    // Before close, honest seats post zero reveals
+    expect(log.taken.some(({ entry }) => entry.name === 'HeReveal')).toBe(false)
+    await expect(beacon(log.team, log.epoch, { state: log.state, target: { kind: 'named', request }, expectedContext: rollRoot, closedThroughMs: log.closed }))
+      .rejects.toThrow(HeBeaconError)
+    await expect(beacon(log.team, log.epoch, { state: log.state, target: { kind: 'named', request }, expectedContext: rollRoot, closedThroughMs: log.closed }))
+      .rejects.toMatchObject({ name: 'HeBeaconError', reason: 'early' })
+    await expect(beacon(log.team, log.epoch, { state: log.state, target: { kind: 'named', request }, expectedContext: rollRoot }))
+      .rejects.toMatchObject({ name: 'HeBeaconError', reason: 'not-open' })
+
+    // Even if f = 1 corrupt seat posts an early forged HeReveal, the beacon stays shut
+    const forged = { seat: 0, labels: [[lid, log.members[0]!.holder.ranks.map(rank => [rank, new Uint8Array(32).fill(0xee ^ rank)] as const)]] as const }
+    expect(await log.postAs(0, { name: 'HeReveal', record: forged })).toBe('accepted')
+    await expect(beacon(log.team, log.epoch, { state: log.state, target: { kind: 'named', request }, expectedContext: rollRoot }))
+      .rejects.toMatchObject({ name: 'HeBeaconError', reason: 'not-open' })
+
+    // Once closed through closesAt, the 3 honest seats (2f + 1) settle the unique beacon and corrupt seat 0 is recorded in dissent
+    log.closed = closesAt
+    await log.settle()
+    const cut = (await finalState(log.members[1]!.session, 'he'))!
+    const got = await cut.he.beacon(log.team, log.epoch, { target: { kind: 'named', request }, expectedContext: rollRoot, closedThroughMs: log.closed })
+    const viaHe = await he.beacon(log.team, log.epoch, { state: cut.he, target: { kind: 'named', request }, expectedContext: rollRoot, closedThroughMs: log.closed })
+    const labelRow = (await cut.he.row('label', lid))!
+    const viaRow = beaconFromLabelRow(log.team, log.epoch, lid, labelRow, { closesAtMs: closesAt, closedThroughMs: log.closed, expectedKind: 'named' })
+    const reveals = log.taken.flatMap(({ entry }) => entry.name === 'HeReveal' ? [entry.record] : [])
+    const viaReveals = settleBeaconReveals({ domain: log.team, epoch: log.epoch, lid, reveals, expectedOpened: got.opened, closesAtMs: closesAt, closedThroughMs: log.closed })
+
+    expect(got.value).toHaveLength(32)
+    expect(hex(viaHe.value)).toBe(hex(got.value))
+    expect(hex(viaRow.value)).toBe(hex(got.value))
+    expect(hex(viaReveals.value)).toBe(hex(got.value))
+    expect(await cut.he.row('dissent', Uint8Array.of(...lid, 0))).not.toBeNull()
+
+    // Changing the prior Roll root after reveal fails verification
+    await expect(cut.he.beacon(log.team, log.epoch, { target: { kind: 'named', request }, expectedContext: alteredRollRoot, closedThroughMs: log.closed }))
+      .rejects.toMatchObject({ name: 'HeBeaconError', reason: 'scope-mismatch' })
+  })
+
+  it('refuses early window beacons, propagates StateMovedError on cut advance, and waits when > f seats are offline', async () => {
+    const log = await ready()
+    await log.settle()
+    const at = beaconWindow(log.epoch, log.team, WINDOW, BigInt(NOON))
+    const closesAt = windowEndMs(at)
+    expect(await log.post({ name: 'HeWant', record: { domain: at.domain, windowMs: at.windowMs, day: at.day, window: at.window } })).toBe('accepted')
+
+    // Before window close: honest seats do not reveal
+    log.closed = closesAt - 1n
+    await log.settle()
+    const stale = (await finalState(log.members[0]!.session, 'he'))!
+    await expect(stale.he.beacon(log.team, log.epoch, { target: { kind: 'window', windowMs: at.windowMs, day: at.day, window: at.window }, closedThroughMs: log.closed }))
+      .rejects.toMatchObject({ name: 'HeBeaconError', reason: 'early' })
+    await expect(stale.he.beacon(log.team, log.epoch, { target: { kind: 'window', windowMs: at.windowMs, day: at.day, window: at.window } }))
+      .rejects.toMatchObject({ name: 'HeBeaconError', reason: 'not-open' })
+
+    // With > f (2 of 4) seats offline after close, the beacon waits (refuses) rather than falling back
+    log.closed = closesAt
+    log.members[1]!.here = false
+    log.members[2]!.here = false
+    await log.settle()
+    const whileDown = (await finalState(log.members[0]!.session, 'he'))!
+    await expect(whileDown.he.beacon(log.team, log.epoch, { target: { kind: 'window', windowMs: at.windowMs, day: at.day, window: at.window }, closedThroughMs: log.closed }))
+      .rejects.toMatchObject({ name: 'HeBeaconError', reason: 'not-open' })
+
+    // Stale finalState cut from before the reveals moved: must throw StateMovedError
+    await expect(stale.he.beacon(log.team, log.epoch, { target: { kind: 'window', windowMs: at.windowMs, day: at.day, window: at.window } }))
+      .rejects.toThrow(StateMovedError)
+
+    // Bringing one seat back (n - f = 3 online) settles the window beacon cleanly
+    log.members[1]!.here = true
+    await log.settle()
+    const fresh = (await finalState(log.members[0]!.session, 'he'))!
+    const got = await fresh.he.beacon(log.team, log.epoch, { target: { kind: 'window', windowMs: at.windowMs, day: at.day, window: at.window }, closedThroughMs: log.closed })
+    const row = (await fresh.he.row('label', at.lid))!
+    expect(got.value).toHaveLength(32)
+    expect(got.closesAtMs).toBe(closesAt)
+    expect(hex(beaconFromLabelRow(log.team, log.epoch, at.lid, row, { closedThroughMs: log.closed }).value)).toBe(hex(got.value))
   })
 })
 

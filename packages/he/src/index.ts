@@ -1,4 +1,9 @@
 /** Computing on encrypted data (docs/HOMOMORPHIC.md). */
+export {
+  beacon, beaconFromLabelRow, beaconFromSeeds, beaconLabel, type BeaconFromSeedsOptions, type BeaconLabelRowOptions, type BeaconOptions, type BeaconRefusal, beaconRequest,
+  type BeaconRequestOptions, type BeaconState, type BeaconTarget, beaconWindow, deriveBeacon, type EpochBeacon, epochEndMs, HE_CRYPTO_REVIEW_STATUS, HeBeaconError,
+  settleBeaconReveals, type SettleBeaconRevealsOptions, windowEndMs,
+} from './beacon.js'
 export { decode, encode, HeFormatError } from './codec.js'
 export { Committee, committeeOf } from './committee.js'
 export * from './duties.js'

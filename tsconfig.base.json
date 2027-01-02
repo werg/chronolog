@@ -166,6 +166,12 @@
       "@chronolog/he": [
         "./packages/he/src/index.ts"
       ],
+      "@chronolog/he/beacon": [
+        "./packages/he/src/beacon.ts"
+      ],
+      "@chronolog/he/state": [
+        "./packages/he/src/state.ts"
+      ],
       "@chronolog/relay": [
         "./packages/relay/src/index.ts"
       ],

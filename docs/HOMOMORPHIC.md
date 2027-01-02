@@ -401,6 +401,17 @@ Per window and replica: `S` samplings and `S` products of size 1024 to rebuild `
 
 A named label whose condition has not held when its epoch ends is **re-sealed** to the next epoch during the tail. The new seats post `HeSeen` for the request's row, if it is still there. The program takes it in with their `eid` in place of the old one, which gives `lid'`, and they make its key. So a label that nobody needs any more ends by taking its row away. Then each subset `A` of the old epoch computes `Encaps` of `seed_{A,lid}` to `lid'` with `m = PRF(seed_A, "reseal", lid ‖ lid')` and masks the seed with `K` (§11.2). Every member of `A` gets the same bytes, so the re-sealed seed is settled on `f + 1` identical posts and needs no proof. When `lid'` opens, everybody opens the old seeds and then the old label. Windows need no handover: nobody seals to one of a later epoch than the one in force on its day, and it can be opened throughout the tail.
 
+### 6.8 Epoch beacons
+
+A labelled key's revealed seeds also provide an **ungrindable randomness beacon** with no new primitive and no extra ceremony:
+
+```text
+beaconLabel(domain, epoch, context) = H("beacon-label", domain[32] ‖ u64le(epoch) ‖ context)
+beacon(domain, eid, lid, opened)    = H("beacon", domain[32] ‖ eid[32] ‖ lid[32] ‖ opened[32])
+```
+
+where `opened = H("seeds", seed_{A_0,lid} ‖ … ‖ seed_{A_{S−1},lid})` is the `open` digest written into `label/<lid>` once all `S` subsets settle under `f + 1` (§6.2, §6.3, §12.3). A caller binds a window (`windowLabelId`) or a named `LabelRequest` whose `label` is `beaconLabel(domain, epoch, context)` (committing e.g. to a prior Roll root or draw id). Because every subset seed is fixed when the epoch becomes ready and at least one subset `H` contains no corrupt seat (§5.9), `f` corrupt keyholders cannot predict the beacon before the condition holds and cannot bias it by reordering entries, choosing timestamps, or posting forged shares. Cross-log contracts reading `label/<lid>` via `ShownPart` derive the exact same 32 bytes as full `HeState` readers. If more than `f` seats are offline, the beacon waits and refuses rather than falling back to grindable hashes.
+
 ---
 
 ## 7. Sealed entries and sealed fields
@@ -882,7 +893,7 @@ boxId         = H("lk-ct", bytes(LkemCt))
 
 Every `T(tag)` of this document, all under `chronolog/he/v1/`:
 
-`domain`, `roster`, `eid`, `rid`, `lid`, `lid-win`, `label`, `check`, `check-key`, `intake`, `intake-list`, `give`, `give-seed`, `opening`, `row`, `inputs`, `win-leaf`, `win-part`, `merkle`, `sk-s`, `sk-e`, `seed-commit`, `seen`, `seeds`, `box`, `box-stream`, `box-mac`, `lk-crs`, `lk-pk`, `lk-coins`, `lk-ct`, `lk-key`, `reseal`, `reseal-stream`, `post`, `own`, `kid`, `bgv-crs`, `enc-u`, `enc-e0`, `enc-e1`, `match-zero`, `match-flood`, and of [HOMOMORPHIC_LOGIC.md](HOMOMORPHIC_LOGIC.md) `logic-a`, `logic-switch`, `logic-ring`, `logic-small`, `logic-kid`, `logic-e`, `logic-switch-e`, `logic-in`, `logic-in-e`, `logic-nonce`, `logic-circuit`, `logic-inputs`, `logic-job`.
+`domain`, `roster`, `eid`, `rid`, `lid`, `lid-win`, `label`, `beacon`, `beacon-label`, `check`, `check-key`, `intake`, `intake-list`, `give`, `give-seed`, `opening`, `row`, `inputs`, `win-leaf`, `win-part`, `merkle`, `sk-s`, `sk-e`, `seed-commit`, `seen`, `seeds`, `box`, `box-stream`, `box-mac`, `lk-crs`, `lk-pk`, `lk-coins`, `lk-ct`, `lk-key`, `reseal`, `reseal-stream`, `post`, `own`, `kid`, `bgv-crs`, `enc-u`, `enc-e0`, `enc-e1`, `match-zero`, `match-flood`, and of [HOMOMORPHIC_LOGIC.md](HOMOMORPHIC_LOGIC.md) `logic-a`, `logic-switch`, `logic-ring`, `logic-small`, `logic-kid`, `logic-e`, `logic-switch-e`, `logic-in`, `logic-in-e`, `logic-nonce`, `logic-circuit`, `logic-inputs`, `logic-job`.
 
 A tag has one meaning under `H` and `XOF`, and may have another under `PRF` with a secret key. A new use takes a new tag. A change of any rule after the first release takes `v2`.
 

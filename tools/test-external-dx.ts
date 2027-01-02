@@ -42,7 +42,7 @@ async function latestTarball(dir: string): Promise<string> {
   return withMtime[0]!.path
 }
 
-const standaloneSlugs = ['protocol', 'crypto', 'records', 'prolly', 'kernel', 'sqlite-cas', 'materializer', 'derivations'] as const
+const standaloneSlugs = ['protocol', 'crypto', 'records', 'prolly', 'kernel', 'sqlite-cas', 'materializer', 'derivations', 'he'] as const
 const standaloneTarballs = await Promise.all(standaloneSlugs.map(slug => latestTarball(join(values['standalone-dir'], slug))))
 const sessionTarball = await latestTarball(values['session-dir'])
 const packTarball = await latestTarball(values['pack-dir'])
@@ -70,6 +70,9 @@ try {
     import { createSqliteCasDriver } from 'chronolog-db'
     import { QuickJsSandbox, MissingDependencyError, FuelExhaustedError } from '@chronolog/materializer'
     import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
+    import { loadHe } from '@chronolog/he'
+    import { deriveBeacon, HE_CRYPTO_REVIEW_STATUS } from '@chronolog/he/beacon'
+    import { HeState } from '@chronolog/he/state'
 
     // Cross-bundle instanceof brand check: error created in @chronolog/records must be recognized
     // by its brand symbol across any separately bundled copy of CasMissingNodeError.
@@ -104,9 +107,16 @@ try {
     assert.ok(sqlite.builtinId.startsWith('cas:sha256-'))
     assert.equal(typeof QuickJsSandbox, 'function')
     assert.equal(typeof reconstructCleanForkDb, 'function')
+
+    assert.equal(HE_CRYPTO_REVIEW_STATUS.reviewed, false)
+    assert.equal(typeof HeState, 'function')
+    const he = await loadHe()
+    const kpHe = he.keygen({ set: 'B12' })
+    assert.equal(he.decrypt(kpHe.secretKey, he.encrypt(kpHe.publicKey, Int32Array.of(7))).values[0], 7n)
+    assert.equal(deriveBeacon(new Uint8Array(32), new Uint8Array(32), new Uint8Array(32), new Uint8Array(32)).length, 32)
   `
   execFileSync(process.execPath, ['--input-type=module', '-e', comboScript], { cwd: comboDir, stdio: 'inherit' })
-  process.stdout.write('COMBO_8_STANDALONE_PACKAGES_OK\n')
+  process.stdout.write('COMBO_9_STANDALONE_PACKAGES_OK\n')
 
   // -------------------------------------------------------------------------
   // 2. Umbrella + CLI + strict TypeScript ambient types for all 4 templates

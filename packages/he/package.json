@@ -2,12 +2,15 @@
   "name": "@chronolog/he",
   "version": "0.27.0",
   "type": "module",
-  "description": "Computing on encrypted data (docs/HOMOMORPHIC.md): keys, sealing, contributions and the duties of a keyholder, over he.wasm.",
+  "description": "Computing on encrypted data (docs/HOMOMORPHIC.md): keys, sealing, ungrindable epoch beacons, contributions and the duties of a keyholder, over he.wasm.",
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./beacon": "./src/beacon.ts",
+    "./state": "./src/state.ts",
     "./he.wasm": "./wasm/he.wasm",
     "./logic.wasm": "./wasm/logic.wasm",
+    "./he.manifest.json": "./wasm/he.manifest.json",
     "./match.wasm": "./wasm/match.wasm"
   },
   "dependencies": {
