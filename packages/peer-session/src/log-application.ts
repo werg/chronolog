@@ -132,6 +132,9 @@ const privateSteps = () => import(/*! @chronolog-lazy */ './private-steps.js')
  * The application session. What it does is in its parts (`log-application-*.ts`, put together in
  * `log-application-parts.ts`), each with its own state; here are the calls that lead to them
  * (documented where they are made), and what goes straight to the log session.
+ *
+ * No `#private` members: a caller may wrap the session in a `Proxy` or `Object.create`, and its calls
+ * have to work through the wrapper.
  */
 export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogOperationsCalls, LogWritesCalls, LogDraftDeskCalls, LogLiveSignalsCalls, LogGroupKeysCalls, LogCirclesCalls, LogCheckpointStartsCalls, LogCheckpointPublishingCalls, LogShowingCalls, LogSyncCalls, LogVotingCalls, LogHostDeskCalls, LogBesideCalls, LogAuthorityWriterCalls, LogRightsCalls, LogRemovalsCalls, LogPageSettingsCalls, LogRulesCalls, LogDevicesCalls, LogEnteringCalls, LogRecoveryDeskCalls, LogWithdrawalsCalls, LogFamilyFactsCalls, LogStatusFeedCalls {
   readonly session: LogSession
@@ -149,13 +152,13 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
   /** Content by reference (`LogContent`). */
   readonly content: LogContent
 
-  readonly #parts: ApplicationParts
-  readonly #options: OpenLogApplicationOptions
-  readonly #sandbox: ReducerSandbox
-  readonly #ownedReducerHost: ReducerHost | null
-  readonly #lifetime = new AbortController()
-  readonly #localBranches = new Set<LogBranch>()
-  readonly #unsubscribe: () => void
+  private readonly parts: ApplicationParts
+  private readonly options: OpenLogApplicationOptions
+  private readonly sandbox: ReducerSandbox
+  private readonly ownedReducerHost: ReducerHost | null
+  private readonly lifetime = new AbortController()
+  private readonly localBranches = new Set<LogBranch>()
+  private readonly unsubscribe: () => void
 
   private constructor(
     session: LogSession,
@@ -171,11 +174,11 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     this.identity = options.identity
     this.cas = cas
     this.builtins = builtins
-    this.signal = this.#lifetime.signal
-    this.#options = options
-    this.#sandbox = sandbox
-    this.#ownedReducerHost = ownedReducerHost
-    this.#parts = applicationParts({
+    this.signal = this.lifetime.signal
+    this.options = options
+    this.sandbox = sandbox
+    this.ownedReducerHost = ownedReducerHost
+    this.parts = applicationParts({
       app: this, session, cas, builtins, options,
       genesis: options.genesis,
       identity: options.identity,
@@ -186,8 +189,8 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
       intervalMs: options.syncIntervalMs ?? 2_000,
       hints: null,
     })
-    this.content = this.#parts.content.api
-    this.#unsubscribe = applicationEvents(this.#parts)
+    this.content = this.parts.content.api
+    this.unsubscribe = applicationEvents(this.parts)
   }
 
   /** Open the application session: restore the device state, then boot and sync in the background. */
@@ -256,7 +259,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     })
     if (options.lockboxes !== undefined) await session.ingestPeerLockboxes(options.lockboxes)
     const app = new LogApplicationSession(session, options, cas, builtins, sandbox, ownedReducerHost)
-    parts = app.#parts
+    parts = app.parts
     // Before it asks for anything: a call that nobody watches waits as long as the connection lets it
     await parts.hosts.choose()
     // It may be about to join: what that takes comes beside the rest
@@ -289,7 +292,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
   }
 
   async close(): Promise<void> {
-    const { life, drafts, signals, operations, ...parts } = this.#parts
+    const { life, drafts, signals, operations, ...parts } = this.parts
     if (life.closed) return
     // What is still open is a write like any other. One that can't be made so soon stays in the store for the next session
     const ended = drafts.endAll()
@@ -311,8 +314,8 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     const leaving = signals.engine?.presence.leave()
     if (leaving !== undefined) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 500))])
     await parts.peers.close()
-    this.#lifetime.abort(new Error('SESSION_CLOSED'))
-    await Promise.all([...this.#localBranches].map(branch => branch.close()))
+    this.lifetime.abort(new Error('SESSION_CLOSED'))
+    await Promise.all([...this.localBranches].map(branch => branch.close()))
     parts.stream.drop()
     parts.voting.close()
     parts.due.end()
@@ -321,7 +324,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     await parts.sync.finish()
     clearTimeout(patience)
     await parts.starts.installing
-    this.#unsubscribe()
+    this.unsubscribe()
     await parts.writes.settled()
     operations.wakeFinal()
     operations.wakeFolded()
@@ -329,8 +332,8 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     // at their services, and every later call on it refused (`LogSession.close`)
     await this.session.close()
     await parts.content.close()
-    this.#sandbox.dispose()
-    await this.#ownedReducerHost?.close()
+    this.sandbox.dispose()
+    await this.ownedReducerHost?.close()
     parts.status.emit()
   }
 
@@ -397,7 +400,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
    * running a command or acquiring a domain lock. Returns `true` when a warmable run lane was warmed.
    */
   async warmCompute(): Promise<boolean> {
-    const lane = this.#options.derive?.runLane as { warm?(): Promise<void> | void } | undefined
+    const lane = this.options.derive?.runLane as { warm?(): Promise<void> | void } | undefined
     if (typeof lane?.warm !== 'function') return false
     await lane.warm()
     return true
@@ -520,8 +523,8 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
    * the write that shows what it says is stored. The proof is made meanwhile, on `derive.runLane` if there is one, and moves the state when it is there (`proven`).
    */
   async privateStep(step: PrivateStep): Promise<PrivateStepMade> {
-    if (this.#parts.life.closed) throw new Error('SESSION_CLOSED')
-    return (await privateSteps()).privateStep(this, this.#options.derive?.runLane, step)
+    if (this.parts.life.closed) throw new Error('SESSION_CLOSED')
+    return (await privateSteps()).privateStep(this, this.options.derive?.runLane, step)
   }
 
   /**
@@ -530,7 +533,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
    * statements on, diff, turn into a reviewable proposal, or merge as one write (`LogSqlBranch`).
    */
   async forkSql(topic: string): Promise<LogSqlBranch<LogOperation>> {
-    if (this.#parts.life.closed) throw new Error('SESSION_CLOSED')
+    if (this.parts.life.closed) throw new Error('SESSION_CLOSED')
     if (!this.session.hasTopic(topic)) throw unknownTopic(topic)
     return (await import('./log-sql-branch.js')).sqlBranchOf(this, topic)
   }
@@ -636,7 +639,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     readonly dispatchTimeoutMs?: number
     readonly now?: () => number
   }): Promise<LogEffectDeliveryPass> {
-    return (await import('./effect-delivery.js')).deliverLogEffects(this, this.#parts.store, options)
+    return (await import('./effect-delivery.js')).deliverLogEffects(this, this.parts.store, options)
   }
 
   /**
@@ -646,13 +649,13 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
    * log until `branch.publish()` promotes entries back.
    */
   async branch(options: LogBranchOptions = {}): Promise<LogBranch> {
-    if (this.#parts.life.closed) throw new Error('SESSION_CLOSED')
+    if (this.parts.life.closed) throw new Error('SESSION_CLOSED')
     return (await import('./local-branch.js')).branchOf(this, options, {
-      store: this.#parts.store, opened: this.#localBranches, closed: () => this.#parts.life.closed,
-      shared: async (domain, at) => (await sharedBranches()).openSharedBranch(this.#sharedBranchParent(), domain, at),
-      checkExpectations: (domain, expects) => this.#parts.writes.checkExpectations(domain, expects),
+      store: this.parts.store, opened: this.localBranches, closed: () => this.parts.life.closed,
+      shared: async (domain, at) => (await sharedBranches()).openSharedBranch(this.sharedBranchParent(), domain, at),
+      checkExpectations: (domain, expects) => this.parts.writes.checkExpectations(domain, expects),
       // Nothing on a branch is final
-      view: ({ snapshot, cas, query, needOf }, last) => this.#parts.views.placeView(snapshot, {
+      view: ({ snapshot, cas, query, needOf }, last) => this.parts.views.placeView(snapshot, {
         digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:branch:${last}`, stateRoot: snapshot.stateRoot, evidence: readEvidenceDigest([]),
       }, { cas, query, needOf, finalThroughMs: () => null }),
     })
@@ -660,243 +663,243 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
 
   /** List locally persisted private branches stored in this device's `BytesStore` for this log. */
   async listPersistedBranches(): Promise<readonly PersistedBranchSummary[]> {
-    if (this.#parts.life.closed) throw new Error('SESSION_CLOSED')
-    return (await import('./branch-journal.js')).BranchJournal.list(this.#parts.store, this.logId)
+    if (this.parts.life.closed) throw new Error('SESSION_CLOSED')
+    return (await import('./branch-journal.js')).BranchJournal.list(this.parts.store, this.logId)
   }
 
   /** Join an existing shared branch created by `app.branch({ shared: true })`. */
   async joinBranch(genesis: DomainLogGenesis, options: { readonly topic?: string } = {}): Promise<LogBranch> {
-    if (this.#parts.life.closed) throw new Error('SESSION_CLOSED')
+    if (this.parts.life.closed) throw new Error('SESSION_CLOSED')
     const domain = domainsOf(genesis).of(options.topic ?? ROOT_TOPIC)
-    return (await sharedBranches()).joinSharedBranch(this.#sharedBranchParent(), domain, genesis)
+    return (await sharedBranches()).joinSharedBranch(this.sharedBranchParent(), domain, genesis)
   }
 
-  #sharedBranchParent(): SharedBranchParent {
-    const options = this.#options
+  private sharedBranchParent(): SharedBranchParent {
+    const options = this.options
     return {
-      app: this, closed: () => this.#parts.life.closed,
+      app: this, closed: () => this.parts.life.closed,
       open: genesis => LogApplicationSession.open({ ...options, genesis, store: new MemoryBytesStore(), cas: this.cas, builtins: this.builtins, syncIntervalMs: options.syncIntervalMs ?? 0 }),
     }
   }
 
   // log-application-peers.ts
   /** Links to other devices (`LogPeersApi`); null without the `peers` option. */
-  get peers(): LogPeers['api'] { return this.#parts.peers.api }
-  canPeerLink(principalHex?: string): boolean { return this.#parts.peers.canPeerLink(principalHex) }
+  get peers(): LogPeers['api'] { return this.parts.peers.api }
+  canPeerLink(principalHex?: string): boolean { return this.parts.peers.canPeerLink(principalHex) }
 
   // log-application-views.ts
-  get revision(): LogRevision { return this.#parts.views.revision }
-  readView(...args: Parameters<LogViews['readView']>): ReturnType<LogViews['readView']> { return this.#parts.views.readView(...args) }
-  readViewAt(target: LogMomentTarget): Promise<LogMomentView> { return this.#parts.views.readViewAt(target) }
-  query<T = unknown>(topic: string, input: unknown): Promise<T> { return this.#parts.views.query<T>(topic, input) }
-  queryOptional<T = unknown>(topic: string, input?: unknown): Promise<T | undefined> { return this.#parts.views.queryOptional<T>(topic, input) }
-  onChange(listener: (change: LogChange) => void, options?: { readonly topics?: readonly string[] }): () => void { return this.#parts.views.onChange(listener, options) }
-  sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>> { return this.#parts.views.sqlJoin<T>(sources, sql, params) }
-  sqlJoinCacheStats(): SqlJoinCacheStats { return this.#parts.views.sqlJoinCacheStats() }
+  get revision(): LogRevision { return this.parts.views.revision }
+  readView(...args: Parameters<LogViews['readView']>): ReturnType<LogViews['readView']> { return this.parts.views.readView(...args) }
+  readViewAt(target: LogMomentTarget): Promise<LogMomentView> { return this.parts.views.readViewAt(target) }
+  query<T = unknown>(topic: string, input: unknown): Promise<T> { return this.parts.views.query<T>(topic, input) }
+  queryOptional<T = unknown>(topic: string, input?: unknown): Promise<T | undefined> { return this.parts.views.queryOptional<T>(topic, input) }
+  onChange(listener: (change: LogChange) => void, options?: { readonly topics?: readonly string[] }): () => void { return this.parts.views.onChange(listener, options) }
+  sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>> { return this.parts.views.sqlJoin<T>(sources, sql, params) }
+  sqlJoinCacheStats(): SqlJoinCacheStats { return this.parts.views.sqlJoinCacheStats() }
 
   // log-application-operations.ts
-  get operations(): LogOperations['api'] { return this.#parts.operations.api }
-  whenFinal(name?: string, options?: { readonly signal?: AbortSignal }): Promise<DomainFinality> { return this.#parts.operations.whenFinal(name, options) }
+  get operations(): LogOperations['api'] { return this.parts.operations.api }
+  whenFinal(name?: string, options?: { readonly signal?: AbortSignal }): Promise<DomainFinality> { return this.parts.operations.whenFinal(name, options) }
 
   // log-application-writes.ts
   submit(submission: LogAsking): Promise<LogOperation | LogAnswer>
   submit(submission: LogSubmission): Promise<LogOperation>
-  submit(submission: LogSubmission | LogAsking): Promise<LogOperation | LogAnswer> { return this.#parts.writes.submit(submission) }
-  refusals(): Promise<readonly LogRefusal[]> { return this.#parts.writes.refusals() }
-  acknowledgeRefusal(operationId: string): Promise<void> { return this.#parts.writes.acknowledgeRefusal(operationId) }
-  onRefusal(listener: (refusal: LogRefusal) => void): () => void { return this.#parts.writes.onRefusal(listener) }
-  recheckOwnWrites(): Promise<void> { return this.#parts.writes.recheckOwnWrites() }
-  simulate(...args: Parameters<LogWrites['simulate']>): ReturnType<LogWrites['simulate']> { return this.#parts.writes.simulate(...args) }
-  write(...args: Parameters<LogWrites['write']>): ReturnType<LogWrites['write']> { return this.#parts.writes.write(...args) }
+  submit(submission: LogSubmission | LogAsking): Promise<LogOperation | LogAnswer> { return this.parts.writes.submit(submission) }
+  refusals(): Promise<readonly LogRefusal[]> { return this.parts.writes.refusals() }
+  acknowledgeRefusal(operationId: string): Promise<void> { return this.parts.writes.acknowledgeRefusal(operationId) }
+  onRefusal(listener: (refusal: LogRefusal) => void): () => void { return this.parts.writes.onRefusal(listener) }
+  recheckOwnWrites(): Promise<void> { return this.parts.writes.recheckOwnWrites() }
+  simulate(...args: Parameters<LogWrites['simulate']>): ReturnType<LogWrites['simulate']> { return this.parts.writes.simulate(...args) }
+  write(...args: Parameters<LogWrites['write']>): ReturnType<LogWrites['write']> { return this.parts.writes.write(...args) }
 
   // log-application-drafts.ts
-  get drafts(): LogDraftDesk['api'] { return this.#parts.drafts.api }
-  draft(...args: Parameters<LogDraftDesk['draft']>): ReturnType<LogDraftDesk['draft']> { return this.#parts.drafts.draft(...args) }
+  get drafts(): LogDraftDesk['api'] { return this.parts.drafts.api }
+  draft(...args: Parameters<LogDraftDesk['draft']>): ReturnType<LogDraftDesk['draft']> { return this.parts.drafts.draft(...args) }
 
   // log-application-signals.ts
-  get signals(): LogSignalsApi { return this.#parts.signals.signals }
-  get presence(): LogPresenceApi { return this.#parts.signals.presence }
+  get signals(): LogSignalsApi { return this.parts.signals.signals }
+  get presence(): LogPresenceApi { return this.parts.signals.presence }
 
   // log-application-group-keys.ts
-  holdsGroup(group: string, principalHex?: string): boolean { return this.#parts.groups.holdsGroup(group, principalHex) }
-  groupOfTopic(topic: string): string | null { return this.#parts.groups.groupOfTopic(topic) }
+  holdsGroup(group: string, principalHex?: string): boolean { return this.parts.groups.holdsGroup(group, principalHex) }
+  groupOfTopic(topic: string): string | null { return this.parts.groups.groupOfTopic(topic) }
 
   // log-application-circles.ts
-  circles(): readonly LogCircle[] { return this.#parts.circles.circles() }
-  startCircle(...args: Parameters<LogCircles['startCircle']>): ReturnType<LogCircles['startCircle']> { return this.#parts.circles.startCircle(...args) }
-  changeCircle(...args: Parameters<LogCircles['changeCircle']>): ReturnType<LogCircles['changeCircle']> { return this.#parts.circles.changeCircle(...args) }
-  shareCircleHistory(id: string, member: string): Promise<void> { return this.#parts.circles.shareCircleHistory(id, member) }
-  sealFor(circle: string, value: JsonValue, place: readonly string[]): Promise<SealedCell> { return this.#parts.circles.sealFor(circle, value, place) }
-  openSealed(cell: unknown, place: readonly string[]): Promise<OpenedCell> { return this.#parts.circles.openSealed(cell, place) }
+  circles(): readonly LogCircle[] { return this.parts.circles.circles() }
+  startCircle(...args: Parameters<LogCircles['startCircle']>): ReturnType<LogCircles['startCircle']> { return this.parts.circles.startCircle(...args) }
+  changeCircle(...args: Parameters<LogCircles['changeCircle']>): ReturnType<LogCircles['changeCircle']> { return this.parts.circles.changeCircle(...args) }
+  shareCircleHistory(id: string, member: string): Promise<void> { return this.parts.circles.shareCircleHistory(id, member) }
+  sealFor(circle: string, value: JsonValue, place: readonly string[]): Promise<SealedCell> { return this.parts.circles.sealFor(circle, value, place) }
+  openSealed(cell: unknown, place: readonly string[]): Promise<OpenedCell> { return this.parts.circles.openSealed(cell, place) }
 
   // log-application-checkpoint-starts.ts
-  get checkpointNotes(): LogCheckpointStarts['notes'] { return this.#parts.starts.notes }
-  keepPastCheckpoints(...args: Parameters<LogCheckpointStarts['keepPastCheckpoints']>): ReturnType<LogCheckpointStarts['keepPastCheckpoints']> { return this.#parts.starts.keepPastCheckpoints(...args) }
+  get checkpointNotes(): LogCheckpointStarts['notes'] { return this.parts.starts.notes }
+  keepPastCheckpoints(...args: Parameters<LogCheckpointStarts['keepPastCheckpoints']>): ReturnType<LogCheckpointStarts['keepPastCheckpoints']> { return this.parts.starts.keepPastCheckpoints(...args) }
 
   // log-application-checkpoint-publishing.ts
-  get pictureGaps(): LogCheckpointPublishing['pictureGaps'] { return this.#parts.publishing.pictureGaps }
-  checkpointedCount(...args: Parameters<LogCheckpointPublishing['checkpointedCount']>): ReturnType<LogCheckpointPublishing['checkpointedCount']> { return this.#parts.publishing.checkpointedCount(...args) }
-  setFirstQueries(questions: readonly PictureQuestion[]): void { return this.#parts.publishing.setFirstQueries(questions) }
-  publishCheckpoint(name?: string): Promise<readonly BootCheckpoint[]> { return this.#parts.publishing.publishCheckpoint(name) }
+  get pictureGaps(): LogCheckpointPublishing['pictureGaps'] { return this.parts.publishing.pictureGaps }
+  checkpointedCount(...args: Parameters<LogCheckpointPublishing['checkpointedCount']>): ReturnType<LogCheckpointPublishing['checkpointedCount']> { return this.parts.publishing.checkpointedCount(...args) }
+  setFirstQueries(questions: readonly PictureQuestion[]): void { return this.parts.publishing.setFirstQueries(questions) }
+  publishCheckpoint(name?: string): Promise<readonly BootCheckpoint[]> { return this.parts.publishing.publishCheckpoint(name) }
 
   // log-application-showing.ts
-  show(name: string, rows: readonly ShowRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> { return this.#parts.showing.show(name, rows, options) }
-  showBinding(topic: string): Promise<ShownBinding | null> { return this.#parts.showing.showBinding(topic) }
+  show(name: string, rows: readonly ShowRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> { return this.parts.showing.show(name, rows, options) }
+  showBinding(topic: string): Promise<ShownBinding | null> { return this.parts.showing.showBinding(topic) }
 
   // log-application-sync.ts
-  setOnline(online: boolean): void { return this.#parts.sync.setOnline(online) }
-  get network(): LogNetworkApi { return this.#parts.sync.network }
-  sync(): Promise<void> { return this.#parts.sync.sync() }
-  caughtUp(): Promise<void> { return this.#parts.sync.caughtUp() }
+  setOnline(online: boolean): void { return this.parts.sync.setOnline(online) }
+  get network(): LogNetworkApi { return this.parts.sync.network }
+  sync(): Promise<void> { return this.parts.sync.sync() }
+  caughtUp(): Promise<void> { return this.parts.sync.caughtUp() }
 
   // log-application-voting.ts
-  validate(on: boolean): void { return this.#parts.voting.validate(on) }
+  validate(on: boolean): void { return this.parts.voting.validate(on) }
 
   // log-application-hosts.ts
-  get hosts(): readonly LogHost[] | null { return this.#parts.hosts.hosts }
-  addHost(...args: Parameters<LogHostDesk['addHost']>): ReturnType<LogHostDesk['addHost']> { return this.#parts.hosts.addHost(...args) }
-  removeHost(address: string): Promise<LogProposalResult | null> { return this.#parts.hosts.removeHost(address) }
-  hostStates(): Promise<readonly HostState[]> { return this.#parts.hosts.hostStates() }
-  copySize(): Promise<CopySize> { return this.#parts.hosts.copySize() }
-  deleteLog(): Promise<readonly { readonly address: string; readonly error: string }[]> { return this.#parts.hosts.deleteLog() }
+  get hosts(): readonly LogHost[] | null { return this.parts.hosts.hosts }
+  addHost(...args: Parameters<LogHostDesk['addHost']>): ReturnType<LogHostDesk['addHost']> { return this.parts.hosts.addHost(...args) }
+  removeHost(address: string): Promise<LogProposalResult | null> { return this.parts.hosts.removeHost(address) }
+  hostStates(): Promise<readonly HostState[]> { return this.parts.hosts.hostStates() }
+  copySize(): Promise<CopySize> { return this.parts.hosts.copySize() }
+  deleteLog(): Promise<readonly { readonly address: string; readonly error: string }[]> { return this.parts.hosts.deleteLog() }
 
   // log-application-beside.ts
-  followedReleases(): readonly FollowedRelease[] { return this.#parts.beside.followedReleases() }
-  releaseNotices(): Promise<readonly FollowedRelease[]> { return this.#parts.beside.releaseNotices() }
-  hearFrom(there: LogApplicationSession): () => void { return this.#parts.beside.hearFrom(there.#parts.beside) }
+  followedReleases(): readonly FollowedRelease[] { return this.parts.beside.followedReleases() }
+  releaseNotices(): Promise<readonly FollowedRelease[]> { return this.parts.beside.releaseNotices() }
+  hearFrom(there: LogApplicationSession): () => void { return this.parts.beside.hearFrom(there.parts.beside) }
 
   // log-application-authority.ts
-  bindTopic(params: Parameters<LogSession['bindTopic']>[0]): Promise<void> { return this.#parts.authority.bindTopic(params) }
-  setReducer(...args: Parameters<LogAuthorityWriter['setReducer']>): ReturnType<LogAuthorityWriter['setReducer']> { return this.#parts.authority.setReducer(...args) }
-  rebindTopic(params: Parameters<LogSession['rebindTopic']>[0]): Promise<{ readonly submitted: boolean; readonly programHash: string }> { return this.#parts.authority.rebindTopic(params) }
+  bindTopic(params: Parameters<LogSession['bindTopic']>[0]): Promise<void> { return this.parts.authority.bindTopic(params) }
+  setReducer(...args: Parameters<LogAuthorityWriter['setReducer']>): ReturnType<LogAuthorityWriter['setReducer']> { return this.parts.authority.setReducer(...args) }
+  rebindTopic(params: Parameters<LogSession['rebindTopic']>[0]): Promise<{ readonly submitted: boolean; readonly programHash: string }> { return this.parts.authority.rebindTopic(params) }
 
   // log-application-rights.ts
-  can(word: string, asking?: AskingRight): boolean { return this.#parts.rights.can(word, asking) }
-  rights(asking?: AskingRight): readonly string[] { return this.#parts.rights.rights(asking) }
-  needOf(topic: string, command: string): Promise<string | null> { return this.#parts.rights.needOf(topic, command) }
-  isMember(principalHex?: string): boolean { return this.#parts.rights.isMember(principalHex) }
-  members(): readonly LogMember[] { return this.#parts.rights.members() }
-  keyrings(options?: { readonly scope?: string; readonly accountId?: string }): readonly LogMember[] { return this.#parts.rights.keyrings(options) }
-  removedKeyrings(accountId: string): readonly (RemovedKeyring & { readonly keyringHex: PrincipalId })[] { return this.#parts.rights.removedKeyrings(accountId) }
-  setDisplayName(displayName: string | null): Promise<void> { return this.#parts.rights.setDisplayName(displayName) }
-  grants(): readonly GrantRegister[] { return this.#parts.rights.grants() }
-  grant(...args: Parameters<LogRights['grant']>): ReturnType<LogRights['grant']> { return this.#parts.rights.grant(...args) }
-  revokeGrant(...args: Parameters<LogRights['revokeGrant']>): ReturnType<LogRights['revokeGrant']> { return this.#parts.rights.revokeGrant(...args) }
-  roles(): readonly RoleDefinition[] { return this.#parts.rights.roles() }
-  defineRole(...args: Parameters<LogRights['defineRole']>): ReturnType<LogRights['defineRole']> { return this.#parts.rights.defineRole(...args) }
-  groupMembers(): readonly GroupMemberRegister[] { return this.#parts.rights.groupMembers() }
-  addGroupMember(group: string, member: string, options?: { readonly untilMs?: number }): Promise<void> { return this.#parts.rights.addGroupMember(group, member, options) }
-  removeGroupMember(group: string, member: string): Promise<void> { return this.#parts.rights.removeGroupMember(group, member) }
-  get openRole(): string | null { return this.#parts.rights.openRole }
-  setOpenRole(role: string | null): Promise<void> { return this.#parts.rights.setOpenRole(role) }
-  audiences(): ReadonlyMap<string, AudienceQuestion> { return this.#parts.rights.audiences() }
-  declareAudience(name: string, question: AudienceQuestion | null): Promise<void> { return this.#parts.rights.declareAudience(name, question) }
-  banned(): ReadonlySet<string> { return this.#parts.rights.banned() }
-  ban(...args: Parameters<LogRights['ban']>): ReturnType<LogRights['ban']> { return this.#parts.rights.ban(...args) }
-  get defaultRole(): string | null { return this.#parts.rights.defaultRole }
-  setDefaultRole(role: string | null): Promise<void> { return this.#parts.rights.setDefaultRole(role) }
-  declineJoin(principalHex: string): Promise<void> { return this.#parts.rights.declineJoin(principalHex) }
-  admitMember(...args: Parameters<LogRights['admitMember']>): ReturnType<LogRights['admitMember']> { return this.#parts.rights.admitMember(...args) }
-  admitLimited(...args: Parameters<LogRights['admitLimited']>): ReturnType<LogRights['admitLimited']> { return this.#parts.rights.admitLimited(...args) }
-  newSeat(person: string): Promise<void> { return this.#parts.rights.newSeat(person) }
-  revokeInvite(inviteId: string): Promise<void> { return this.#parts.rights.revokeInvite(inviteId) }
-  invites(): readonly (InviteRegister & { readonly inviteId: string })[] { return this.#parts.rights.invites() }
+  can(word: string, asking?: AskingRight): boolean { return this.parts.rights.can(word, asking) }
+  rights(asking?: AskingRight): readonly string[] { return this.parts.rights.rights(asking) }
+  needOf(topic: string, command: string): Promise<string | null> { return this.parts.rights.needOf(topic, command) }
+  isMember(principalHex?: string): boolean { return this.parts.rights.isMember(principalHex) }
+  members(): readonly LogMember[] { return this.parts.rights.members() }
+  keyrings(options?: { readonly scope?: string; readonly accountId?: string }): readonly LogMember[] { return this.parts.rights.keyrings(options) }
+  removedKeyrings(accountId: string): readonly (RemovedKeyring & { readonly keyringHex: PrincipalId })[] { return this.parts.rights.removedKeyrings(accountId) }
+  setDisplayName(displayName: string | null): Promise<void> { return this.parts.rights.setDisplayName(displayName) }
+  grants(): readonly GrantRegister[] { return this.parts.rights.grants() }
+  grant(...args: Parameters<LogRights['grant']>): ReturnType<LogRights['grant']> { return this.parts.rights.grant(...args) }
+  revokeGrant(...args: Parameters<LogRights['revokeGrant']>): ReturnType<LogRights['revokeGrant']> { return this.parts.rights.revokeGrant(...args) }
+  roles(): readonly RoleDefinition[] { return this.parts.rights.roles() }
+  defineRole(...args: Parameters<LogRights['defineRole']>): ReturnType<LogRights['defineRole']> { return this.parts.rights.defineRole(...args) }
+  groupMembers(): readonly GroupMemberRegister[] { return this.parts.rights.groupMembers() }
+  addGroupMember(group: string, member: string, options?: { readonly untilMs?: number }): Promise<void> { return this.parts.rights.addGroupMember(group, member, options) }
+  removeGroupMember(group: string, member: string): Promise<void> { return this.parts.rights.removeGroupMember(group, member) }
+  get openRole(): string | null { return this.parts.rights.openRole }
+  setOpenRole(role: string | null): Promise<void> { return this.parts.rights.setOpenRole(role) }
+  audiences(): ReadonlyMap<string, AudienceQuestion> { return this.parts.rights.audiences() }
+  declareAudience(name: string, question: AudienceQuestion | null): Promise<void> { return this.parts.rights.declareAudience(name, question) }
+  banned(): ReadonlySet<string> { return this.parts.rights.banned() }
+  ban(...args: Parameters<LogRights['ban']>): ReturnType<LogRights['ban']> { return this.parts.rights.ban(...args) }
+  get defaultRole(): string | null { return this.parts.rights.defaultRole }
+  setDefaultRole(role: string | null): Promise<void> { return this.parts.rights.setDefaultRole(role) }
+  declineJoin(principalHex: string): Promise<void> { return this.parts.rights.declineJoin(principalHex) }
+  admitMember(...args: Parameters<LogRights['admitMember']>): ReturnType<LogRights['admitMember']> { return this.parts.rights.admitMember(...args) }
+  admitLimited(...args: Parameters<LogRights['admitLimited']>): ReturnType<LogRights['admitLimited']> { return this.parts.rights.admitLimited(...args) }
+  newSeat(person: string): Promise<void> { return this.parts.rights.newSeat(person) }
+  revokeInvite(inviteId: string): Promise<void> { return this.parts.rights.revokeInvite(inviteId) }
+  invites(): readonly (InviteRegister & { readonly inviteId: string })[] { return this.parts.rights.invites() }
 
   // log-application-removals.ts
-  jobs(...args: Parameters<LogRemovals['jobs']>): ReturnType<LogRemovals['jobs']> { return this.#parts.removals.jobs(...args) }
-  setResponsible(job: string, person: string | null): Promise<void> { return this.#parts.removals.setResponsible(job, person) }
-  acceptJob(job: string, offer: { readonly keyHex: string; readonly signatureHex: string }): Promise<void> { return this.#parts.removals.acceptJob(job, offer) }
-  wasRemoved(): OwnRemoval | null { return this.#parts.removals.wasRemoved() }
-  removalStands(principalHex: string): Promise<RemovalStands> { return this.#parts.removals.removalStands(principalHex) }
-  revokeKeyring(principalHex: string): Promise<void> { return this.#parts.removals.revokeKeyring(principalHex) }
-  ownChanges(): readonly OwnChange[] { return this.#parts.removals.ownChanges() }
-  dismissChange(id: string): Promise<void> { return this.#parts.removals.dismissChange(id) }
+  jobs(...args: Parameters<LogRemovals['jobs']>): ReturnType<LogRemovals['jobs']> { return this.parts.removals.jobs(...args) }
+  setResponsible(job: string, person: string | null): Promise<void> { return this.parts.removals.setResponsible(job, person) }
+  acceptJob(job: string, offer: { readonly keyHex: string; readonly signatureHex: string }): Promise<void> { return this.parts.removals.acceptJob(job, offer) }
+  wasRemoved(): OwnRemoval | null { return this.parts.removals.wasRemoved() }
+  removalStands(principalHex: string): Promise<RemovalStands> { return this.parts.removals.removalStands(principalHex) }
+  revokeKeyring(principalHex: string): Promise<void> { return this.parts.removals.revokeKeyring(principalHex) }
+  ownChanges(): readonly OwnChange[] { return this.parts.removals.ownChanges() }
+  dismissChange(id: string): Promise<void> { return this.parts.removals.dismissChange(id) }
 
   // log-application-page-settings.ts
-  get approvesNewcomers(): 'unnamed' | 'every' | null { return this.#parts.settings.approvesNewcomers }
-  approveNewcomers(which: 'unnamed' | 'every' | null, options?: DecidedOptions): Promise<LogProposalResult | null> { return this.#parts.settings.approveNewcomers(which, options) }
-  historyRetention(at?: Place): Required<HistoryRetention> { return this.#parts.settings.historyRetention(at) }
-  setHistoryRetention(...args: Parameters<LogPageSettings['setHistoryRetention']>): ReturnType<LogPageSettings['setHistoryRetention']> { return this.#parts.settings.setHistoryRetention(...args) }
-  guestLimits(...args: Parameters<LogPageSettings['guestLimits']>): ReturnType<LogPageSettings['guestLimits']> { return this.#parts.settings.guestLimits(...args) }
-  setGuestLimits(...args: Parameters<LogPageSettings['setGuestLimits']>): ReturnType<LogPageSettings['setGuestLimits']> { return this.#parts.settings.setGuestLimits(...args) }
-  guestAllowance(name?: string): { readonly left: number; readonly again: number } | null { return this.#parts.settings.guestAllowance(name) }
-  askFirst(on: Place | readonly Place[], ask: AskedFirst | null, options?: DecidedOptions): Promise<LogProposalResult | null> { return this.#parts.settings.askFirst(on, ask, options) }
-  sources(): readonly LogSource[] { return this.#parts.settings.sources() }
-  setSource(...args: Parameters<LogPageSettings['setSource']>): ReturnType<LogPageSettings['setSource']> { return this.#parts.settings.setSource(...args) }
-  get issuers(): readonly string[] { return this.#parts.settings.issuers }
-  setIssuers(...args: Parameters<LogPageSettings['setIssuers']>): ReturnType<LogPageSettings['setIssuers']> { return this.#parts.settings.setIssuers(...args) }
-  publishRelease(...args: Parameters<LogPageSettings['publishRelease']>): ReturnType<LogPageSettings['publishRelease']> { return this.#parts.settings.publishRelease(...args) }
-  unpublishRelease(branch: string, options?: { readonly approved?: Approver }): Promise<void> { return this.#parts.settings.unpublishRelease(branch, options) }
-  setRoute(key: string, branch: string | null, options?: { readonly approved?: Approver }): Promise<void> { return this.#parts.settings.setRoute(key, branch, options) }
-  setBranchPolicy(branch: string, policy: BranchPolicy | null): Promise<void> { return this.#parts.settings.setBranchPolicy(branch, policy) }
-  branchPolicies(): Readonly<Record<string, BranchPolicy>> { return this.#parts.settings.branchPolicies() }
-  releases(): Readonly<Record<string, ReleaseRegister>> { return this.#parts.settings.releases() }
-  routes(): Readonly<Record<string, string>> { return this.#parts.settings.routes() }
+  get approvesNewcomers(): 'unnamed' | 'every' | null { return this.parts.settings.approvesNewcomers }
+  approveNewcomers(which: 'unnamed' | 'every' | null, options?: DecidedOptions): Promise<LogProposalResult | null> { return this.parts.settings.approveNewcomers(which, options) }
+  historyRetention(at?: Place): Required<HistoryRetention> { return this.parts.settings.historyRetention(at) }
+  setHistoryRetention(...args: Parameters<LogPageSettings['setHistoryRetention']>): ReturnType<LogPageSettings['setHistoryRetention']> { return this.parts.settings.setHistoryRetention(...args) }
+  guestLimits(...args: Parameters<LogPageSettings['guestLimits']>): ReturnType<LogPageSettings['guestLimits']> { return this.parts.settings.guestLimits(...args) }
+  setGuestLimits(...args: Parameters<LogPageSettings['setGuestLimits']>): ReturnType<LogPageSettings['setGuestLimits']> { return this.parts.settings.setGuestLimits(...args) }
+  guestAllowance(name?: string): { readonly left: number; readonly again: number } | null { return this.parts.settings.guestAllowance(name) }
+  askFirst(on: Place | readonly Place[], ask: AskedFirst | null, options?: DecidedOptions): Promise<LogProposalResult | null> { return this.parts.settings.askFirst(on, ask, options) }
+  sources(): readonly LogSource[] { return this.parts.settings.sources() }
+  setSource(...args: Parameters<LogPageSettings['setSource']>): ReturnType<LogPageSettings['setSource']> { return this.parts.settings.setSource(...args) }
+  get issuers(): readonly string[] { return this.parts.settings.issuers }
+  setIssuers(...args: Parameters<LogPageSettings['setIssuers']>): ReturnType<LogPageSettings['setIssuers']> { return this.parts.settings.setIssuers(...args) }
+  publishRelease(...args: Parameters<LogPageSettings['publishRelease']>): ReturnType<LogPageSettings['publishRelease']> { return this.parts.settings.publishRelease(...args) }
+  unpublishRelease(branch: string, options?: { readonly approved?: Approver }): Promise<void> { return this.parts.settings.unpublishRelease(branch, options) }
+  setRoute(key: string, branch: string | null, options?: { readonly approved?: Approver }): Promise<void> { return this.parts.settings.setRoute(key, branch, options) }
+  setBranchPolicy(branch: string, policy: BranchPolicy | null): Promise<void> { return this.parts.settings.setBranchPolicy(branch, policy) }
+  branchPolicies(): Readonly<Record<string, BranchPolicy>> { return this.parts.settings.branchPolicies() }
+  releases(): Readonly<Record<string, ReleaseRegister>> { return this.parts.settings.releases() }
+  routes(): Readonly<Record<string, string>> { return this.parts.settings.routes() }
 
   // log-application-rules.ts
-  rule(rule: RuleParams, options?: DecidedOptions): Promise<LogRuled> { return this.#parts.rules.rule(rule, options) }
-  endRule(id: RowId, options?: DecidedOptions): Promise<LogProposalResult | null> { return this.#parts.rules.endRule(id, options) }
-  rules(at?: Place): readonly RuleRow[] { return this.#parts.rules.rules(at) }
-  whoDecides(held: Held, at?: Place): Promise<WhoDecides> { return this.#parts.rules.whoDecides(held, at) }
-  begin(...args: Parameters<LogRules['begin']>): ReturnType<LogRules['begin']> { return this.#parts.rules.begin(...args) }
-  decided(...args: Parameters<LogRules['decided']>): ReturnType<LogRules['decided']> { return this.#parts.rules.decided(...args) }
-  proposals(...args: Parameters<LogRules['proposals']>): ReturnType<LogRules['proposals']> { return this.#parts.rules.proposals(...args) }
-  propose(assertions: readonly AuthorityAssertion[], options?: ProposeOptions): Promise<LogProposalResult> { return this.#parts.rules.propose(assertions, options) }
-  voice(proposalId: string, says: Says | 'stop', options?: { readonly approved?: Approver }): Promise<LogProposalResult> { return this.#parts.rules.voice(proposalId, says, options) }
-  stop(proposalId: string, options?: { readonly approved?: Approver }): Promise<LogProposalResult> { return this.#parts.rules.stop(proposalId, options) }
-  voterOf(at?: Place, person?: string): string { return this.#parts.rules.voterOf(at, person) }
-  carryOut(proposalId: string, shown?: ShownWithKeys): Promise<LogProposalResult> { return this.#parts.rules.carryOut(proposalId, shown) }
-  withdrawProposal(proposalId: string): Promise<void> { return this.#parts.rules.withdrawProposal(proposalId) }
+  rule(rule: RuleParams, options?: DecidedOptions): Promise<LogRuled> { return this.parts.rules.rule(rule, options) }
+  endRule(id: RowId, options?: DecidedOptions): Promise<LogProposalResult | null> { return this.parts.rules.endRule(id, options) }
+  rules(at?: Place): readonly RuleRow[] { return this.parts.rules.rules(at) }
+  whoDecides(held: Held, at?: Place): Promise<WhoDecides> { return this.parts.rules.whoDecides(held, at) }
+  begin(...args: Parameters<LogRules['begin']>): ReturnType<LogRules['begin']> { return this.parts.rules.begin(...args) }
+  decided(...args: Parameters<LogRules['decided']>): ReturnType<LogRules['decided']> { return this.parts.rules.decided(...args) }
+  proposals(...args: Parameters<LogRules['proposals']>): ReturnType<LogRules['proposals']> { return this.parts.rules.proposals(...args) }
+  propose(assertions: readonly AuthorityAssertion[], options?: ProposeOptions): Promise<LogProposalResult> { return this.parts.rules.propose(assertions, options) }
+  voice(proposalId: string, says: Says | 'stop', options?: { readonly approved?: Approver }): Promise<LogProposalResult> { return this.parts.rules.voice(proposalId, says, options) }
+  stop(proposalId: string, options?: { readonly approved?: Approver }): Promise<LogProposalResult> { return this.parts.rules.stop(proposalId, options) }
+  voterOf(at?: Place, person?: string): string { return this.parts.rules.voterOf(at, person) }
+  carryOut(proposalId: string, shown?: ShownWithKeys): Promise<LogProposalResult> { return this.parts.rules.carryOut(proposalId, shown) }
+  withdrawProposal(proposalId: string): Promise<void> { return this.parts.rules.withdrawProposal(proposalId) }
 
   // log-application-devices.ts
-  joinRequests(...args: Parameters<LogDevices['joinRequests']>): ReturnType<LogDevices['joinRequests']> { return this.#parts.devices.joinRequests(...args) }
-  approveJoin(principalHex: string, role?: string): Promise<void> { return this.#parts.devices.approveJoin(principalHex, role) }
-  confirmDevice(...args: Parameters<LogDevices['confirmDevice']>): ReturnType<LogDevices['confirmDevice']> { return this.#parts.devices.confirmDevice(...args) }
-  compareDevice(principalHex: string): Promise<string> { return this.#parts.devices.compareDevice(principalHex) }
-  deviceDiffers(principalHex: string): Promise<void> { return this.#parts.devices.deviceDiffers(principalHex) }
-  deviceNumbers(...args: Parameters<LogDevices['deviceNumbers']>): ReturnType<LogDevices['deviceNumbers']> { return this.#parts.devices.deviceNumbers(...args) }
-  takenOver(): readonly TakenOver[] { return this.#parts.devices.takenOver() }
-  takeBack(): Promise<void> { return this.#parts.devices.takeBack() }
-  whoSigns(): WhoSigns { return this.#parts.devices.whoSigns() }
-  signersWaiting(): readonly SignersWaiting[] { return this.#parts.devices.signersWaiting() }
-  changeSigners(...args: Parameters<LogDevices['changeSigners']>): ReturnType<LogDevices['changeSigners']> { return this.#parts.devices.changeSigners(...args) }
-  goOnWithout(options?: { readonly with?: readonly OwnersKey[] }): Promise<SignersAnswer | null> { return this.#parts.devices.goOnWithout(options) }
-  answerSigners(...args: Parameters<LogDevices['answerSigners']>): ReturnType<LogDevices['answerSigners']> { return this.#parts.devices.answerSigners(...args) }
-  letSign(device?: string, options?: { readonly proofs?: readonly OwnersKey[] }): Promise<SignersAnswer> { return this.#parts.devices.letSign(device, options) }
-  removeDevice(principalHex: string, options?: RemovalOptions): Promise<Removed> { return this.#parts.devices.removeDevice(principalHex, options) }
-  removePerson(person: string | SeatOfPerson, options?: RemovalOptions): Promise<Removed> { return this.#parts.devices.removePerson(person, options) }
-  enrollKeyring(...args: Parameters<LogDevices['enrollKeyring']>): ReturnType<LogDevices['enrollKeyring']> { return this.#parts.devices.enrollKeyring(...args) }
-  createInvite(...args: Parameters<LogDevices['createInvite']>): ReturnType<LogDevices['createInvite']> { return this.#parts.devices.createInvite(...args) }
-  approvalObject(what: ApprovalObject): Promise<Uint8Array | null> { return this.#parts.devices.approvalObject(what) }
+  joinRequests(...args: Parameters<LogDevices['joinRequests']>): ReturnType<LogDevices['joinRequests']> { return this.parts.devices.joinRequests(...args) }
+  approveJoin(principalHex: string, role?: string): Promise<void> { return this.parts.devices.approveJoin(principalHex, role) }
+  confirmDevice(...args: Parameters<LogDevices['confirmDevice']>): ReturnType<LogDevices['confirmDevice']> { return this.parts.devices.confirmDevice(...args) }
+  compareDevice(principalHex: string): Promise<string> { return this.parts.devices.compareDevice(principalHex) }
+  deviceDiffers(principalHex: string): Promise<void> { return this.parts.devices.deviceDiffers(principalHex) }
+  deviceNumbers(...args: Parameters<LogDevices['deviceNumbers']>): ReturnType<LogDevices['deviceNumbers']> { return this.parts.devices.deviceNumbers(...args) }
+  takenOver(): readonly TakenOver[] { return this.parts.devices.takenOver() }
+  takeBack(): Promise<void> { return this.parts.devices.takeBack() }
+  whoSigns(): WhoSigns { return this.parts.devices.whoSigns() }
+  signersWaiting(): readonly SignersWaiting[] { return this.parts.devices.signersWaiting() }
+  changeSigners(...args: Parameters<LogDevices['changeSigners']>): ReturnType<LogDevices['changeSigners']> { return this.parts.devices.changeSigners(...args) }
+  goOnWithout(options?: { readonly with?: readonly OwnersKey[] }): Promise<SignersAnswer | null> { return this.parts.devices.goOnWithout(options) }
+  answerSigners(...args: Parameters<LogDevices['answerSigners']>): ReturnType<LogDevices['answerSigners']> { return this.parts.devices.answerSigners(...args) }
+  letSign(device?: string, options?: { readonly proofs?: readonly OwnersKey[] }): Promise<SignersAnswer> { return this.parts.devices.letSign(device, options) }
+  removeDevice(principalHex: string, options?: RemovalOptions): Promise<Removed> { return this.parts.devices.removeDevice(principalHex, options) }
+  removePerson(person: string | SeatOfPerson, options?: RemovalOptions): Promise<Removed> { return this.parts.devices.removePerson(person, options) }
+  enrollKeyring(...args: Parameters<LogDevices['enrollKeyring']>): ReturnType<LogDevices['enrollKeyring']> { return this.parts.devices.enrollKeyring(...args) }
+  createInvite(...args: Parameters<LogDevices['createInvite']>): ReturnType<LogDevices['createInvite']> { return this.parts.devices.createInvite(...args) }
+  approvalObject(what: ApprovalObject): Promise<Uint8Array | null> { return this.parts.devices.approvalObject(what) }
 
   // log-application-entering.ts
-  writeAsGuest(...args: Parameters<LogEntering['writeAsGuest']>): ReturnType<LogEntering['writeAsGuest']> { return this.#parts.entering.writeAsGuest(...args) }
-  get joining(): Promise<void> | undefined { return this.#parts.entering.joining }
-  approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> { return this.#parts.entering.approveJoinWith(keyring) }
-  approvalByProposal(principalHex?: string): ApprovalByProposal | null { return this.#parts.entering.approvalByProposal(principalHex) }
-  unlockWith(keyring: LogPrincipalIdentity): Promise<number> { return this.#parts.entering.unlockWith(keyring) }
-  join(how: LogJoin): Promise<void> { return this.#parts.entering.join(how) }
+  writeAsGuest(...args: Parameters<LogEntering['writeAsGuest']>): ReturnType<LogEntering['writeAsGuest']> { return this.parts.entering.writeAsGuest(...args) }
+  get joining(): Promise<void> | undefined { return this.parts.entering.joining }
+  approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> { return this.parts.entering.approveJoinWith(keyring) }
+  approvalByProposal(principalHex?: string): ApprovalByProposal | null { return this.parts.entering.approvalByProposal(principalHex) }
+  unlockWith(keyring: LogPrincipalIdentity): Promise<number> { return this.parts.entering.unlockWith(keyring) }
+  join(how: LogJoin): Promise<void> { return this.parts.entering.join(how) }
 
   // log-application-recovery.ts
-  get guardians(): LogGuardians | null { return this.#parts.recovery.guardians }
-  setGuardians(setup: LogGuardiansSetup | null): Promise<LogProposalResult | null> { return this.#parts.recovery.setGuardians(setup) }
-  recoveryRequests(): readonly LogRecoveryRequest[] { return this.#parts.recovery.recoveryRequests() }
-  requestRecovery(...args: Parameters<LogRecoveryDesk['requestRecovery']>): ReturnType<LogRecoveryDesk['requestRecovery']> { return this.#parts.recovery.requestRecovery(...args) }
-  recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.#parts.recovery.recoveryNumbers() }
-  cancelRecovery(requestDeviceHex: string): Promise<void> { return this.#parts.recovery.cancelRecovery(requestDeviceHex) }
-  completeRecovery(...args: Parameters<LogRecoveryDesk['completeRecovery']>): ReturnType<LogRecoveryDesk['completeRecovery']> { return this.#parts.recovery.completeRecovery(...args) }
+  get guardians(): LogGuardians | null { return this.parts.recovery.guardians }
+  setGuardians(setup: LogGuardiansSetup | null): Promise<LogProposalResult | null> { return this.parts.recovery.setGuardians(setup) }
+  recoveryRequests(): readonly LogRecoveryRequest[] { return this.parts.recovery.recoveryRequests() }
+  requestRecovery(...args: Parameters<LogRecoveryDesk['requestRecovery']>): ReturnType<LogRecoveryDesk['requestRecovery']> { return this.parts.recovery.requestRecovery(...args) }
+  recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.parts.recovery.recoveryNumbers() }
+  cancelRecovery(requestDeviceHex: string): Promise<void> { return this.parts.recovery.cancelRecovery(requestDeviceHex) }
+  completeRecovery(...args: Parameters<LogRecoveryDesk['completeRecovery']>): ReturnType<LogRecoveryDesk['completeRecovery']> { return this.parts.recovery.completeRecovery(...args) }
 
   // log-application-withdrawals.ts
-  withdraw(factIds: readonly string[], options?: { readonly topic?: string }): Promise<void> { return this.#parts.withdrawals.withdraw(factIds, options) }
-  hide(factIds: readonly string[], options?: { readonly topic?: string }): Promise<void> { return this.#parts.withdrawals.hide(factIds, options) }
-  withdrawBy(...args: Parameters<LogWithdrawals['withdrawBy']>): ReturnType<LogWithdrawals['withdrawBy']> { return this.#parts.withdrawals.withdrawBy(...args) }
+  withdraw(factIds: readonly string[], options?: { readonly topic?: string }): Promise<void> { return this.parts.withdrawals.withdraw(factIds, options) }
+  hide(factIds: readonly string[], options?: { readonly topic?: string }): Promise<void> { return this.parts.withdrawals.hide(factIds, options) }
+  withdrawBy(...args: Parameters<LogWithdrawals['withdrawBy']>): ReturnType<LogWithdrawals['withdrawBy']> { return this.parts.withdrawals.withdrawBy(...args) }
 
   // log-application-family.ts
-  familyFacts(...args: Parameters<LogFamilyFacts['familyFacts']>): ReturnType<LogFamilyFacts['familyFacts']> { return this.#parts.family.familyFacts(...args) }
-  fetchFamilyFacts(...args: Parameters<LogFamilyFacts['fetchFamilyFacts']>): ReturnType<LogFamilyFacts['fetchFamilyFacts']> { return this.#parts.family.fetchFamilyFacts(...args) }
-  importFamilyFacts(...args: Parameters<LogFamilyFacts['importFamilyFacts']>): ReturnType<LogFamilyFacts['importFamilyFacts']> { return this.#parts.family.importFamilyFacts(...args) }
+  familyFacts(...args: Parameters<LogFamilyFacts['familyFacts']>): ReturnType<LogFamilyFacts['familyFacts']> { return this.parts.family.familyFacts(...args) }
+  fetchFamilyFacts(...args: Parameters<LogFamilyFacts['fetchFamilyFacts']>): ReturnType<LogFamilyFacts['fetchFamilyFacts']> { return this.parts.family.fetchFamilyFacts(...args) }
+  importFamilyFacts(...args: Parameters<LogFamilyFacts['importFamilyFacts']>): ReturnType<LogFamilyFacts['importFamilyFacts']> { return this.parts.family.importFamilyFacts(...args) }
 
   // log-application-status.ts
-  get status(): LogApplicationStatus { return this.#parts.status.current }
-  onStatus(listener: (status: LogApplicationStatus) => void): () => void { return this.#parts.status.onStatus(listener) }
+  get status(): LogApplicationStatus { return this.parts.status.current }
+  onStatus(listener: (status: LogApplicationStatus) => void): () => void { return this.parts.status.onStatus(listener) }
 }

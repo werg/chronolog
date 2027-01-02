@@ -54,6 +54,20 @@ const rowsOf = async (app: LogApplicationSession) =>
   (await app.query<{ rows: { id: string }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })).rows.map(r => r.id)
 
 describe('the application session over a log service', () => {
+  it('works through a wrapper of the session, as a caller makes one with Object.create or a Proxy', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
+    const genesis = await createLog(host, { creator: identity })
+    const app = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce: (state, tx) => ({ ok: true, state: [...state, tx.payload] }), query: state => state }'), [], 'public')}`
+    expect(await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).toMatchObject({ ok: true })
+    const inherited = Object.create(app) as LogApplicationSession, forwarded = new Proxy(app, {})
+    await (await inherited.submit({ updates: [{ topic: 'notes', input: { n: 1 } }] })).materialized()
+    await (await forwarded.submit({ updates: [{ topic: 'notes', input: { n: 2 } }] })).materialized()
+    expect(await inherited.query<unknown[]>('notes', null)).toHaveLength(2)
+    expect(await forwarded.query<unknown[]>('notes', null)).toHaveLength(2)
+    await app.close()
+  })
+
   it('a write still on its way when the page closes reaches the others', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
     const genesis = await createLog(host, { creator: identity })
