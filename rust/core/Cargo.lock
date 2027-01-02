@@ -62,6 +62,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "chronolog-bound-code"
 version = "0.1.0"
 dependencies = [
+ "chronolog-places",
  "chronolog-run-statement",
  "chronolog-sealed-guest",
  "chronolog-shown",
@@ -96,6 +97,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-places"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "chronolog-private-history"
 version = "0.1.0"
 dependencies = [
@@ -110,6 +118,7 @@ name = "chronolog-rights"
 version = "0.1.0"
 dependencies = [
  "chronolog-grants",
+ "chronolog-places",
 ]
 
 [[package]]

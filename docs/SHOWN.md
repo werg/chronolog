@@ -452,13 +452,14 @@ come beside them, so the check covers the imports, the configuration and the int
 | `sealed` | a rule without ways holds back `rebind`, `bind` or `*` there ([POWERS](POWERS.md) §2.3), so nobody changes it while that rule stands |
 
 Whether it is sealed follows from all rules on the way from `/` to the topic, and none can be kept quiet. For each place there is `m/ruleAt/<place>`: how many rules stand there and their
-ids, or that nothing does. The places are `/`, `*` (all topics), each topic above it and what begins below that (`money`, `money/*`), the template that the topic fits in its domain
-(`money/*/*` for `money/a/b`), and the topic itself. Of each rule that is named, `m/rules/<id>` shows how many `ways` it has. Of one without any it shows also that it has no `to`, since with one it only holds back
+ids, or that nothing does. The places are `/`, `*` (all topics), each topic above it and what begins below that (`money`, `money/*`), and the topic itself. A name with more than one `*`
+is asked about at its first (`totals/*` for `totals/*/*`), since no rule stands at any other. Of each rule that is named, `m/rules/<id>` shows how many `ways` it has. Of one without any it shows also that it has no `to`, since with one it only holds back
 giving the word, and its words up to `bind`. Rows that are missing, in another order or too many are refused (`BINDING_FORMAT`). `bound-code` ([HIDDEN_CODE](HIDDEN_CODE.md)) reads the same rows.
 
 - **What it doesn't say:** that the state in the log is what this program makes of the entries. The signers' word stands for that, as for every row, or a run that is done again
   ([PROVEN_LOGS.md](PROVEN_LOGS.md)). And what the program does: for that somebody has to look at its module.
-- A topic that a command made (`account/ann`) is bound by its template: ask for `account/*`.
+- A topic that a command made (`account/ann`) is bound by its template: ask for `account/*`. A rule at a single one of these topics holds
+  back another program for all of them, too, and isn't shown: then `sealed` is false although nobody can change it now.
 - **A seal at `/` is for good. One below it can be lifted** by whoever governs strictly above its place, right after `throughMs` too. `sealed` doesn't say which it is: that stands in the rows.
 - A binding that isn't sealed can be changed right after `throughMs`.
 - All of it has to fit into the 64 rows that a log shows when it introduces itself. That is enough for about 25 rules on the way to a topic.

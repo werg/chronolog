@@ -5,6 +5,8 @@
     "rust/core/Cargo.toml",
     "rust/core/grants/Cargo.toml",
     "rust/core/grants/src/lib.rs",
+    "rust/core/places/Cargo.toml",
+    "rust/core/places/src/lib.rs",
     "rust/core/rights/Cargo.toml",
     "rust/core/rights/src/gained.rs",
     "rust/core/rights/src/index.rs",
@@ -14,6 +16,6 @@
     "rust/core/rights/src/state.rs",
     "rust/core/rights/src/wasm.rs"
   ],
-  "sourceSha256": "5360508a8f533d3e244346f8996621c163992c397a3ef8304f3b6fa8a8ea8838",
-  "wasmSha256": "839ce025a2d4b6adf4e11adb191ac62bf645d1255a7d5233c08bce0aec587662"
+  "sourceSha256": "610eefbf552128b17597924901f674724f09a9281faf31931c123e5a8ab52744",
+  "wasmSha256": "91381e39b1332db6e70dc231e48f3fdd3e99b9eb87330155763872142fca7827"
 }

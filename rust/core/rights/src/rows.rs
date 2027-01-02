@@ -8,11 +8,11 @@
 //! | `TOPIC` | a topic's name | [`Topic`]: that it began, and the program that runs it and all below it |
 //! | `HELD` | a place, 0, a word (4) | how many rows give this word there |
 //!
-//! A place is `/`, the page and all of it; `*`, all topics; `shop`, a topic and all below it; `shop/*`, only what is below; or a kind, a space and a name
-//! (`branch main`, `keys 3f…`), which stands right below `/`, or right below a topic with its name before it (`shop keys 3f…`). No topic has a space in its name.
+//! What a place is says `chronolog_places`.
 use alloc::vec::Vec;
 use chronolog_grants as grants;
 pub use chronolog_grants::{Depth, Id};
+pub use chronolog_places::{above, depth, way, ROOT, TOPICS};
 
 pub const WHO: u8 = 1;
 pub const CONDITION: u8 = 2;
@@ -502,76 +502,4 @@ pub fn write_rules(rules: &[Rule]) -> Vec<u8> {
         }
     }
     o
-}
-
-// Places
-
-pub const ROOT: &[u8] = b"/";
-pub const TOPICS: &[u8] = b"*";
-fn is_topic(place: &[u8]) -> bool {
-    place != ROOT && !place.contains(&b' ')
-}
-/// The topic that a key group or a branch is of: `shop` for `shop keys 3f…`.
-fn topic_of(place: &[u8]) -> Option<&[u8]> {
-    let at = place.iter().position(|c| *c == b' ')?;
-    let rest = &place[at + 1..];
-    (rest.starts_with(b"keys ") || rest.starts_with(b"branch ")).then_some(&place[..at])
-}
-/// Whether `place` is `at` or stands above it.
-pub fn above(place: &[u8], at: &[u8]) -> bool {
-    if place == at || place == ROOT {
-        return true;
-    }
-    if let Some(topic) = topic_of(at) {
-        return above(place, topic);
-    }
-    if !is_topic(at) || !is_topic(place) || at == TOPICS {
-        return false;
-    }
-    if place == TOPICS {
-        return true;
-    }
-    let name = place.strip_suffix(b"*").unwrap_or(place);
-    // `shop/` is above `shop/x`, and `shop` above `shop/…`
-    at.len() > name.len() && at.starts_with(name) && (name.ends_with(b"/") || at[name.len()] == b'/')
-}
-/// How far down a place stands: of two that both are above a third, the lower one has the higher number.
-pub fn depth(place: &[u8]) -> Depth {
-    if place == ROOT {
-        0
-    } else if let Some(topic) = topic_of(place) {
-        depth(topic) + 1
-    } else if place == TOPICS || !is_topic(place) {
-        1
-    } else {
-        let parts = place.iter().filter(|c| **c == b'/').count() as Depth;
-        if place.ends_with(b"/*") { 2 * parts + 1 } else { 2 * parts + 2 }
-    }
-}
-/// All that stands above `at`, from `/` down, and itself last.
-pub fn way(at: &[u8]) -> Vec<Vec<u8>> {
-    if let Some(topic) = topic_of(at) {
-        let mut w = way(topic);
-        w.push(at.to_vec());
-        return w;
-    }
-    let mut w = alloc::vec![ROOT.to_vec()];
-    if at == ROOT {
-        return w;
-    }
-    if is_topic(at) && at != TOPICS {
-        w.push(TOPICS.to_vec());
-        for (i, c) in at.iter().enumerate() {
-            if *c == b'/' {
-                w.push(at[..i].to_vec());
-                if &at[i..] != b"/*" {
-                    let mut all = at[..i].to_vec();
-                    all.extend(b"/*");
-                    w.push(all)
-                }
-            }
-        }
-    }
-    w.push(at.to_vec());
-    w
 }

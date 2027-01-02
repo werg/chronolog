@@ -126,9 +126,9 @@ fn json_list(items: impl Iterator<Item = String>) -> String {
 }
 
 /// `encodeURIComponent`, by which the authority names its rows.
-fn segment(text: &str) -> String {
+fn segment(text: &[u8]) -> String {
     let mut out = String::new();
-    for b in text.bytes() {
+    for &b in text {
         if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
             out.push(b as char);
         } else {
@@ -177,36 +177,6 @@ impl<'r> Shown<'r> {
     }
 }
 
-/// The name that binds `topic` with others like it in its domain (`templateOf` in packages/canonical/src/topic-names.ts).
-fn template(topic: &str, domain: &str) -> Option<String> {
-    let parts: Vec<&str> = topic.split('/').collect();
-    let kept = if domain == "/" { 1 } else { domain.split('/').count() };
-    let plain = |part: &&str| (1..=64).contains(&part.len()) && *part != "." && *part != ".." && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
-    (parts.len() > kept && topic.len() <= 512 && parts.iter().all(plain)).then(|| format!("{}{}", parts[..kept].join("/"), "/*".repeat(parts.len() - kept)))
-}
-/// Every place whose rules hold for `topic`, from `/` down and each once: all topics, each topic above it with what begins below that, its template, and itself.
-fn places(topic: &str, domain: &str) -> Vec<String> {
-    let mut all: Vec<String> = alloc::vec!["/".into()];
-    if topic == "/" {
-        return all;
-    }
-    let mut put = |place: String| {
-        if !all.contains(&place) {
-            all.push(place)
-        }
-    };
-    put("*".into());
-    for (at, _) in topic.match_indices('/') {
-        put(String::from(&topic[..at]));
-        put(format!("{}/*", &topic[..at]));
-    }
-    if let Some(family) = template(topic, domain) {
-        put(family)
-    }
-    put(topic.into());
-    all
-}
-
 /// Whether the rule at `row` lets nobody put another program there: it has no ways, holds back `rebind`, `bind` or every word (`*`), and not just giving them to somebody (`to`).
 fn seals(shown: &mut Shown, row: &str) -> Option<bool> {
     if shown.list(row, &[Step::Name("ways")])?? > 0 || *shown.next(row, &[Step::Name("to")])? != Found::Nothing {
@@ -228,13 +198,13 @@ fn seals(shown: &mut Shown, row: &str) -> Option<bool> {
     None
 }
 /// Whether a rule seals the binding of `topic` (docs/SHOWN.md §8). The rows have to be those of every place on the way and of all rules that are named there.
-fn sealed(shown: &mut Shown, topic: &str, domain: &str) -> Option<bool> {
+fn sealed(shown: &mut Shown, topic: &str) -> Option<bool> {
     let mut any = false;
-    for place in places(topic, domain) {
+    for place in chronolog_places::way(chronolog_places::of_name(topic.as_bytes())) {
         let at = format!("m/ruleAt/{}", segment(&place));
         for n in 0..shown.list(&at, &[])?.unwrap_or(0) {
             let id = shown.text(&at, &[Step::Number(n)])?;
-            any |= seals(shown, &format!("m/rules/{}", segment(id)))?;
+            any |= seals(shown, &format!("m/rules/{}", segment(id.as_bytes())))?;
         }
     }
     Some(any)
@@ -251,10 +221,11 @@ fn binding<'r>(rows: &'r [Row], topic: &str) -> Option<(&'r str, u64, bool)> {
     }
     let mut shown = Shown(rest.iter());
     let hash = shown.text(row, &[Step::Name("programHash")])?;
-    let domain = shown.text(row, &[Step::Name("domain")])?;
-    shown.next(row, &[Step::Name("revision")])?;
+    for field in ["domain", "revision"] {
+        shown.next(row, &[Step::Name(field)])?;
+    }
     let since = plain(shown.next(row, &[Step::Name("sinceMs")])?)?.count()?;
-    let sealed = sealed(&mut shown, topic, domain)?;
+    let sealed = sealed(&mut shown, topic)?;
     shown.0.next().is_none().then_some((hash, since, sealed))
 }
 

@@ -3,8 +3,8 @@
  * and how long it takes at least before something is different. It reads and writes rules and judges nothing: whether an act passes say the rights
  * module (`authority-rights.ts`) and whoever counts (`authority-decides.ts`).
  */
-import { ACTS, agreesOf, ENTERS, governsItself, ruleProblem, sealed, type Enough, type Held, type Place, type RowId, type Rule, type RuleRow, type Way } from '@chronolog/authority'
-import { rulesOnTheWay, wayTo, type RuleRegisters } from './authority-acts.js'
+import { ACTS, agreesOf, ENTERS, governsItself, ruleProblem, sealed, wayTo, type Enough, type Held, type Place, type RowId, type Rule, type RuleRow, type Way } from '@chronolog/authority'
+import { rulesOnTheWay, type RuleRegisters } from './authority-acts.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
 
 const TOP: Place = '/'

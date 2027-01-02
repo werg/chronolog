@@ -1,9 +1,9 @@
-/** What each statement takes, in one table, and how places stand below each other. */
+/** What each statement takes, in one table, and what is said at places. */
 import { readFileSync } from 'node:fs'
 import { ACTS, PAGE } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { depthOf, fallbackOf, inPlaces, isAtOrBelow, lowestAbove, nearest, ownOf, placeAt, placeOfDomain, rulesOnTheWay, sealedAt, settingsAt, TAKES, takenBy, targetOf, wayTo } from './authority-acts.js'
+import { fallbackOf, inPlaces, nearest, ownOf, placeAt, placeOfDomain, rulesOnTheWay, sealedAt, settingsAt, TAKES, takenBy, targetOf, targetOfName } from './authority-acts.js'
 import { grant, page } from './authority-page.fixture.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
 import { onlyHere, ruleStatement } from './log-session-rules.js'
@@ -11,16 +11,7 @@ import { onlyHere, ruleStatement } from './log-session-rules.js'
 const KEYS = `keys ${'a'.repeat(64)}`
 
 describe('places', () => {
-  it('stand on the way from `/` down, with what is said of all right below each after it', () => {
-    expect(['/', '*', 'a', 'a/*', 'a/b', KEYS, 'branch main', `a ${KEYS}`].map(wayTo)).toEqual([
-      ['/'], ['/', '*'], ['/', '*', 'a'], ['/', '*', 'a', 'a/*'], ['/', '*', 'a', 'a/*', 'a/b'], ['/', KEYS], ['/', 'branch main'], ['/', '*', 'a', `a ${KEYS}`],
-    ])
-    expect([isAtOrBelow('a/b', 'a'), isAtOrBelow('a', 'a'), isAtOrBelow('ab', 'a'), isAtOrBelow('a', 'a/b')]).toEqual([true, true, false, false])
-    expect([depthOf('/'), depthOf('a') < depthOf('a/b')]).toEqual([0, true])
-  })
-
-  it('have one that is above several, and the nearest that says something', () => {
-    expect([lowestAbove(['a/b', 'a/c']), lowestAbove(['a', 'a/b']), lowestAbove(['a', 'b']), lowestAbove([KEYS, 'a']), lowestAbove([])]).toEqual(['a/*', 'a', '*', '/', '/'])
+  it('have a nearest one above them that says something', () => {
     const said = new Map([['/', 1], ['a', 2]])
     expect([nearest(said, 'a/b'), nearest(said, 'b'), nearest(new Map(), 'a')]).toEqual([2, 1, undefined])
   })
@@ -28,6 +19,7 @@ describe('places', () => {
   it('are named by grants and by settings as those have them', () => {
     for (const [at, target] of [['/', PAGE], ['a', 'topic:a'], [KEYS, `keys:${'a'.repeat(64)}`], ['branch main', 'branch:main']] as const) expect([targetOf(at), placeAt(target)]).toEqual([target, at])
     expect(targetOf(`a ${KEYS}`)).toBeNull()
+    expect(['/', 'a', 'a/*', 'a/*/*'].map(targetOfName)).toEqual(['topic:/', 'topic:a', 'topic:a/*', 'topic:a/*'])
     expect([placeOfDomain(AUTHORITY_DOMAIN), placeOfDomain('/'), placeOfDomain('a'), placeOfDomain('/*'), settingsAt('*'), placeAt(targetOf('*')!)]).toEqual(['/', '/', 'a', '*', '/*', '*'])
   })
 })

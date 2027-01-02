@@ -7,6 +7,7 @@ Portable signed records, application input schemas, and the authority model: pri
 - **Signed records (`codec.ts`):** `createSigningIdentity`, `exportSigningIdentity`, `importSigningIdentity`, `signRecord`, `verifyRecord`, `encodeRecord`, `decodeRecord`, `recordDigest`, `equalRecord`.
 - **Application descriptions (`definition.ts`):** `validateApplicationDescription`, `applicationDescriptionDigest`, `checkedApplicationInputSchema`, `parseApplicationInput`.
 - **Authority model (`model.ts`):** principals, targets, capabilities and standard roles.
+- **Places (`place.ts`):** where rules and powers stand, and which of these places lie above which. The crate `rust/core/places` has the same, and both are tested with its `tests/places.json`.
 - **Rights (`rights.ts`, `@chronolog/authority/rights`):** `Rights` asks the module `wasm/rights.wasm` (crate `rust/core/rights`, runner `rights-module.ts`) about rows: until when somebody may do something, who holds it, and whether a change of rights is its author's to make. See `docs/AUTHORITY_MODEL.md` §5.
 
 This package is internal: it ships inside `@chronolog/peer-session`, not on its own. A host, CLI or

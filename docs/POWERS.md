@@ -46,7 +46,7 @@ words  { at, name, may }                                                        
 invite { secret, people, until, gives }
 ```
 
-- **`at`**: `/`, a topic, all that begins right below one (`games/*`), or a key group or branch of a topic, which stand below it. It holds for all below, domains that begin there included. A domain that wants nothing from above begins with a rule (`here`). The plain call for a private one writes that rule, and whoever writes rows by hand is told by `app.locks` where it is missing.
+- **`at`**: `/`, a topic, all that begins right below one (`games/*`), or a key group or branch of a topic, which stand below it. A place has at most one `*`, at its end, so all that stands above one place is on one line. The name of a binding with more (`totals/*/*`) is no place: it is judged at its first `*` (`totals/*`). What stands at a place holds for all below, domains that begin there included. A domain that wants nothing from above begins with a rule (`here`). The plain call for a private one writes that rule, and whoever writes rows by hand is told by `app.locks` where it is missing.
 - **`limits`**: §7. **`laws`**: hashes of laws that whatever is bound or begun by this power must keep.
 - **`only`**: a narrowing that the topic's own program reads, such as the commands, paths or hosts that are meant. All of a line's are handed to it. A power with one counts for a command only if the program declares that it reads it, so nobody gets more because a program didn't look.
 - **`lends`**: how many links may follow. Left out: any, up to the 8 of a line.
@@ -102,6 +102,7 @@ A rule holds back the words or acts it names, at its place and below. Its `ways`
 | none | nobody: sealed |
 
 - **Which rules are asked:** those from the place up to the nearest one that governs itself (§3), by the rows before the entry. For a power given above that, those from there up to `/` too. A rule without ways is always asked below its place. All that are asked must pass.
+- **An act on a name that stands for many topics also asks the rules at each of them.** Another program for `account/*` is one for `account/7` too, so a seal there holds it back, and so does one at a place between the two. A topic that has a program of its own isn't meant.
 - A rule below `/` that has ways but not `above` can be written only by who governs above.
 - `may` takes words and the names of acts: `settings.order`, `registry`, `words`, `rebind` (another program where one runs), `release`, `withdraw` (taking back or hiding what was written). So whatever has a seal today still can have one. Giving somebody a word asks the rules about the word, and none that is only about an act done by it.
 - What a place has decided by `agree` is done with the words that rule holds back, there and below, and nowhere else. So whoever makes such a rule must have those words, or the decision of the rule in force.

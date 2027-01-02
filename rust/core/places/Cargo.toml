@@ -1,0 +1,10 @@
+[package]
+name = "chronolog-places"
+description = "Where rules and powers stand in a log, and which of these places lie above which (docs/POWERS.md)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

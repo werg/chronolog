@@ -46,7 +46,7 @@ import { domainFactKey, factsNamedIn, signedInAs, trusting,
 import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { signersOf } from './signed-root.js'
-import { placeOfDomain } from './authority-acts.js'
+import { placeOfDomain, targetOfName } from './authority-acts.js'
 import { rulesAsked } from './log-session-rules.js'
 import { decisionTopic } from './votes-binding.js'
 import { kindsOf } from './authority-values.js'
@@ -67,7 +67,7 @@ export interface AuthorityAt {
  */
 export function resourceTarget(logId: string, resource: string): string {
   if (resource === logId || resource === PAGE) return PAGE
-  return /^(?:keys|branch|topic):/u.test(resource) && targetKind(resource) !== null ? resource : `topic:${resource}`
+  return /^(?:keys|branch|topic):/u.test(resource) && targetKind(resource) !== null ? resource : targetOfName(resource)
 }
 
 /**

@@ -138,7 +138,8 @@ export type TargetKind = 'page' | 'keys' | 'branch' | 'topic'
 export const PAGE = 'page'
 const KEY_GROUP = /^(?:default|[0-9a-f]{64})$/u
 const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u
-const TOPIC = /^[^\s\0]{1,256}$/u
+/** With at most one `*`, at its end, as a place has it (`place.ts`). */
+const TOPIC = /^(?=[^\s\0]{1,256}$)[^*]*(?:\/\*)?$/u
 
 export const topicTarget = (topic: string): string => `topic:${topic}`
 export const keysTarget = (group: string): string => `keys:${group}`
@@ -161,26 +162,6 @@ export function targetKind(target: unknown): TargetKind | null {
 
 /** The part of a target after its kind (`chat` of `topic:chat`); `page` for the page. */
 export const targetName = (target: string): string => (target === PAGE ? PAGE : target.slice(target.indexOf(':') + 1))
-
-/**
- * A target's parent: the page has none, a topic's is the name above it, and every other target's is the page. Above `games/duel/board`
- * stand `games/duel/*`, `games/duel`, `games/*`, `games` and the root `/`: what somebody may do on
- * a topic they may do on all below it, `games/*` is what is below without `games` itself, and a cut anywhere cuts for all below. A name
- * that is in another domain passes nothing on: above the topic that begins a domain stands the page, or `games/*` where the log has settings for
- * all right below `games`: whoever may do something there may do it in each of those domains.
- */
-export function targetParent(target: string, domainOf: (name: string) => string, hasSettings: (name: string) => boolean): string | null {
-  if (target === PAGE) return null
-  if (target.startsWith('topic:')) {
-    const topic = target.slice(6), domain = domainOf(topic)
-    const beside = `${topic.slice(0, Math.max(0, topic.lastIndexOf('/')))}/*`
-    if (topic === domain) return hasSettings(beside) ? topicTarget(beside) : PAGE
-    const all = topic.endsWith('/*'), end = all ? topic.length - 2 : topic.lastIndexOf('/')
-    const above = end <= 0 ? undefined : all ? topic.slice(0, end) : `${topic.slice(0, end)}/*`
-    return topicTarget(above !== undefined && domainOf(above) === domain ? above : domain)
-  }
-  return PAGE
-}
 
 // ---------------------------------------------------------------------------------------------
 // Roles

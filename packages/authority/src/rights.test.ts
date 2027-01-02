@@ -1,7 +1,7 @@
 /** What is said to the module of rights and what it answers, byte for byte, and that what is worked out beside it here is what it works out itself. */
 import { describe, expect, it } from 'vitest'
 import {
-  countedAt, ENTER, keyParty, JOINED, maskOf, NOT_HELD, packRow, packRules, partyKey, placeKey, Rights, rulesKey, runtimeWord, wayOf, type Power, type RightsRows, type RowRule,
+  countedAt, ENTER, keyParty, JOINED, maskOf, NOT_HELD, packRow, packRules, partyKey, placeKey, Rights, rulesKey, runtimeWord, type Power, type RightsRows, type RowRule,
 } from './rights.js'
 import { NEVER } from './model.js'
 
@@ -35,12 +35,6 @@ describe('a row of rules', () => {
 })
 
 describe('places', () => {
-  it('stand on the way down as the module has them', () => {
-    for (const [at, way] of [
-      ['/', ['/']], ['*', ['/', '*']], ['shop keys 3f', ['/', '*', 'shop', 'shop keys 3f']], ['games/a branch main', ['/', '*', 'games', 'games/*', 'games/a', 'games/a branch main']], ['keys 3f', ['/', 'keys 3f']],
-      ['games/*', ['/', '*', 'games', 'games/*']],
-    ] as const) expect(wayOf(at)).toEqual(way)
-  })
   it('of who counts are those that the module writes', () => {
     for (const ways of [
       [[1], [2, 1, 0, [[0, 18]], []]], [[1], [2, 1, 0, [[1, WRITE]], []]], [[1], [2, 1, 0, [[0, 18], [1, WRITE]], [[0, 20]]], [2, 1, 2, [[0, 19]], [[1, GOVERN], [0, 18]]]],

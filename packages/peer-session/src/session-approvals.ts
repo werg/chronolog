@@ -90,7 +90,7 @@ const sameRule = ({ at, may, to, ways, fixed }: Rule): string => canonicalJson({
 /**
  * What to say so that whatever changes at the places `on` is approved first, by `ask`; null: no longer. `lets` goes first, in an entry of its own: whoever approves has to be in. Said again it takes
  * in a passkey that came since. Some of what changes a guarded place is said elsewhere: at `/` which branch somebody gets, and which log stands behind a name whose releases a program
- * may follow; at the template the program of a topic made from one; and in the whole domain what is taken back. A rule there goes along with the first place that needs it, and ends with the last.
+ * may follow; and in the whole domain what is taken back. A rule there goes along with the first place that needs it, and ends with the last.
  */
 export function approvalChanges(regs: AuthorityRegisters, on: readonly Place[], ask: AskedFirst | null): { readonly lets: readonly AuthorityAssertion[]; readonly changes: readonly AuthorityAssertion[] } {
   const { signers } = regs, group = signers.need !== null
@@ -119,13 +119,10 @@ export function approvalChanges(regs: AuthorityRegisters, on: readonly Place[], 
     return [...left.map((rule, i) => ruleStatement({ ...rule, ...(have[i] === undefined ? {} : { instead: have[i].id }) })), ...have.slice(left.length).map(({ id }) => ({ relation: 'end', id }) as const)]
   }
   const places = [...new Set(on)].sort(), isBranch = (at: Place): boolean => /(?:^| )branch [^ ]+$/u.test(at), isTopic = (at: Place): boolean => at !== '/' && !at.includes(' ')
-  /** The topic's program is its template's, where it has none of its own. */
-  const template = (at: Place): string | undefined => (isTopic(at) && !isTemplate(at) && regs.bindingOf(at) === undefined ? regs.templateOf(at) : undefined)
   const all = [...new Set([...places, ...regs.ruleAt.keys()])]
   /** The rules that stand elsewhere for guarded places, each once for all of them: which place, and about what. */
   const beside: readonly (readonly [at: Place, may: Held, needs: (at: Place) => boolean])[] = [
     ['/', 'route', isBranch], ['/', 'sources', isTopic],
-    ...[...new Set(places.flatMap(at => template(at) ?? []))].map(name => [name, 'bind', (at: Place) => template(at) === name] as const),
     // What was written is taken back in its whole domain, as an id alone doesn't say which topic it is of. The act is held back and not `moderate`: giving somebody that word takes no approval
     ...[...new Set(places.flatMap(at => (isTopic(at) && !isTemplate(at) && regs.domainOf(at) !== at ? [regs.domainOf(at)] : [])))].map(name => [name, 'withdraw', (at: Place) => isTopic(at) && !isTemplate(at) && at !== name && regs.domainOf(at) === name] as const),
   ]

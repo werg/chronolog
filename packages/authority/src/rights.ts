@@ -5,7 +5,8 @@
 import { blake3Sync, bytesToHex, hexToBytes, takeOldest, utf8 } from '@chronolog/canonical'
 import { accountSubject, NOT_HELD, PAGE, RUNTIME_CAPABILITIES } from './model.js'
 import { askRights, latin, type RightsEdits, type RightsRows } from './rights-module.js'
-import type { Place, RowId } from './rule.js'
+import { wayTo, type Place } from './place.js'
+import type { RowId } from './rule.js'
 
 export { NOT_HELD }
 
@@ -47,21 +48,6 @@ export function placeOf(target: string): string {
 }
 /** A place of a rule as rows have it: a character for each byte. */
 export const placeKey = (place: Place): string => latin(utf8(place))
-/** All that stands above a place as rows have it, from `/` down, and itself last (`way` in `rows.rs`). */
-export function wayOf(at: string): readonly string[] {
-  const space = at.indexOf(' ')
-  if (space >= 0) return [...(/^(?:keys|branch) /u.test(at.slice(space + 1)) ? wayOf(at.slice(0, space)) : ['/']), at]
-  if (at === '/') return ['/']
-  const way = ['/']
-  if (at !== '*') {
-    way.push('*')
-    for (let i = at.indexOf('/'); i >= 0; i = at.indexOf('/', i + 1)) {
-      way.push(at.slice(0, i))
-      if (at.slice(i) !== '/*') way.push(`${at.slice(0, i)}/*`)
-    }
-  }
-  return [...way, at]
-}
 
 const number32 = (n: number): string => String.fromCharCode(n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24)
 
@@ -169,7 +155,7 @@ export function packRules(rules: readonly RowRule[]): string {
 }
 /** Where it is found who counts or is guarded at a place with these rules, each once, without the place itself (`heard_at` in `index.rs`). */
 export function countedAt(place: string, rules: readonly RowRule[]): ReadonlySet<string> {
-  const governs = rules.some(r => r.to === 0 && (r.words >>> WORDS.get('govern')! & 1) === 1), from = governs ? [place] : wayOf(place), groups = new Set<string>()
+  const governs = rules.some(r => r.to === 0 && (r.words >>> WORDS.get('govern')! & 1) === 1), from = governs ? [place] : wayTo(place), groups = new Set<string>()
   for (const r of rules) for (const w of r.ways) {
     if (w[0] !== 2) continue
     for (const [kind, of] of [...w[3], ...w[4]]) {

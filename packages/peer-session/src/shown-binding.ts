@@ -2,7 +2,8 @@
  * What a log runs, shown to somebody outside of it (docs/SHOWN.md §8): which program is bound to a topic, by the signatures of the log's own signers, and since when
  * nobody changed it. The check needs the proof and the log's id. It takes the word of no service and of no device.
  */
-import { bytesToHex, equalBytes, type Path, ROOT_TOPIC, templateOf } from '@chronolog/canonical'
+import { placeOfName, wayTo } from '@chronolog/authority'
+import { bytesToHex, equalBytes, type Path } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, type EntryPart, type GivenRow, keysBeside, readShown, shownPart, type WholeKey } from '@chronolog/kernel'
 import { readWord, ShownError, ShownKeyMissing, takeShown } from '@chronolog/state-tree/shown'
 import { registerRowPath } from './authority-index.js'
@@ -76,14 +77,6 @@ const text = ({ found, value }: ReturnType<Look>): string => {
   return value
 }
 
-/** Every place whose rules hold for `topic`, from `/` down and each once: all topics, each topic above it with what begins below that, its template, and itself. */
-function placesTo(topic: string, domain: string): Iterable<string> {
-  if (topic === ROOT_TOPIC) return [topic]
-  const all = new Set([ROOT_TOPIC, '*']), family = templateOf(topic, domain)
-  for (let at = topic.indexOf('/'); at >= 0; at = topic.indexOf('/', at + 1)) all.add(topic.slice(0, at)).add(`${topic.slice(0, at)}/*`)
-  if (family !== undefined) all.add(family)
-  return all.add(topic)
-}
 /** Whether a rule lets nobody put another program there: it has no ways, holds back `rebind`, `bind` or every word (`*`), and not just giving them to somebody (`to`). */
 function seals(look: Look, id: string): boolean {
   if (count(look('rules', id, 'ways')) > 0 || look('rules', id, 'to').found !== false) return false
@@ -100,9 +93,9 @@ function seals(look: Look, id: string): boolean {
  * Whether a rule seals the binding of `topic`. It looks at every place on the way and at each rule that is named there, always in the same order: so who shows
  * a binding and who checks it mean the same rows, and no rule can be kept quiet. `rust/core/bound-code` has the same for programs.
  */
-function isSealed(look: Look, topic: string, domain: string): boolean {
+function isSealed(look: Look, topic: string): boolean {
   let sealed = false
-  for (const place of placesTo(topic, domain)) {
+  for (const place of wayTo(placeOfName(topic))) {
     const named = look('ruleAt', place)
     if (named.found === false) continue
     for (let n = 0, all = count(named); n < all; n++) if (seals(look, text(look('ruleAt', place, n)))) sealed = true
@@ -121,7 +114,7 @@ export function bindingRows(registers: Pick<AuthorityRegisters, 'bindings' | 'ru
       let value: unknown = registers[field].get(name)
       for (const step of inside) value = (value as Readonly<Record<string | number, unknown>> | undefined)?.[step]
       return value === undefined ? { found: false, value: null } : Array.isArray(value) ? { found: 'list', value: value.length } : { found: 'value', value }
-    }, topic, bound.domain)
+    }, topic)
     return { rows: paths.map(path => ({ path, taker: null })), program: programBytes(bound) }
   }
   return null
@@ -144,7 +137,7 @@ export function readBinding(rows: readonly GivenRow[], topic: string): Pick<Boun
     if (found !== 'value') throw new BindingRefused('BINDING_FORMAT', `${field} is not shown`)
     return value
   }) as [string, string, number, number]
-  const sealed = isSealed((field, key, ...inside) => next([...register(field, key), ...inside]), topic, domain)
+  const sealed = isSealed((field, key, ...inside) => next([...register(field, key), ...inside]), topic)
   if (read < rest.length) throw new BindingRefused('BINDING_FORMAT', 'more is shown than the binding and the rules on the way to it')
   return { programHash, domain, revision, sinceMs, sealed }
 }

@@ -14,8 +14,7 @@ import { exactNames, needsBindingSync, takesOver, syncBinding } from './binding-
 import { type EntryOffer, LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { HAS_DIGITS } from './log-session-types.js'
-import { placeOfDomain } from './authority-acts.js'
-import { isSealedAt } from './log-session-rules.js'
+import { placeOfDomain, targetOfName } from './authority-acts.js'
 import { topicNotQueryable, unknownTopic } from './operation-error.js'
 import { familyListing, authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
 import { domainLabel, domainsOf, domainWith, foldEngineOptionsOf, fuelOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
@@ -5459,7 +5458,7 @@ export class LogSession {
     // its seal first, so a caller without `bind`, or a sealed binding, submits and gets the fold's refusal
     const view = this.#authorityView, topics = namesOf(params)
     const mayNoOp = view !== null && topics.join() === bound.topics.join() && topics.every(t =>
-      view.can(this.identity.publicKeyHex, 'bind', `topic:${t}`, Number.MAX_SAFE_INTEGER) && !isSealedAt(view.latest().registers, 'bind', t))
+      view.can(this.identity.publicKeyHex, 'bind', targetOfName(t), Number.MAX_SAFE_INTEGER) && !view.latest().registers.isBindSealed(t))
     const { withdrawn: _, ...line } = bound.follows ?? {}, follows = params.follows === undefined && params.module === bound.module && bound.follows ? line as Omit<FollowedLine, 'withdrawn'> : params.follows ?? undefined
     if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState) && sameJsonValue(follows ?? null, bound.follows ? line : null) && (params.laws ?? []).every(law => bound.laws?.includes(law) === true)) return { ok: true, submitted: false, programHash }
     const assertion = {
@@ -7790,7 +7789,7 @@ export class LogSession {
   #rulesOrdered(): boolean { return hasOrder(this.#finalityBindings(AUTHORITY_DOMAIN)) }
   /** The authority starts from this state. */
   #startAuthority(base: Parameters<LogAuthorityView['installBase']>[0]): void {
-    // Kept or signed by an earlier build: judged as if this device had folded every entry itself
+    // Kept here or signed by others: judged as if this device had folded every entry itself
     this.#ensureAuthorityView().installBase(base)
     this.#heedDomains()
     const { order } = base.registers

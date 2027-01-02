@@ -3,9 +3,8 @@
  * can change any of that, at its place and at every place above it. A test asks it about everything that an entry can do: what differs there without any rule
  * having been met got around whoever decides.
  */
-import { agreesOf, fromOf, governsItself, PAGE, SIGNED_IN, SIGNERS, type Place, type RuleRow, type SignerList } from '@chronolog/authority'
-import { templateOf } from '@chronolog/canonical'
-import { inPlaces, nearest, placeOfDomain, rulesAt, targetOf, wayTo } from './authority-acts.js'
+import { agreesOf, fromOf, governsItself, isWithinName, PAGE, placeOfName, SIGNED_IN, SIGNERS, wayTo, type Place, type RuleRow, type SignerList } from '@chronolog/authority'
+import { inPlaces, nearest, placeOfDomain, rulesAt, targetOf } from './authority-acts.js'
 import { lawPolicyAt, registryAt, type AuthorityRegisters, type BindRegister, type HistoryRetention } from './datalog-authority.js'
 import { fuelOf } from './domain-records.js'
 import type { LawPolicy } from './laws.js'
@@ -95,9 +94,9 @@ const hasSay = (governors: readonly Governor[], account: string): boolean =>
 
 export function domainRules(regs: AuthorityRegisters, domain: string): DomainRules {
   const programs = [...regs.bindings.values()].filter(b => b.domain === domain).sort((a, b) => (a.topics[0]! < b.topics[0]! ? -1 : 1))
-  const at = placeOfDomain(domain), topics = new Set(programs.flatMap(b => b.topics)), places = new Set([at, ...topics].flatMap(wayTo))
+  const at = placeOfDomain(domain), topics = programs.flatMap(b => b.topics), places = new Set([at, ...topics.map(placeOfName)].flatMap(wayTo))
   // What is said of one topic that a name like `account/*` binds is said of this domain, too
-  for (const place of [...regs.ruleAt.keys(), ...[...regs.grants.values()].flatMap(({ target }) => (target.startsWith('topic:') ? [target.slice(6)] : []))]) if (topics.has(templateOf(place, domain) ?? place)) places.add(place)
+  for (const place of [...regs.ruleAt.keys(), ...[...regs.grants.values()].flatMap(({ target }) => (target.startsWith('topic:') ? [target.slice(6)] : []))]) if (topics.some(name => isWithinName(place, name))) places.add(place)
   const rules = inPlaces(regs.rules, [...places].flatMap(place => rulesAt(regs, place)).map(({ id }) => id)).map(id => regs.rules.get(id)!)
   const uses = regs.domainUses.get(domain)?.at(-1)?.uses ?? []
   const governors = governorsOf(regs, places, rules), finality = regs.domainFinality.get(domain)?.at(-1)

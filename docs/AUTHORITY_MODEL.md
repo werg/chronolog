@@ -60,7 +60,8 @@ group or branch is `page`. A grant on a target applies to its descendants. A mac
 topic (`topic:vm/<name>`). A ledger contract is its topic. No other target kinds are needed. A
 program that needs finer scoping (a document, a method) checks that itself after `ctx.can`.
 
-Rules name the same things as **places**: `/`, a topic, `games/*`, `keys <group>`, `branch <name>`.
+Rules name the same things as **places**: `/`, a topic, `games/*`, `keys <group>`, `branch <name>`. A place has at most one `*`, at its end: a grant or a rule at `totals/*/*` is refused.
+A binding can have such a name, and is judged at its first `*` (`totals/*`). Which places stand above which say `rust/core/places` and `packages/authority/src/place.ts`, tested with the same cases.
 
 **A place apart from what is above it** has a rule that asks where a right was given:
 
@@ -312,6 +313,7 @@ there is no moment without them.
 
 **Which rules are asked.** All those on the way from `/` to the place of the act, up to the nearest place that governs itself. A right given above that place meets those from there up to `/` too. A sealed one is always asked. All that are asked
 have to pass, judged by the rows before the entry, so a stricter rule can always be put beside another and none gets around it. What fails is refused with `AUTHORITY_RULE_ASKS`, which names the rules.
+A program for a name that stands for many topics (`account/*`) also asks the rules at each of these that it runs, and at the places between: a seal at `account/7` holds back another program for `account/*`.
 
 **A place that governs itself** has a rule about `govern` (or `*`) that isn't only about giving. From then on its own people decide there, and the rules above hold for those alone whose rights are from above.
 

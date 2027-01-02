@@ -1141,7 +1141,6 @@ export class LogService {
     const log: HostLogState = {
       genesis,
       store: meta.store,
-      // The rows may be of an earlier form; the next change stores what differs
       authority,
       fold: cachedFold,
       authorityVersion: auth.version,

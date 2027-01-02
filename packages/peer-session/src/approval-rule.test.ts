@@ -121,6 +121,8 @@ describe('what a log lets change only with an approval', () => {
     const p = await owned(['account/7'])
     expect(await p.log.say(p.owner, { relation: 'bind', topics: ['account/*'], ...program('one') })).toBe('ok')
     expect(await p.log.say(p.owner, ...p.rule())).toBe('ok')
+    // The rule at the topic is enough: a change for all of them asks those at each
+    expect(p.log.asking()).toEqual(['/', 'account/7'])
     await onlyApproved(p, { relation: 'rebind', topics: ['account/*'], ...program('two'), from: { programHash: p.log.regs.bindingOf('account/*')!.programHash, revision: 0 } })
     await onlyApproved(p, { relation: 'withdraw', domain: '/', factIds: [id(5)] })
   })

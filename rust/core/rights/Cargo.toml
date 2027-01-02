@@ -11,3 +11,4 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 chronolog-grants = { path = "../grants" }
+chronolog-places = { path = "../places" }

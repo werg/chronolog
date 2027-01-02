@@ -38,7 +38,7 @@ fn says_the_same_of_rules_as_the_other_reader() {
     assert!(cases.len() > 20);
     for case in cases {
         let topic = case["topic"].as_str().unwrap();
-        let of: Value = format!("m/bindings/{}", segment(topic)).into();
+        let of: Value = format!("m/bindings/{}", segment(topic.as_bytes())).into();
         let mut rows = vec![row(&[of.clone(), "topics".into(), 0u64.into()], &case["topic"])];
         for (field, value) in [("programHash", "ab".into()), ("domain", case["domain"].clone()), ("revision", 0u64.into()), ("sinceMs", 5u64.into())] {
             rows.push(row(&[of.clone(), field.into()], &value));

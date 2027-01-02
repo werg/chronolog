@@ -39,24 +39,21 @@
    ]
   },
   {
-   "name": "sealed at the template that the topic fits", "topic": "money/a/b", "domain": "/", "sealed": true,
-   "rules": [{ "id": "r1", "at": "money/*/*", "may": ["anchor", "bind", "govern"], "ways": [] }],
+   "name": "sealed for all that begins below the topic above it", "topic": "money/a/b", "domain": "/", "sealed": true,
+   "rules": [{ "id": "r1", "at": "money/*", "may": ["anchor", "bind", "govern"], "ways": [] }],
    "rows": [
-    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/money"], null], [["m/ruleAt/money%2F*"], null], [["m/ruleAt/money%2Fa"], null], [["m/ruleAt/money%2Fa%2F*"], null],
-    [["m/ruleAt/money%2F*%2F*"], { "list": 1 }], [["m/ruleAt/money%2F*%2F*", 0], "r1"],
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/money"], null], [["m/ruleAt/money%2F*"], { "list": 1 }], [["m/ruleAt/money%2F*", 0], "r1"],
     [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "anchor"], [["m/rules/r1", "may", 1], "bind"],
-    [["m/ruleAt/money%2Fa%2Fb"], null]
+    [["m/ruleAt/money%2Fa"], null], [["m/ruleAt/money%2Fa%2F*"], null], [["m/ruleAt/money%2Fa%2Fb"], null]
    ]
   },
   {
-   "name": "the template goes by the domain's name", "topic": "team/ledger/x/y", "domain": "team/ledger", "sealed": true,
-   "rules": [{ "id": "r1", "at": "team/ledger/*/*", "may": ["bind"], "ways": [] }],
+   "name": "a name with more than one `*` goes by the place of its first", "topic": "team/ledger/*/*", "domain": "team/ledger", "sealed": true,
+   "rules": [{ "id": "r1", "at": "team/ledger/*", "may": ["bind"], "ways": [] }],
    "rows": [
-    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/team"], null], [["m/ruleAt/team%2F*"], null], [["m/ruleAt/team%2Fledger"], null], [["m/ruleAt/team%2Fledger%2F*"], null],
-    [["m/ruleAt/team%2Fledger%2Fx"], null], [["m/ruleAt/team%2Fledger%2Fx%2F*"], null],
-    [["m/ruleAt/team%2Fledger%2F*%2F*"], { "list": 1 }], [["m/ruleAt/team%2Fledger%2F*%2F*", 0], "r1"],
-    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "bind"],
-    [["m/ruleAt/team%2Fledger%2Fx%2Fy"], null]
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/team"], null], [["m/ruleAt/team%2F*"], null], [["m/ruleAt/team%2Fledger"], null],
+    [["m/ruleAt/team%2Fledger%2F*"], { "list": 1 }], [["m/ruleAt/team%2Fledger%2F*", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "bind"]
    ]
   },
   {
@@ -118,10 +115,13 @@
    "rows": [[["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null]]
   },
   {
-   "name": "the template is left out", "topic": "money/a/b", "domain": "/", "sealed": null,
+   "name": "what begins below a topic on the way is left out", "topic": "money/a", "domain": "/", "sealed": null,
+   "rows": [[["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/money"], null], [["m/ruleAt/money%2Fa"], null]]
+  },
+  {
+   "name": "the name that binds a topic with others is none of its places", "topic": "money/a", "domain": "/", "sealed": null,
    "rows": [
-    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/money"], null], [["m/ruleAt/money%2F*"], null], [["m/ruleAt/money%2Fa"], null], [["m/ruleAt/money%2Fa%2F*"], null],
-    [["m/ruleAt/money%2Fa%2Fb"], null]
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/money"], null], [["m/ruleAt/money%2F*"], null], [["m/ruleAt/money%2F*%2F*"], null], [["m/ruleAt/money%2Fa"], null]
    ]
   },
   {

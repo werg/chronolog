@@ -3,10 +3,9 @@
  * may do something is another question, which the rights module answers and nobody here asks.
  */
 import {
-  accountSubject, agreesOf, directCohort, directGrant, isSomebody, keyringSubject, orgSubject, PAGE, sealed, SIGNED_IN, SIGNERS, ANYONE, type Enough, type Place, type RuleRow, type Who,
-} from '@chronolog/authority'
+  accountSubject, agreesOf, directCohort, directGrant, isSomebody, keyringSubject, orgSubject, PAGE, sealed, SIGNED_IN, SIGNERS, ANYONE, type Enough, type Place, type RuleRow, type Who, wayTo } from '@chronolog/authority'
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
-import { ownOf, rulesOnTheWay, targetOf, wayTo } from './authority-acts.js'
+import { ownOf, rulesOnTheWay, targetOf } from './authority-acts.js'
 import { setTarget, workerOf } from './authority-members.js'
 import { actsFor } from './authority-rights.js'
 import type { Said } from './authority-relations.js'

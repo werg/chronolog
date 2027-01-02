@@ -3,7 +3,9 @@
  * (`datalog-authority.ts`). And the rules that stand on the way to a place, as far as the fold itself goes by them. Whether an act passes says the
  * rights module alone.
  */
-import { governsItself, PAGE, placeOfTarget, topicTarget, type Act, type Held, type Place, type RowId, type Rule, type RuleRow } from '@chronolog/authority'
+import {
+  depthOf, governsItself, isWithinName, PAGE, placeOfName, placeOfTarget, topicTarget, wayTo, type Act, type Held, type Place, type RowId, type Rule, type RuleRow,
+} from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, isTemplate, ROOT_TOPIC } from '@chronolog/canonical'
 import { templateAbove } from './domain-records.js'
 import type { AuthorityAssertion, AuthorityRegisters } from './datalog-authority.js'
@@ -12,22 +14,10 @@ import { PART_OF, type SettingName } from './authority-values.js'
 // Places
 
 const ROOT: Place = '/', ALL_BELOW = '/*'
-/** The places from `/` down to `at`, with what is said of all that begins right below each (`games/*`) after it. */
-export function wayTo(at: Place): readonly Place[] {
-  if (at === ROOT) return [ROOT]
-  const words = at.split(' '), names = words.length === 2 ? [] : words[0]!.split('/')
-  return [...new Set([ROOT, ...names.flatMap((_, i) => [[...names.slice(0, i), '*'].join('/'), names.slice(0, i + 1).join('/')]), at])]
-}
-/** How far below `/` a place stands. Of two on one way the lower one has more. */
-export const depthOf = (at: Place): number => wayTo(at).length - 1
-/** Whether `at` is `place` or below it. */
-export const isAtOrBelow = (at: Place, place: Place): boolean => wayTo(at).includes(place)
 /** From `/` down, and then by id: the order of ballots and of the rules that an answer names. */
 export const inPlaces = (rules: RuleRegisters['rules'], ids: Iterable<RowId>): readonly RowId[] =>
   [...new Set(ids)].map(id => ({ id, at: rules.get(id)?.at ?? ROOT })).map(r => ({ ...r, depth: depthOf(r.at) }))
     .sort((a, b) => a.depth - b.depth || (a.at === b.at ? 0 : a.at < b.at ? -1 : 1) || (a.id < b.id ? -1 : 1)).map(r => r.id)
-/** The lowest place that is at or above all of these. */
-export const lowestAbove = (places: readonly Place[]): Place => wayTo(places[0] ?? ROOT).findLast(at => places.every(place => isAtOrBelow(place, at))) ?? ROOT
 /** What a place is called where a grant names it. Null: `<topic> keys <group>`, which no grant names. */
 export function targetOf(at: Place): string | null {
   if (at === ROOT) return PAGE
@@ -40,6 +30,16 @@ export const placeAt = (target: string): Place => (target === topicTarget(ALL_BE
 export const placeOfDomain = (domain: string): Place => (domain === AUTHORITY_DOMAIN || domain === ROOT_TOPIC ? ROOT : domain === ALL_BELOW ? '*' : domain)
 /** The name that settings have for a place. */
 export const settingsAt = (place: Place): string => (place === '*' ? ALL_BELOW : place)
+/** What rights on the name of a binding are asked of. */
+export const targetOfName = (name: string): string => topicTarget(placeOfName(name))
+/**
+ * Every place whose rules are asked before another program goes to a name: its own, and of one that stands for many topics (`account/*`) each below it where rules hold for
+ * some of those, since their program changes, too. Not that of a topic with a program of its own, nor of what is in another domain: this name makes none there.
+ */
+export const placesOfName = (regs: Pick<AuthorityRegisters, 'ruleAt' | 'domainOf' | 'templateOf' | 'bindingOf'>, name: string): readonly Place[] => [
+  placeOfName(name),
+  ...[...regs.ruleAt.keys()].filter(at => isWithinName(at, name) && regs.domainOf(at) === regs.domainOf(name) && !(regs.templateOf(at) === name && regs.bindingOf(at) !== undefined)).sort(),
+]
 /** What is said at `at` or at the nearest place above it. */
 export function nearest<T>(said: ReadonlyMap<Place, T>, at: Place): T | undefined {
   const place = said.size === 0 ? undefined : wayTo(at).findLast(p => said.has(p))
@@ -79,10 +79,13 @@ export function fallbackOf({ id, at, may, to, ways, fixed }: RuleRow): Extract<A
 export interface Taken { readonly word: string; readonly target: string; readonly acts: readonly Held[] }
 type Of<R extends AuthorityAssertion['relation']> = Extract<AuthorityAssertion, { readonly relation: R }>
 /** A statement whose word doesn't follow from it alone has a sentence in place of a line: who judges it instead. */
-type Line<R extends AuthorityAssertion['relation']> = ((a: Of<R>, regs: AuthorityRegisters) => readonly Taken[]) | string
+type Line<R extends AuthorityAssertion['relation']> = ((a: Of<R>, regs: AuthorityRegisters, before: AuthorityRegisters) => readonly Taken[]) | string
 
 const take = (word: string, target: string, ...acts: readonly (Act | `${'registry' | 'words'}:${string}`)[]): Taken => ({ word, target, acts })
 const atPlace = (word: string, at: Place, ...acts: Parameters<typeof take>[2][]): readonly Taken[] => [take(word, targetOf(at) ?? PAGE, ...acts)]
+/** Another program for these names: at every place whose rules are asked. */
+const binding = (topics: readonly string[], regs: AuthorityRegisters, ...acts: readonly Act[]): readonly Taken[] =>
+  topics.flatMap(name => placesOfName(regs, name)).map(at => take('bind', topicTarget(at), ...acts))
 /** What a grant calls the topic that began a domain. */
 export const targetOfDomain = (domain: string): string => targetOf(placeOfDomain(domain))!
 
@@ -97,8 +100,8 @@ export const TAKES: { readonly [R in AuthorityAssertion['relation']]: Line<R> } 
     const parts = [...new Set(Object.entries(a).flatMap(([name, value]): SettingName[] => (value !== undefined && Object.hasOwn(PART_OF, name) ? [PART_OF[name]!] : [])))].sort()
     return parts.length === 0 && !isTemplate(a.topic) && regs.settings.has(templateAbove(a.topic)) ? [take('introduce', topicTarget(a.topic))] : [take('govern', targetOfDomain(a.topic), ...parts)]
   },
-  bind: a => a.topics.map(topic => take('bind', topicTarget(topic))),
-  rebind: a => (a.release === undefined ? a.topics.map(topic => take('bind', topicTarget(topic), 'rebind')) : a.topics.map(topic => take('write', topicTarget(topic)))),
+  bind: (a, _, before) => binding(a.topics, before),
+  rebind: (a, _, before) => (a.release === undefined ? binding(a.topics, before, 'rebind') : a.topics.map(name => take('write', targetOfName(name)))),
   release: a => [take('bind', `branch:${a.branch}`, 'release')],
   unrelease: a => [take('bind', `branch:${a.branch}`, 'release')],
   route: () => [take('govern', PAGE, 'route')],
@@ -138,8 +141,8 @@ export const TAKES: { readonly [R in AuthorityAssertion['relation']]: Line<R> } 
   withdraw_proposal: 'of its maker',
   law_commit: 'of a checker', law_show: 'of a checker, or a proof that anybody can show', law_convict: 'of enough checkers',
 }
-/** What `a` takes (`TAKES`), or null: that doesn't follow from it alone. */
-export function takenBy(a: AuthorityAssertion, regs: AuthorityRegisters): readonly Taken[] | null {
+/** What `a` takes (`TAKES`), or null: that doesn't follow from it alone. `before`: as it was before the entry, whose rules are the ones that are asked. */
+export function takenBy(a: AuthorityAssertion, regs: AuthorityRegisters, before = regs): readonly Taken[] | null {
   const line = TAKES[a.relation] as Line<AuthorityAssertion['relation']>
-  return typeof line === 'string' ? null : (line)(a, regs)
+  return typeof line === 'string' ? null : line(a, regs, before)
 }

@@ -34,6 +34,11 @@ import {
   ruleProblem,
   SIGNERS,
   governsItself,
+  depthOf,
+  isAtOrBelow,
+  lowestAbove,
+  placeOfName,
+  wayTo,
   type Place,
   type RoleDefinition,
   type RowId,
@@ -74,7 +79,7 @@ import {
 import type { SequenceChain } from './settled-sequence.js'
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './sequence-policies.js'
 import { workerOf, nextMembers, personOf, type MemberRegisters } from './authority-members.js'
-import { depthOf, inPlaces, isAtOrBelow, lowestAbove, nearest, ownOf, placeAt, placeOfDomain, rulesAt, rulesOnTheWay, sealedAt, takenBy, targetOf, wayTo, type Taken } from './authority-acts.js'
+import { inPlaces, nearest, ownOf, placeAt, placeOfDomain, placesOfName, rulesAt, rulesOnTheWay, sealedAt, settingsAt, takenBy, targetOf, type Taken } from './authority-acts.js'
 import { DEFAULT_GUEST_LIMITS, deviceSubjectOf, isProposable, principalOfSubject, SETTING_NAMES } from './authority-values.js'
 import { isSealedAt } from './log-session-rules.js'
 import { reliedAsks } from './authority-relies.js'
@@ -2185,7 +2190,7 @@ function queueProposal({ proposals, settings }: Pick<AuthorityRegisters, 'propos
   }
   const guest = proposal.guest === true
   atMost(guest ? MAX_GUEST_PROPOSALS : MAX_PROPOSALS, guest ? MAX_PROPOSALS_PER_GUEST : MAX_PROPOSALS_PER_ACCOUNT, p => p.at === proposal.at && (p.guest === true) === guest)
-  for (const above of wayTo(proposal.at).slice(0, -1)) atMost(settings.get(above)?.limits?.proposals ?? MAX_PROPOSALS_BELOW, Infinity, p => p.at !== above && isAtOrBelow(p.at, above))
+  for (const above of wayTo(proposal.at).slice(0, -1)) atMost(settings.get(settingsAt(above))?.limits?.proposals ?? MAX_PROPOSALS_BELOW, Infinity, p => p.at !== above && isAtOrBelow(p.at, above))
 }
 /** After this nobody can go on with a proposal. */
 const lapsesMs = (p: ProposalRegister): number => (p.passed === undefined ? p.expiresAtMs : p.passed.dueMs + MAX_PROPOSAL_TTL_MS)
@@ -2606,9 +2611,9 @@ export class AuthorityRegisters {
     return this.#claims.has(`name:${topic}`) || this.#claims.has(`from:${domain}/${topic}`) || this.#claims.has(`from-all:${domain}`)
   }
 
-  /** Whether a rule without ways holds back another program for the topic `name`. */
+  /** Whether a rule without ways holds back another program for `name`: a topic, or one like `account/*` that stands for many, of which one is enough. */
   isBindSealed(name: string): boolean {
-    return isSealedAt(this, 'rebind', name)
+    return placesOfName(this, name).some(at => isSealedAt(this, 'rebind', at))
   }
 
   /** The binding that names `name`: a topic, or `account/*`. One that a command made is in its template's (`templateOf`). */
@@ -3450,7 +3455,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   const next = regs.clone()
   /** One of these laws that isn't shown, for some of these topics, of the program with this hash, which goes by all that decides what it does, and not by its module alone. */
   const unshownLaw = (programHash: string, topics: readonly string[], laws: readonly string[] = []): AuthorityRejected | null => {
-    const law = laws.find(l => !topics.every(topic => lawShownAt(next, programHash, l, placeAt(topicTarget(topic)))))
+    const law = laws.find(l => !topics.every(topic => lawShownAt(next, programHash, l, placeOfName(topic))))
     return law === undefined ? null : reject('AUTHORITY_LAW_NOT_SHOWN', `program ${programHash} is not shown to keep law ${law}`)
   }
   next.timeMs = nowMs
@@ -3714,7 +3719,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   }
   /** The same for all that a statement takes by the one table (`authority-acts.ts`). */
   const takes = (a: Said, what: string): AuthorityRejected | null => {
-    for (const { word, target, acts } of takenBy(a, next)!) {
+    for (const { word, target, acts } of takenBy(a, next, regs)!) {
       const refused = need(word, target, what, acts)
       if (refused !== null) return refused
     }
@@ -4225,7 +4230,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           break
         }
         case 'bind': {
-          const held = next.bindingsOf(a.topics), place = lowestAbove(a.topics.map(t => placeAt(topicTarget(t))))
+          const held = next.bindingsOf(a.topics), place = lowestAbove(a.topics.map(placeOfName))
           const refused = takes(a, 'binding a program')
           if (refused !== null) return refused
           // They change together, so they share one history
@@ -4271,7 +4276,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
         case 'rebind': {
           // Judged by what the entry shows (`installRelease`)
           if (a.release !== undefined) break
-          const held = next.bindingsOf(a.topics), bound = held[0], place = lowestAbove(a.topics.map(t => placeAt(topicTarget(t))))
+          const held = next.bindingsOf(a.topics), bound = held[0], place = lowestAbove(a.topics.map(placeOfName))
           const refused = takes(a, 'binding a program')
           if (refused !== null) return refused
           if (bound === undefined) return reject('AUTHORITY_REBIND_UNBOUND', `${a.topics.join(', ')} is not bound`)
@@ -5087,7 +5092,8 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     if (line === undefined) return reject('AUTHORITY_RELEASE', `${names} follows no release line`)
     const refused = takes(a, 'a release')
     if (refused !== null) return refused
-    for (const t of a.topics) if (sealedAt(next, 'bind', placeAt(topicTarget(t)), ['rebind']) !== undefined) return reject('AUTHORITY_SEALED', `bind on ${t} is sealed`)
+    const sealed = a.topics.find(t => next.isBindSealed(t))
+    if (sealed !== undefined) return reject('AUTHORITY_SEALED', `bind on ${sealed} is sealed`)
     const { module, exportName, imports } = a, { withdrawn: _, ...stands } = line, withdrawn = release.withdrawn
     const programHash = bindingProgramHash({ ...bound, module, exportName, imports }), runs = programHash === bound.programHash
     // Two devices brought it: the second changes nothing

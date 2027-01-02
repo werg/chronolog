@@ -3,9 +3,9 @@
  * goes by as a source, and the topic where a release line stands. Whoever governs there could decide for it by another program, so a change of that ground takes
  * who governs the place that relies on it, too. All of it is read from the registers, and none is there for it.
  */
-import { agreesOf, governsItself, type Enough, type Place, type RowId, type RuleRow } from '@chronolog/authority'
+import { agreesOf, depthOf, governsItself, wayTo, type Enough, type Place, type RowId, type RuleRow } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
-import { depthOf, inPlaces, ownOf, rulesAt, rulesOnTheWay, targetOf, wayTo } from './authority-acts.js'
+import { inPlaces, ownOf, rulesAt, rulesOnTheWay, targetOf } from './authority-acts.js'
 import { givenAt, namesOf, votersOf } from './authority-voters.js'
 import { domainSourceKey, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
 import { equal } from './domain-records.js'

@@ -1374,21 +1374,6 @@ fn a_rule_has_one_form() {
     assert_eq!(read_rules(&nobody), None);
 }
 
-/// A key group and a branch stand below the topic that they are of.
-#[test]
-fn each_place_on_the_way_is_further_down() {
-    for (at, all) in [
-        ("shop keys 3f", vec!["/", "*", "shop", "shop keys 3f"]),
-        ("games/a branch main", vec!["/", "*", "games", "games/*", "games/a", "games/a branch main"]),
-        ("keys 3f", vec!["/", "keys 3f"]),
-    ] {
-        let found = way(at.as_bytes());
-        assert_eq!(found, all.iter().map(|p| p.as_bytes().to_vec()).collect::<Vec<_>>());
-        assert!(found.windows(2).all(|p| depth(&p[0]) < depth(&p[1]) && above(&p[0], &p[1]) && !above(&p[1], &p[0])), "{at}");
-    }
-    assert!(!above(b"shop/*", b"shop keys 3f") && !above(b"shop keys 3f", b"shop/x") && !above(b"keys 3f", b"shop keys 3f"));
-}
-
 // The indexes against a look at every place
 
 /// Numbers that are the same each time (xorshift).

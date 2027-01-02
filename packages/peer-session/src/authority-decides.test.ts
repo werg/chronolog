@@ -413,6 +413,19 @@ describe('a ballot for each rule', () => {
     const next = log.propose(cem, [gives('writer', 'g')]), last = log.propose(ben, [route('main')])
     expect([log.regs.proposals.has(next), log.regs.proposals.has(last), log.regs.proposals.has(above)]).toEqual([true, true, true])
   })
+
+  it('has as much room below all topics together as the settings of `/*` say', () => {
+    const open = (proposals?: number): number => {
+      const log = new Log()
+      for (const at of ['g', 'h']) log.rule({ of: [acct(ben), acct(cem)], need: 2 }, { at })
+      if (proposals !== undefined) log.regs.setSettings('/*', { limits: { proposals } })
+      const ids = ['g', 'h'].map(at => log.propose(ben, [gives('writer', at)]))
+      // The newest stays in any case
+      expect(log.regs.proposals.has(ids[1]!)).toBe(true)
+      return log.regs.proposals.size
+    }
+    expect([open(), open(2), open(1)]).toEqual([2, 2, 1])
+  })
 })
 
 describe('met by who signs one entry', () => {

@@ -6,16 +6,23 @@ import { describe, expect, it } from 'vitest'
 import { rulesAt } from './authority-acts.js'
 import { expectReplay, grant, page, START, type Page } from './authority-page.fixture.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
+import { readStatement } from './authority-relations.js'
 import { lawCommit, signLawClaim, signLawRefutation } from './laws.js'
 import { AuthorityRegisters, admitAs, historyRetentionOf, lawPolicyAt, lawShownAt, proposalIdOf, registryAt, signsAs, type AuthorityAssertion, type AuthorityGenesis } from './datalog-authority.js'
 import { agree, approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { programRef } from './program-bodies.js'
+import { placeOf } from '@chronolog/protocol'
 
 const DAY = 86_400_000, GAMES = 'topic:games'
 const rule = (at: Place, may: readonly Held[], ways: Rule['ways'], more: { readonly fixed?: true; readonly instead?: string } = {}): AuthorityAssertion => ruleStatement({ at, may, ways, ...more })
 const both = agree({ of: ['acct:ben', 'acct:cem'], need: 2 })
 const keeps = (at: Place, days: number): AuthorityAssertion => ({ relation: 'history_retention', at, retention: { keep: 'auto', minAgeMs: days * DAY } })
 const digest = (of: string): string => bytesToHex(sha256Sync(utf8(of)))
+
+const program = (text: string) => ({ module: programRef(utf8(text)), exportName: 'default', imports: {}, builtins: {}, initialState: null })
+/** A page that may bind such a program: a binding names an interpreter that its topic allows. */
+const NONE = { verifier: 'none', policy: 'none' } as const, RUNS: Partial<AuthorityGenesis> = { settings: { authority: { order: NONE }, '/': { order: NONE, allows: ['quickjs'] } } }
 
 /** Ben and Cem own `games` and have nothing above it. */
 function world(more: Partial<AuthorityGenesis> = {}) {
@@ -87,7 +94,67 @@ describe('a place that governs itself', () => {
   })
 })
 
+describe('a name that stands for many topics', () => {
+  /** The owner binds all of `names`, each alone. */
+  const bound = (...names: string[]) => {
+    const w = page(RUNS)
+    for (const name of names) w.ok(w.owner, [{ relation: 'bind', topics: [name], ...program('one') }])
+    const rebind = (name: string) => {
+      const { programHash, revision } = w.regs().bindingOf(name)!
+      return w.submit(w.owner, [{ relation: 'rebind', topics: [name], ...program('two'), from: { programHash, revision } }])
+    }
+    return { ...w, rebind }
+  }
+
+  it('gets no other program where that of one of these topics is sealed', () => {
+    const w = bound('account/*', 'shop')
+    w.ok(w.owner, [rule('account/7', ['rebind'], [])])
+    expect([w.regs().isBindSealed('account/*'), w.regs().isBindSealed('shop')]).toEqual([true, false])
+    expect(w.rebind('account/*')).toMatchObject(refused('AUTHORITY_SEALED'))
+    expect(w.rebind('shop').ok).toBe(true)
+    w.ok(w.owner, [{ relation: 'end', id: rulesAt(w.regs(), 'account/7')[0]!.id }])
+    expect(w.rebind('account/*').ok).toBe(true)
+  })
+
+  it('is bound for the first time only if the rules at each of these topics let it', () => {
+    const w = bound()
+    w.ok(w.owner, [rule('account/7', ['bind'], [])])
+    expect(w.submit(w.owner, [{ relation: 'bind', topics: ['account/*'], ...program('one') }])).toMatchObject(refused('AUTHORITY_SEALED'))
+  })
+
+  it('goes by every place above one of them too, and by none that is above others', () => {
+    for (const [at, holds] of [['totals', true], ['totals/*', true], ['totals/7', true], ['totals/7/*', true], ['totals/7/eur', true], ['totals/7/eur/x', false], ['total/7', false]] as const) {
+      const w = bound('totals/*/*')
+      w.ok(w.owner, [rule(at, ['rebind'], [])])
+      expect([at, w.rebind('totals/*/*').ok]).toEqual([at, !holds])
+    }
+  })
+
+  it('leaves out a topic that has a program of its own', () => {
+    const w = bound('account/7', 'account/*')
+    w.ok(w.owner, [rule('account/7', ['rebind'], [])])
+    expect([w.rebind('account/7'), w.rebind('account/*').ok]).toMatchObject([refused('AUTHORITY_SEALED'), true])
+  })
+
+  it('takes the word of whoever decides about one of them', () => {
+    const w = bound('account/*')
+    w.ok(w.owner, [...admitAs(createLogIdentity().id, null, 'ben'), ...admitAs(createLogIdentity().id, null, 'cem'), rule('account/7', ['bind'], [both])])
+    expect(w.rebind('account/*')).toMatchObject({ ...refused('AUTHORITY_RULE_ASKS'), rules: [rulesAt(w.regs(), 'account/7')[0]!.id] })
+  })
+})
+
 describe('a rule', () => {
+  it('stands at no name with more than one `*`: it would hold nothing back there', () => {
+    const w = world(RUNS)
+    expect(() => rule('money/*/*', ['rebind'], [])).toThrow('RULE_INVALID')
+    expect(readStatement('rule', { at: 'money/*/*', may: ['rebind'], ways: [] })).toBeNull()
+    expect(readStatement('grant', { subject: 'acct:ben', role: 'owner', target: 'topic:money/*/*' })).toBeNull()
+    // At the first one it holds for all that the name stands for
+    w.ok(w.owner, [{ relation: 'bind', topics: ['money/*/*'], ...program('one') }, rule('money/*', ['rebind'], [])])
+    expect(w.regs().isBindSealed('money/*/*')).toBe(true)
+    expect([placeOf('money/*/*', undefined), placeOf('money/*', undefined)]).toEqual(['topic:money/*', 'topic:money/*'])
+  })
+
   it('can be in the genesis, and holds from the first entry on', () => {
     const w = page({ rules: [{ at: '/', may: ['laws'], ways: [] }, { at: 'games', may: ['retention'], ways: [] }] })
     expect([...w.regs().rules.values()].map(({ id, at, by, author }) => [id, at, by, author])).toEqual([[rowIdOf(w.genesis.logId, 0), '/', null, w.owner.id], [rowIdOf(w.genesis.logId, 1), 'games', null, w.owner.id]])

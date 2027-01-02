@@ -90,6 +90,12 @@ describe('the rules that reach what a domain comes to', () => {
     expect([before, subjects(log, 'list')]).toEqual([['acct:ann', 'acct:ben'], ['acct:ann', 'acct:ben']])
   })
 
+  it('have those at one of the topics that a name stands for, and at what is above it', () => {
+    const log = new Log().act(owner, [{ relation: 'bind', topics: ['totals/*/*'], ...program(PROGRAM) }])
+    for (const at of ['totals/*', 'totals/7', 'totals/7/eur', 'totals/7/eur/x']) log.act(owner, [{ relation: 'rule', at, may: ['bind'], ways: [] }])
+    expect(log.of('/').rules.map(({ at }) => at)).toEqual(['totals/*', 'totals/7', 'totals/7/eur'])
+  })
+
   it('go by what is said nearest', () => {
     const log = new Log(), keeps = (at: string, days: number): AuthorityAssertion => ({ relation: 'history_retention', at, retention: { keep: 'auto', minAgeMs: days * DAY } })
     log.act(owner, [keeps('/', 3)]).act(owner, [keeps('games', 5)])

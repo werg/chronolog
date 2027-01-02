@@ -103,7 +103,7 @@ describe('what is said of a program that stays hidden', () => {
     expect(await says({ ...ask, among: [log] })).toBe('bound-code:proof')
   }, 60_000)
 
-  it.each(['/', 'money/*/*', 'money/a/b'])('sees a seal at %s, as `checkBinding` does', async at => {
+  it.each(['/', 'money/*', 'money/a/b'])('sees a seal at %s, as `checkBinding` does', async at => {
     const { binding } = await bound(code, 'money/a/b', at)
     expect(await says({ binding, among: null, topic: true })).toMatchObject({ topic: 'money/a/b', sealed: true })
   }, 60_000)

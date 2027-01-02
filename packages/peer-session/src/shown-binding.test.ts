@@ -105,7 +105,7 @@ describe('a binding shown outside its log', () => {
     expect(refusal(last, { ...want, sealed: true, unchangedSinceMs: then.sinceMs })).toBe('ok')
   }, 30_000)
 
-  it.each(['/', '*', 'money', 'money/*', 'money/*/*'])('sees a seal at %s', async at => {
+  it.each(['/', '*', 'money', 'money/*', 'money/a/*'])('sees a seal at %s', async at => {
     const { log, app, module, shows } = await page(), want = { log, topic: 'money/a/b' }
     expect(await app.session.bindTopic({ topic: 'money/a/b', module: await module(1), initialState: {} })).toMatchObject({ ok: true })
     expect(refusal(await shows('money/a/b'), { ...want, sealed: true })).toBe('BINDING_OPEN')
