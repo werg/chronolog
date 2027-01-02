@@ -2,6 +2,7 @@
 import './lib/contain-tmp.ts'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { readFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { chromium, firefox, webkit, type Page } from '@playwright/test'
@@ -29,10 +30,17 @@ const [page, approval] = await Promise.all(['page', 'window'].map(async name => 
 /** The page with a log, its Worker and what they load later, by path. */
 const logCode = new Map((await build({ ...bundle(), splitting: true, outdir: '/', entryPoints: ['log-page', 'log-worker'].map(name => `test/approval-window/${name}.ts`) }))
   .outputFiles.map(file => [file.path, file.text] as const))
+/** The engine that a Worker fetches to run a log's JavaScript programs, where the bundle looks for it, as an app has to serve it. */
+const engine = { path: '/wasm/quickjs.wasm', bytes: await readFile('packages/materializer/wasm/quickjs.wasm') }
 /** How often each server was asked for its page's code: a page whose headers forbid the frame doesn't come that far there. */
 const ran = new Map<Server, number>()
 const serve = async (script: string, body: string, headers: Record<string, string>, more = new Map<string, string>()): Promise<Server> => {
   const server = createServer((request, response) => {
+    if (request.url === engine.path) {
+      response.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'application/wasm' })
+      response.end(engine.bytes)
+      return
+    }
     const other = more.get(request.url!), code = request.url === '/code.js' || other !== undefined
     if (code) ran.set(server, (ran.get(server) ?? 0) + 1)
     response.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': code ? 'text/javascript' : 'text/html; charset=utf-8', ...(code ? {} : headers) })
