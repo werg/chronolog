@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { PAGE, type Enough, type RowId, type SignerChange } from '@chronolog/authority'
 import { can } from './authority-rights.js'
+import { approvalByProposal } from './approval-by-proposal.js'
 import { hexToBytes, principalOf, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
@@ -643,6 +644,74 @@ describe('who proposes', () => {
     for (const who of [ann, ben, cem]) expect(log.voice(who, id)).toBe('ok')
     log.wait(DAY)
     expect([log.carryOut(gus, id), log.fees]).toEqual(['ok', 4])
+    log.replays()
+  })
+
+  /** Two who only read, and may decide where a rule names them. */
+  const withReaders = () => {
+    const log = new Log(), [kim, lou] = some(2) as [LogPrincipalIdentity, LogPrincipalIdentity]
+    log.ok(ann, ...admitAs(kim.publicKeyHex, 'reader', 'kim')).ok(ann, ...admitAs(lou.publicKeyHex, 'reader', 'lou'))
+    return { log, kim, lou, zoe: () => [...log.regs.grants.values()].some(({ subject }) => subject === 'acct:zoe') }
+  }
+
+  it('has it done by one who said yes and may, where the rule gives them only a part of it', () => {
+    const { log, kim, zoe } = withReaders()
+    log.rule(two, { may: ['bind'] })
+    // The rule is about the program. That zoe writes takes somebody who may give it
+    const id = log.propose(kim, [log.fee(4), gives('writer', '/')])
+    expect([log.voice(ben, id), log.fees, log.voice(ann, id), log.fees, zoe()]).toEqual(['ok', undefined, 'ok', 4, true])
+    log.replays()
+  })
+
+  it('opens nothing that none of its voters could do, whoever else could', () => {
+    const { log, kim } = withReaders()
+    log.rule({ of: ['acct:kim', 'acct:lou'], need: 2 }, { may: ['bind'] })
+    // ann may give it, and counts by a rule, but by none that this takes
+    log.rule(two, { may: ['route'] })
+    expect(() => log.propose(kim, [log.fee(4), gives('writer', '/')])).toThrow('AUTHORITY_UNAUTHORIZED')
+    expect(log.regs.proposals.size).toBe(0)
+    log.propose(kim, [log.fee(4)])
+    expect(log.regs.proposals.size).toBe(1)
+  })
+
+  it('uses nobody\'s rights who didn\'t say yes, and they can take that back', () => {
+    const { log, kim, lou, zoe } = withReaders()
+    log.rule({ of: [acct(ann), 'acct:kim', 'acct:lou'], need: 2, waitMs: DAY }, { may: ['bind'] })
+    const id = log.propose(kim, [log.fee(4), gives('writer', '/')])
+    // Two are enough, and neither may do all of it
+    expect([log.voice(lou, id), log.voice(ann, id), log.voice(lou, id)]).toEqual(['AUTHORITY_UNAUTHORIZED', 'ok', 'ok'])
+    expect(log.regs.proposals.get(id)!.passed).toBeDefined()
+    expect([log.voice(ann, id, 'no'), log.regs.proposals.get(id)!.passed]).toEqual(['ok', undefined])
+    log.wait(DAY)
+    expect([log.carryOut(dan, id), log.fees]).toEqual(['AUTHORITY_UNAUTHORIZED', undefined])
+    expect([log.voice(ann, id), log.regs.proposals.get(id)!.passed!.dueMs]).toEqual(['ok', log.time + DAY])
+    log.wait(DAY)
+    expect([log.carryOut(dan, id), log.fees, zoe()]).toEqual(['ok', 4, true])
+    log.replays()
+  })
+
+  it('gives no voter the keyring of a proposer who has left', () => {
+    const log = new Log(), [ring] = some(1) as [LogPrincipalIdentity]
+    log.rule({ of: ['has:govern'], need: 2 }, { may: ['admit'] })
+    const id = log.propose(ben, [{ relation: 'admit', principalHex: ring.id, keyringScope: 'approval', hostHeld: false }])
+    log.ok(ben, { relation: 'revoke_device', principalHex: ben.id })
+    expect([log.voice(ann, id), log.voice(cem, id)]).toEqual(['ok', 'AUTHORITY_UNAUTHORIZED'])
+    expect([log.regs.keyringOwners.has(ring.id), log.regs.devices.has(ring.id)]).toEqual([false, false])
+  })
+})
+
+describe('what is shown of a vote', () => {
+  it('is what counts, with the voices that were handed on', () => {
+    const log = new Log(), [zoe] = some(1) as [LogPrincipalIdentity]
+    log.rule({ of: THREE, need: 3 }, { may: ['admit', 'enter'] })
+    expect(log.joins(zoe, 'zoe')).toBe('ok')
+    const id = log.propose(ann, [{ relation: 'approve_join', principalHex: zoe.id, role: 'reader' }])
+    const shown = () => approvalByProposal(authorityStateOf(log.rules, log.regs), zoe.id)
+    expect(shown()).toMatchObject({ proposalId: id, endorsements: 1, threshold: 3, missing: 2 })
+    expect(log.voice(ben, id, { for: voterName(log.logId, '/', acct(ann)) })).toBe('ok')
+    expect(shown()).toMatchObject({ endorsements: 2, missing: 1 })
+    // By the same count it is carried out
+    expect([log.voice(cem, id), log.regs.devices.has(zoe.id), shown()]).toEqual(['ok', true, null])
     log.replays()
   })
 })

@@ -476,11 +476,11 @@ longer time, and whatever gives an open one's role more. Taking something away i
 Whoever signs in with an organization is signed in: what `@signed-in` gets, the organization gets.
 
 **When only a decision lets a device in**, `approvalByProposal()` says so, to the waiting device about itself
-and to those who decide about any device. A proposal that only lets people in is carried out by its proposer or by any who agreed.
+and to those who decide about any device. A proposal is carried out in the name of its proposer or of one who said yes, whoever of them may ([How a proposal is decided](#how-a-proposal-is-decided)).
 
 | Code | When | With |
 |---|---|---|
-| `APPROVAL_BY_PROPOSAL` | A device waits, and its person would have a voice where every one waits, or a rule at `/` about `enter` or `admit` asks several | `accountId`, `proposalId` (null: nobody proposed it yet), `endorsements` (the voices so far), `threshold` and `missing` (null where the voices stand elsewhere) |
+| `APPROVAL_BY_PROPOSAL` | A device waits, and its person would have a voice where every one waits, or a rule at `/` about `enter` or `admit` asks several | `accountId`, `proposalId` (null: nobody proposed it yet), `endorsements` (the yeses that count now), `threshold` and `missing` (null where the voices stand elsewhere) |
 | `AUTHORITY_RULE_ASKS` | Somebody does alone what a rule asks others about. `app.decided(how => …)` proposes it in place of that | `rules` (their ids), `assertions`, and `together` where signatures of one entry would do |
 | `AUTHORITY_QUORUM_LOCKOUT` | Too few would be left to decide about `govern` at `/`: who count by a rule there and have a key that it takes. A person counts once, with all their devices and keyrings | |
 | `AUTHORITY_DEVICE_RETURNED` | An older device acts against one that came in through a keyring | The reason names the keyring's scope; `LogMember.returned` the keyring |
@@ -522,7 +522,7 @@ await app.rule({ at: '/', may: ['govern'], ways: [agree({ of: ['acct:ann', 'acct
 
 #### How a proposal is decided
 
-`app.decided(how => app.rebindTopic({ …, ...how }))` does a change, or proposes it where the rules ask for that. `app.propose(statements)` proposes at once. **Anybody who is let in may propose,** also what they couldn't do themselves.
+`app.decided(how => app.rebindTopic({ …, ...how }))` does a change, or proposes it where the rules ask for that. `app.propose(statements)` proposes at once. **Anybody who is let in may propose,** also what they couldn't do themselves, if somebody could who has a voice in it. It is done in the name of its proposer, or else of the one with the lowest id of those who said yes and may ([POWERS.md](POWERS.md) §5).
 
 - **A ballot for each rule.** A proposal opens one ballot for each rule that it has to meet and its proposer doesn't, eight at most. `voice(id, says)` is given once and counts in every ballot where the person does.
 - **Who can vote is fixed when the ballot opens.** Newcomers have no voice in it. Whoever is gone when it is carried counts no more, and the number needed stays. The last word of each counts, until it is carried out.

@@ -1,6 +1,6 @@
 /**
  * Who counts where enough of them have to agree (docs/POWERS.md §5, §6), and for whom a key speaks there. The rights module decides it (`voters.rs`): here it is asked
- * about a rule of the log, or one that isn't in force, and its answers get the names that the log has. Whether enough agree is counted in `authority-decides.ts`.
+ * about a rule of the log, or one that isn't in force, and its answers get the names that the log has. Whether enough agree is counted in `authority-counts.ts`.
  */
 import { accountSubject, agreesOf, type Enough, type RowId, type RuleRow } from '@chronolog/authority'
 import { keyParty, Rights, type Poll } from '@chronolog/authority/rights'

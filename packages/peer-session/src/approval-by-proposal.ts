@@ -1,5 +1,6 @@
 import { accountSubject, agreesOf, decidingOf, ENTERS, fewest, type Enough, type RuleRow } from '@chronolog/authority'
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
+import { standOf } from './authority-counts.js'
 import { authorityStateOf, rulesAsked, type AuthorityState } from './authority-rights.js'
 import { isUse } from './authority-rows.js'
 import { deviceSubjectOf } from './authority-values.js'
@@ -14,7 +15,7 @@ export interface ApprovalByProposal {
   readonly accountId: string | null
   /** The open proposal to let it in, once somebody made one. */
   readonly proposalId: string | null
-  /** How many said yes, have to, and are missing, by the rule that lacks most. */
+  /** How many yeses count now (`standOf`), have to, and are missing, by the rule that lacks most. */
   readonly endorsements: number
   /** Null: the voices stand in a domain of their own. */
   readonly threshold: number | null
@@ -75,15 +76,11 @@ function asked(state: AuthorityState, rule: RuleRow, comes: () => Comes, lacks: 
   return (holds && (need.missing ?? Infinity) > 1) || counts() ? [need] : []
 }
 /** What is missing in each ballot of a proposal that hasn't passed, by the way that lacks least. */
-function ballots({ regs }: AuthorityState, p: ProposalRegister, lacks: (enough: Enough, people: number, yes: number) => Lacks, hears: Hears): readonly Lacks[] {
-  return p.ballots.flatMap(({ rule: id, rolls }) => {
-    const rule = regs.rules.get(id)
-    const open = rule === undefined ? [] : agreesOf(rule).flatMap((enough, way) => {
-      const roll = rolls[way] ?? 0
-      if (typeof roll === 'number') return roll > 0 ? [ELSEWHERE] : []
-      return roll.length > 0 ? [lacks(enough, roll.length, roll.filter(who => Object.hasOwn(p.voices, who) && p.voices[who]!.says === 'yes').length)] : []
-    })
-    const need = open.length === 0 ? undefined : open.reduce(fewer)
-    return need !== undefined && hears(rule!, need) ? [need] : []
+function ballots(state: AuthorityState, p: ProposalRegister, lacks: (enough: Enough, people: number, yes: number) => Lacks, hears: Hears): readonly Lacks[] {
+  return p.ballots.flatMap(ballot => {
+    const open = standOf(state, p, ballot).map(({ enough, people, yes }) => lacks(enough, people, yes))
+    if (open.length === 0) return []
+    const need = open.reduce(fewer)
+    return hears(state.regs.rules.get(ballot.rule)!, need) ? [need] : []
   })
 }

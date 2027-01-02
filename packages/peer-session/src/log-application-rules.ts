@@ -1,4 +1,5 @@
 import { fallbackOf, rulesOnTheWay } from './authority-acts.js'
+import { standOf } from './authority-counts.js'
 import { rulesAsked, type AuthorityState } from './authority-rights.js'
 import { MAX_PROPOSAL_TTL_MS, PROPOSAL_TTL_MS, approverKey, oldestFirst, proposalIdOf, voterName, type AuthorityAssertion, type ProposalRegister } from './datalog-authority.js'
 import { beginning, type LogAuthorityWriter } from './log-application-authority.js'
@@ -13,7 +14,7 @@ import { ruleStatement, ruleWarnings, type RuleParams, type WhoDecides } from '.
 import type { ShownWithKeys, TopicOptions } from './log-session-types.js'
 import { withApproval, type DomainLogGenesis, type LogPrincipalIdentity, type LogSession } from './log-session.js'
 import { decisionTopic, outcomePath } from './votes-binding.js'
-import { agreesOf, decidingOf, fewest, rowIdOf, tally, voiceShard, wayTo, type Held, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
+import { agreesOf, decidingOf, fewest, rowIdOf, voiceShard, wayTo, type Held, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 
@@ -204,13 +205,11 @@ export class LogRules {
 
   /** Open proposals, oldest first: all, or those whose deciding place is `at`. */
   proposals({ at }: { readonly at?: Place } = {}): readonly LogProposal[] {
-    const regs = this.#session.authority?.latest().registers
-    if (regs === undefined) return []
+    const latest = this.#session.authority?.latest()
+    if (latest === undefined) return []
+    const { registers: regs, state } = latest
     return oldestFirst(regs.proposals, p => p.proposedAtMs).filter(([, p]) => at === undefined || p.at === at).map(([proposalId, p]) => ({ proposalId, ...p, ballots: p.ballots.map(ballot => ({
-      ...ballot, yes: Math.max(0, ...ballot.rolls.map(roll => (typeof roll === 'number' ? 0 : tally(new Map(roll.flatMap(who => {
-        const says = Object.hasOwn(p.voices, who) ? p.voices[who]!.says : undefined
-        return says === undefined ? [] : [[voterName(this.#parts.genesis.logId, ballot.at, who), says] as const]
-      }))).yes))),
+      ...ballot, yes: Math.max(0, ...standOf(state, p, ballot).map(({ yes }) => yes)),
     })) }))
   }
 
