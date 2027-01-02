@@ -1070,9 +1070,9 @@ describe('hosted log service', () => {
     // A new device of theirs
     expect(await service.selfAdmit(logId, join())).toMatchObject(refused)
     expect(await host.service.canReadLog(logId, phone.id)).toBe(false)
-    // Whoever doesn't read the log hears nothing of it
+    // Whoever doesn't read the log gets no words about it, only the code and what they themselves lack
     const stranger = await handIn(service, logId, { domain: 'authority', ...change(other) }) as { ok: false; code: string; reason: string }
-    expect(stranger).toEqual({ ok: false, code: stranger.code, reason: stranger.code })
+    expect(stranger).toMatchObject({ ok: false, code: stranger.code, reason: stranger.code })
     expect(JSON.stringify(await handIn(service, logId, { domain: 'authority', ...change() }))).not.toMatch(/agent:a1|standing/u)
     expect((await service.pullAfter(logId, 'authority', '', { reader: signHostRequest({ to: service.address, action: 'read', logId, body: null, issuedAtMs: Date.now(), signer: owner }) })).entries.filter(e => said(e.entry!).by === phone.id)).toEqual([])
     // Others go on, and so does this one once the host serves it again

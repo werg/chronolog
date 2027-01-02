@@ -209,8 +209,9 @@ describe('guardian recovery (Layer 3)', () => {
             expect(got).toBe(expected)
             if (expected === 'ok') {
               pending.delete(s.device)
+              // Without an account the identity is the key's powers, and it moves: whoever was recovered before holds it no more
+              if (!withAccount) { recovered.clear(); setter = devices[s.device]! }
               recovered.add(s.device)
-              if (!withAccount) setter = devices[s.device]!
             }
             break
           }
@@ -241,6 +242,8 @@ describe('guardian recovery (Layer 3)', () => {
       expect(replayed.rejected).toBe(0)
       expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(regs.toRecord()))
     }), { numRuns: 60, examples: [
+      // Recovered twice without an account: the second recovery takes the identity from the first
+      [false, [{ kind: 'request', device: 1, signIn: 'acct:owner' }, { kind: 'share', guardian: 0, device: 1 }, { kind: 'share', guardian: 2, device: 1 }, { kind: 'recover', set: 0, device: 0 }, { kind: 'share', guardian: 2, device: 0 }, { kind: 'request', device: 0, signIn: 'acct:owner' }, { kind: 'share', guardian: 0, device: 0 }, { kind: 'recover', set: 'current', device: 1 }, { kind: 'recover', set: 0, device: 0 }, { kind: 'recover', set: 'current', device: 0 }, { kind: 'share', guardian: 0, device: 0 }]],
       // After recovery without an account, the new key says who the guardians are
       [false, [{ kind: 'share', guardian: 0, device: 0 }, { kind: 'share', guardian: 0, device: 0 }, { kind: 'tick', dt: 0 }, { kind: 'share', guardian: 2, device: 0 }, { kind: 'request', device: 0, signIn: 'acct:owner' }, { kind: 'recover', set: 'current', device: 0 }, { kind: 'replace', set: null }, { kind: 'share', guardian: 0, device: 0 }]],
     ] })
