@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { bytesToHex, type CborValue, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { createInProcessSandbox } from '@chronolog/materializer'
-import { authorityRoot, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
+import { admitAs, authorityRoot, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { canonicalJson } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, beforeAll, expect, it } from 'vitest'
@@ -12,7 +12,6 @@ import type { LogCheckpointBase } from '../../peer-session/src/log-session-check
 import { afterPresence, afterStanding, askedAt, ownNumber, presenceOf, type PresentVoters, type Validators } from '../../peer-session/src/member-draw.js'
 import { nextCall, VOTING_PERIODS } from '../../peer-session/src/periods.js'
 import { preloadStateTree } from '../../state-tree/src/index.js'
-import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /**
  * A group is drawn by the seed of the log's own members (docs/PRIVATE_COMPUTE_PHASE2-4.md §6.3). The program `groups` as it is built, on a log of six devices: the seeds are those of `member-draw.ts`, they stand in the registers of an
