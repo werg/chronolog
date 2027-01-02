@@ -364,6 +364,26 @@ describe('one person\'s devices', () => {
   }, 180_000)
 })
 
+describe('a keyring whose secret the host has too, enrolled by an approver', () => {
+  it('goes like any key: whoever may admit removes it, approver or not', async () => {
+    const p = await page({ approvers: GROUP })
+    const host = createLogIdentity(), own = createLogIdentity()
+    const must = async (enrolled: Promise<unknown>) => {
+      const refused = await enrolled.catch((e: unknown) => e)
+      if (asksRules(refused)) expect((await p.a.propose(refused.assertions)).applied).toBe(true)
+    }
+    await must(p.a.enrollKeyring(host, { scope: 'central', role: 'reader' }))
+    await must(p.a.enrollKeyring(own, { scope: 'approval', role: 'reader', hostHeld: false }))
+    await p.c.sync()
+    // Cem may admit and approves nothing: the passkey keyring speaks for Ada, and the host's keyring for nobody
+    expect(await codeOf(p.c.removeDevice(own.publicKeyHex))).toBe('AUTHORITY_RULE_ASKS')
+    expect(await codeOf(p.c.removeDevice(host.publicKeyHex))).toBe('done')
+    await p.a.sync()
+    expect(p.a.members().map(m => m.principalHex)).not.toContain(host.id)
+    await p.close()
+  }, 180_000)
+})
+
 describe('a keyring that manages the page for its person, whose secret no host has', () => {
   const homePage = async (options: Parameters<typeof page>[0]) => {
     const p = await page(options)

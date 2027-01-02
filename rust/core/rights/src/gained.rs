@@ -974,7 +974,9 @@ impl Judge<'_> {
             // A person counts once, whichever key speaks: a key that goes takes no voice away but the one by which a rule names it, and one that is made theirs
             // has one. A keyring that they make themselves is no more than they are, and one that only brings them back says nothing anywhere
             let passed = matches!(who, Who::Key(_)) && was.voice != is.voice;
-            let keyring = new.flags & KEYRING != 0 && new.whose.is_some();
+            // One that goes is still what it was: neither its person nor its mark stays on what is left of it
+            let (ring, going) = if new.flags & GONE == 0 { (&new, false) } else { (&old, true) };
+            let keyring = ring.flags & KEYRING != 0 && ring.whose.is_some();
             let confirmed = self.me.flags & UNCONFIRMED == 0;
             // Everybody may leave, and take back a key or a keyring of their own; so may that key itself. Whether there are enough without them is looked at
             // at the end
@@ -1002,7 +1004,8 @@ impl Judge<'_> {
                             None => seen.counted(&self.before, whom, &place),
                         };
                         let (a, b) = (until(&was), until(&is));
-                        let silent = passed && keyring && (new.flags & KEPT != 0 || (new.flags & PASSKEY == 0 && agree.keys & BY_CODE == 0 && is.named(whom) < at));
+                        let named = if going { was.named(whom) } else { is.named(whom) };
+                        let silent = passed && keyring && (ring.flags & KEPT != 0 || (ring.flags & PASSKEY == 0 && agree.keys & BY_CODE == 0 && named < at));
                         // In or out: one voice less is a majority for others, and one that is missing blocks a vote
                         !(silent || untaken && b <= a) && (b >= at || a >= at) && (a != b || passed) && !(leaves && b < a)
                     };
