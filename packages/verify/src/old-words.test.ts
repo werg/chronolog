@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { oldWords } from './old-words.js'
@@ -32,7 +32,7 @@ const ON_PURPOSE: Readonly<Record<string, readonly string[]>> = {
 function written(): Map<string, string> {
   const files = new Map<string, string>()
   const take = (path: string): void => {
-    const name = relative(REPOSITORY, path)
+    const name = relative(REPOSITORY, path).split(sep).join('/')
     if (/\.(?:[mc]?[jt]s|tsx|md)$/u.test(name) && !/\/old-words(?:\.test)?\.ts$/u.test(name)) files.set(name, readFileSync(path, 'utf8'))
   }
   const walk = (folder: string): void => {
