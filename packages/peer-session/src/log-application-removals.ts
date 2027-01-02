@@ -23,11 +23,11 @@ export interface OwnRemoval extends RemovedKey {
 export interface LogRemovalsParts {
   readonly session: LogSession
   readonly identity: LogPrincipalIdentity
-  readonly authority: Pick<LogAuthorityWriter, 'say'>
-  readonly delivery: Pick<LogKeyDelivery, 'handOnKeys' | 'tendSeat'>
-  readonly groups: Pick<LogGroupKeys, 'keyTime' | 'mayStart' | 'startEpochs'>
-  readonly rights: Pick<LogRights, 'authorityGenesis'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
+  readonly authority: Pick<LogAuthorityWriter, 'say_'>
+  readonly delivery: Pick<LogKeyDelivery, 'handOnKeys_' | 'tendSeat_'>
+  readonly groups: Pick<LogGroupKeys, 'keyTime_' | 'mayStart_' | 'startEpochs_'>
+  readonly rights: Pick<LogRights, 'authorityGenesis_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
 }
 
 /** Who goes: devices, people, keyrings and the keys of jobs, each with new keys for the groups they read. */
@@ -58,8 +58,8 @@ export class LogRemovals {
    */
   async setResponsible(job: string, person: string | null): Promise<void> {
     const say: AuthorityAssertion = { relation: 'responsible', job, ...(person !== null ? { person } : {}) }
-    await (this.#session.authority !== null && this.#takesOut(say).length > 0 ? this.remove(say) : this.#parts.authority.say([say]))
-    await this.#parts.delivery.handOnKeys()
+    await (this.#session.authority !== null && this.#takesOut(say).length > 0 ? this.remove_(say) : this.#parts.authority.say_([say]))
+    await this.#parts.delivery.handOnKeys_()
   }
 
   /**
@@ -68,8 +68,8 @@ export class LogRemovals {
    */
   async acceptJob(job: string, offer: { readonly keyHex: string; readonly signatureHex: string }): Promise<void> {
     const say: AuthorityAssertion = { relation: 'accept', job, ...offer }
-    await (this.#session.authority !== null && this.#takesOut(say).length > 0 ? this.remove(say) : this.#parts.authority.say([say]))
-    await this.#parts.delivery.handOnKeys()
+    await (this.#session.authority !== null && this.#takesOut(say).length > 0 ? this.remove_(say) : this.#parts.authority.say_([say]))
+    await this.#parts.delivery.handOnKeys_()
   }
 
   /**
@@ -93,37 +93,37 @@ export class LogRemovals {
    * device knowing of them is out too: an approval signed before and shown only later does not count.
    */
   async revokeKeyring(principalHex: string): Promise<void> {
-    await this.remove(this.takesBack(principalHex, true))
+    await this.remove_(this.takesBack_(principalHex, true))
   }
 
   /** The entry that takes a keyring back. `keep`: with whom this device knows it let in; else they go, too. */
-  takesBack(principalHex: string, keep: boolean): AuthorityAssertion {
+  takesBack_(principalHex: string, keep: boolean): AuthorityAssertion {
     const known = keep ? cameInThrough(this.#session.authority?.latest().registers.returned ?? new Map(), principalOf(principalHex)) : []
     return { relation: 'revoke_keyring', principalHex: principalOf(principalHex), keeps: [...known].sort() }
   }
 
-  async remove(removal: AuthorityAssertion, added = NO_ONE): Promise<void> {
+  async remove_(removal: AuthorityAssertion, added = NO_ONE): Promise<void> {
     if (this.#session.authority === null) throw new Error('SESSION_NOT_SYNCED')
-    const keys = this.goneBy(removal)
-    await this.#parts.groups.startEpochs(this.keyedWithout(keys), { removed: keys, before: [removal], added })
+    const keys = this.goneBy_(removal)
+    await this.#parts.groups.startEpochs_(this.keyedWithout_(keys), { removed: keys, before: [removal], added })
     // A device of this person's own took their secret with it
-    await this.#parts.delivery.tendSeat()
+    await this.#parts.delivery.tendSeat_()
   }
 
   /** Whom `removal` takes out by what this device knows. Who takes a keyring back stays, though it came in by it. */
-  goneBy(removal: AuthorityAssertion): ReadonlySet<PrincipalId> {
+  goneBy_(removal: AuthorityAssertion): ReadonlySet<PrincipalId> {
     const gone = new Set<PrincipalId>(this.#takesOut(removal))
     if (removal.relation === 'revoke_keyring') gone.delete(this.#parts.identity.id)
     return gone
   }
 
   /**
-   * The groups that need a new key in the same fact that takes `keys` out: each that this device may start one of (`LogGroupKeys.mayStart`). One that
+   * The groups that need a new key in the same fact that takes `keys` out: each that this device may start one of (`LogGroupKeys.mayStart_`). One that
    * it cannot key stays marked stale until an entitled admitter rotates it.
    */
-  keyedWithout(keys: ReadonlySet<PrincipalId>): string[] {
+  keyedWithout_(keys: ReadonlySet<PrincipalId>): string[] {
     const at = this.#session.authority!.latest()
-    return [...at.registers.groups].filter(([group]) => (!isCircle(group) || [...keys].some(key => inCircle(at.registers, group, key))) && capable(this.#parts.rights.authorityGenesis, at.registers, this.#parts.identity.id, 'courier', `keys:${group}`, this.#parts.groups.keyTime(at)) && this.#parts.groups.mayStart(group)).map(([group]) => group)
+    return [...at.registers.groups].filter(([group]) => (!isCircle(group) || [...keys].some(key => inCircle(at.registers, group, key))) && capable(this.#parts.rights.authorityGenesis_, at.registers, this.#parts.identity.id, 'courier', `keys:${group}`, this.#parts.groups.keyTime_(at)) && this.#parts.groups.mayStart_(group)).map(([group]) => group)
   }
 
   /** Whom an assertion takes out, by what this device knows now: the devices and keyrings, or those who leave a circle. */
@@ -152,17 +152,17 @@ export class LogRemovals {
    * The changes made here that came too late are said again, with today's date and new keys (`LogSession.lateChanges`). What somebody has
    * changed since stays as it is, and what the rules no longer let this device do isn't done: its person finds both in `ownChanges`.
    */
-  renewChanges(): Promise<void> {
+  renewChanges_(): Promise<void> {
     return this.#renewing ??= (async () => {
       for (const { id, says, groups, moot, shown } of this.#session.lateChanges()) {
         const again = { insteadOf: id, ...(shown === undefined ? {} : { shown }) }
         if (says.length + groups.length === 0) { await this.#session.refuseChange(id, moot); continue }
         const gone = new Set(says.flatMap(a => this.#takesOut(a)))
         // A group that this device can't key any more stays marked stale for one who can
-        const keyed = new Set([...groups.filter(group => this.#parts.groups.mayStart(group)), ...(says.some(a => a.relation !== 'circle') && gone.size > 0 ? this.keyedWithout(gone) : [])])
+        const keyed = new Set([...groups.filter(group => this.#parts.groups.mayStart_(group)), ...(says.some(a => a.relation !== 'circle') && gone.size > 0 ? this.keyedWithout_(gone) : [])])
         try {
-          if (gone.has(this.#parts.identity.id)) await this.#parts.authority.say(says, again)
-          else await this.#parts.groups.startEpochs([...keyed], { removed: gone, before: says, added: new Set(says.flatMap(a => a.relation === 'circle' ? [...a.keepers, ...a.members] : [])), ...again })
+          if (gone.has(this.#parts.identity.id)) await this.#parts.authority.say_(says, again)
+          else await this.#parts.groups.startEpochs_([...keyed], { removed: gone, before: says, added: new Set(says.flatMap(a => a.relation === 'circle' ? [...a.keepers, ...a.members] : [])), ...again })
         } catch (err) {
           if (!(err instanceof ChangeRefused)) throw err
           await this.#session.refuseChange(id, { code: err.code, reason: err.reason })
@@ -177,7 +177,7 @@ export class LogRemovals {
   ownChanges(): readonly OwnChange[] { return this.#session.ownChanges() }
 
   /** The person has seen that a change of theirs has no effect: `ownChanges` no longer names it. */
-  async dismissChange(id: string): Promise<void> { await this.#session.dismissChange(id); this.#parts.status.emit() }
+  async dismissChange(id: string): Promise<void> { await this.#session.dismissChange(id); this.#parts.status.emit_() }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

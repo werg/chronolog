@@ -21,14 +21,14 @@ export interface LogVotingParts {
   readonly clock: () => number
   readonly due: DueWork
   readonly intervalMs: number
-  readonly delivery: Pick<LogKeyDelivery, 'deliverNow' | 'ensureWrapKey' | 'lookLater'>
-  readonly groups: Pick<LogGroupKeys, 'rotateStale'>
-  readonly peers: Pick<LogPeers, 'linkCount'>
-  readonly publishing: Pick<LogCheckpointPublishing, 'scheduleDue'>
-  readonly removals: Pick<LogRemovals, 'renewChanges'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
-  readonly stream: Pick<LogSignalStream, 'pushed'>
-  readonly sync: Pick<LogSync, 'error' | 'failed' | 'kick' | 'moved' | 'running'>
+  readonly delivery: Pick<LogKeyDelivery, 'deliverNow_' | 'ensureWrapKey_' | 'lookLater_'>
+  readonly groups: Pick<LogGroupKeys, 'rotateStale_'>
+  readonly peers: Pick<LogPeers, 'linkCount_'>
+  readonly publishing: Pick<LogCheckpointPublishing, 'scheduleDue_'>
+  readonly removals: Pick<LogRemovals, 'renewChanges_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
+  readonly stream: Pick<LogSignalStream, 'pushed_'>
+  readonly sync: Pick<LogSync, 'error_' | 'failed_' | 'kick_' | 'moved_' | 'running_'>
 }
 
 /** When this device gives its votes and batches: through the service, and over links where that gives no answer. */
@@ -47,7 +47,7 @@ export class LogVoting {
   /** Whether this device votes from the next period on, where members vote while they are there (`LogSession.validates`). An app decides it by its battery and connection, say. */
   validate(on: boolean): void {
     this.#session.validates = on
-    this.scheduleDue()
+    this.scheduleDue_()
   }
 
   /**
@@ -56,7 +56,7 @@ export class LogVoting {
    * (`LogSession.nextVoteDueAt`). One already overdue retries backing off, so a vote that
    * cannot be signed never spins syncs.
    */
-  scheduleDue(): void {
+  scheduleDue_(): void {
     const due = this.#session.signsFinality ? this.#session.nextVoteDueAt() : null
     if (due === null) {
       this.#parts.due.drop('votes')
@@ -73,24 +73,24 @@ export class LogVoting {
   /** Give the votes that are due now. A device that the service tells of every change has nothing to ask it before: the votes go out by themselves. Any other syncs, which gives them too. */
   async #giveVotes(): Promise<void> {
     if (this.#parts.life.closed) return
-    if (this.#silentSinceMs !== null && this.#aloneIn() <= 0) { await this.#voteOnLinks(); this.scheduleDue(); return }
-    if (!this.#parts.stream.pushed || !this.#session.online || this.#parts.sync.running !== null || this.#parts.sync.error !== null || this.#session.outside !== null) { this.#parts.sync.kick(0); return }
+    if (this.#silentSinceMs !== null && this.#aloneIn() <= 0) { await this.#voteOnLinks(); this.scheduleDue_(); return }
+    if (!this.#parts.stream.pushed_ || !this.#session.online || this.#parts.sync.running_ !== null || this.#parts.sync.error_ !== null || this.#session.outside !== null) { this.#parts.sync.kick_(0); return }
     await this.#publishVotes()
     if (this.#parts.life.closed) return
-    this.#parts.status.emit()
-    this.scheduleDue()
-    this.#parts.publishing.scheduleDue()
+    this.#parts.status.emit_()
+    this.scheduleDue_()
+    this.#parts.publishing.scheduleDue_()
   }
 
   #lookingAtVotes = false
 
   /** Entries came, by whichever way: a voter lists and closes them soon. */
-  entriesCame(): void {
+  entriesCame_(): void {
     if (this.#lookingAtVotes || this.#parts.intervalMs === 0) return
     this.#lookingAtVotes = true
     queueMicrotask(() => {
       this.#lookingAtVotes = false
-      if (!this.#parts.life.closed && this.#session.signsFinality) this.scheduleDue()
+      if (!this.#parts.life.closed && this.#session.signsFinality) this.scheduleDue_()
     })
   }
 
@@ -113,12 +113,12 @@ export class LogVoting {
     this.#given.set(domain, owed.head)
     this.#parts.due.in(`batch ${owed.head}`, Math.min(owed.member, 10) * 100, () => {
       // The sync under way may give it
-      void (this.#parts.sync.running ?? Promise.resolve()).then(() => { if (!this.#parts.life.closed && this.#session.owedCertificate(domain) !== null) this.#parts.sync.kick(0) }, () => undefined)
+      void (this.#parts.sync.running_ ?? Promise.resolve()).then(() => { if (!this.#parts.life.closed && this.#session.owedCertificate(domain) !== null) this.#parts.sync.kick_(0) }, () => undefined)
     })
   }
 
   /** How soon the log's voters answer whoever waits for an entry (null: nothing here is ever final). */
-  quietMs(): number | null {
+  quietMs_(): number | null {
     let out: number | null = null
     for (const d of this.#session.peerDomains().map(x => x.domain)) {
       const { policy, sequence } = this.#session.finality(d)
@@ -131,7 +131,7 @@ export class LogVoting {
   /** Since when the service has given no answer, by the first of the tries that failed since the last one it gave; null: it answers. */
   #silentSinceMs: number | null = null
 
-  noteSilent(): void { this.#silentSinceMs ??= this.#parts.clock() }
+  noteSilent_(): void { this.#silentSinceMs ??= this.#parts.clock() }
 
   /**
    * In how many ms those who sign may go on without the service. Others may have given it entries that this device hasn't got:
@@ -140,16 +140,16 @@ export class LogVoting {
   #aloneIn(): number { return this.#session.host !== null ? (this.#silentSinceMs ?? this.#parts.clock()) + SERVICE_SILENT_MS - this.#parts.clock() : 0 }
 
   /** What a sync does beside asking the service, where that gives no answer. Those linked to this device have it at once; with nobody linked it all waits for the service. */
-  async onLinks(inTurnOnly: boolean): Promise<void> {
-    if (this.#parts.life.closed || this.#session.authority === null || this.#parts.peers.linkCount === 0) return
+  async onLinks_(inTurnOnly: boolean): Promise<void> {
+    if (this.#parts.life.closed || this.#session.authority === null || this.#parts.peers.linkCount_ === 0) return
     try {
-      await this.#parts.removals.renewChanges()
-      await this.#parts.delivery.ensureWrapKey()
+      await this.#parts.removals.renewChanges_()
+      await this.#parts.delivery.ensureWrapKey_()
       const lookedMs = Date.now()
-      await this.#parts.groups.rotateStale(inTurnOnly)
-      await this.#parts.delivery.deliverNow(null, false, inTurnOnly)
-      if (inTurnOnly) this.#parts.delivery.lookLater(lookedMs)
-    } catch (err) { if (!this.#parts.life.closed) this.#parts.sync.failed(err) }
+      await this.#parts.groups.rotateStale_(inTurnOnly)
+      await this.#parts.delivery.deliverNow_(null, false, inTurnOnly)
+      if (inTurnOnly) this.#parts.delivery.lookLater_(lookedMs)
+    } catch (err) { if (!this.#parts.life.closed) this.#parts.sync.failed_(err) }
     await this.#voteOnLinks()
   }
 
@@ -162,28 +162,28 @@ export class LogVoting {
   }
 
   async #publishVotes(): Promise<void> {
-    try { await this.#session.publishVotes(); await this.#session.publishBatches() } catch (err) { if (!this.#parts.life.closed) this.#parts.sync.failed(err) }
+    try { await this.#session.publishVotes(); await this.#session.publishBatches() } catch (err) { if (!this.#parts.life.closed) this.#parts.sync.failed_(err) }
   }
 
   /** Hear who waits for a closing, and of the batches that this device takes part in. */
-  listen(): void {
+  listen_(): void {
     const life = this.#parts.life
-    this.#detachAsk = this.#session.onAsk(() => { if (!life.closed) this.scheduleDue() })
+    this.#detachAsk = this.#session.onAsk(() => { if (!life.closed) this.scheduleDue_() })
     if (this.#parts.intervalMs > 0) this.#detachSequence = this.#session.onSequence((domain, why) => {
       this.#giveCertificate(domain)
-      if (why === 'content' && !life.closed) this.scheduleDue()
-      if (!life.closed && this.#session.offersDue()) this.#parts.sync.moved()
+      if (why === 'content' && !life.closed) this.scheduleDue_()
+      if (!life.closed && this.#session.offersDue()) this.#parts.sync.moved_()
     })
   }
 
-  close(): void {
+  close_(): void {
     this.#detachAsk?.()
     this.#detachSequence?.()
   }
 
   /** Whether the service gave no answer to the last try. */
-  get silent(): boolean { return this.#silentSinceMs !== null }
-  noteAnswer(): void { this.#silentSinceMs = null }
+  get silent_(): boolean { return this.#silentSinceMs !== null }
+  noteAnswer_(): void { this.#silentSinceMs = null }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

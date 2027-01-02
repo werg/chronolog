@@ -12,7 +12,7 @@ export interface LogOutboxParts {
   readonly app: LogApplicationSession
   readonly life: LogLife
   readonly due: DueWork
-  readonly status: Pick<LogStatusFeed, 'emit'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
 }
 
 /** Messages between domains of this log: delivered and acknowledged after a sync (`outbox-courier.ts`). */
@@ -26,10 +26,10 @@ export class LogOutbox {
   #outboxRunning = false
 
   #lastOutboxError: string | null = null
-  get lastError(): string | null { return this.#lastOutboxError }
+  get lastError_(): string | null { return this.#lastOutboxError }
 
   /** Schedule stampede-free intra-log outbox delivery & lazy GC ack (0 work when `out` is empty). */
-  schedule(): void {
+  schedule_(): void {
     if (this.#parts.life.closed || this.#outboxRunning) return
     const plan = hasPendingOutbox(this.#parts.app)
     if (!plan.ownDue && plan.otherDelayMs === null && !plan.ackDue) return
@@ -51,10 +51,10 @@ export class LogOutbox {
       this.#lastOutboxError = err instanceof Error ? err.message : String(err)
     } finally {
       this.#outboxRunning = false
-      if (this.#lastOutboxError !== prevErr) this.#parts.status.emit()
+      if (this.#lastOutboxError !== prevErr) this.#parts.status.emit_()
       // Nothing went: no signed state shows the rows yet, or it failed. The next sync looks again, or this does where none comes
-      if (moved) this.schedule()
-      else this.#parts.due.in('outbox', OUTBOX_AGAIN_MS, () => { this.schedule() })
+      if (moved) this.schedule_()
+      else this.#parts.due.in('outbox', OUTBOX_AGAIN_MS, () => { this.schedule_() })
     }
   }
 }

@@ -129,7 +129,7 @@ export class LogViews {
     const open = { released: false }
     let events: readonly LogEvent[] | null = null
     const eventsOf = (): readonly LogEvent[] => (events ??= foldedEvents([...snapshot.domains.keys()].flatMap(d => this.#session.foldedCommands(snapshot, d))))
-    return Object.assign(this.placeView(snapshot, revision, {
+    return Object.assign(this.placeView_(snapshot, revision, {
       cas: this.#parts.cas, query: (topic, input) => this.#session.queryAtSnapshot(snapshot, topic, input), needOf: (topic, command) => this.#session.needAtSnapshot(snapshot, topic, command),
       finalThroughMs: domain => snapshot.domains.get(domain)?.evidence.ordering.finalThroughMs ?? null, atMs,
     }, open), {
@@ -158,7 +158,7 @@ export class LogViews {
   }
 
   /** `atMs`: the moment of the log's authority that the snapshot goes by, if that isn't the newest. */
-  placeView(snapshot: StateSnapshot, revision: LogRevision, { cas, query, needOf, finalThroughMs, atMs = Number.MAX_SAFE_INTEGER }: {
+  placeView_(snapshot: StateSnapshot, revision: LogRevision, { cas, query, needOf, finalThroughMs, atMs = Number.MAX_SAFE_INTEGER }: {
     readonly cas: ContentAddressedStore
     readonly query: (topic: string, input: unknown) => Promise<unknown>
     readonly needOf: (topic: string, command: string) => Promise<string | null>
@@ -320,7 +320,7 @@ export class LogViews {
   }
 
   /** The state of these domains changed: tell who listens. */
-  changed(domains: readonly string[], source: LogChangeSource): void {
+  changed_(domains: readonly string[], source: LogChangeSource): void {
     const topics = new Set<string>()
     for (const d of domains) this.#observe(d, topics)
     this.#revision += 1
@@ -338,7 +338,7 @@ export class LogViews {
     }
   }
 
-  close(): void { this.#sqlJoinCache?.close() }
+  close_(): void { this.#sqlJoinCache?.close() }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

@@ -34,19 +34,19 @@ const READ_AHEAD_SCAN_NODES = 512
 /** What `SessionReads` uses of the session. */
 export interface SessionReadsParts extends Pick<SessionBase, 'entries' | 'modulePrograms' | 'now' | 'states' | 'votes'> {
   readonly host: Pick<SessionHost, 'host'>
-  readonly idle: Pick<SessionIdle, 'requested'>
+  readonly idle: Pick<SessionIdle, 'requested_'>
   readonly content: Pick<SessionContent, 'fetchContent'>
-  readonly batches: Pick<SessionBatchReads, 'batchCalls'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly bases: Pick<SessionBases, 'arrived' | 'arriving'>
-  readonly roots: Pick<SessionRoots, 'computeCommitmentParts'>
+  readonly batches: Pick<SessionBatchReads, 'batchCalls_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly bases: Pick<SessionBases, 'arrived' | 'arriving_'>
+  readonly roots: Pick<SessionRoots, 'computeCommitmentParts_'>
   readonly judging: Pick<SessionJudging, 'contentGone'>
   readonly status: Pick<SessionStatus, 'factStatus' | 'readEvidence'>
-  readonly work: Pick<SessionFoldWork, 'fetchBeside' | 'readAheadWindow'>
-  readonly folding: Pick<SessionFolding, 'settledEngines' | 'shownFolds'>
-  readonly refolding: Pick<SessionRefolding, 'deferredFoldDomains' | 'flushDeferredFolds'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines' | 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen'>
+  readonly work: Pick<SessionFoldWork, 'fetchBeside_' | 'readAheadWindow_'>
+  readonly folding: Pick<SessionFolding, 'settledEngines_' | 'shownFolds_'>
+  readonly refolding: Pick<SessionRefolding, 'deferredFoldDomains_' | 'flushDeferredFolds'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_'>
 }
 
 /** Reading the current state: topics, snapshots, queries and results. */
@@ -65,7 +65,7 @@ export class SessionReads {
     const out: LogPreview[] = [], asked = filter.domain === undefined ? undefined : this.#parts.domains.domainOf(filter.domain)
     for (const [domain, facts] of this.#parts.entries.known) {
       if (domain === AUTHORITY_DOMAIN || (asked !== undefined && domain !== asked)) continue
-      if (domainLabel(this.#parts.domains.specs.get(domain)) !== 'public') continue
+      if (domainLabel(this.#parts.domains.specs_.get(domain)) !== 'public') continue
       const shown = (factId: string) => this.#parts.status.factStatus(domain, factId) !== 'refused' && !this.#parts.judging.contentGone(domain, factId)
       const listed = new Set<string>()
       for (const [factId, entry] of facts) {
@@ -96,25 +96,25 @@ export class SessionReads {
 
   /** Enumerate active bindings without allocating or pinning a snapshot. */
   topicNames(): string[] {
-    return [...this.#parts.domains.engines.values()].flatMap(engine => [...engine.topics])
+    return [...this.#parts.domains.engines_.values()].flatMap(engine => [...engine.topics])
   }
 
   /** The domain that the topic `name` is read in: `domainOf`, but for one that stayed in the domain it was made in (`domainWith`). Undefined: there is no such topic. */
   readDomainOf(name: string): string | undefined {
-    return this.hasTopic(name) ? this.#parts.domains.domainOf(name) : domainWith(name, d => this.#parts.domains.engines.get(d)?.hasTopic(name) === true)
+    return this.hasTopic(name) ? this.#parts.domains.domainOf(name) : domainWith(name, d => this.#parts.domains.engines_.get(d)?.hasTopic(name) === true)
   }
 
   /** Whether there is a topic `name`: one that is bound or introduced, or that a bound template (`account/*`) makes. */
   hasTopic(name: string): boolean {
-    const registers = this.#parts.authority.view?.latest().registers, domain = this.#parts.domains.domainOf(name), engine = this.#parts.domains.engines.get(domain), template = templateOf(name, domain)
+    const registers = this.#parts.authority.view_?.latest().registers, domain = this.#parts.domains.domainOf(name), engine = this.#parts.domains.engines_.get(domain), template = templateOf(name, domain)
     return registers?.bindingOf(name) !== undefined || (template !== undefined && registers?.bindingOf(template)?.domain === domain)
       || engine?.hasTopic(name) === true || engine?.instanceTemplate(name) !== undefined
   }
 
   getEngine(name = ROOT_TOPIC): DomainFoldEngine {
     const domain = this.#parts.domains.domainOf(name)
-    this.#parts.life.assertOpen()
-    const eng = this.#parts.domains.engines.get(domain)
+    this.#parts.life.assertOpen_()
+    const eng = this.#parts.domains.engines_.get(domain)
     if (!eng) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     return eng
   }
@@ -122,8 +122,8 @@ export class SessionReads {
   /** Settled fold engine of `domain` (or undefined before the domain has settled entries). */
   settledEngine(name = ROOT_TOPIC): DomainFoldEngine | undefined {
     const domain = this.#parts.domains.domainOf(name)
-    this.#parts.life.assertOpen()
-    return this.#parts.folding.settledEngines.get(domain)?.engine
+    this.#parts.life.assertOpen_()
+    return this.#parts.folding.settledEngines_.get(domain)?.engine
   }
 
   /**
@@ -131,38 +131,38 @@ export class SessionReads {
    * topic bindings, authority grants, and registered local Prolly view roots.
    */
   captureSnapshot(): LogSessionSnapshot {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const domains = new Map<string, LogSessionSnapshot['domains'] extends ReadonlyMap<string, infer D> ? D : never>()
-    for (const [domain, live] of [...this.#parts.domains.engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    for (const [domain, live] of [...this.#parts.domains.engines_.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       const engine = live.whole, modules = this.#parts.modulePrograms
       // What this state folded: references to records never changed in place
-      const folded: FoldedCut = { ...(this.#parts.folding.shownFolds.get(domain) ?? NOTHING_FOLDED), engine }
+      const folded: FoldedCut = { ...(this.#parts.folding.shownFolds_.get(domain) ?? NOTHING_FOLDED), engine }
       domains.set(domain, { ...domainCut(this.#parts.states, engine, hash => modules?.get(hash, domain)), folded, evidence: this.#parts.status.readEvidence(domain) })
     }
-    const parts = this.#parts.roots.computeCommitmentParts()
+    const parts = this.#parts.roots.computeCommitmentParts_()
     return {
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
       domains,
-      whoMay: this.#parts.authority.view?.whoMay(Number.MAX_SAFE_INTEGER),
+      whoMay: this.#parts.authority.view_?.whoMay(Number.MAX_SAFE_INTEGER),
     }
   }
 
   /** Execute a topic's `query(state, input, ctx)` strictly against a captured snapshot. */
   async queryAtSnapshot(snapshot: StateSnapshot, topic: string, input: unknown): Promise<unknown> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const domain = domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true) ?? this.#parts.domains.domainOf(topic), captured = snapshot.domains.get(domain)
     if (!captured) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const program = captured.programOf(topic)
-    if (isBatch(program)) return (await this.#parts.batches.batchCalls()).ask(program, input as BatchQuery, captured.states, topic, this.#parts.now())
+    if (isBatch(program)) return (await this.#parts.batches.batchCalls_()).ask(program, input as BatchQuery, captured.states, topic, this.#parts.now())
     if (program === undefined) throw topicNotQueryable(topic)
     const read = new Set([topic])
     // Retry a cold read against the pinned cut. Even read-ahead must use
     // this cut's roots and label, never the current domain's replacements.
     const source = { label: captured.label, topicStates: () => captured.states }
     const domains = this.#queryDomains(captured.label, snapshot.domains)
-    return this.#parts.idle.requested(() => this.faultingIn(source, () => program.query(captured.states.get(topic), input, {
+    return this.#parts.idle.requested_(() => this.faultingIn_(source, () => program.query(captured.states.get(topic), input, {
       topic,
       topics: queryTopics(captured.states, name => read.add(name)),
       // Those of the capture, so nested reads run the programs bound then
@@ -177,11 +177,11 @@ export class SessionReads {
 
   /** The word that `command` of `topic` needs besides `write`, as the program says that runs it now. Null: none, and always so for a batch program, whose entries no right of the log decides. */
   async needOf(topic: string, command: string): Promise<string | null> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const domain = this.readDomainOf(topic) ?? this.#parts.domains.domainOf(topic)
-    if (this.#parts.bases.arriving.has(domain)) await this.#parts.bases.arrived([domain])
-    if (this.#parts.refolding.deferredFoldDomains.has(domain)) await this.#parts.refolding.flushDeferredFolds(domain)
-    const engine = this.#parts.domains.engines.get(domain)?.ahead
+    if (this.#parts.bases.arriving_.has(domain)) await this.#parts.bases.arrived([domain])
+    if (this.#parts.refolding.deferredFoldDomains_.has(domain)) await this.#parts.refolding.flushDeferredFolds(domain)
+    const engine = this.#parts.domains.engines_.get(domain)?.ahead
     if (engine === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const hash = engine.programAt(topic)
     return this.#needIn(hash === undefined ? undefined : this.#parts.modulePrograms?.get(hash, domain), topic, command, { label: engine.label, topicStates: () => engine.topicStates() })
@@ -189,7 +189,7 @@ export class SessionReads {
 
   /** `needOf`, of the program that runs `topic` in a captured snapshot. */
   async needAtSnapshot(snapshot: StateSnapshot, topic: string, command: string): Promise<string | null> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const domain = domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true) ?? this.#parts.domains.domainOf(topic), captured = snapshot.domains.get(domain)
     if (captured === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     return this.#needIn(captured.programOf(topic), topic, command, { label: captured.label, topicStates: () => captured.states })
@@ -200,28 +200,28 @@ export class SessionReads {
     if (command === SET_REDUCER || command === ACK_OUTBOX) return null
     if (program === undefined) throw topicNotQueryable(topic)
     if (isBatch(program)) return null
-    return this.#parts.idle.requested(() => this.faultingIn(source, async () => (await program.needsOf?.(command, null, source.label) ?? [])[0] ?? null, new Set([topic])))
+    return this.#parts.idle.requested_(() => this.faultingIn_(source, async () => (await program.needsOf?.(command, null, source.label) ?? [])[0] ?? null, new Set([topic])))
   }
 
   /** Read a topic through its program's `query(state, input, ctx)`. A batch program is asked a `BatchQuery`, and `topic` may be a name with a `*` that it is bound to. */
   async query(topic: string, input: unknown): Promise<unknown> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const domain = this.readDomainOf(topic) ?? this.#parts.domains.domainOf(topic)
-    if (this.#parts.bases.arriving.has(domain)) await this.#parts.bases.arrived([domain])
-    if (this.#parts.refolding.deferredFoldDomains.has(domain)) await this.#parts.refolding.flushDeferredFolds(domain)
-    const engine = this.#parts.domains.engines.get(domain)?.ahead
+    if (this.#parts.bases.arriving_.has(domain)) await this.#parts.bases.arrived([domain])
+    if (this.#parts.refolding.deferredFoldDomains_.has(domain)) await this.#parts.refolding.flushDeferredFolds(domain)
+    const engine = this.#parts.domains.engines_.get(domain)?.ahead
     if (!engine) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-    return this.#parts.idle.requested(() => this.queryEngine(engine, topic, input))
+    return this.#parts.idle.requested_(() => this.queryEngine_(engine, topic, input))
   }
 
   /** A topic's `query(state, input, ctx)` against `engine`'s state, through the program the engine binds. */
-  async queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs = this.#parts.modulePrograms): Promise<unknown> {
+  async queryEngine_(engine: DomainFoldEngine, topic: string, input: unknown, programs = this.#parts.modulePrograms): Promise<unknown> {
     const hash = engine.programAt(topic)
     const program = hash === undefined ? undefined : programs?.get(hash, engine.domain)
     if (isBatch(program)) return program.ask(input, name => engine.batchTopic(name), topic, this.#parts.now())
     if (program === undefined || engine.getBinding(topic) === undefined) throw topicNotQueryable(topic)
-    const read = this.programReadContext(engine, topic)
-    return this.faultingIn(read.source, () => program.query(engine.getTopicState(topic), input, read), read.read)
+    const read = this.programReadContext_(engine, topic)
+    return this.faultingIn_(read.source, () => program.query(engine.getTopicState(topic), input, read), read.read)
   }
 
   /**
@@ -229,7 +229,7 @@ export class SessionReads {
    * carries content by reference), then reading again: the node it missed, with a window of its
    * siblings, never what they link. A node the log does not hold fails the read. `topics`: those the read has asked for so far.
    */
-  async faultingIn<T>(source: ReadSource, read: () => Promise<T>, topics: ReadonlySet<string>): Promise<T> {
+  async faultingIn_<T>(source: ReadSource, read: () => Promise<T>, topics: ReadonlySet<string>): Promise<T> {
     const tried = new Set<string>()
     let windows = 0
     for (;;) {
@@ -250,9 +250,9 @@ export class SessionReads {
         }
         // One that goes on and on goes through a whole table, whose pages lie in any order: it gets twice as many each time
         const window = Math.min(READ_AHEAD_REQUEST_NODES * 2 ** Math.max(0, ++windows - READ_AHEAD_LOOKUPS), READ_AHEAD_SCAN_NODES)
-        const batch = this.#parts.work.readAheadWindow(source, cas, hash, window, topics, window > READ_AHEAD_REQUEST_NODES)
+        const batch = this.#parts.work.readAheadWindow_(source, cas, hash, window, topics, window > READ_AHEAD_REQUEST_NODES)
         if (batch.length > 1) {
-          await this.#parts.work.fetchBeside(source, cas, host, batch).catch(() => 0)
+          await this.#parts.work.fetchBeside_(source, cas, host, batch).catch(() => 0)
           if (await cas.getRaw(hash, partitionOf(source)) !== null) continue
         }
         // Cold SQLite root fault (manifest -> interior -> leaves): expand one bounded closure
@@ -297,19 +297,19 @@ export class SessionReads {
    * topic runs and the latest grants, the surfaces a write's fold context hands it
    * (`ProgramReadContext`), so nested reads and SQL `chronolog_*` functions answer alike.
    */
-  programReadContext(engine: DomainFoldEngine, topic: string, { states = engine.topicStates(), topicPrograms = engine.topicPrograms(), authorityTimeMs = Number.MAX_SAFE_INTEGER, finalOnly = false }: {
+  programReadContext_(engine: DomainFoldEngine, topic: string, { states = engine.topicStates(), topicPrograms = engine.topicPrograms(), authorityTimeMs = Number.MAX_SAFE_INTEGER, finalOnly = false }: {
     readonly states?: ReadonlyMap<string, unknown>; readonly topicPrograms?: ReadonlyMap<string, string>; readonly authorityTimeMs?: number; readonly finalOnly?: boolean
   } = {}): ProgramQueryOptions & { readonly source: ReadSource; readonly read: ReadonlySet<string> } {
     const read = new Set([topic])
     const siblingList: Array<readonly [string, { readonly label: string; readonly states: ReadonlyMap<string, unknown>; readonly topicPrograms: ReadonlyMap<string, string>; readonly foldHeads: DomainFoldHeads }]> = []
-    if (this.#parts.domains.specs.size > 1) {
-      for (const [d, spec] of this.#parts.domains.specs) {
+    if (this.#parts.domains.specs_.size > 1) {
+      for (const [d, spec] of this.#parts.domains.specs_) {
         if (d === engine.domain) {
           siblingList.push([d, { label: engine.label, states, topicPrograms, foldHeads: engine.foldHeads() }])
           continue
         }
         const label = domainLabel(spec)
-        const sib = finalOnly ? this.#parts.folding.settledEngines.get(d)?.engine : this.#parts.domains.engines.get(d)
+        const sib = finalOnly ? this.#parts.folding.settledEngines_.get(d)?.engine : this.#parts.domains.engines_.get(d)
         if (sib !== undefined) {
           siblingList.push([d, { label: sib.label, states: sib.topicStates(), topicPrograms: sib.topicPrograms(), foldHeads: sib.foldHeads() }])
         } else if (!flowRulePermitsRead(engine.label, label)) {
@@ -325,7 +325,7 @@ export class SessionReads {
       label: engine.label,
       topics: queryTopics(states, name => read.add(name)),
       topicPrograms,
-      whoMay: this.#parts.authority.view?.whoMay(authorityTimeMs),
+      whoMay: this.#parts.authority.view_?.whoMay(authorityTimeMs),
       foldHeads: engine.foldHeads(),
       results: engine.getTopicResults(topic),
       ...(domains === undefined ? {} : { domains }),
@@ -337,22 +337,22 @@ export class SessionReads {
    * many as its program keeps (`config.results`), in the local state.
    */
   async results(topic: string, options: { readonly limit?: number } = {}): Promise<readonly WriteResult[]> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const domain = this.readDomainOf(topic)
     if (domain === undefined) throw unknownTopic(topic)
     if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1)) throw new Error('RESULTS_LIMIT_INVALID')
     await this.#parts.bases.arrived([domain])
-    if (this.#parts.refolding.deferredFoldDomains.has(domain)) await this.#parts.refolding.flushDeferredFolds(domain)
-    return structuredClone(this.#parts.domains.engines.get(domain)!.ahead.getTopicResults(topic).slice(-(options.limit ?? RESULTS_MAX)))
+    if (this.#parts.refolding.deferredFoldDomains_.has(domain)) await this.#parts.refolding.flushDeferredFolds(domain)
+    return structuredClone(this.#parts.domains.engines_.get(domain)!.ahead.getTopicResults(topic).slice(-(options.limit ?? RESULTS_MAX)))
   }
 
   /** The entry id of `topic`'s last accepted write in the local state; `null` while none changed it. */
   topicLastOp(topic: string): string | null {
-    return this.#parts.domains.engines.get(this.#parts.domains.domainOf(topic))?.ahead.getTopicLastOp(topic) ?? null
+    return this.#parts.domains.engines_.get(this.#parts.domains.domainOf(topic))?.ahead.getTopicLastOp(topic) ?? null
   }
 
   /** Grows with each vote this session took that can change a decision, from any source (the service, a link, a file). */
-  get votesTaken(): number { return this.#parts.votes.taken }
+  get votesTaken(): number { return this.#parts.votes.taken_ }
 }
 
 /** What `LogSession` hands on to `SessionReads`. */

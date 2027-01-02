@@ -23,17 +23,17 @@ import { type PictureQuestion, takePictures } from './picture.js'
 
 /** What `SessionFinalReads` uses of the session. */
 export interface SessionFinalReadsParts extends Pick<SessionBase, 'logId' | 'modulePrograms' | 'states'> {
-  readonly steps: Pick<SessionSteps, 'verifyForRelease'>
-  readonly programs: Pick<SessionPrograms, 'baseEngine' | 'caughtUp' | 'freshEngine' | 'programFor' | 'registerStatePrograms'>
-  readonly reads: Pick<SessionReads, 'faultingIn' | 'programReadContext' | 'readDomainOf'>
-  readonly authority: Pick<SessionAuthority, 'coverAuthority' | 'view'>
+  readonly steps: Pick<SessionSteps, 'verifyForRelease_'>
+  readonly programs: Pick<SessionPrograms, 'baseEngine_' | 'caughtUp_' | 'freshEngine_' | 'programFor_' | 'registerStatePrograms_'>
+  readonly reads: Pick<SessionReads, 'faultingIn_' | 'programReadContext_' | 'readDomainOf'>
+  readonly authority: Pick<SessionAuthority, 'coverAuthority_' | 'view_'>
   readonly bases: Pick<SessionBases, 'arrived'>
-  readonly lanes: Pick<SessionBatchLanes, 'finalPosition' | 'laneRecord' | 'start'>
-  readonly decisions: Pick<SessionDecisions, 'workedOut'>
-  readonly folding: Pick<SessionFolding, 'settledEngines' | 'settledHistory' | 'withDomainLock'>
-  readonly live: Pick<SessionLiveFolds, 'withdrawnNow'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen'>
+  readonly lanes: Pick<SessionBatchLanes, 'finalPosition_' | 'laneRecord_' | 'start_'>
+  readonly decisions: Pick<SessionDecisions, 'workedOut_'>
+  readonly folding: Pick<SessionFolding, 'settledEngines_' | 'settledHistory_' | 'withDomainLock_'>
+  readonly live: Pick<SessionLiveFolds, 'withdrawnNow_'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_'>
 }
 
 /** Reads of the final state (`queryFinal`). */
@@ -58,41 +58,41 @@ export class SessionFinalReads {
   > {
     const domain = this.#parts.reads.readDomainOf(topic) ?? this.#parts.domains.domainOf(topic)
     await this.#parts.bases.arrived([domain])
-    return this.atFinal(domain, async ({ engine, position, cut }) => {
+    return this.atFinal_(domain, async ({ engine, position, cut }) => {
       const answer = await this.#answer(engine, domain, topic, input, position)
       return answer === null ? { kind: 'pending', reason: 'topic-not-bound' } as const : { kind: 'final', value: answer.value, binding: answer.program.binding, cut } as const
     })
   }
 
   /** Runs `read` on the domain's final state, which stands still meanwhile, as `queryFinal` reads it. */
-  async atFinal<T>(domain: string, read: (final: { readonly engine: DomainFoldEngine; readonly count: number; readonly position: number; readonly cut: FinalCut }) => Promise<T>): Promise<T | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'unverified-claims' }> {
-    this.#parts.life.assertOpen()
+  async atFinal_<T>(domain: string, read: (final: { readonly engine: DomainFoldEngine; readonly count: number; readonly position: number; readonly cut: FinalCut }) => Promise<T>): Promise<T | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'unverified-claims' }> {
+    this.#parts.life.assertOpen_()
     // Not under the domain's lock: a wrong checkpoint found on the way folds the domain again
-    const final = this.#parts.decisions.workedOut(domain)?.finalThroughMs ?? null
-    if (final !== null) await this.#parts.authority.coverAuthority([domain], this.#parts.lanes.finalPosition(domain, final))
-    return this.#parts.folding.withDomainLock(domain, async () => {
+    const final = this.#parts.decisions.workedOut_(domain)?.finalThroughMs ?? null
+    if (final !== null) await this.#parts.authority.coverAuthority_([domain], this.#parts.lanes.finalPosition_(domain, final))
+    return this.#parts.folding.withDomainLock_(domain, async () => {
       // A final read is what leaves the replica (effects are released from it): nothing in it may
       // rest on a pending step, nor (by default) on a claim this replica has not run. A
       // contradicted one is folded again.
-      if (!await this.#parts.steps.verifyForRelease(domain)) return { kind: 'pending', reason: 'unverified-claims' } as const
-      const start = this.#parts.lanes.start(domain)
-      const throughMs = this.#parts.decisions.workedOut(domain)?.finalThroughMs ?? start?.throughMs ?? null
+      if (!await this.#parts.steps.verifyForRelease_(domain)) return { kind: 'pending', reason: 'unverified-claims' } as const
+      const start = this.#parts.lanes.start_(domain)
+      const throughMs = this.#parts.decisions.workedOut_(domain)?.finalThroughMs ?? start?.throughMs ?? null
       if (throughMs === null) return { kind: 'pending', reason: 'prefix-incomplete' } as const
-      const lane = this.#parts.lanes.laneRecord(domain)
-      const position = start?.authorityMs ?? this.#parts.lanes.finalPosition(domain, throughMs)
-      if (position < (this.#parts.authority.view?.startsAtMs ?? Number.NEGATIVE_INFINITY)) return { kind: 'pending', reason: 'prefix-incomplete' } as const
-      let base = this.#parts.folding.settledEngines.get(domain)
+      const lane = this.#parts.lanes.laneRecord_(domain)
+      const position = start?.authorityMs ?? this.#parts.lanes.finalPosition_(domain, throughMs)
+      if (position < (this.#parts.authority.view_?.startsAtMs ?? Number.NEGATIVE_INFINITY)) return { kind: 'pending', reason: 'prefix-incomplete' } as const
+      let base = this.#parts.folding.settledEngines_.get(domain)
       if (base === undefined) {
-        if (!this.#parts.domains.specs.has(domain) || (this.#parts.folding.settledHistory.get(domain)?.length ?? 0) > 0) return { kind: 'pending', reason: 'not-folded' } as const
+        if (!this.#parts.domains.specs_.has(domain) || (this.#parts.folding.settledHistory_.get(domain)?.length ?? 0) > 0) return { kind: 'pending', reason: 'not-folded' } as const
         // A domain with no final entry yet: its final prefix is empty (or its checkpoint)
-        const withdrawn = this.#parts.live.withdrawnNow(domain)
-        base = { engine: await this.#parts.programs.baseEngine(domain), applied: 0, withdrawn }
-        this.#parts.folding.settledEngines.set(domain, base)
+        const withdrawn = this.#parts.live.withdrawnNow_(domain)
+        base = { engine: await this.#parts.programs.baseEngine_(domain), applied: 0, withdrawn }
+        this.#parts.folding.settledEngines_.set(domain, base)
       }
-      if (base.applied < (this.#parts.folding.settledHistory.get(domain)?.length ?? 0)) return { kind: 'pending', reason: 'not-folded' } as const
+      if (base.applied < (this.#parts.folding.settledHistory_.get(domain)?.length ?? 0)) return { kind: 'pending', reason: 'not-folded' } as const
       const cut: FinalCut = { throughMs, ...(lane !== undefined && (lane.chain.height > 0 || start !== null) ? { sequence: { height: lane.chain.height, head: lane.chain.head } } : {}) }
       let engine: DomainFoldEngine
-      try { engine = await this.#parts.programs.caughtUp(base.engine, domain, throughMs, position) } catch (error) {
+      try { engine = await this.#parts.programs.caughtUp_(base.engine, domain, throughMs, position) } catch (error) {
         if (error instanceof FoldInterruptedError) return { kind: 'pending', reason: 'not-folded' } as const
         throw error
       }
@@ -104,15 +104,15 @@ export class SessionFinalReads {
   async #answer(engine: DomainFoldEngine, domain: string, topic: string, input: unknown, position: number): Promise<{ readonly value: unknown; readonly program: LogProgram } | null> {
     const hash = engine.programAt(topic), batch = hash === undefined ? undefined : this.#parts.modulePrograms?.get(hash, domain)
     if (isBatch(batch)) return { value: await batch.ask(input, name => engine.batchTopic(name), topic, position), program: batch }
-    return this.answerOfModule(engine, domain, topic, input, position)
+    return this.answerOfModule_(engine, domain, topic, input, position)
   }
 
-  async answerOfModule(engine: DomainFoldEngine, domain: string, topic: string, input: unknown, position: number): Promise<{ readonly value: unknown; readonly program: LogProgram } | null> {
+  async answerOfModule_(engine: DomainFoldEngine, domain: string, topic: string, input: unknown, position: number): Promise<{ readonly value: unknown; readonly program: LogProgram } | null> {
     const hash = engine.getBinding(topic)
     // A topic that a template makes has none before its first command: its initial state
-    const latest = this.#parts.authority.view?.atTime(position).registers.bindingOf(topic)
+    const latest = this.#parts.authority.view_?.atTime(position).registers.bindingOf(topic)
     const program = hash !== undefined ? this.#parts.modulePrograms?.get(hash, domain)
-      : latest !== undefined && latest.domain === domain && this.#parts.modulePrograms !== null ? await this.#parts.programs.programFor(latest) : undefined
+      : latest !== undefined && latest.domain === domain && this.#parts.modulePrograms !== null ? await this.#parts.programs.programFor_(latest) : undefined
     if (program === undefined) return null
     // `caughtUp` has bound every one there is
     if (isBatch(program)) return null
@@ -122,18 +122,18 @@ export class SessionFinalReads {
       states.set(topic, structuredClone(latest!.initialState))
       topicPrograms.set(topic, program.hash)
     }
-    const read = this.#parts.reads.programReadContext(engine, topic, { states, topicPrograms, authorityTimeMs: position, finalOnly: true })
-    return { value: await this.#parts.reads.faultingIn(read.source, () => program.query(states.get(topic), input, { ...read, shared: true }), read.read), program }
+    const read = this.#parts.reads.programReadContext_(engine, topic, { states, topicPrograms, authorityTimeMs: position, finalOnly: true })
+    return { value: await this.#parts.reads.faultingIn_(read.source, () => program.query(states.get(topic), input, { ...read, shared: true }), read.read), program }
   }
 
   /** Asks `questions` of the state `ref` of `domain` as a device does that has nothing yet: the parts it reads for them, in that order, and the answers as a picture. */
-  async askFirst(domain: string, ref: StateRef, { positionMs, throughMs }: { readonly positionMs: number; readonly throughMs: number }, questions: readonly PictureQuestion[]): Promise<FirstReads> {
-    const parts = new Set<string>(), bound = this.#parts.authority.view!.atTime(positionMs).registers
+  async askFirst_(domain: string, ref: StateRef, { positionMs, throughMs }: { readonly positionMs: number; readonly throughMs: number }, questions: readonly PictureQuestion[]): Promise<FirstReads> {
+    const parts = new Set<string>(), bound = this.#parts.authority.view_!.atTime(positionMs).registers
     const tree = this.#parts.states.alone(domain, ref, hash => { parts.add(hash) })
     try {
-      const engine = this.#parts.programs.freshEngine(domain)
+      const engine = this.#parts.programs.freshEngine_(domain)
       engine.start((await tree.open(ref)).rows)
-      await this.#parts.programs.registerStatePrograms(engine, domain)
+      await this.#parts.programs.registerStatePrograms_(engine, domain)
       // Another domain's topics are in the picture beside its own state
       const own = questions.filter(({ topic }) => bound.bindingOf(topic)?.domain === domain)
       const without = new Set(questions.flatMap(({ topic }) => bound.bindingOf(topic) !== undefined ? [] : [topic]))

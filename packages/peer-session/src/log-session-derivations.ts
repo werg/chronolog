@@ -43,7 +43,7 @@ export interface OwnDraft extends EntryDraft { readonly at: number }
 export interface LogSessionDerivationsAccess {
   readonly claimFacts: Map<string, { readonly domain: string; readonly entry: LogEntry }>
   readonly now: () => number
-  /** Run work that executes derivations, fetching the content it reaches for (`SessionSteps.withContent`). */
+  /** Run work that executes derivations, fetching the content it reaches for (`SessionSteps.withContent_`). */
   withContent<T>(work: () => Promise<T>): Promise<T>
   derivationClaims: DerivationClaimIndex | null
   claimBacklog: { readonly entry: LogEntry; readonly label: string }[] | null

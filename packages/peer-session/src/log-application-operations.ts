@@ -49,10 +49,10 @@ export interface LogOperationsParts {
   readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
   readonly life: LogLife
-  readonly groups: Pick<LogGroupKeys, 'missingKeys'>
-  readonly sync: Pick<LogSync, 'askNow' | 'askedInVain' | 'error' | 'goneError' | 'hostGone' | 'kick' | 'synced'>
+  readonly groups: Pick<LogGroupKeys, 'missingKeys_'>
+  readonly sync: Pick<LogSync, 'askNow_' | 'askedInVain_' | 'error_' | 'goneError_' | 'hostGone_' | 'kick_' | 'synced_'>
   readonly views: Pick<LogViews, 'revision'>
-  readonly writes: Pick<LogWrites, 'signAgain'>
+  readonly writes: Pick<LogWrites, 'signAgain_'>
 }
 
 /** This device's writes as an application follows them: where each stands, and who waits for its outcome. */
@@ -73,12 +73,12 @@ export class LogOperations {
   readonly #foldWaiters = new Map<() => void, string>()
 
   /** Whether this write is refused for good, so that the same request is free again: nobody counts it, unless an earlier entry did. */
-  isFree({ domain, factId, ...record }: StoredOperation): boolean {
-    const now = this.outcome({ ...record, domain, factId })
+  isFree_({ domain, factId, ...record }: StoredOperation): boolean {
+    const now = this.outcome_({ ...record, domain, factId })
     return now?.outcome === 'rejected' && now.rejectionCode?.startsWith('operation:counted') !== true && this.#session.factStatus(domain, factId) === 'final'
   }
 
-  indexes(operationId: string, record: StoredOperation): BytesStoreEntry[] {
+  indexes_(operationId: string, record: StoredOperation): BytesStoreEntry[] {
     const value = utf8(JSON.stringify(record))
     return [this.#operationKey(operationId), ...[record.factId, ...record.commandIds].map(id => this.#factOperationKey(id))].map(key => ({ key, value }))
   }
@@ -104,20 +104,20 @@ export class LogOperations {
    * Never resolves for a domain whose policy is `'none'`.
    */
   async whenFinal(name?: string, options: { readonly signal?: AbortSignal } = {}): Promise<DomainFinality> {
-    const d = this.#session.domainOf(name ?? ROOT_TOPIC), synced = this.#parts.sync.synced
+    const d = this.#session.domainOf(name ?? ROOT_TOPIC), synced = this.#parts.sync.synced_
     const done = () => this.#session.settled(d) && this.#missingKeyOf(d) === undefined
     if (done()) return this.#session.finality(d)
     await new Promise<void>((resolve, reject) => {
       const check = () => {
         if (done()) { this.#settleWaiters.delete(check); resolve(); return }
-        const error = this.#parts.life.closed ? new Error('SESSION_CLOSED') : this.#parts.sync.hostGone ? this.#parts.sync.goneError() : options.signal?.aborted === true ? new Error('ABORTED')
-          : this.#parts.sync.askedInVain(synced) ? this.#stoppedAt(d) : null
+        const error = this.#parts.life.closed ? new Error('SESSION_CLOSED') : this.#parts.sync.hostGone_ ? this.#parts.sync.goneError_() : options.signal?.aborted === true ? new Error('ABORTED')
+          : this.#parts.sync.askedInVain_(synced) ? this.#stoppedAt(d) : null
         if (error !== null) { this.#settleWaiters.delete(check); reject(error) }
       }
       this.#settleWaiters.set(check, d)
       options.signal?.addEventListener('abort', check, { once: true })
-      if (this.#parts.sync.hostGone) check()
-      else this.#parts.sync.kick(0)
+      if (this.#parts.sync.hostGone_) check()
+      else this.#parts.sync.kick_(0)
     })
     return this.#session.finality(d)
   }
@@ -125,19 +125,19 @@ export class LogOperations {
   /** The key of `domain`'s own group that this device waits for. */
   #missingKeyOf(domain: string): { readonly group: string; readonly epoch: string } | undefined {
     const spec = this.#session.domains.find(d => d.domain === domain), label = spec === undefined ? 'public' : domainLabel(spec)
-    return label === 'public' ? undefined : this.#parts.groups.missingKeys().find(k => k.group === label)
+    return label === 'public' ? undefined : this.#parts.groups.missingKeys_().find(k => k.group === label)
   }
 
   /** What `domain` lacks to be read on, as the error a wait for it ends with; null: nothing, or a step that somebody may still answer. */
   #stoppedAt(domain: string): Error | null {
     const interruption = this.#session.interruptedFolds.get(domain), missing = this.#missingKeyOf(domain)
-    if (this.#parts.sync.error?.startsWith('CONTENT_MISSING:') === true) return Object.assign(new Error(this.#parts.sync.error), { code: 'CONTENT_MISSING' })
+    if (this.#parts.sync.error_?.startsWith('CONTENT_MISSING:') === true) return Object.assign(new Error(this.#parts.sync.error_), { code: 'CONTENT_MISSING' })
     if (interruption !== undefined && interruption.reason !== 'derivation-pending' && (interruption.reason !== 'missing-content' || interruption.missing.some(h => this.#session.contentAbsent(h)))) return Object.assign(new Error(interruption.message), { code: 'FOLD_INTERRUPTED', interruption })
     return missing === undefined ? null : Object.assign(new Error(`KEY_MISSING: the key of ${missing.group}, epoch ${missing.epoch}`), { code: 'KEY_MISSING', missing })
   }
 
   /** This device's writes, by the caller's operation id or by fact id. */
-  readonly api = {
+  readonly api_ = {
     get: async (operationId: string): Promise<LogOperation | null> => {
       let record = this.#operations.get(operationId)
       if (record === undefined && OPERATION_ID.test(operationId)) {
@@ -153,7 +153,7 @@ export class LogOperations {
       // What its commands answered lies with their topics
       const engine = this.#session.getEngine(record.domain)
       for (let i = 0; i < record.parts; i++) { const topic = engine.getOutcome(record.factId, i)?.topic; if (topic !== undefined) await engine.hydrateTopics([topic]) }
-      return this.handle(operationId, record)
+      return this.handle_(operationId, record)
     },
     /**
      * A stored write is retried by every sync until the service settles or refuses it: retrying syncs now.
@@ -161,10 +161,10 @@ export class LogOperations {
      * Where it waits for a step this device lets rest after several faults (`pending.resting`), that step runs again.
      */
     retry: async (operationId: string): Promise<LogOperation | null> => {
-      const op = await this.api.get(operationId)
+      const op = await this.api_.get(operationId)
       if (op === null) return null
-      if (await this.#parts.writes.signAgain(operationId)) return this.api.get(operationId)
-      this.#parts.sync.askNow()
+      if (await this.#parts.writes.signAgain_(operationId)) return this.api_.get(operationId)
+      this.#parts.sync.askNow_()
       const { domain } = this.#operations.get(operationId)!
       if (this.#session.interruptedFolds.has(domain)) void this.#session.retryFold(domain).catch(() => undefined)
       return op
@@ -184,7 +184,7 @@ export class LogOperations {
     return stopped ?? (key === undefined ? null : { reason: 'key-missing', missing: [], key, message: `KEY_MISSING: the key of ${key.group}, epoch ${key.epoch}` })
   }
 
-  outcome(record: StoredOperation): LogMaterialized | null {
+  outcome_(record: StoredOperation): LogMaterialized | null {
     // Past the limit for guests: it is written again
     if (this.#session.waitsFor(record.factId) !== null) return null
     const engine = this.#session.getEngine(record.domain)
@@ -198,11 +198,11 @@ export class LogOperations {
     return outcomeOf(record.factId, this.#parts.views.revision, outcomes)
   }
 
-  handle(operationId: string, first: StoredOperation): LogOperation {
+  handle_(operationId: string, first: StoredOperation): LogOperation {
     const inspect = (): LogOperationInspection => {
       const { record, revisions } = this.#current(operationId, first)
       const withdrawal = this.#session.withdrawal(record.domain, record.factId)
-      const refused = withdrawal === 'none' ? this.#refused(record) : null, materialized = withdrawal === 'none' ? refused ?? this.outcome(record) : this.#withdrawnOutcome(record)
+      const refused = withdrawal === 'none' ? this.#refused(record) : null, materialized = withdrawal === 'none' ? refused ?? this.outcome_(record) : this.#withdrawnOutcome(record)
       const finalized = refused !== null || (withdrawal === 'none' ? this.#session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final')
       return {
         applicationId: this.#parts.genesis.logId,
@@ -244,7 +244,7 @@ export class LogOperations {
     let record = known
     for (let next = this.#session.revisedWrite(record.factId); next !== undefined && next !== record.factId; next = this.#session.revisedWrite(record.factId)) {
       // Refused as late (`late`), or rebased after a refusal in the fold
-      const refused = this.#session.refusalOf(record.factId), folded = refused === undefined ? this.outcome(record) : null
+      const refused = this.#session.refusalOf(record.factId), folded = refused === undefined ? this.outcome_(record) : null
       revisions.push({ factId: record.factId, code: refused?.code ?? folded?.rejectionCode ?? 'late', ...(folded?.lacks === undefined ? {} : { lacks: folded.lacks }) })
       const entry = this.#session.knownFact(record.domain, next)
       record = { ...record, factId: next, authorTimeMs: entry?.head.at ?? record.authorTimeMs, revisions }
@@ -290,13 +290,13 @@ export class LogOperations {
   async #folded(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
     // What it came to on a state that is still on its way nobody knows yet
     await this.#session.arrived([first.domain], signal)
-    return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.outcome(record), signal)
+    return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.outcome_(record), signal)
   }
 
   #settled(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
     // Final, not merely settled: an earlier peer write still to be pulled could change the outcome
     return this.#whenOutcome(operationId, first, this.#settleWaiters, record =>
-      this.#session.factStatus(record.domain, record.factId) === 'final' ? this.outcome(record) : null, signal)
+      this.#session.factStatus(record.domain, record.factId) === 'final' ? this.outcome_(record) : null, signal)
   }
 
   #whenOutcome(
@@ -327,7 +327,7 @@ export class LogOperations {
     if (now !== null) return Promise.resolve(now)
     if (this.#parts.life.closed || this.#session.closed) return Promise.reject(new Error('SESSION_CLOSED'))
     // The fold goes on without the service; no write settles without it
-    const gone = (): boolean => this.#parts.sync.hostGone && waiters === this.#settleWaiters
+    const gone = (): boolean => this.#parts.sync.hostGone_ && waiters === this.#settleWaiters
     /** What this device stands still at, before the write. */
     const rests = (): FoldInterruption | null => {
       const at = waiters === this.#foldWaiters ? this.#session.interruptedFolds.get(this.#current(operationId, first).record.domain) : undefined
@@ -349,31 +349,31 @@ export class LogOperations {
         const ended = this.#parts.life.closed || this.#session.closed, stopped = ended ? null : rests()
         if (ended || gone() || stopped !== null || signal?.aborted === true) {
           remove()
-          reject(ended ? new Error('SESSION_CLOSED') : gone() ? this.#parts.sync.goneError()
+          reject(ended ? new Error('SESSION_CLOSED') : gone() ? this.#parts.sync.goneError_()
             : stopped !== null ? Object.assign(new Error(stopped.message), { code: 'FOLD_INTERRUPTED', interruption: stopped }) : new Error('ABORTED'))
         }
       }
       waiters.set(check, first.domain)
       signal?.addEventListener('abort', check, { once: true })
       if (gone() || rests() !== null) check()
-      else if (waiters === this.#settleWaiters) this.#parts.sync.kick(0)
+      else if (waiters === this.#settleWaiters) this.#parts.sync.kick_(0)
     })
   }
 
   /** What is kept of the write `operationId`, as far as it was read. */
-  known(operationId: string): StoredOperation | undefined { return this.#operations.get(operationId) }
-  keep(operationId: string, record: StoredOperation): void { this.#operations.set(operationId, record) }
+  known_(operationId: string): StoredOperation | undefined { return this.#operations.get(operationId) }
+  keep_(operationId: string, record: StoredOperation): void { this.#operations.set(operationId, record) }
   /** It was not stored after all. */
-  drop(operationId: string): void { this.#operations.delete(operationId) }
+  drop_(operationId: string): void { this.#operations.delete(operationId) }
 
   /** How many wait for something to be final. */
-  get awaitingFinality(): number { return this.#settleWaiters.size }
+  get awaitingFinality_(): number { return this.#settleWaiters.size }
   /** The domains in which they do. */
-  awaitedDomains(): Iterable<string> { return this.#settleWaiters.values() }
+  awaitedDomains_(): Iterable<string> { return this.#settleWaiters.values() }
   /** Who waits for something to be final looks again. */
-  wakeFinal(): void { for (const w of [...this.#settleWaiters.keys()]) w() }
+  wakeFinal_(): void { for (const w of [...this.#settleWaiters.keys()]) w() }
   /** Who waits for a write's outcome here looks again. */
-  wakeFolded(): void { for (const w of [...this.#foldWaiters.keys()]) w() }
+  wakeFolded_(): void { for (const w of [...this.#foldWaiters.keys()]) w() }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

@@ -5,78 +5,59 @@
  * background. Writes are local first: `submit` resolves once the write is durable on the device
  * and folded provisionally; `finalized()` resolves when the log service has settled it.
  */
-import type { ApprovalByProposal } from './approval-by-proposal.js'
-import type { ApprovalObject } from './approval.js'
-import type { AskingRight } from './asked-right.js'
-import type { AudienceQuestion } from './authority-seats.js'
 import { createBuiltinRuntime, instantiateSqliteBuiltin } from './builtin-providers.js'
-import type { LogCircle, SealedCell } from './circles.js'
 import type { GivenUp } from './contact-clock.js'
-import type { AuthorityAssertion, BranchPolicy, GrantRegister, GroupMemberRegister, HistoryRetention, InviteRegister, ReleaseRegister, RemovedKeyring } from './datalog-authority.js'
-import type { TakenOver } from './device-confirm.js'
 import { domainsOf } from './domain-records.js'
 import { DueWork } from './due-work.js'
-import type { RemovalStands } from './early-word.js'
 import type { EffectSink, LogEffectDeliveryPass } from './effect-delivery.js'
 import type { IdleHandle } from './idle-prefetch.js'
-import type { LogAuthorityWriter, LogAuthorityWriterCalls } from './log-application-authority.js'
-import type { FollowedRelease, LogBesideCalls } from './log-application-beside.js'
-import type { LogCheckpointPublishing, LogCheckpointPublishingCalls } from './log-application-checkpoint-publishing.js'
+import type { LogAuthorityWriterCalls } from './log-application-authority.js'
+import type { LogBesideCalls } from './log-application-beside.js'
+import type { LogCheckpointPublishingCalls } from './log-application-checkpoint-publishing.js'
 import type { LogCheckpointStarts, LogCheckpointStartsCalls } from './log-application-checkpoint-starts.js'
-import type { LogCircles, LogCirclesCalls, OpenedCell } from './log-application-circles.js'
+import type { LogCirclesCalls } from './log-application-circles.js'
 import { contentCode, type LogContent } from './log-application-content.js'
-import type { LogDevices, LogDevicesCalls, RemovalOptions, Removed } from './log-application-devices.js'
+import type { LogDevicesCalls } from './log-application-devices.js'
 import type { LogDraftDesk, LogDraftDeskCalls } from './log-application-drafts.js'
-import type { LogEntering, LogEnteringCalls } from './log-application-entering.js'
-import type { LogFamilyFacts, LogFamilyFactsCalls } from './log-application-family.js'
+import type { LogEnteringCalls } from './log-application-entering.js'
+import type { LogFamilyFactsCalls } from './log-application-family.js'
 import type { LogGroupKeysCalls } from './log-application-group-keys.js'
-import type { LogHostDesk, LogHostDeskCalls } from './log-application-hosts.js'
+import type { LogHostDeskCalls } from './log-application-hosts.js'
 import type { LogOperations, LogOperationsCalls } from './log-application-operations.js'
 import { assertOpenLogApplicationOptions, type OpenLogApplicationOptions } from './log-application-options.js'
-import type { LogPageSettings, LogPageSettingsCalls, LogSource } from './log-application-page-settings.js'
+import type { LogPageSettingsCalls } from './log-application-page-settings.js'
+import { LogSignalStream } from './log-application-signal-stream.js'
+import { passOn } from './log-session-calls.js'
 import { applicationEvents, applicationParts, type ApplicationParts } from './log-application-parts.js'
 import type { LogPeers, LogPeersCalls } from './log-application-peers.js'
-import type { LogGuardians, LogGuardiansSetup, LogRecoveryDesk, LogRecoveryDeskCalls, LogRecoveryRequest } from './log-application-recovery.js'
-import type { LogRemovals, LogRemovalsCalls, OwnRemoval } from './log-application-removals.js'
-import type { LogMember, LogRights, LogRightsCalls, SeatOfPerson } from './log-application-rights.js'
-import type { DecidedOptions, LogProposalResult, LogRuled, LogRules, LogRulesCalls, ProposeOptions } from './log-application-rules.js'
+import type { LogRecoveryDeskCalls } from './log-application-recovery.js'
+import type { LogRemovalsCalls } from './log-application-removals.js'
+import type { LogRightsCalls } from './log-application-rights.js'
+import type { LogRulesCalls } from './log-application-rules.js'
 import type { LogShowingCalls } from './log-application-showing.js'
-import type { LogLiveSignalsCalls, LogPresenceApi, LogSignalsApi } from './log-application-signals.js'
+import type { LogLiveSignalsCalls } from './log-application-signals.js'
 import type { LogApplicationStatus, LogStatusFeedCalls } from './log-application-status.js'
-import type { LogNetworkApi, LogSyncCalls } from './log-application-sync.js'
-import type { LogChange, LogHistoryPage, LogMomentView, LogRevision } from './log-application-view-types.js'
-import { readEvidenceDigest, type LogViews, type LogViewsCalls } from './log-application-views.js'
+import type { LogSyncCalls } from './log-application-sync.js'
+import type { LogHistoryPage } from './log-application-view-types.js'
+import { readEvidenceDigest, type LogViewsCalls } from './log-application-views.js'
 import type { LogVotingCalls } from './log-application-voting.js'
-import type { LogWithdrawals, LogWithdrawalsCalls } from './log-application-withdrawals.js'
-import type { LogAnswer, LogAsking, LogOperation, LogRef, LogSubmission, ProveBalanceRefInput, ProveOutboxRefInput, ShowZkInput } from './log-application-write-types.js'
-import type { LogWrites, LogWritesCalls } from './log-application-writes.js'
-import type { Approver } from './log-approver.js'
+import type { LogWithdrawalsCalls } from './log-application-withdrawals.js'
+import type { LogOperation, LogRef, ProveBalanceRefInput, ProveOutboxRefInput, ShowZkInput } from './log-application-write-types.js'
+import type { LogWritesCalls } from './log-application-writes.js'
 import type { LogBranch, LogBranchOptions, PersistedBranchSummary } from './log-branch.js'
 import type { ContentProgress } from './log-content-progress.js'
 import { captureLogDeriveOptions } from './log-derive-options.js'
-import type { LogJoin } from './log-entrance.js'
-import type { HostState } from './log-host-list.js'
-import type { LogHost } from './log-hosts.js'
-import type { LogRefusal } from './log-own-writes.js'
 import type { LogPreview, PreviewAttachment } from './log-previews.js'
-import type { RecoveryNumber } from './log-recovery.js'
-import type { CopySize } from './log-service-runtime.js'
-import type { RuleParams, WhoDecides } from './log-session-rules.js'
-import type { DomainFinality, FactStatus, LogMomentTarget, OwnChange, ShownWithKeys } from './log-session-types.js'
-import { LogSession, familyRootOf, type BootCheckpoint, type DomainLogGenesis, type FactAttestation, type LogHistoryExport, type LogHistoryRequest, type LogPrincipalIdentity } from './log-session.js'
+import type { DomainFinality, FactStatus, ShownWithKeys } from './log-session-types.js'
+import { LogSession, familyRootOf, type DomainLogGenesis, type FactAttestation, type LogHistoryExport, type LogHistoryRequest, type LogPrincipalIdentity } from './log-session.js'
 import type { LogSqlBranch } from './log-sql-branch.js'
 import type { LogTopicInterestsApi } from './log-topic-affinity.js'
 import { unknownTopic } from './operation-error.js'
-import type { PictureQuestion } from './picture.js'
 import type { PrivateStep, PrivateStepMade } from './private-steps.js'
 import { resolveDefaultReducerHost } from './reducer-host-registry.js'
-import type { AskedFirst } from './session-approvals.js'
 import type { SharedBranchParent } from './shared-branch.js'
-import type { ShowRow, ShowRowsOptions } from './show-rows.js'
-import type { ShownBinding } from './shown-binding.js'
-import type { OwnersKey, SignersAnswer, SignersWaiting, WhoSigns } from './signer-steps.js'
-import type { SqlJoinCacheStats, SqlJoinResult, SqlJoinSources } from './sql-join.js'
-import type { Held, Place, RoleDefinition, RowId, RuleRow, Says } from '@chronolog/authority'
+import type { ShowRowsOptions } from './show-rows.js'
+import type { Place } from '@chronolog/authority'
 import { preloadRights } from '@chronolog/authority/rights'
 import { ROOT_TOPIC, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import { isComputeRunner, type VerifierJetRegistry, type WriteResult } from '@chronolog/kernel'
@@ -84,7 +65,7 @@ import type { ReducerSandbox } from '@chronolog/materializer'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { ReducerHost } from '@chronolog/materializer/reducer-host'
-import { preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
+import { preloadMLDSA65 } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { preloadStateTree } from '@chronolog/state-tree'
 
@@ -128,6 +109,11 @@ const sharedBranches = () => import(/*! @chronolog-lazy */ './shared-branch.js')
 
 const privateSteps = () => import(/*! @chronolog-lazy */ './private-steps.js')
 
+/** What the session's parts answer, each documented where it is made. */
+type ApplicationCalls = LogPeersCalls & LogViewsCalls & LogOperationsCalls & LogWritesCalls & LogDraftDeskCalls & LogLiveSignalsCalls & LogGroupKeysCalls & LogCirclesCalls & LogCheckpointStartsCalls & LogCheckpointPublishingCalls & LogShowingCalls & LogSyncCalls & LogVotingCalls & LogHostDeskCalls & LogBesideCalls & LogAuthorityWriterCalls & LogRightsCalls & LogRemovalsCalls & LogPageSettingsCalls & LogRulesCalls & LogDevicesCalls & LogEnteringCalls & LogRecoveryDeskCalls & LogWithdrawalsCalls & LogFamilyFactsCalls & LogStatusFeedCalls
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging, @typescript-eslint/no-empty-object-type -- see the class
+export interface LogApplicationSession extends ApplicationCalls {}
+
 /**
  * The application session. What it does is in its parts (`log-application-*.ts`, put together in
  * `log-application-parts.ts`), each with its own state; here are the calls that lead to them
@@ -136,7 +122,8 @@ const privateSteps = () => import(/*! @chronolog-lazy */ './private-steps.js')
  * No `#private` members: a caller may wrap the session in a `Proxy` or `Object.create`, and its calls
  * have to work through the wrapper.
  */
-export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogOperationsCalls, LogWritesCalls, LogDraftDeskCalls, LogLiveSignalsCalls, LogGroupKeysCalls, LogCirclesCalls, LogCheckpointStartsCalls, LogCheckpointPublishingCalls, LogShowingCalls, LogSyncCalls, LogVotingCalls, LogHostDeskCalls, LogBesideCalls, LogAuthorityWriterCalls, LogRightsCalls, LogRemovalsCalls, LogPageSettingsCalls, LogRulesCalls, LogDevicesCalls, LogEnteringCalls, LogRecoveryDeskCalls, LogWithdrawalsCalls, LogFamilyFactsCalls, LogStatusFeedCalls {
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging -- `passOn` takes every name of `ApplicationCalls`
+export class LogApplicationSession {
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
   readonly identity: LogPrincipalIdentity
@@ -159,6 +146,36 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
   private readonly lifetime = new AbortController()
   private readonly localBranches = new Set<LogBranch>()
   private readonly unsubscribe: () => void
+
+  static {
+    passOn<ApplicationCalls, LogApplicationSession, ApplicationParts>(this.prototype, session => session.parts, pass => pass
+      .of<LogPeersCalls>(parts => parts.peers, { canPeerLink: 1 })
+      .of<LogViewsCalls>(parts => parts.views, { revision: 0, readView: 1, readViewAt: 1, query: 1, queryOptional: 1, onChange: 1, sqlJoin: 1, sqlJoinCacheStats: 1 })
+      .of<LogOperationsCalls>(parts => parts.operations, { whenFinal: 1 })
+      .of<LogWritesCalls>(parts => parts.writes, { submit: 1, refusals: 1, acknowledgeRefusal: 1, onRefusal: 1, recheckOwnWrites: 1, simulate: 1, write: 1 })
+      .of<LogDraftDeskCalls>(parts => parts.drafts, { draft: 1 })
+      .of<LogLiveSignalsCalls>(parts => parts.signals, { signals: 0, presence: 0 })
+      .of<LogGroupKeysCalls>(parts => parts.groups, { holdsGroup: 1, groupOfTopic: 1 })
+      .of<LogCirclesCalls>(parts => parts.circles, { circles: 1, startCircle: 1, changeCircle: 1, shareCircleHistory: 1, sealFor: 1, openSealed: 1 })
+      .of<LogCheckpointStartsCalls>(parts => parts.starts, { keepPastCheckpoints: 1 })
+      .of<LogCheckpointPublishingCalls>(parts => parts.publishing, { pictureGaps: 0, checkpointedCount: 1, setFirstQueries: 1, publishCheckpoint: 1 })
+      .of<LogShowingCalls>(parts => parts.showing, { show: 1, showBinding: 1 })
+      .of<LogSyncCalls>(parts => parts.sync, { setOnline: 1, network: 0, sync: 1, caughtUp: 1 })
+      .of<LogVotingCalls>(parts => parts.voting, { validate: 1 })
+      .of<LogHostDeskCalls>(parts => parts.hosts, { hosts: 0, addHost: 1, removeHost: 1, hostStates: 1, copySize: 1, deleteLog: 1 })
+      .of<LogBesideCalls>(parts => parts.beside, { followedReleases: 1, releaseNotices: 1 })
+      .of<LogAuthorityWriterCalls>(parts => parts.authority, { bindTopic: 1, setReducer: 1, rebindTopic: 1 })
+      .of<LogRightsCalls>(parts => parts.rights, { can: 1, rights: 1, needOf: 1, isMember: 1, members: 1, keyrings: 1, removedKeyrings: 1, setDisplayName: 1, grants: 1, grant: 1, revokeGrant: 1, roles: 1, defineRole: 1, groupMembers: 1, addGroupMember: 1, removeGroupMember: 1, openRole: 0, setOpenRole: 1, audiences: 1, declareAudience: 1, banned: 1, ban: 1, defaultRole: 0, setDefaultRole: 1, declineJoin: 1, admitMember: 1, admitLimited: 1, newSeat: 1, revokeInvite: 1, invites: 1 })
+      .of<LogRemovalsCalls>(parts => parts.removals, { jobs: 1, setResponsible: 1, acceptJob: 1, wasRemoved: 1, removalStands: 1, revokeKeyring: 1, ownChanges: 1, dismissChange: 1 })
+      .of<LogPageSettingsCalls>(parts => parts.settings, { approvesNewcomers: 0, approveNewcomers: 1, historyRetention: 1, setHistoryRetention: 1, guestLimits: 1, setGuestLimits: 1, guestAllowance: 1, askFirst: 1, sources: 1, setSource: 1, issuers: 0, setIssuers: 1, publishRelease: 1, unpublishRelease: 1, setRoute: 1, setBranchPolicy: 1, branchPolicies: 1, releases: 1, routes: 1 })
+      .of<LogRulesCalls>(parts => parts.rules, { rule: 1, endRule: 1, rules: 1, whoDecides: 1, begin: 1, decided: 1, proposals: 1, propose: 1, voice: 1, stop: 1, voterOf: 1, carryOut: 1, withdrawProposal: 1 })
+      .of<LogDevicesCalls>(parts => parts.devices, { joinRequests: 1, approveJoin: 1, confirmDevice: 1, compareDevice: 1, deviceDiffers: 1, deviceNumbers: 1, takenOver: 1, takeBack: 1, whoSigns: 1, signersWaiting: 1, changeSigners: 1, goOnWithout: 1, answerSigners: 1, letSign: 1, removeDevice: 1, removePerson: 1, enrollKeyring: 1, createInvite: 1, approvalObject: 1 })
+      .of<LogEnteringCalls>(parts => parts.entering, { writeAsGuest: 1, joining: 0, approveJoinWith: 1, approvalByProposal: 1, unlockWith: 1, join: 1 })
+      .of<LogRecoveryDeskCalls>(parts => parts.recovery, { guardians: 0, setGuardians: 1, recoveryRequests: 1, requestRecovery: 1, recoveryNumbers: 1, cancelRecovery: 1, completeRecovery: 1 })
+      .of<LogWithdrawalsCalls>(parts => parts.withdrawals, { withdraw: 1, hide: 1, withdrawBy: 1 })
+      .of<LogFamilyFactsCalls>(parts => parts.family, { familyFacts: 1, fetchFamilyFacts: 1, importFamilyFacts: 1 })
+      .of<LogStatusFeedCalls>(parts => parts.status, { onStatus: 1 }))
+  }
 
   private constructor(
     session: LogSession,
@@ -189,7 +206,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
       intervalMs: options.syncIntervalMs ?? 2_000,
       hints: null,
     })
-    this.content = this.parts.content.api
+    this.content = this.parts.content.api_
     this.unsubscribe = applicationEvents(this.parts)
   }
 
@@ -226,7 +243,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     const idlePrefetch = options.prefetch === false || idle === false ? false : {
       ...idle,
       onError(error: unknown) {
-        parts?.status.prefetchFailed(error)
+        parts?.status.prefetchFailed_(error)
         idle?.onError?.(error)
       },
     }
@@ -261,7 +278,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     const app = new LogApplicationSession(session, options, cas, builtins, sandbox, ownedReducerHost)
     parts = app.parts
     // Before it asks for anything: a call that nobody watches waits as long as the connection lets it
-    await parts.hosts.choose()
+    await parts.hosts.choose_()
     // It may be about to join: what that takes comes beside the rest
     if (options.host != null && session.authority?.latest().registers.wrapKeys.has(session.identity.id) !== true) void import('./log-entrance.js').catch(() => undefined)
     parts.hints = new Hints({
@@ -270,32 +287,35 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     })
     await parts.hints.open()
     // Writes earlier sessions left unsettled are followed again: a refusal while closed is reported now
-    await Promise.all([parts.writes.load(), parts.groups.loadPending()])
-    void parts.drafts.takeUp().catch(() => undefined)
+    await Promise.all([parts.writes.load_(), parts.groups.loadPending_()])
+    void parts.drafts.takeUp_().catch(() => undefined)
     // Before any pull or link: an empty domain starts from its checkpoint
-    parts.starts.holdEmptyDomains()
-    parts.starts.watchPeerCheckpoints()
+    parts.starts.holdEmptyDomains_()
+    parts.starts.watchPeerCheckpoints_()
     // Restored state is readable at once; the host catches it up in the background
-    if (parts.intervalMs > 0) parts.sync.watchTab()
-    if (options.deferSync !== true) parts.sync.kick(0)
-    session.tagRelay = parts.signals.tagRelay
-    session.claimPeers = parts.signals.claimPeers
-    parts.voting.listen()
+    if (parts.intervalMs > 0) parts.sync.watchTab_()
+    if (options.deferSync !== true) parts.sync.kick_(0)
+    session.tagRelay = parts.signals.tagRelay_
+    session.claimPeers = parts.signals.claimPeers_
+    parts.voting.listen_()
     const { life, sync } = parts
-    session.onClaimed(() => { if (!life.closed) sync.publicationDue() })
+    session.onClaimed(() => { if (!life.closed) sync.publicationDue_() })
     // A host that pushes keeps a stream open: notices of new facts replace the sync timer
-    if (session.canWatchSignals && parts.intervalMs > 0) parts.stream.watchChanges()
-    if (options.peers !== undefined) parts.peers.start(options.peers)
+    if (session.canWatchSignals && parts.intervalMs > 0) parts.stream.watchChanges_()
+    if (options.peers !== undefined) parts.peers.start_(options.peers)
     // A page that loses its connection later can still store content. Nothing waits for this
     contentCode().catch(() => undefined)
     return app
   }
 
+  /** The wait before the next signal stream after `failures` failed or dropped ones in a row (`SIGNAL_STREAM_RETRY_*`). */
+  static signalStreamRetryMs(failures: number, random?: () => number): number { return LogSignalStream.signalStreamRetryMs_(failures, random) }
+
   async close(): Promise<void> {
     const { life, drafts, signals, operations, ...parts } = this.parts
     if (life.closed) return
     // What is still open is a write like any other. One that can't be made so soon stays in the store for the next session
-    const ended = drafts.endAll()
+    const ended = drafts.endAll_()
     if (ended !== undefined) {
       let waited: ReturnType<typeof setTimeout> | undefined
       await Promise.race([ended, new Promise(resolve => { waited = setTimeout(resolve, CLOSE_WAIT_MS) })])
@@ -303,7 +323,7 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
       if (life.closed) return
     }
     life.closed = true
-    parts.sync.leaveTab()
+    parts.sync.leaveTab_()
     parts.hints?.close()
     await this.session.showVotes().catch(() => undefined)
     // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
@@ -311,30 +331,30 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     // The last one there claims now, not once the time for that has come. Who is there it knows only until it leaves
     await this.session.publishAttestations({ leaving: true }).catch(() => 0)
     // Tell the others this device left (bounded: a closing page does not wait on the network)
-    const leaving = signals.engine?.presence.leave()
+    const leaving = signals.engine_?.presence.leave()
     if (leaving !== undefined) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 500))])
-    await parts.peers.close()
+    await parts.peers.close_()
     this.lifetime.abort(new Error('SESSION_CLOSED'))
     await Promise.all([...this.localBranches].map(branch => branch.close()))
-    parts.stream.drop()
-    parts.voting.close()
+    parts.stream.drop_()
+    parts.voting.close_()
     parts.due.end()
-    parts.views.close()
-    parts.beside.close()
-    await parts.sync.finish()
+    parts.views.close_()
+    parts.beside.close_()
+    await parts.sync.finish_()
     clearTimeout(patience)
-    await parts.starts.installing
+    await parts.starts.installing_
     this.unsubscribe()
-    await parts.writes.settled()
-    operations.wakeFinal()
-    operations.wakeFolded()
+    await parts.writes.settled_()
+    operations.wakeFinal_()
+    operations.wakeFolded_()
     // The log session ends with the page: its writes made durable, its foreign subscriptions ended
     // at their services, and every later call on it refused (`LogSession.close`)
     await this.session.close()
-    await parts.content.close()
+    await parts.content.close_()
     this.sandbox.dispose()
     await this.ownedReducerHost?.close()
-    parts.status.emit()
+    parts.status.emit_()
   }
 
   /** The standard finality verifier jets this session's decisions use (`LogSession.finalityJetDiagnostics`). */
@@ -653,9 +673,9 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
     return (await import('./local-branch.js')).branchOf(this, options, {
       store: this.parts.store, opened: this.localBranches, closed: () => this.parts.life.closed,
       shared: async (domain, at) => (await sharedBranches()).openSharedBranch(this.sharedBranchParent(), domain, at),
-      checkExpectations: (domain, expects) => this.parts.writes.checkExpectations(domain, expects),
+      checkExpectations: (domain, expects) => this.parts.writes.checkExpectations_(domain, expects),
       // Nothing on a branch is final
-      view: ({ snapshot, cas, query, needOf }, last) => this.parts.views.placeView(snapshot, {
+      view: ({ snapshot, cas, query, needOf }, last) => this.parts.views.placeView_(snapshot, {
         digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:branch:${last}`, stateRoot: snapshot.stateRoot, evidence: readEvidenceDigest([]),
       }, { cas, query, needOf, finalThroughMs: () => null }),
     })
@@ -684,222 +704,18 @@ export class LogApplicationSession implements LogPeersCalls, LogViewsCalls, LogO
 
   // log-application-peers.ts
   /** Links to other devices (`LogPeersApi`); null without the `peers` option. */
-  get peers(): LogPeers['api'] { return this.parts.peers.api }
-  canPeerLink(principalHex?: string): boolean { return this.parts.peers.canPeerLink(principalHex) }
-
-  // log-application-views.ts
-  get revision(): LogRevision { return this.parts.views.revision }
-  readView(...args: Parameters<LogViews['readView']>): ReturnType<LogViews['readView']> { return this.parts.views.readView(...args) }
-  readViewAt(target: LogMomentTarget): Promise<LogMomentView> { return this.parts.views.readViewAt(target) }
-  query<T = unknown>(topic: string, input: unknown): Promise<T> { return this.parts.views.query<T>(topic, input) }
-  queryOptional<T = unknown>(topic: string, input?: unknown): Promise<T | undefined> { return this.parts.views.queryOptional<T>(topic, input) }
-  onChange(listener: (change: LogChange) => void, options?: { readonly topics?: readonly string[] }): () => void { return this.parts.views.onChange(listener, options) }
-  sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>> { return this.parts.views.sqlJoin<T>(sources, sql, params) }
-  sqlJoinCacheStats(): SqlJoinCacheStats { return this.parts.views.sqlJoinCacheStats() }
+  get peers(): LogPeers['api_'] { return this.parts.peers.api_ }
 
   // log-application-operations.ts
-  get operations(): LogOperations['api'] { return this.parts.operations.api }
-  whenFinal(name?: string, options?: { readonly signal?: AbortSignal }): Promise<DomainFinality> { return this.parts.operations.whenFinal(name, options) }
-
-  // log-application-writes.ts
-  submit(submission: LogAsking): Promise<LogOperation | LogAnswer>
-  submit(submission: LogSubmission): Promise<LogOperation>
-  submit(submission: LogSubmission | LogAsking): Promise<LogOperation | LogAnswer> { return this.parts.writes.submit(submission) }
-  refusals(): Promise<readonly LogRefusal[]> { return this.parts.writes.refusals() }
-  acknowledgeRefusal(operationId: string): Promise<void> { return this.parts.writes.acknowledgeRefusal(operationId) }
-  onRefusal(listener: (refusal: LogRefusal) => void): () => void { return this.parts.writes.onRefusal(listener) }
-  recheckOwnWrites(): Promise<void> { return this.parts.writes.recheckOwnWrites() }
-  simulate(...args: Parameters<LogWrites['simulate']>): ReturnType<LogWrites['simulate']> { return this.parts.writes.simulate(...args) }
-  write(...args: Parameters<LogWrites['write']>): ReturnType<LogWrites['write']> { return this.parts.writes.write(...args) }
+  get operations(): LogOperations['api_'] { return this.parts.operations.api_ }
 
   // log-application-drafts.ts
-  get drafts(): LogDraftDesk['api'] { return this.parts.drafts.api }
-  draft(...args: Parameters<LogDraftDesk['draft']>): ReturnType<LogDraftDesk['draft']> { return this.parts.drafts.draft(...args) }
-
-  // log-application-signals.ts
-  get signals(): LogSignalsApi { return this.parts.signals.signals }
-  get presence(): LogPresenceApi { return this.parts.signals.presence }
-
-  // log-application-group-keys.ts
-  holdsGroup(group: string, principalHex?: string): boolean { return this.parts.groups.holdsGroup(group, principalHex) }
-  groupOfTopic(topic: string): string | null { return this.parts.groups.groupOfTopic(topic) }
-
-  // log-application-circles.ts
-  circles(): readonly LogCircle[] { return this.parts.circles.circles() }
-  startCircle(...args: Parameters<LogCircles['startCircle']>): ReturnType<LogCircles['startCircle']> { return this.parts.circles.startCircle(...args) }
-  changeCircle(...args: Parameters<LogCircles['changeCircle']>): ReturnType<LogCircles['changeCircle']> { return this.parts.circles.changeCircle(...args) }
-  shareCircleHistory(id: string, member: string): Promise<void> { return this.parts.circles.shareCircleHistory(id, member) }
-  sealFor(circle: string, value: JsonValue, place: readonly string[]): Promise<SealedCell> { return this.parts.circles.sealFor(circle, value, place) }
-  openSealed(cell: unknown, place: readonly string[]): Promise<OpenedCell> { return this.parts.circles.openSealed(cell, place) }
+  get drafts(): LogDraftDesk['api_'] { return this.parts.drafts.api_ }
 
   // log-application-checkpoint-starts.ts
-  get checkpointNotes(): LogCheckpointStarts['notes'] { return this.parts.starts.notes }
-  keepPastCheckpoints(...args: Parameters<LogCheckpointStarts['keepPastCheckpoints']>): ReturnType<LogCheckpointStarts['keepPastCheckpoints']> { return this.parts.starts.keepPastCheckpoints(...args) }
-
-  // log-application-checkpoint-publishing.ts
-  get pictureGaps(): LogCheckpointPublishing['pictureGaps'] { return this.parts.publishing.pictureGaps }
-  checkpointedCount(...args: Parameters<LogCheckpointPublishing['checkpointedCount']>): ReturnType<LogCheckpointPublishing['checkpointedCount']> { return this.parts.publishing.checkpointedCount(...args) }
-  setFirstQueries(questions: readonly PictureQuestion[]): void { return this.parts.publishing.setFirstQueries(questions) }
-  publishCheckpoint(name?: string): Promise<readonly BootCheckpoint[]> { return this.parts.publishing.publishCheckpoint(name) }
-
-  // log-application-showing.ts
-  show(name: string, rows: readonly ShowRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> { return this.parts.showing.show(name, rows, options) }
-  showBinding(topic: string): Promise<ShownBinding | null> { return this.parts.showing.showBinding(topic) }
-
-  // log-application-sync.ts
-  setOnline(online: boolean): void { return this.parts.sync.setOnline(online) }
-  get network(): LogNetworkApi { return this.parts.sync.network }
-  sync(): Promise<void> { return this.parts.sync.sync() }
-  caughtUp(): Promise<void> { return this.parts.sync.caughtUp() }
-
-  // log-application-voting.ts
-  validate(on: boolean): void { return this.parts.voting.validate(on) }
-
-  // log-application-hosts.ts
-  get hosts(): readonly LogHost[] | null { return this.parts.hosts.hosts }
-  addHost(...args: Parameters<LogHostDesk['addHost']>): ReturnType<LogHostDesk['addHost']> { return this.parts.hosts.addHost(...args) }
-  removeHost(address: string): Promise<LogProposalResult | null> { return this.parts.hosts.removeHost(address) }
-  hostStates(): Promise<readonly HostState[]> { return this.parts.hosts.hostStates() }
-  copySize(): Promise<CopySize> { return this.parts.hosts.copySize() }
-  deleteLog(): Promise<readonly { readonly address: string; readonly error: string }[]> { return this.parts.hosts.deleteLog() }
-
-  // log-application-beside.ts
-  followedReleases(): readonly FollowedRelease[] { return this.parts.beside.followedReleases() }
-  releaseNotices(): Promise<readonly FollowedRelease[]> { return this.parts.beside.releaseNotices() }
-  hearFrom(there: LogApplicationSession): () => void { return this.parts.beside.hearFrom(there.parts.beside) }
-
-  // log-application-authority.ts
-  bindTopic(params: Parameters<LogSession['bindTopic']>[0]): Promise<void> { return this.parts.authority.bindTopic(params) }
-  setReducer(...args: Parameters<LogAuthorityWriter['setReducer']>): ReturnType<LogAuthorityWriter['setReducer']> { return this.parts.authority.setReducer(...args) }
-  rebindTopic(params: Parameters<LogSession['rebindTopic']>[0]): Promise<{ readonly submitted: boolean; readonly programHash: string }> { return this.parts.authority.rebindTopic(params) }
-
-  // log-application-rights.ts
-  can(word: string, asking?: AskingRight): boolean { return this.parts.rights.can(word, asking) }
-  rights(asking?: AskingRight): readonly string[] { return this.parts.rights.rights(asking) }
-  needOf(topic: string, command: string): Promise<string | null> { return this.parts.rights.needOf(topic, command) }
-  isMember(principalHex?: string): boolean { return this.parts.rights.isMember(principalHex) }
-  members(): readonly LogMember[] { return this.parts.rights.members() }
-  keyrings(options?: { readonly scope?: string; readonly accountId?: string }): readonly LogMember[] { return this.parts.rights.keyrings(options) }
-  removedKeyrings(accountId: string): readonly (RemovedKeyring & { readonly keyringHex: PrincipalId })[] { return this.parts.rights.removedKeyrings(accountId) }
-  setDisplayName(displayName: string | null): Promise<void> { return this.parts.rights.setDisplayName(displayName) }
-  grants(): readonly GrantRegister[] { return this.parts.rights.grants() }
-  grant(...args: Parameters<LogRights['grant']>): ReturnType<LogRights['grant']> { return this.parts.rights.grant(...args) }
-  revokeGrant(...args: Parameters<LogRights['revokeGrant']>): ReturnType<LogRights['revokeGrant']> { return this.parts.rights.revokeGrant(...args) }
-  roles(): readonly RoleDefinition[] { return this.parts.rights.roles() }
-  defineRole(...args: Parameters<LogRights['defineRole']>): ReturnType<LogRights['defineRole']> { return this.parts.rights.defineRole(...args) }
-  groupMembers(): readonly GroupMemberRegister[] { return this.parts.rights.groupMembers() }
-  addGroupMember(group: string, member: string, options?: { readonly untilMs?: number }): Promise<void> { return this.parts.rights.addGroupMember(group, member, options) }
-  removeGroupMember(group: string, member: string): Promise<void> { return this.parts.rights.removeGroupMember(group, member) }
-  get openRole(): string | null { return this.parts.rights.openRole }
-  setOpenRole(role: string | null): Promise<void> { return this.parts.rights.setOpenRole(role) }
-  audiences(): ReadonlyMap<string, AudienceQuestion> { return this.parts.rights.audiences() }
-  declareAudience(name: string, question: AudienceQuestion | null): Promise<void> { return this.parts.rights.declareAudience(name, question) }
-  banned(): ReadonlySet<string> { return this.parts.rights.banned() }
-  ban(...args: Parameters<LogRights['ban']>): ReturnType<LogRights['ban']> { return this.parts.rights.ban(...args) }
-  get defaultRole(): string | null { return this.parts.rights.defaultRole }
-  setDefaultRole(role: string | null): Promise<void> { return this.parts.rights.setDefaultRole(role) }
-  declineJoin(principalHex: string): Promise<void> { return this.parts.rights.declineJoin(principalHex) }
-  admitMember(...args: Parameters<LogRights['admitMember']>): ReturnType<LogRights['admitMember']> { return this.parts.rights.admitMember(...args) }
-  admitLimited(...args: Parameters<LogRights['admitLimited']>): ReturnType<LogRights['admitLimited']> { return this.parts.rights.admitLimited(...args) }
-  newSeat(person: string): Promise<void> { return this.parts.rights.newSeat(person) }
-  revokeInvite(inviteId: string): Promise<void> { return this.parts.rights.revokeInvite(inviteId) }
-  invites(): readonly (InviteRegister & { readonly inviteId: string })[] { return this.parts.rights.invites() }
-
-  // log-application-removals.ts
-  jobs(...args: Parameters<LogRemovals['jobs']>): ReturnType<LogRemovals['jobs']> { return this.parts.removals.jobs(...args) }
-  setResponsible(job: string, person: string | null): Promise<void> { return this.parts.removals.setResponsible(job, person) }
-  acceptJob(job: string, offer: { readonly keyHex: string; readonly signatureHex: string }): Promise<void> { return this.parts.removals.acceptJob(job, offer) }
-  wasRemoved(): OwnRemoval | null { return this.parts.removals.wasRemoved() }
-  removalStands(principalHex: string): Promise<RemovalStands> { return this.parts.removals.removalStands(principalHex) }
-  revokeKeyring(principalHex: string): Promise<void> { return this.parts.removals.revokeKeyring(principalHex) }
-  ownChanges(): readonly OwnChange[] { return this.parts.removals.ownChanges() }
-  dismissChange(id: string): Promise<void> { return this.parts.removals.dismissChange(id) }
-
-  // log-application-page-settings.ts
-  get approvesNewcomers(): 'unnamed' | 'every' | null { return this.parts.settings.approvesNewcomers }
-  approveNewcomers(which: 'unnamed' | 'every' | null, options?: DecidedOptions): Promise<LogProposalResult | null> { return this.parts.settings.approveNewcomers(which, options) }
-  historyRetention(at?: Place): Required<HistoryRetention> { return this.parts.settings.historyRetention(at) }
-  setHistoryRetention(...args: Parameters<LogPageSettings['setHistoryRetention']>): ReturnType<LogPageSettings['setHistoryRetention']> { return this.parts.settings.setHistoryRetention(...args) }
-  guestLimits(...args: Parameters<LogPageSettings['guestLimits']>): ReturnType<LogPageSettings['guestLimits']> { return this.parts.settings.guestLimits(...args) }
-  setGuestLimits(...args: Parameters<LogPageSettings['setGuestLimits']>): ReturnType<LogPageSettings['setGuestLimits']> { return this.parts.settings.setGuestLimits(...args) }
-  guestAllowance(name?: string): { readonly left: number; readonly again: number } | null { return this.parts.settings.guestAllowance(name) }
-  askFirst(on: Place | readonly Place[], ask: AskedFirst | null, options?: DecidedOptions): Promise<LogProposalResult | null> { return this.parts.settings.askFirst(on, ask, options) }
-  sources(): readonly LogSource[] { return this.parts.settings.sources() }
-  setSource(...args: Parameters<LogPageSettings['setSource']>): ReturnType<LogPageSettings['setSource']> { return this.parts.settings.setSource(...args) }
-  get issuers(): readonly string[] { return this.parts.settings.issuers }
-  setIssuers(...args: Parameters<LogPageSettings['setIssuers']>): ReturnType<LogPageSettings['setIssuers']> { return this.parts.settings.setIssuers(...args) }
-  publishRelease(...args: Parameters<LogPageSettings['publishRelease']>): ReturnType<LogPageSettings['publishRelease']> { return this.parts.settings.publishRelease(...args) }
-  unpublishRelease(branch: string, options?: { readonly approved?: Approver }): Promise<void> { return this.parts.settings.unpublishRelease(branch, options) }
-  setRoute(key: string, branch: string | null, options?: { readonly approved?: Approver }): Promise<void> { return this.parts.settings.setRoute(key, branch, options) }
-  setBranchPolicy(branch: string, policy: BranchPolicy | null): Promise<void> { return this.parts.settings.setBranchPolicy(branch, policy) }
-  branchPolicies(): Readonly<Record<string, BranchPolicy>> { return this.parts.settings.branchPolicies() }
-  releases(): Readonly<Record<string, ReleaseRegister>> { return this.parts.settings.releases() }
-  routes(): Readonly<Record<string, string>> { return this.parts.settings.routes() }
-
-  // log-application-rules.ts
-  rule(rule: RuleParams, options?: DecidedOptions): Promise<LogRuled> { return this.parts.rules.rule(rule, options) }
-  endRule(id: RowId, options?: DecidedOptions): Promise<LogProposalResult | null> { return this.parts.rules.endRule(id, options) }
-  rules(at?: Place): readonly RuleRow[] { return this.parts.rules.rules(at) }
-  whoDecides(held: Held, at?: Place): Promise<WhoDecides> { return this.parts.rules.whoDecides(held, at) }
-  begin(...args: Parameters<LogRules['begin']>): ReturnType<LogRules['begin']> { return this.parts.rules.begin(...args) }
-  decided(...args: Parameters<LogRules['decided']>): ReturnType<LogRules['decided']> { return this.parts.rules.decided(...args) }
-  proposals(...args: Parameters<LogRules['proposals']>): ReturnType<LogRules['proposals']> { return this.parts.rules.proposals(...args) }
-  propose(assertions: readonly AuthorityAssertion[], options?: ProposeOptions): Promise<LogProposalResult> { return this.parts.rules.propose(assertions, options) }
-  voice(proposalId: string, says: Says | 'stop', options?: { readonly approved?: Approver }): Promise<LogProposalResult> { return this.parts.rules.voice(proposalId, says, options) }
-  stop(proposalId: string, options?: { readonly approved?: Approver }): Promise<LogProposalResult> { return this.parts.rules.stop(proposalId, options) }
-  voterOf(at?: Place, person?: string): string { return this.parts.rules.voterOf(at, person) }
-  carryOut(proposalId: string, shown?: ShownWithKeys): Promise<LogProposalResult> { return this.parts.rules.carryOut(proposalId, shown) }
-  withdrawProposal(proposalId: string): Promise<void> { return this.parts.rules.withdrawProposal(proposalId) }
-
-  // log-application-devices.ts
-  joinRequests(...args: Parameters<LogDevices['joinRequests']>): ReturnType<LogDevices['joinRequests']> { return this.parts.devices.joinRequests(...args) }
-  approveJoin(principalHex: string, role?: string): Promise<void> { return this.parts.devices.approveJoin(principalHex, role) }
-  confirmDevice(...args: Parameters<LogDevices['confirmDevice']>): ReturnType<LogDevices['confirmDevice']> { return this.parts.devices.confirmDevice(...args) }
-  compareDevice(principalHex: string): Promise<string> { return this.parts.devices.compareDevice(principalHex) }
-  deviceDiffers(principalHex: string): Promise<void> { return this.parts.devices.deviceDiffers(principalHex) }
-  deviceNumbers(...args: Parameters<LogDevices['deviceNumbers']>): ReturnType<LogDevices['deviceNumbers']> { return this.parts.devices.deviceNumbers(...args) }
-  takenOver(): readonly TakenOver[] { return this.parts.devices.takenOver() }
-  takeBack(): Promise<void> { return this.parts.devices.takeBack() }
-  whoSigns(): WhoSigns { return this.parts.devices.whoSigns() }
-  signersWaiting(): readonly SignersWaiting[] { return this.parts.devices.signersWaiting() }
-  changeSigners(...args: Parameters<LogDevices['changeSigners']>): ReturnType<LogDevices['changeSigners']> { return this.parts.devices.changeSigners(...args) }
-  goOnWithout(options?: { readonly with?: readonly OwnersKey[] }): Promise<SignersAnswer | null> { return this.parts.devices.goOnWithout(options) }
-  answerSigners(...args: Parameters<LogDevices['answerSigners']>): ReturnType<LogDevices['answerSigners']> { return this.parts.devices.answerSigners(...args) }
-  letSign(device?: string, options?: { readonly proofs?: readonly OwnersKey[] }): Promise<SignersAnswer> { return this.parts.devices.letSign(device, options) }
-  removeDevice(principalHex: string, options?: RemovalOptions): Promise<Removed> { return this.parts.devices.removeDevice(principalHex, options) }
-  removePerson(person: string | SeatOfPerson, options?: RemovalOptions): Promise<Removed> { return this.parts.devices.removePerson(person, options) }
-  enrollKeyring(...args: Parameters<LogDevices['enrollKeyring']>): ReturnType<LogDevices['enrollKeyring']> { return this.parts.devices.enrollKeyring(...args) }
-  createInvite(...args: Parameters<LogDevices['createInvite']>): ReturnType<LogDevices['createInvite']> { return this.parts.devices.createInvite(...args) }
-  approvalObject(what: ApprovalObject): Promise<Uint8Array | null> { return this.parts.devices.approvalObject(what) }
-
-  // log-application-entering.ts
-  writeAsGuest(...args: Parameters<LogEntering['writeAsGuest']>): ReturnType<LogEntering['writeAsGuest']> { return this.parts.entering.writeAsGuest(...args) }
-  get joining(): Promise<void> | undefined { return this.parts.entering.joining }
-  approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> { return this.parts.entering.approveJoinWith(keyring) }
-  approvalByProposal(principalHex?: string): ApprovalByProposal | null { return this.parts.entering.approvalByProposal(principalHex) }
-  unlockWith(keyring: LogPrincipalIdentity): Promise<number> { return this.parts.entering.unlockWith(keyring) }
-  join(how: LogJoin): Promise<void> { return this.parts.entering.join(how) }
-
-  // log-application-recovery.ts
-  get guardians(): LogGuardians | null { return this.parts.recovery.guardians }
-  setGuardians(setup: LogGuardiansSetup | null): Promise<LogProposalResult | null> { return this.parts.recovery.setGuardians(setup) }
-  recoveryRequests(): readonly LogRecoveryRequest[] { return this.parts.recovery.recoveryRequests() }
-  requestRecovery(...args: Parameters<LogRecoveryDesk['requestRecovery']>): ReturnType<LogRecoveryDesk['requestRecovery']> { return this.parts.recovery.requestRecovery(...args) }
-  recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.parts.recovery.recoveryNumbers() }
-  cancelRecovery(requestDeviceHex: string): Promise<void> { return this.parts.recovery.cancelRecovery(requestDeviceHex) }
-  completeRecovery(...args: Parameters<LogRecoveryDesk['completeRecovery']>): ReturnType<LogRecoveryDesk['completeRecovery']> { return this.parts.recovery.completeRecovery(...args) }
-
-  // log-application-withdrawals.ts
-  withdraw(factIds: readonly string[], options?: { readonly topic?: string }): Promise<void> { return this.parts.withdrawals.withdraw(factIds, options) }
-  hide(factIds: readonly string[], options?: { readonly topic?: string }): Promise<void> { return this.parts.withdrawals.hide(factIds, options) }
-  withdrawBy(...args: Parameters<LogWithdrawals['withdrawBy']>): ReturnType<LogWithdrawals['withdrawBy']> { return this.parts.withdrawals.withdrawBy(...args) }
-
-  // log-application-family.ts
-  familyFacts(...args: Parameters<LogFamilyFacts['familyFacts']>): ReturnType<LogFamilyFacts['familyFacts']> { return this.parts.family.familyFacts(...args) }
-  fetchFamilyFacts(...args: Parameters<LogFamilyFacts['fetchFamilyFacts']>): ReturnType<LogFamilyFacts['fetchFamilyFacts']> { return this.parts.family.fetchFamilyFacts(...args) }
-  importFamilyFacts(...args: Parameters<LogFamilyFacts['importFamilyFacts']>): ReturnType<LogFamilyFacts['importFamilyFacts']> { return this.parts.family.importFamilyFacts(...args) }
+  get checkpointNotes(): LogCheckpointStarts['notes_'] { return this.parts.starts.notes_ }
+  hearFrom(there: LogApplicationSession): () => void { return this.parts.beside.hearFrom_(there.parts.beside) }
 
   // log-application-status.ts
-  get status(): LogApplicationStatus { return this.parts.status.current }
-  onStatus(listener: (status: LogApplicationStatus) => void): () => void { return this.parts.status.onStatus(listener) }
+  get status(): LogApplicationStatus { return this.parts.status.current_ }
 }

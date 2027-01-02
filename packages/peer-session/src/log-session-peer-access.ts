@@ -56,22 +56,22 @@ export interface PeerEarlier {
 /** What `SessionPeerAccess` uses of the session. */
 export interface SessionPeerAccessParts extends Pick<SessionBase, 'entries' | 'identity' | 'keyOf' | 'members' | 'modulePrograms' | 'store' | 'votes'> {
   readonly content: Pick<SessionContent, 'peerContentNode'>
-  readonly publishing: Pick<SessionPublishing, 'declaredContent'>
-  readonly keyring: Pick<SessionKeyring, 'openHeldPeerLockboxes'>
-  readonly changes: Pick<SessionChanges, 'asking' | 'isLate' | 'renewChanges'>
-  readonly outbox: Pick<SessionOutbox, 'handOut' | 'storing'>
-  readonly authority: Pick<SessionAuthority, 'lacksHistory' | 'rereading' | 'view'>
-  readonly bases: Pick<SessionBases, 'awaited' | 'checkpointBases'>
-  readonly judging: Pick<SessionJudging, 'contentGone' | 'lookAgain' | 'takeEntries' | 'takeVotes'>
-  readonly decisions: Pick<SessionDecisions, 'byDomain'>
+  readonly publishing: Pick<SessionPublishing, 'declaredContent_'>
+  readonly keyring: Pick<SessionKeyring, 'openHeldPeerLockboxes_'>
+  readonly changes: Pick<SessionChanges, 'asking_' | 'isLate_' | 'renewChanges'>
+  readonly outbox: Pick<SessionOutbox, 'handOut_' | 'storing_'>
+  readonly authority: Pick<SessionAuthority, 'lacksHistory_' | 'rereading_' | 'view_'>
+  readonly bases: Pick<SessionBases, 'awaited_' | 'checkpointBases_'>
+  readonly judging: Pick<SessionJudging, 'contentGone' | 'lookAgain_' | 'takeEntries_' | 'takeVotes_'>
+  readonly decisions: Pick<SessionDecisions, 'byDomain_'>
   readonly voting: Pick<SessionVoting, 'votesOn'>
-  readonly own: Pick<SessionOwnWrites, 'heldBackWrites'>
-  readonly work: Pick<SessionFoldWork, 'retries'>
-  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine'>
-  readonly earlier: Pick<SessionOwnBases, 'publishedBase' | 'startedOwn'>
-  readonly refolding: Pick<SessionRefolding, 'deferredFoldDomains' | 'emitEvidence' | 'refold' | 'scheduleDeferredFold' | 'shouldDeferPeerFold' | 'votesMoved' | 'whileRunning' | 'whileTaking'>
-  readonly domains: Pick<SessionDomains, 'privacyAt' | 'specOf' | 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen' | 'whileOpen'>
+  readonly own: Pick<SessionOwnWrites, 'heldBackWrites_'>
+  readonly work: Pick<SessionFoldWork, 'retries_'>
+  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine_'>
+  readonly earlier: Pick<SessionOwnBases, 'publishedBase_' | 'startedOwn_'>
+  readonly refolding: Pick<SessionRefolding, 'deferredFoldDomains_' | 'emitEvidence_' | 'refold_' | 'scheduleDeferredFold_' | 'shouldDeferPeerFold_' | 'votesMoved_' | 'whileRunning_' | 'whileTaking_'>
+  readonly domains: Pick<SessionDomains, 'privacyAt' | 'specOf_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_' | 'whileOpen_'>
 }
 
 /** What peer links take of this session and give it. */
@@ -83,24 +83,24 @@ export class SessionPeerAccess {
   }
 
   /** Peer links that serve program bodies (`log-peer-entries.ts`). */
-  readonly bodyPeers = new Set<BodyPeer>()
+  readonly bodyPeers_ = new Set<BodyPeer>()
 
   readonly #peerSourceListeners = new Set<() => void>()
 
   /** A peer link that can serve program bodies (and checkpoints); the returned function detaches it. */
   attachBodyPeer(peer: BodyPeer): () => void {
-    this.bodyPeers.add(peer)
-    this.#parts.publishing.declaredContent.again()
-    void this.#parts.work.retries.now().catch(() => undefined)
+    this.bodyPeers_.add(peer)
+    this.#parts.publishing.declaredContent_.again()
+    void this.#parts.work.retries_.now().catch(() => undefined)
     for (const l of [...this.#peerSourceListeners]) {
       try { l() } catch { /* A listener's failure is its own */ }
     }
-    return () => { this.bodyPeers.delete(peer) }
+    return () => { this.bodyPeers_.delete(peer) }
   }
 
   /** Linked peers that can be asked for checkpoints (`BodyPeer.fetchCheckpoint`). */
   checkpointPeers(): readonly Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>>[] {
-    return [...this.bodyPeers].filter((p): p is BodyPeer & Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>> => p.fetchCheckpoint !== undefined && p.settled !== undefined)
+    return [...this.bodyPeers_].filter((p): p is BodyPeer & Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>> => p.fetchCheckpoint !== undefined && p.settled !== undefined)
   }
 
   /** Called each time a peer link attaches as a source; returns the unsubscribe. */
@@ -114,15 +114,15 @@ export class SessionPeerAccess {
    * (`installCheckpoints`, from the service or a peer) or published (`notePeerCheckpoint`). Only its
    * votes and the bundle's location are kept; the bundle's content is this device's CAS.
    */
-  readonly peerCheckpoints = new Map<string, LogCheckpoint>()
+  readonly peerCheckpoints_ = new Map<string, LogCheckpoint>()
 
   /** Offer `checkpoint` to peers if it is newer than the one offered for its domain (and names its bundle). */
   notePeerCheckpoint(checkpoint: LogCheckpoint): void {
     const { domain } = checkpoint
-    if (!this.#parts.domains.specs.has(domain) || checkpoint.bundle === undefined) return
-    const held = this.peerCheckpoints.get(domain)
+    if (!this.#parts.domains.specs_.has(domain) || checkpoint.bundle === undefined) return
+    const held = this.peerCheckpoints_.get(domain)
     if (held !== undefined && held.throughMs >= checkpoint.throughMs) return
-    this.peerCheckpoints.set(domain, checkpoint)
+    this.peerCheckpoints_.set(domain, checkpoint)
     this.#parts.store?.putPeerCheckpoint(domain, checkpoint)
   }
 
@@ -134,8 +134,8 @@ export class SessionPeerAccess {
    * domain.
    */
   async peerCheckpoint(domain: string, maxBytes: number): Promise<{ readonly checkpoint: LogCheckpoint; readonly keys: readonly WholeKey[]; readonly nodes: readonly TransferredCasNode[] } | null> {
-    this.#parts.life.assertOpen()
-    const checkpoint = this.peerCheckpoints.get(domain)
+    this.#parts.life.assertOpen_()
+    const checkpoint = this.peerCheckpoints_.get(domain)
     const cas = this.#parts.modulePrograms?.options.cas
     if (checkpoint?.bundle === undefined || checkpoint.bundle.roots.length === 0 || cas === undefined) return null
     const nodes: TransferredCasNode[] = []
@@ -167,7 +167,7 @@ export class SessionPeerAccess {
 
   /** Negentropy items over every entry this device knows in `domain` (used with the service's reconciler). */
   exportNegentropyItems(domain: string): readonly NegentropyItem[] {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const known = this.#parts.entries.known.get(domain)
     if (!known) return []
     return [...known.entries()].map(([factId, entry]) => ({
@@ -177,7 +177,10 @@ export class SessionPeerAccess {
   }
 
   /** Entries of private domains as received (their envelopes), by inner entry id, so a peer can be sent the ciphertext. */
-  readonly peerFactListeners = new Set<(event: PeerFactEvent) => void>()
+  /** When this device last wrote an entry or took new entries, votes or certificates from a link (`Date.now()`). */
+  linkNewsAt = -Infinity
+
+  readonly peerFactListeners_ = new Set<(event: PeerFactEvent) => void>()
 
   /**
    * Call `listener` when this device learns entries of a domain: `author` (its own new writes),
@@ -185,27 +188,27 @@ export class SessionPeerAccess {
    * pushes them to its links.
    */
   onPeerFacts(listener: (event: PeerFactEvent) => void): () => void {
-    this.#parts.life.assertOpen()
-    this.peerFactListeners.add(listener)
-    return () => this.peerFactListeners.delete(listener)
+    this.#parts.life.assertOpen_()
+    this.peerFactListeners_.add(listener)
+    return () => this.peerFactListeners_.delete(listener)
   }
 
-  emitPeerFacts(event: PeerFactEvent): void {
+  emitPeerFacts_(event: PeerFactEvent): void {
     if (event.copies.length === 0) return
-
-    for (const l of this.peerFactListeners) {
+    if (event.source === 'peer' || event.source === 'author') this.linkNewsAt = Date.now()
+    for (const l of this.peerFactListeners_) {
       try { l(event) } catch { /* A listener's failure is its own */ }
     }
   }
 
   /** The domains peers exchange: the application domains and the authority domain. */
   peerDomains(): DomainRecord[] {
-    return [this.#parts.domains.specOf(AUTHORITY_DOMAIN)!, ...this.#parts.domains.specs.values()]
+    return [this.#parts.domains.specOf_(AUTHORITY_DOMAIN)!, ...this.#parts.domains.specs_.values()]
   }
 
   /** The domain's spec (the authority domain included), or undefined for an unknown domain. */
   peerDomain(domain: string): DomainRecord | undefined {
-    return this.#parts.domains.specOf(domain)
+    return this.#parts.domains.specOf_(domain)
   }
 
   /**
@@ -214,10 +217,10 @@ export class SessionPeerAccess {
    */
   peerSpan(domain: string, set: 'f' | 'v'): { readonly need: number; readonly reach: number } {
     if (domain === AUTHORITY_DOMAIN) return { need: -1, reach: -1 }
-    const floor = this.#parts.bases.checkpointBases.get(domain)?.throughMs ?? -1
+    const floor = this.#parts.bases.checkpointBases_.get(domain)?.throughMs ?? -1
     // A vote that waits for one before it: some are missing, however final the domain is
-    const sure = (set === 'f' || (this.#parts.votes.held(domain)?.wanted().length ?? 0) === 0) && !this.#parts.authority.rereading.has(domain) && this.#parts.authority.lacksHistory(domain) === null
-    return { need: sure ? Math.max(floor, this.#parts.decisions.byDomain.get(domain)?.finalThroughMs ?? -1) : floor, reach: this.#parts.earlier.publishedBase(domain)?.throughMs ?? -1 }
+    const sure = (set === 'f' || (this.#parts.votes.held_(domain)?.wanted().length ?? 0) === 0) && !this.#parts.authority.rereading_.has(domain) && this.#parts.authority.lacksHistory_(domain) === null
+    return { need: sure ? Math.max(floor, this.#parts.decisions.byDomain_.get(domain)?.finalThroughMs ?? -1) : floor, reach: this.#parts.earlier.publishedBase_(domain)?.throughMs ?? -1 }
   }
 
   // --- What links tell each other of (`have`) ---
@@ -242,7 +245,7 @@ export class SessionPeerAccess {
   /** The votes from before the state this device starts from that it still lacks: that state names them, and no comparison goes back so far. */
   peerVotesBefore(domain: string): string[] {
     const held = new Set(this.#parts.voting.votesOn(domain).map(v => v.copy))
-    return (this.#parts.bases.checkpointBases.get(domain)?.before ?? []).flatMap(([, copy]) => (held.has(copy) ? [] : [copy]))
+    return (this.#parts.bases.checkpointBases_.get(domain)?.before ?? []).flatMap(([, copy]) => (held.has(copy) ? [] : [copy]))
   }
 
   /** The votes that these on `domain` follow. */
@@ -259,16 +262,17 @@ export class SessionPeerAccess {
   }
 
   /** Take votes a peer sent, each checked as from anybody. */
-  ingestPeerVotes(domain: string, votes: readonly Uint8Array[], options: TakeOptions = {}): Promise<PeerIngestResult> { return this.takePeerVotes(domain, votes.map(entry => ({ entry })), options) }
-  takePeerVotes(domain: string, votes: readonly IncomingEntry[], options: TakeOptions = {}): Promise<PeerIngestResult> { return this.withPeerVotes(domain, () => this.#parts.judging.takeVotes(domain, votes, 'peer', options), options.from) }
+  ingestPeerVotes(domain: string, votes: readonly Uint8Array[], options: TakeOptions = {}): Promise<PeerIngestResult> { return this.takePeerVotes_(domain, votes.map(entry => ({ entry })), options) }
+  takePeerVotes_(domain: string, votes: readonly IncomingEntry[], options: TakeOptions = {}): Promise<PeerIngestResult> { return this.withPeerVotes_(domain, () => this.#parts.judging.takeVotes_(domain, votes, 'peer', options), options.from) }
   /** Run `take`, and decide `domain` anew if votes counted by it that didn't before. */
-  withPeerVotes<T>(domain: string, take: () => Promise<T>, from?: TakeOptions['from']): Promise<T> {
-    return this.#parts.life.whileOpen(() => this.#parts.refolding.whileRunning(async () => {
-      if (this.#parts.domains.specOf(domain) === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+  withPeerVotes_<T>(domain: string, take: () => Promise<T>, from?: TakeOptions['from']): Promise<T> {
+    return this.#parts.life.whileOpen_(() => this.#parts.refolding.whileRunning_(async () => {
+      if (this.#parts.domains.specOf_(domain) === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
       const result = await take()
-      if (this.#parts.refolding.votesMoved.delete(domain)) {
-        this.#parts.refolding.emitEvidence([domain], from)
-        await this.#parts.refolding.refold([domain])
+      if (this.#parts.refolding.votesMoved_.delete(domain)) {
+        this.#parts.refolding.emitEvidence_([domain], from)
+        await this.#parts.refolding.refold_([domain])
+        this.linkNewsAt = Date.now()
       }
       return result
     }))
@@ -279,7 +283,7 @@ export class SessionPeerAccess {
 
   /** What this device's store holds of `domain` after `fromMs` and before what the session holds, for a peer that lacks it. */
   async peerEarlier(domain: string, fromMs: number): Promise<PeerEarlier | null> {
-    const own = this.#parts.earlier.startedOwn.get(domain)?.own.base
+    const own = this.#parts.earlier.startedOwn_.get(domain)?.own.base
     if (own === undefined || this.#parts.store === null || fromMs >= own.throughMs) return null
     const { entries, votes } = await this.#parts.store.earlierRows(domain, fromMs, own.throughMs)
     const items: NegentropyItem[] = [], held = new Map<string, Uint8Array>()
@@ -297,16 +301,16 @@ export class SessionPeerAccess {
     if (spec === undefined) return []
     const out: NegentropyItem[] = []
     if (domain === AUTHORITY_DOMAIN) {
-      for (const [id, entry] of this.#parts.authority.view?.entries() ?? []) out.push({ timestamp: entry.head.at!, id })
+      for (const [id, entry] of this.#parts.authority.view_?.entries() ?? []) out.push({ timestamp: entry.head.at!, id })
       // Also from before the state it started from, if it has them
-      for (const { id, head } of this.#parts.authority.view?.pastEntries() ?? []) out.push({ timestamp: head.at!, id })
+      for (const { id, head } of this.#parts.authority.view_?.pastEntries() ?? []) out.push({ timestamp: head.at!, id })
       return out
     }
     // Those it can't open, too: a voter without the key passes on what it lists
     for (const { row, at } of this.#parts.entries.sealed(domain)) if ((at === null || at > fromMs) && !this.#parts.judging.contentGone(domain, row.id)) out.push({ timestamp: row.at, id: row.copy })
-    const heldBack = this.#parts.own.heldBackWrites(domain)
+    const heldBack = this.#parts.own.heldBackWrites_(domain)
     for (const [id, entry] of this.#parts.entries.known.get(domain) ?? []) {
-      if (entry.head.at! <= fromMs || heldBack.has(id) || this.#parts.outbox.storing.has(id) || this.#parts.judging.contentGone(domain, id)) continue
+      if (entry.head.at! <= fromMs || heldBack.has(id) || this.#parts.outbox.storing_.has(id) || this.#parts.judging.contentGone(domain, id)) continue
       for (const { entry: bytes, at, copy } of this.#parts.entries.rows(domain, id)) if (bytes !== undefined) out.push({ timestamp: at, id: copy })
     }
     return out
@@ -320,7 +324,7 @@ export class SessionPeerAccess {
   /** What the programs of these entries' authors made, for whoever gets them. */
   peerResults(domain: string, copies: readonly string[], budget: number, skip?: ReadonlySet<string>): ResultNode[] {
     const cas = this.#parts.modulePrograms?.options.cas
-    if (cas === undefined || budget <= 0 || domain === AUTHORITY_DOMAIN || domainLabel(this.#parts.domains.specOf(domain)) !== 'public') return []
+    if (cas === undefined || budget <= 0 || domain === AUTHORITY_DOMAIN || domainLabel(this.#parts.domains.specOf_(domain)) !== 'public') return []
     return packResults(cas, copies.flatMap(copy => this.#parts.entries.entry(domain, copy) ?? []), budget, skip !== undefined ? { skip } : undefined)
   }
 
@@ -329,16 +333,16 @@ export class SessionPeerAccess {
    * device's own writes that nobody is given now (`heldBackWrites`). `keys`: those of who signed them.
    */
   async peerEntries(domain: string, copies: readonly string[]): Promise<{ readonly entries: readonly { readonly copy: string; readonly entry: Uint8Array }[]; readonly keys: readonly WholeKey[]; readonly keptBack: ReadonlySet<string> }> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const asked = copies.flatMap(copy => { const entry = this.#parts.entries.entry(domain, copy); return entry === undefined ? [] : [{ copy, id: entry.id }] }), keptBack = new Set<string>()
     if (domain !== AUTHORITY_DOMAIN) {
-      const heldBack = this.#parts.own.heldBackWrites(domain)
-      for (const { copy, id } of asked) if (heldBack.has(id) || this.#parts.outbox.storing.has(id)) keptBack.add(copy)
+      const heldBack = this.#parts.own.heldBackWrites_(domain)
+      for (const { copy, id } of asked) if (heldBack.has(id) || this.#parts.outbox.storing_.has(id)) keptBack.add(copy)
     } else for (const { copy } of asked) {
       const row = this.#parts.entries.row(domain, copy)!, { mine } = row
-      if (this.#parts.changes.asking.has(copy) || (mine !== undefined && mine.given !== true && (mine.refused !== undefined || (this.#parts.changes.renewChanges !== null && this.#parts.changes.isLate(row))))) keptBack.add(copy)
+      if (this.#parts.changes.asking_.has(copy) || (mine !== undefined && mine.given !== true && (mine.refused !== undefined || (this.#parts.changes.renewChanges !== null && this.#parts.changes.isLate_(row))))) keptBack.add(copy)
     }
-    const free = asked.filter(({ copy, id }) => !keptBack.has(copy) && !this.#parts.judging.contentGone(domain, id)), moved = await this.#parts.outbox.handOut(domain, free.map(({ id }) => id))
+    const free = asked.filter(({ copy, id }) => !keptBack.has(copy) && !this.#parts.judging.contentGone(domain, id)), moved = await this.#parts.outbox.handOut_(domain, free.map(({ id }) => id))
     const entries = free.flatMap(({ copy, id }) => { const entry = moved.has(id) ? undefined : this.#parts.entries.row(domain, copy)?.entry; return entry === undefined ? [] : [{ copy, entry }] })
     for (const copy of copies) { const row = this.#parts.entries.sealedCopy(domain, copy); if (row !== undefined && !this.#parts.judging.contentGone(domain, row.id)) entries.push({ copy, entry: row.entry! }) }
     return { entries, keys: signerKeys(entries.map(({ entry }) => entry), this.#parts.keyOf), keptBack }
@@ -351,20 +355,20 @@ export class SessionPeerAccess {
    * they are not sent back over it. `keys` and `results`: whole keys and content that came with them. A close called meanwhile waits for it.
    */
   ingestPeerEntries(domain: string, entries: readonly Uint8Array[], options: TakeOptions = {}): Promise<PeerIngestResult> {
-    return this.#parts.life.whileOpen(() => this.#parts.refolding.whileRunning(() => this.#parts.refolding.whileTaking(domain, async () => {
-      if (this.#parts.bases.awaited.has(domain)) return { accepted: [], added: [], rejected: 0, broken: 0 }
+    return this.#parts.life.whileOpen_(() => this.#parts.refolding.whileRunning_(() => this.#parts.refolding.whileTaking_(domain, async () => {
+      if (this.#parts.bases.awaited_.has(domain)) return { accepted: [], added: [], rejected: 0, broken: 0 }
       // A link passes them on once they are checked, before they are folded here: only an application hears of them after
-      const taken = await this.#parts.judging.takeEntries(domain, entries.map(entry => ({ entry })), 'peer', options)
+      const taken = await this.#parts.judging.takeEntries_(domain, entries.map(entry => ({ entry })), 'peer', options)
       if (taken.added.length === 0) return taken
       if (domain === AUTHORITY_DOMAIN) {
-        await this.#parts.refolding.refold([AUTHORITY_DOMAIN])
+        await this.#parts.refolding.refold_([AUTHORITY_DOMAIN])
         // A lockbox a link brought before the epoch it keys was on this device's authority
-        await this.#parts.keyring.openHeldPeerLockboxes()
-        await this.#parts.judging.lookAgain()
-      } else if (this.#parts.refolding.shouldDeferPeerFold(domain, taken.added)) this.#parts.refolding.scheduleDeferredFold(domain)
+        await this.#parts.keyring.openHeldPeerLockboxes_()
+        await this.#parts.judging.lookAgain_()
+      } else if (this.#parts.refolding.shouldDeferPeerFold_(domain, taken.added)) this.#parts.refolding.scheduleDeferredFold_(domain)
       else {
-        this.#parts.refolding.deferredFoldDomains.delete(domain)
-        await this.#parts.folding.rebuildDomainEngine(domain, 'others')
+        this.#parts.refolding.deferredFoldDomains_.delete(domain)
+        await this.#parts.folding.rebuildDomainEngine_(domain, 'others')
       }
       return taken
     })))
@@ -380,4 +384,4 @@ export class SessionPeerAccess {
 }
 
 /** What `LogSession` hands on to `SessionPeerAccess`. */
-export type SessionPeerAccessCalls = Pick<SessionPeerAccess, 'attachBodyPeer' | 'checkpointPeers' | 'onPeerSource' | 'notePeerCheckpoint' | 'peerCheckpoint' | 'tagLinks' | 'tagRelay' | 'exportNegentropyItems' | 'onPeerFacts' | 'peerDomains' | 'peerDomain' | 'peerSpan' | 'peerMisses' | 'peerAsked' | 'cameByLinks' | 'peerVoteItems' | 'signersKeys' | 'peerVotesBefore' | 'votesAfter' | 'peerVotesSigning' | 'peerVotes' | 'ingestPeerVotes' | 'peerListedAgain' | 'peerEarlier' | 'peerItems' | 'isOwnEntry' | 'peerResults' | 'peerEntries' | 'ingestPeerEntries' | 'peerEntryTopics'>
+export type SessionPeerAccessCalls = Pick<SessionPeerAccess, 'attachBodyPeer' | 'checkpointPeers' | 'onPeerSource' | 'notePeerCheckpoint' | 'peerCheckpoint' | 'tagLinks' | 'tagRelay' | 'exportNegentropyItems' | 'onPeerFacts' | 'peerDomains' | 'peerDomain' | 'peerSpan' | 'peerMisses' | 'peerAsked' | 'cameByLinks' | 'peerVoteItems' | 'signersKeys' | 'peerVotesBefore' | 'votesAfter' | 'peerVotesSigning' | 'peerVotes' | 'ingestPeerVotes' | 'peerListedAgain' | 'peerEarlier' | 'peerItems' | 'isOwnEntry' | 'peerResults' | 'peerEntries' | 'ingestPeerEntries' | 'peerEntryTopics' | 'linkNewsAt'>

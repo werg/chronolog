@@ -17,14 +17,14 @@ import type { BatchBoundBelow, BatchFinalState, BatchPayloadBound, FinalCut, Log
 
 /** What `SessionBatchReads` uses of the session. */
 export interface SessionBatchReadsParts extends Pick<SessionBase, 'modulePrograms' | 'now' | 'states'> {
-  readonly programs: Pick<SessionPrograms, 'programFor' | 'registryOf'>
-  readonly final: Pick<SessionFinalReads, 'atFinal'>
-  readonly commands: Pick<SessionCommands, 'logRows'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly folding: Pick<SessionFolding, 'settledEngines'>
-  readonly refolding: Pick<SessionRefolding, 'deferredFoldDomains' | 'flushDeferredFolds'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines' | 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen'>
+  readonly programs: Pick<SessionPrograms, 'programFor_' | 'registryOf_'>
+  readonly final: Pick<SessionFinalReads, 'atFinal_'>
+  readonly commands: Pick<SessionCommands, 'logRows_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly folding: Pick<SessionFolding, 'settledEngines_'>
+  readonly refolding: Pick<SessionRefolding, 'deferredFoldDomains_' | 'flushDeferredFolds'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_'>
 }
 
 /** What batch programs answer: bounds, changes, final states and proofs. */
@@ -41,8 +41,8 @@ export class SessionBatchReads {
    * memory, so they would be refused with `program:work_limit`.
    */
   async boundOf(topic: string, payload: Uint8Array): Promise<BatchPayloadBound | null> {
-    this.#parts.life.assertOpen()
-    return (await this.batchCalls()).boundOf(this.#parts.domains.domainOf(topic), topic, payload)
+    this.#parts.life.assertOpen_()
+    return (await this.batchCalls_()).boundOf(this.#parts.domains.domainOf(topic), topic, payload)
   }
 
   /**
@@ -50,14 +50,14 @@ export class SessionBatchReads {
    * (docs/BATCH_PROGRAMS.md, "Programs below a program"). Null as with `boundOf`.
    */
   async boundBelow(topic: string, ask: { readonly module: string; readonly config: Uint8Array; readonly input: Uint8Array }): Promise<BatchBoundBelow | null> {
-    this.#parts.life.assertOpen()
-    return (await this.batchCalls()).boundBelow(this.#parts.domains.domainOf(topic), topic, ask)
+    this.#parts.life.assertOpen_()
+    return (await this.batchCalls_()).boundBelow(this.#parts.domains.domainOf(topic), topic, ask)
   }
 
   /** The topics of a batch program that fit `template` and have anything in them, or anything that waits, in order. */
   async batchTopics(template: string, at: 'live' | 'final' = 'live'): Promise<readonly string[]> {
-    this.#parts.life.assertOpen()
-    return (await this.batchCalls()).batchTopics(this.#parts.domains.domainOf(template), template, at)
+    this.#parts.life.assertOpen_()
+    return (await this.batchCalls_()).batchTopics(this.#parts.domains.domainOf(template), template, at)
   }
 
   /**
@@ -69,8 +69,8 @@ export class SessionBatchReads {
    * One that doesn't know the interface has a part with nothing in it. If `topic` has a program of its own below another, it is about that one.
    */
   async changes(topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: TakeChanges, { below = false }: { readonly below?: boolean } = {}): Promise<void> {
-    this.#parts.life.assertOpen()
-    return (await this.batchCalls()).changes(this.#parts.domains.domainOf(topic), topic, name, from, to, take, below, this.#parts.now())
+    this.#parts.life.assertOpen_()
+    return (await this.batchCalls_()).changes(this.#parts.domains.domainOf(topic), topic, name, from, to, take, below, this.#parts.now())
   }
 
   /**
@@ -79,8 +79,8 @@ export class SessionBatchReads {
    */
   async finalState(name = ROOT_TOPIC): Promise<BatchFinalState> {
     const domain = this.#parts.domains.domainOf(name)
-    this.#parts.life.assertOpen()
-    return (await this.batchCalls()).finalState(domain)
+    this.#parts.life.assertOpen_()
+    return (await this.batchCalls_()).finalState(domain)
   }
 
   /**
@@ -90,37 +90,37 @@ export class SessionBatchReads {
    */
   async prove(name: string, path: Path, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly cut?: FinalCut; readonly witness: Uint8Array; readonly path?: Path }> {
     const domain = this.#parts.domains.domainOf(name)
-    this.#parts.life.assertOpen()
-    return (await this.batchCalls()).prove(domain, path, at, options)
+    this.#parts.life.assertOpen_()
+    return (await this.batchCalls_()).prove(domain, path, at, options)
   }
 
   /** Branch hash and Merkle proof for `prefix` and everything below it. */
   async proveBranch(prefix: string, path: Path | null, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly domainRoot: Uint8Array; readonly branchRoot: Uint8Array | null; readonly cut?: FinalCut; readonly path: Path; readonly witness: Uint8Array }> {
     const domain = this.#parts.domains.domainOf(prefix || ROOT_TOPIC)
-    this.#parts.life.assertOpen()
-    return (await this.batchCalls()).proveBranch(domain, prefix, path, at, options)
+    this.#parts.life.assertOpen_()
+    return (await this.batchCalls_()).proveBranch(domain, prefix, path, at, options)
   }
 
   /** What program, config and notice hold at `topic` below a batch program at `atMs`, walking ancestors. */
   async held(topic: string, atMs = this.#parts.now(), at: 'live' | 'final' = 'live'): Promise<BatchHeld | null> {
-    this.#parts.life.assertOpen()
-    return (await this.batchCalls()).held(this.#parts.domains.domainOf(topic), topic, atMs, at)
+    this.#parts.life.assertOpen_()
+    return (await this.batchCalls_()).held(this.#parts.domains.domainOf(topic), topic, atMs, at)
   }
 
   /** What answers these calls, loaded with the first one. */
-  batchCalls(): Promise<BatchCalls> {
+  batchCalls_(): Promise<BatchCalls> {
     this.#batchCallsLoaded ??= import('./batch-calls.js').then(({ BatchCalls }) => new BatchCalls({
       states: this.#parts.states,
       programs: this.#parts.modulePrograms!,
-      has: domain => this.#parts.domains.specs.has(domain),
-      live: domain => this.#parts.domains.engines.get(domain)?.ahead,
-      settled: domain => this.#parts.folding.settledEngines.get(domain)?.engine,
-      flushed: async domain => { if (this.#parts.refolding.deferredFoldDomains.has(domain)) await this.#parts.refolding.flushDeferredFolds(domain) },
-      atFinal: (domain, read) => this.#parts.final.atFinal(domain, read),
-      logRows: (domain, count) => this.#parts.commands.logRows(domain, count),
-      bindings: () => [...this.#parts.authority.view?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []],
-      interpreterRef: (name, topic) => this.#parts.programs.registryOf(this.#parts.domains.domainOf(topic))(name, Number.MAX_SAFE_INTEGER)?.ref ?? '',
-      programFor: binding => this.#parts.programs.programFor(binding),
+      has: domain => this.#parts.domains.specs_.has(domain),
+      live: domain => this.#parts.domains.engines_.get(domain)?.ahead,
+      settled: domain => this.#parts.folding.settledEngines_.get(domain)?.engine,
+      flushed: async domain => { if (this.#parts.refolding.deferredFoldDomains_.has(domain)) await this.#parts.refolding.flushDeferredFolds(domain) },
+      atFinal: (domain, read) => this.#parts.final.atFinal_(domain, read),
+      logRows: (domain, count) => this.#parts.commands.logRows_(domain, count),
+      bindings: () => [...this.#parts.authority.view_?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []],
+      interpreterRef: (name, topic) => this.#parts.programs.registryOf_(this.#parts.domains.domainOf(topic))(name, Number.MAX_SAFE_INTEGER)?.ref ?? '',
+      programFor: binding => this.#parts.programs.programFor_(binding),
     }))
     this.#batchCallsLoaded.catch(() => { this.#batchCallsLoaded = null })
     return this.#batchCallsLoaded

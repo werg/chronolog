@@ -28,21 +28,21 @@ import { errorMessage } from './log-session-wire-limits.js'
 
 /** What `SessionStanding` uses of the session. */
 export interface SessionStandingParts extends Pick<SessionBase, 'entries' | 'genesis' | 'identity' | 'logId' | 'members' | 'now' | 'options' | 'seatSecrets' | 'store'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'hostNow' | 'readRequest' | 'request' | 'withHostClock'>
-  readonly programs: Pick<SessionPrograms, 'applyNewBindings' | 'bindingsAfterCheckpoint' | 'onBindings' | 'standardHere' | 'takeCheckpointContent' | 'takeStandardPrograms'>
-  readonly keyring: Pick<SessionKeyring, 'boxesListed' | 'openHeldPeerLockboxes' | 'openLockbox'>
-  readonly copies: Pick<SessionCopies, 'recoveryAccess'>
-  readonly outbox: Pick<SessionOutbox, 'pendingCount' | 'publishPending' | 'sendTogether'>
-  readonly authority: Pick<SessionAuthority, 'ensureAuthorityView' | 'pullAuthority' | 'view'>
-  readonly bases: Pick<SessionBases, 'arriving' | 'awaited' | 'bringing' | 'checkpointBases' | 'holdForCheckpoint' | 'stale'>
-  readonly judging: Pick<SessionJudging, 'passKeys' | 'takeEntries'>
-  readonly own: Pick<SessionOwnWrites, 'copiesOf'>
-  readonly times: Pick<SessionTimes, 'authorNow'>
-  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine' | 'settledEngines' | 'settledHistory'>
-  readonly earlier: Pick<SessionOwnBases, 'holdEarlier' | 'withdrawnSince'>
-  readonly sync: Pick<SessionSyncing, 'askNews' | 'pullDomain' | 'takeBootDelta'>
-  readonly domains: Pick<SessionDomains, 'specs'>
-  readonly life: Pick<SessionLife, 'whileOpen'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'hostNow_' | 'readRequest_' | 'request_' | 'withHostClock_'>
+  readonly programs: Pick<SessionPrograms, 'applyNewBindings_' | 'bindingsAfterCheckpoint_' | 'onBindings_' | 'standardHere_' | 'takeCheckpointContent' | 'takeStandardPrograms'>
+  readonly keyring: Pick<SessionKeyring, 'boxesListed_' | 'openHeldPeerLockboxes_' | 'openLockbox_'>
+  readonly copies: Pick<SessionCopies, 'recoveryAccess_'>
+  readonly outbox: Pick<SessionOutbox, 'pendingCount' | 'publishPending' | 'sendTogether_'>
+  readonly authority: Pick<SessionAuthority, 'ensureAuthorityView_' | 'pullAuthority_' | 'view_'>
+  readonly bases: Pick<SessionBases, 'arriving_' | 'awaited_' | 'bringing_' | 'checkpointBases_' | 'holdForCheckpoint' | 'stale_'>
+  readonly judging: Pick<SessionJudging, 'passKeys' | 'takeEntries_'>
+  readonly own: Pick<SessionOwnWrites, 'copiesOf_'>
+  readonly times: Pick<SessionTimes, 'authorNow_'>
+  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine_' | 'settledEngines_' | 'settledHistory_'>
+  readonly earlier: Pick<SessionOwnBases, 'holdEarlier' | 'withdrawnSince_'>
+  readonly sync: Pick<SessionSyncing, 'askNews_' | 'pullDomain_' | 'takeBootDelta_'>
+  readonly domains: Pick<SessionDomains, 'specs_'>
+  readonly life: Pick<SessionLife, 'whileOpen_'>
 }
 
 /** Where this device stands with its host: its first request, whether it may still read there, and a log that is begun here. */
@@ -51,14 +51,14 @@ export class SessionStanding {
 
   constructor(parts: SessionStandingParts) {
     this.#parts = parts
-    this.begins = parts.options.begins ?? null
+    this.begins_ = parts.options.begins ?? null
   }
 
   /** What was read at another host is compared with this one's first (`meetHost`). One that doesn't know this device yet lets it compare nothing: that is `addToRestored`'s to do. */
   async #meet(): Promise<void> {
-    if (!this.#parts.host.at.unmet) return
-    try { this.#parts.host.at.met = await (await recovery()).meetHost(this.#parts.copies.recoveryAccess) } catch (err) { if (!this.#shutOut(err)) throw err }
-    this.#parts.host.at.unmet = false
+    if (!this.#parts.host.at_.unmet) return
+    try { this.#parts.host.at_.met = await (await recovery()).meetHost(this.#parts.copies.recoveryAccess_) } catch (err) { if (!this.#shutOut(err)) throw err }
+    this.#parts.host.at_.unmet = false
   }
 
   /** Build the `BootRequest` this session would send to its current host (e.g. to piggyback onto `selfAdmit`). */
@@ -70,9 +70,9 @@ export class SessionStanding {
     if (!this.#parts.host.host) return undefined
     const wantAuth = options?.authenticated ?? true
     const cursors: Record<string, string> = {}
-    for (const [d, cursor] of this.#parts.host.at.cursors) cursors[d] = cursor
-    const has = wantAuth ? this.#parts.programs.standardHere() : []
-    const reader = wantAuth ? this.#parts.host.readRequest() : undefined
+    for (const [d, cursor] of this.#parts.host.at_.cursors) cursors[d] = cursor
+    const has = wantAuth ? this.#parts.programs.standardHere_() : []
+    const reader = wantAuth ? this.#parts.host.readRequest_() : undefined
     return {
       logId: this.#parts.logId,
       ...(reader !== undefined ? { reader } : {}),
@@ -105,9 +105,9 @@ export class SessionStanding {
     readonly response: BootResponse
     readonly unwrappedLockboxCount: number
   }> {
-    return this.#parts.life.whileOpen(async () => { await this.#meet(); return bootFromHost(this.authorityAccess, options) }).then(async booted => {
+    return this.#parts.life.whileOpen_(async () => { await this.#meet(); return bootFromHost(this.authorityAccess_, options) }).then(async booted => {
       await this.#parts.members.loaded()
-      this.toldOutside = null
+      this.toldOutside_ = null
       return booted
     }, async (err: unknown) => {
       if (this.#shutOut(err)) await this.standing()
@@ -123,33 +123,33 @@ export class SessionStanding {
    * a sync that pulls the domain before it is known where the answer ended would read all of it from its first entry.
    */
   catchUpFromBoot(response: BootResponse, domain: string): Promise<void> {
-    return this.#parts.life.whileOpen(async () => {
-      if (!this.#parts.domains.specs.has(domain)) return
+    return this.#parts.life.whileOpen_(async () => {
+      if (!this.#parts.domains.specs_.has(domain)) return
       let page: PullAfterResponse | undefined
       try {
         // Its programs, from the checkpoint the boot waited for (`bootFromHost`), or else from the service
-        if (this.#parts.programs.bindingsAfterCheckpoint.delete(domain)) { this.#parts.programs.onBindings?.(); await this.#parts.programs.applyNewBindings() }
-        page = this.#parts.host.at.cursors.has(domain) ? undefined : bootFirstPage(response, domain)
-        if (!page && response.cursors?.[domain] !== undefined && !this.#parts.host.at.cursors.has(domain)) {
-          await this.#parts.sync.takeBootDelta(domain, response, response.bestCheckpoints[domain] ?? null)
+        if (this.#parts.programs.bindingsAfterCheckpoint_.delete(domain)) { this.#parts.programs.onBindings_?.(); await this.#parts.programs.applyNewBindings_() }
+        page = this.#parts.host.at_.cursors.has(domain) ? undefined : bootFirstPage(response, domain)
+        if (!page && response.cursors?.[domain] !== undefined && !this.#parts.host.at_.cursors.has(domain)) {
+          await this.#parts.sync.takeBootDelta_(domain, response, response.bestCheckpoints[domain] ?? null)
         }
         // It holds all that the answer said of the domain. What the pull finds is news, as for any device
-        if (this.#parts.host.at.cursors.has(domain)) this.#parts.bases.arriving.get(domain)?.end()
+        if (this.#parts.host.at_.cursors.has(domain)) this.#parts.bases.arriving_.get(domain)?.end()
       } finally { this.#parts.bases.holdForCheckpoint(domain, false) }
-      await this.#parts.sync.pullDomain(domain, page)
+      await this.#parts.sync.pullDomain_(domain, page)
     })
   }
 
   /** Join as this device (`LogEntrance.join`): the log decides its role. */
   selfAdmit(how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }): Promise<{ readonly unwrappedLockboxCount: number }> {
-    return this.#parts.life.whileOpen(() => selfAdmit(this.authorityAccess, how))
+    return this.#parts.life.whileOpen_(() => selfAdmit(this.authorityAccess_, how))
   }
 
   #entrance: LogEntrance | null = null
 
   /** Another host is in use: what the last one said of this device doesn't hold there. */
-  standAnew(): void {
-    this.toldOutside = null
+  standAnew_(): void {
+    this.toldOutside_ = null
     this.#entrance = null
   }
 
@@ -157,27 +157,27 @@ export class SessionStanding {
   async entrance(): Promise<LogEntrance> {
     if (!this.#parts.host.host) throw new Error('SESSION_NO_HOST')
     const { LogEntrance } = await import('./log-entrance.js')
-    return this.#entrance ??= new LogEntrance({ host: this.#parts.host.host, logId: this.#parts.logId, identity: this.#parts.identity, now: () => this.#parts.host.hostNow() })
+    return this.#entrance ??= new LogEntrance({ host: this.#parts.host.host, logId: this.#parts.logId, identity: this.#parts.identity, now: () => this.#parts.host.hostNow_() })
   }
 
-  toldOutside: LogStanding | null = null
+  toldOutside_: LogStanding | null = null
 
   /** What the service last said of this device while it may not read the log (`standing`); null while it reads, and before it was asked. */
-  get outside(): LogStanding | null { return this.toldOutside ?? this.#removedHere() }
+  get outside(): LogStanding | null { return this.toldOutside_ ?? this.#removedHere() }
 
   /** What the authority held here says of this device where it no longer reads the log: it may have heard of that over a link. Null: it reads, or never did. */
   #removedHere(): LogStanding | null {
-    const view = this.#parts.authority.view
-    if (view === null || isOpen(this.#parts.genesis) || this.authorityAllowsMe('read')) return null
+    const view = this.#parts.authority.view_
+    if (view === null || isOpen(this.#parts.genesis) || this.authorityAllowsMe_('read')) return null
     const { registers } = view.latest()
     if (this.#outBy?.registers !== registers) this.#outBy = { registers, out: view.stoppedReading(this.#parts.identity.id) !== null }
-    return this.#outBy.out ? standingOf(authorityGenesisOf(this.#parts.genesis), registers, this.#parts.identity.id, this.#parts.host.hostNow()) : null
+    return this.#outBy.out ? standingOf(authorityGenesisOf(this.#parts.genesis), registers, this.#parts.identity.id, this.#parts.host.hostNow_()) : null
   }
   #outBy: { readonly registers: AuthorityRegisters; readonly out: boolean } | null = null
 
   /** The copies of the entries by which `who` stopped reading the log: a link tells it that much, and nothing after. */
   lastReadBy(who: PrincipalId): readonly string[] {
-    return this.#parts.own.copiesOf(AUTHORITY_DOMAIN, (this.#parts.authority.view?.stoppedReading(who)?.by ?? []).map(e => e.id))
+    return this.#parts.own.copiesOf_(AUTHORITY_DOMAIN, (this.#parts.authority.view_?.stoppedReading(who)?.by ?? []).map(e => e.id))
   }
 
   /**
@@ -194,10 +194,10 @@ export class SessionStanding {
   async #askStanding(): Promise<LogStanding> {
     if (!this.#parts.host.host) throw new Error('SESSION_NO_HOST')
     for (let sinceMs = -1; ;) {
-      const since = Math.max(0, ...[...this.#parts.authority.view?.entries().values() ?? []].map(e => e.head.at!))
-      const { removal, keys, nowMs: _nowMs, ...standing } = await this.#parts.host.withHostClock(() => this.#parts.host.host!.standing(this.#parts.logId, this.#parts.host.request('standing', this.#parts.logId, { sinceMs: since })))
-      if (removal.length > 0 && this.#parts.authority.view !== null && since !== sinceMs) {
-        await this.#parts.judging.takeEntries(AUTHORITY_DOMAIN, removal, 'service', { keys })
+      const since = Math.max(0, ...[...this.#parts.authority.view_?.entries().values() ?? []].map(e => e.head.at!))
+      const { removal, keys, nowMs: _nowMs, ...standing } = await this.#parts.host.withHostClock_(() => this.#parts.host.host!.standing(this.#parts.logId, this.#parts.host.request_('standing', this.#parts.logId, { sinceMs: since })))
+      if (removal.length > 0 && this.#parts.authority.view_ !== null && since !== sinceMs) {
+        await this.#parts.judging.takeEntries_(AUTHORITY_DOMAIN, removal, 'service', { keys })
         sinceMs = since
         continue
       }
@@ -207,18 +207,18 @@ export class SessionStanding {
   }
 
   /** What a way into the log heard of this device (`LogEntrance`); null: it is in. */
-  takeStanding(standing: LogStanding | null): void { this.toldOutside = standing === null || standing.reads ? null : standing }
+  takeStanding(standing: LogStanding | null): void { this.toldOutside_ = standing === null || standing.reads ? null : standing }
 
   /** The newest authority the service shows this device: all of it, or, where it is shut out, what the log holds of it. Whether it reads. */
-  async refreshAuthority(told = false): Promise<boolean> {
+  async refreshAuthority_(told = false): Promise<boolean> {
     try {
-      await this.#parts.authority.pullAuthority(undefined, told)
-      this.toldOutside = null
+      await this.#parts.authority.pullAuthority_(undefined, told)
+      this.toldOutside_ = null
     } catch (err) {
       if (!this.#shutOut(err)) throw err
       await this.#askStanding()
     }
-    return this.toldOutside === null
+    return this.toldOutside_ === null
   }
 
   /** Whether `err` is the refusal of a private log to one who does not read it. */
@@ -227,7 +227,7 @@ export class SessionStanding {
   }
 
   /** For a copy of this log: the family root, when this log is itself a copy (else the copy's parent is the root). */
-  async familyRootIfCopy(): Promise<{ readonly familyRootLogId?: string }> {
+  async familyRootIfCopy_(): Promise<{ readonly familyRootLogId?: string }> {
     const root = familyRootOf(this.#parts.genesis)
     return root === this.#parts.logId ? {} : { familyRootLogId: root }
   }
@@ -238,14 +238,14 @@ export class SessionStanding {
   }
 
   /** The first entries of a log made here that no host has yet (`LogSessionOptions.begins`). */
-  begins: readonly GivenEntry[] | null = null
+  begins_: readonly GivenEntry[] | null = null
 
   /** Open the log at the host in use, which said that it doesn't have it. False where that isn't this device's to do: another one had it, and may have lost or deleted it. */
   async #beginAtHost(): Promise<boolean> {
-    const begins = this.begins
+    const begins = this.begins_
     if (begins === null) return false
-    await this.#parts.outbox.sendTogether()
-    if (this.begins === null) return true
+    await this.#parts.outbox.sendTogether_()
+    if (this.begins_ === null) return true
     try { await this.#parts.host.host!.openLog({ genesis: this.#parts.genesis, entries: begins.map(given => ({ domain: AUTHORITY_DOMAIN, ...given })) }) } catch (err) {
       // Another tab was first
       if (!errorMessage(err).startsWith('LOG_EXISTS')) throw err
@@ -254,9 +254,9 @@ export class SessionStanding {
   }
 
   /** A host has the log. */
-  begun(): void {
-    if (this.begins === null) return
-    this.begins = null
+  begun_(): void {
+    if (this.begins_ === null) return
+    this.begins_ = null
     this.#parts.store?.dropBegins()
   }
 
@@ -265,68 +265,68 @@ export class SessionStanding {
    * none to show, and doesn't know its readers yet: whoever offers it the log would else wait for its answer for good.
    */
   showsRightsTo(who: string): boolean {
-    const view = this.#parts.authority.view
-    return isOpen(this.#parts.genesis) || view === null || (!this.#parts.bases.checkpointBases.has(AUTHORITY_DOMAIN) && view.entries().size === 0) || view.can(who, 'read', this.#parts.logId, Number.MAX_SAFE_INTEGER)
+    const view = this.#parts.authority.view_
+    return isOpen(this.#parts.genesis) || view === null || (!this.#parts.bases.checkpointBases_.has(AUTHORITY_DOMAIN) && view.entries().size === 0) || view.can(who, 'read', this.#parts.logId, Number.MAX_SAFE_INTEGER)
   }
 
   /** Whether the log's latest authority lets this device `action` on the log. */
-  authorityAllowsMe(action: string): boolean {
-    return this.#parts.authority.view?.can(this.#parts.identity.publicKeyHex, action, this.#parts.logId, Number.MAX_SAFE_INTEGER) ?? false
+  authorityAllowsMe_(action: string): boolean {
+    return this.#parts.authority.view_?.can(this.#parts.identity.publicKeyHex, action, this.#parts.logId, Number.MAX_SAFE_INTEGER) ?? false
   }
 
   #authorityAccessView?: LogSessionAuthorityAccess
 
-  get authorityAccess(): LogSessionAuthorityAccess {
+  get authorityAccess_(): LogSessionAuthorityAccess {
     if (this.#authorityAccessView !== undefined) return this.#authorityAccessView
     const parts = this.#parts
     const session = this
     return this.#authorityAccessView = {
       genesis: parts.genesis,
-      ingestEntries: (domain, entries, keys = []) => parts.judging.takeEntries(domain, entries, 'service', { keys }),
+      ingestEntries: (domain, entries, keys = []) => parts.judging.takeEntries_(domain, entries, 'service', { keys }),
       passKeys: keys => parts.judging.passKeys(keys),
-      pullDomain: (...args) => parts.sync.pullDomain(...args),
-      askNews: () => parts.sync.askNews(),
+      pullDomain: (...args) => parts.sync.pullDomain_(...args),
+      askNews: () => parts.sync.askNews_(),
       // One held for its checkpoint takes it after the install (`catchUpFromBoot`)
-      takeBootDelta: async (domain, response, from) => { if (!parts.bases.awaited.has(domain)) await parts.sync.takeBootDelta(domain, response, from) },
+      takeBootDelta: async (domain, response, from) => { if (!parts.bases.awaited_.has(domain)) await parts.sync.takeBootDelta_(domain, response, from) },
       repairServiceVotes: (domain, given) => parts.entries.again(votesDomain(domain), given),
-      authorNow: domain => parts.times.authorNow(domain),
-      get serviceCursors() { return parts.host.at.cursors },
+      authorNow: domain => parts.times.authorNow_(domain),
+      get serviceCursors() { return parts.host.at_.cursors },
       get host() { return parts.host.host },
-      ensureAuthorityView: (...args) => parts.authority.ensureAuthorityView(...args),
+      ensureAuthorityView: (...args) => parts.authority.ensureAuthorityView_(...args),
       beginAtHost: () => this.#beginAtHost(),
-      begun: () => { this.begun() },
+      begun: () => { this.begun_() },
       logId: parts.logId,
-      get authorityView() { return parts.authority.view },
-      domainSpecs: parts.domains.specs,
-      settledHistory: parts.folding.settledHistory,
+      get authorityView() { return parts.authority.view_ },
+      domainSpecs: parts.domains.specs_,
+      settledHistory: parts.folding.settledHistory_,
       entries: parts.entries,
-      checkpointBases: parts.bases.checkpointBases,
-      staleCheckpoints: parts.bases.stale,
+      checkpointBases: parts.bases.checkpointBases_,
+      staleCheckpoints: parts.bases.stale_,
       holdEarlier: domain => parts.earlier.holdEarlier(domain),
-      withdrawnSince: domain => parts.earlier.withdrawnSince(domain),
-      settledEngines: parts.folding.settledEngines,
-      rebuildDomainEngine: (...args) => parts.folding.rebuildDomainEngine(...args),
+      withdrawnSince: domain => parts.earlier.withdrawnSince_(domain),
+      settledEngines: parts.folding.settledEngines_,
+      rebuildDomainEngine: (...args) => parts.folding.rebuildDomainEngine_(...args),
       now: parts.now,
       identity: parts.identity,
-      hostNow: (...args) => parts.host.hostNow(...args),
-      withHostClock: (...args) => parts.host.withHostClock(...args),
-      get lastBootResponse() { return parts.host.at.lastBoot },
-      set lastBootResponse(value) { parts.host.at.lastBoot = value; parts.host.at.startless = new Set(value?.startless) },
+      hostNow: (...args) => parts.host.hostNow_(...args),
+      withHostClock: (...args) => parts.host.withHostClock_(...args),
+      get lastBootResponse() { return parts.host.at_.lastBoot },
+      set lastBootResponse(value) { parts.host.at_.lastBoot = value; parts.host.at_.startless = new Set(value?.startless) },
       takeCheckpointContent: nodes => parts.programs.takeCheckpointContent(nodes),
-      standardHere: () => parts.programs.standardHere(),
+      standardHere: () => parts.programs.standardHere_(),
       takeStandardPrograms: hashes => parts.programs.takeStandardPrograms(hashes),
-      get skewMs() { return parts.host.at.skewMs },
-      set skewMs(value) { parts.host.at.skewMs = value },
-      openLockbox: (...args) => parts.keyring.openLockbox(...args),
-      openHeldPeerLockboxes: () => parts.keyring.openHeldPeerLockboxes(),
-      readRequest: () => parts.host.readRequest(),
-      boxesListed: boxes => { parts.keyring.boxesListed(boxes) },
+      get skewMs() { return parts.host.at_.skewMs },
+      set skewMs(value) { parts.host.at_.skewMs = value },
+      openLockbox: (...args) => parts.keyring.openLockbox_(...args),
+      openHeldPeerLockboxes: () => parts.keyring.openHeldPeerLockboxes_(),
+      readRequest: () => parts.host.readRequest_(),
+      boxesListed: boxes => { parts.keyring.boxesListed_(boxes) },
       entrance: () => session.entrance(),
       seatSecrets: parts.seatSecrets,
-      pullAuthority: (...args) => parts.authority.pullAuthority(...args),
-      bindingsAfterCheckpoint: parts.programs.bindingsAfterCheckpoint,
-      bringing: domains => parts.bases.bringing(domains),
-      applyNewBindings: async () => { parts.programs.onBindings?.(); await parts.programs.applyNewBindings() },
+      pullAuthority: (...args) => parts.authority.pullAuthority_(...args),
+      bindingsAfterCheckpoint: parts.programs.bindingsAfterCheckpoint_,
+      bringing: domains => parts.bases.bringing_(domains),
+      applyNewBindings: async () => { parts.programs.onBindings_?.(); await parts.programs.applyNewBindings_() },
     }
   }
 }

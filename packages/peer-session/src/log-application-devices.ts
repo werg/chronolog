@@ -89,16 +89,16 @@ export interface LogDevicesParts {
   readonly store: BytesStore
   readonly life: LogLife
   readonly clock: () => number
-  readonly authority: Pick<LogAuthorityWriter, 'say' | 'sayAs'>
-  readonly delivery: Pick<LogKeyDelivery, 'deliver' | 'handOnKeys'>
-  readonly entering: Pick<LogEntering, 'hear'>
-  readonly groups: Pick<LogGroupKeys, 'keyTime' | 'startEpochs'>
-  readonly hosts: Pick<LogHostDesk, 'atSome'>
-  readonly publishing: Pick<LogCheckpointPublishing, 'expectReader' | 'signRights'>
-  readonly removals: Pick<LogRemovals, 'goneBy' | 'keyedWithout' | 'remove' | 'takesBack'>
-  readonly rights: Pick<LogRights, 'authorityGenesis' | 'requestedRole'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
-  readonly sync: Pick<LogSync, 'kick'>
+  readonly authority: Pick<LogAuthorityWriter, 'say_' | 'sayAs_'>
+  readonly delivery: Pick<LogKeyDelivery, 'deliver_' | 'handOnKeys_'>
+  readonly entering: Pick<LogEntering, 'hear_'>
+  readonly groups: Pick<LogGroupKeys, 'keyTime_' | 'startEpochs_'>
+  readonly hosts: Pick<LogHostDesk, 'atSome_'>
+  readonly publishing: Pick<LogCheckpointPublishing, 'expectReader_' | 'signRights_'>
+  readonly removals: Pick<LogRemovals, 'goneBy_' | 'keyedWithout_' | 'remove_' | 'takesBack_'>
+  readonly rights: Pick<LogRights, 'authorityGenesis_' | 'requestedRole_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
+  readonly sync: Pick<LogSync, 'kick_'>
 }
 
 /** A person's devices: confirming, letting in and removing them, and who signs for the log (docs/AUTHORITY_MODEL.md §2.11, §2.15). Most of it loads when it is asked for (`device-acts.ts`). */
@@ -115,7 +115,7 @@ export class LogDevices {
   joinRequests(): readonly (Omit<JoinRequest, 'role'> & { readonly principalHex: PrincipalId; readonly role: string | null })[] {
     const at = this.#session.authority?.latest()
     if (at === undefined) return []
-    return oldestFirst(at.registers.joinRequests, r => r.requestedAtMs).map(([principalHex, r]) => ({ principalHex, ...r, role: this.#parts.rights.requestedRole(r) }))
+    return oldestFirst(at.registers.joinRequests, r => r.requestedAtMs).map(([principalHex, r]) => ({ principalHex, ...r, role: this.#parts.rights.requestedRole_(r) }))
   }
 
   /**
@@ -127,7 +127,7 @@ export class LogDevices {
    * lost ones, which are out by the same act. Ask them before you say yes. `members()` names it with the one it `replaces`.
    */
   async approveJoin(principalHex: string, role?: string): Promise<void> {
-    await (await devices()).approveJoin(this.desk, principalOf(principalHex), role)
+    await (await devices()).approveJoin(this.desk_, principalOf(principalHex), role)
   }
 
   // Devices that only signed in (docs/AUTHORITY_MODEL.md §2.15)
@@ -136,39 +136,39 @@ export class LogDevices {
   #onlySignedIn(): boolean { return this.#session.authority?.latest().registers.settledJoins.get(this.#parts.identity.id) === false }
 
   /** What it needs, once the code that says so is here (`loadNeeds`). */
-  confirmNeeds(): ConfirmNeeds | null { return this.#deviceActs !== null && this.#onlySignedIn() ? this.#deviceActs.confirmNeeds(this.desk, this.#session.authority!.latest()) : null }
+  confirmNeeds_(): ConfirmNeeds | null { return this.#deviceActs !== null && this.#onlySignedIn() ? this.#deviceActs.confirmNeeds(this.desk_, this.#session.authority!.latest()) : null }
 
   #deviceActs: Awaited<ReturnType<typeof devices>> | null = null
 
   /** The code for `status.confirm` on its way: `sync` waits for it, the cycles don't. */
   #deviceActsComing: Promise<void> | null = null
-  get deviceActsComing(): Promise<void> | null { return this.#deviceActsComing }
+  get deviceActsComing_(): Promise<void> | null { return this.#deviceActsComing }
 
   readonly #comparing: DeviceActsDesk['comparing'] = { now: null }
 
-  get desk(): DeviceActsDesk {
+  get desk_(): DeviceActsDesk {
     return {
-      app: this.#parts.app, genesis: this.#parts.rights.authorityGenesis, store: this.#parts.store, comparing: this.#comparing, notOnSigners,
+      app: this.#parts.app, genesis: this.#parts.rights.authorityGenesis_, store: this.#parts.store, comparing: this.#comparing, notOnSigners,
       regs: () => this.#signersDesk.regs(),
-      keyTime: at => this.#parts.groups.keyTime(at),
+      keyTime: at => this.#parts.groups.keyTime_(at),
       clock: () => this.#parts.clock(),
-      emitStatus: () => { this.#parts.status.emit() },
-      authority: (assertions, options) => this.#parts.authority.say(assertions, options),
-      submitAs: (author, assertions) => this.#parts.authority.sayAs(author, assertions),
+      emitStatus: () => { this.#parts.status.emit_() },
+      authority: (assertions, options) => this.#parts.authority.say_(assertions, options),
+      submitAs: (author, assertions) => this.#parts.authority.sayAs_(author, assertions),
       refused: (code, reason) => new ChangeRefused(code, reason),
-      letSignToo: id => this.letSignToo(id),
-      takesBack: (keyring, keep) => this.#parts.removals.takesBack(keyring, keep),
-      goneBy: removal => this.#parts.removals.goneBy(removal),
-      keyedWithout: keys => this.#parts.removals.keyedWithout(keys),
-      startEpochs: (groups, change) => this.#parts.groups.startEpochs(groups, change),
-      remove: (removal, added) => this.#parts.removals.remove(removal, added),
-      requestedRole: request => this.#parts.rights.requestedRole(request),
-      handOnKeys: () => this.#parts.delivery.handOnKeys(),
-      deliverKeys: to => this.#parts.delivery.deliver(to),
-      expectReader: () => { this.#parts.publishing.expectReader() },
+      letSignToo: id => this.letSignToo_(id),
+      takesBack: (keyring, keep) => this.#parts.removals.takesBack_(keyring, keep),
+      goneBy: removal => this.#parts.removals.goneBy_(removal),
+      keyedWithout: keys => this.#parts.removals.keyedWithout_(keys),
+      startEpochs: (groups, change) => this.#parts.groups.startEpochs_(groups, change),
+      remove: (removal, added) => this.#parts.removals.remove_(removal, added),
+      requestedRole: request => this.#parts.rights.requestedRole_(request),
+      handOnKeys: () => this.#parts.delivery.handOnKeys_(),
+      deliverKeys: to => this.#parts.delivery.deliver_(to),
+      expectReader: () => { this.#parts.publishing.expectReader_() },
       shouldSign: id => this.#shouldSign(id),
-      signRights: () => this.#parts.publishing.signRights(),
-      syncSoon: () => { this.#parts.sync.kick(0) },
+      signRights: () => this.#parts.publishing.signRights_(),
+      syncSoon: () => { this.#parts.sync.kick_(0) },
     }
   }
 
@@ -179,7 +179,7 @@ export class LogDevices {
    * `status.confirm` says what this device can do here. Confirming a device that took the page over by the days ends that (`takenOver`).
    */
   async confirmDevice(principalHex: string = this.#parts.identity.id, options: { readonly with?: OwnersKey; readonly lost?: readonly string[] } = {}): Promise<{ readonly confirmed: boolean; readonly waitsUntilMs: number | null }> {
-    return (await devices()).confirmDevice(this.desk, principalHex, options)
+    return (await devices()).confirmDevice(this.desk_, principalHex, options)
   }
 
   /**
@@ -187,11 +187,11 @@ export class LogDevices {
    * in front of them, and no key that somebody's service made up. Where they differ, say `deviceDiffers`. It takes both devices at once (`NUMBER_AWAY`).
    */
   async compareDevice(principalHex: string): Promise<string> {
-    return (await devices()).compareDevice(this.desk, principalHex)
+    return (await devices()).compareDevice(this.desk_, principalHex)
   }
 
   /** The two numbers weren't the same: somebody may be in between, and no more numbers are shown here until a device was confirmed in another way. */
-  async deviceDiffers(principalHex: string): Promise<void> { await (await devices()).compared(this.desk, principalOf(principalHex), false) }
+  async deviceDiffers(principalHex: string): Promise<void> { await (await devices()).compared(this.desk_, principalOf(principalHex), false) }
 
   /** On a device that waits to be confirmed (`status.confirm`), while its page says so: each number to show, with the device that asks for it. */
   async *deviceNumbers(options: { readonly signal?: AbortSignal } = {}): AsyncGenerator<{ readonly by: PrincipalId; readonly number: string }> {
@@ -213,7 +213,7 @@ export class LogDevices {
    */
   async takeBack(): Promise<void> {
     const { back, out } = (await devices()).takeBackOf(this.takenOver())
-    if (out.includes(this.#parts.identity.id)) await this.#parts.entering.hear(await this.#parts.hosts.atSome(async () => (await this.#session.entrance()).takeBack(back)))
+    if (out.includes(this.#parts.identity.id)) await this.#parts.entering.hear_(await this.#parts.hosts.atSome_(async () => (await this.#session.entrance()).takeBack(back)))
     else await this.changeSigners(back.changes, { insteadOf: back.step })
   }
 
@@ -225,7 +225,7 @@ export class LogDevices {
       if (at === undefined) throw Object.assign(new Error('SESSION_NOT_SYNCED'), { code: 'SESSION_NOT_SYNCED' })
       return at.registers
     },
-    submitAs: (author, assertions) => this.#parts.authority.sayAs(author, assertions),
+    submitAs: (author, assertions) => this.#parts.authority.sayAs_(author, assertions),
   }
 
   /** Who signs for the log now: its last step, the owner's devices and proofs, and the lists of who signs what. */
@@ -245,7 +245,7 @@ export class LogDevices {
    * comes after it (`goOnWithout`).
    */
   async changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
-    return (await devices()).changeSigners(this.desk, changes, options)
+    return (await devices()).changeSigners(this.desk_, changes, options)
   }
 
   /**
@@ -253,12 +253,12 @@ export class LogDevices {
    * By the same keys as `changeSigners`. Null: the log doesn't wait for any of them.
    */
   async goOnWithout(options: { readonly with?: readonly OwnersKey[] } = {}): Promise<SignersAnswer | null> {
-    return (await devices()).goOnWithout(this.desk, options)
+    return (await devices()).goOnWithout(this.desk_, options)
   }
 
   /** Say yes to something asked for (`signersWaiting`), or `no`, with this device or with `with`. */
   async answerSigners(ask: string, options: { readonly no?: boolean; readonly with?: readonly OwnersKey[] } = {}): Promise<SignersAnswer> {
-    return (await devices()).answerSigners(this.desk, ask, options)
+    return (await devices()).answerSigners(this.desk_, ask, options)
   }
 
   /**
@@ -266,11 +266,11 @@ export class LogDevices {
    * a new device in the dialog that lets it in. With both it signs at once, with one after the days.
    */
   async letSign(device: string = this.#parts.identity.id, options: { readonly proofs?: readonly OwnersKey[] } = {}): Promise<SignersAnswer> {
-    return (await devices()).letSign(this.desk, principalOf(device), options.proofs)
+    return (await devices()).letSign(this.desk_, principalOf(device), options.proofs)
   }
 
   /** Whoever lets an owner's device in asks along that it signs too. What doesn't come of it, that device asks for itself. */
-  async letSignToo(id: PrincipalId): Promise<void> {
+  async letSignToo_(id: PrincipalId): Promise<void> {
     const regs = this.#session.authority?.latest().registers
     if (regs === undefined || !(this.#parts.identity.id in regs.signers.devices) || !this.#shouldSign(id)) return
     await this.letSign(id).catch(notOnSigners)
@@ -280,7 +280,7 @@ export class LogDevices {
   #askedAfter: string | null = null
 
   /** A device that governs and signs nothing asks to sign too, with its own key alone: somebody else has to say yes. */
-  async askToSign(): Promise<void> {
+  async askToSign_(): Promise<void> {
     const regs = this.#session.authority?.latest().registers
     if (regs === undefined || this.#askedAfter === regs.signers.step.hash || !this.#shouldSign(this.#parts.identity.id) || askedFor(regs, [letIn(regs, this.#parts.identity.id)]) !== null) return
     const { hash } = regs.signers.step
@@ -292,7 +292,7 @@ export class LogDevices {
   #shouldSign(id: PrincipalId): boolean {
     const at = this.#session.authority!.latest(), regs = at.registers
     return regs.signers.need === null && !(id in regs.signers.devices) && !(id in regs.signers.proofs) && !regs.keyringScopes.has(id) &&
-      capable(this.#parts.rights.authorityGenesis, regs, id, 'govern', PAGE, this.#parts.groups.keyTime(at))
+      capable(this.#parts.rights.authorityGenesis_, regs, id, 'govern', PAGE, this.#parts.groups.keyTime_(at))
   }
 
   /**
@@ -308,7 +308,7 @@ export class LogDevices {
    * Asked again for a device that is gone already, it does what is left.
    */
   async removeDevice(principalHex: string, options: RemovalOptions = {}): Promise<Removed> {
-    return (await devices()).removeDevice(this.desk, principalOf(principalHex), options)
+    return (await devices()).removeDevice(this.desk_, principalOf(principalHex), options)
   }
 
   /**
@@ -319,7 +319,7 @@ export class LogDevices {
    * holds everything they hold, or they do it themselves from a device the page approved. `proofs` and the answer as there.
    */
   async removePerson(person: string | SeatOfPerson, options: RemovalOptions = {}): Promise<Removed> {
-    return (await devices()).removePerson(this.desk, person, options)
+    return (await devices()).removePerson(this.desk_, person, options)
   }
 
   /**
@@ -349,7 +349,7 @@ export class LogDevices {
    * and no more than the old one, unless a rule at `/` about `renew` asks somebody.
    */
   async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string; readonly keep?: boolean; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
-    return (await devices()).enrollKeyring(this.desk, keyring, options)
+    return (await devices()).enrollKeyring(this.desk_, keyring, options)
   }
 
   /**
@@ -359,7 +359,7 @@ export class LogDevices {
    * use to anyone else. The log keeps a digest of the account, never the account itself.
    */
   async createInvite(params: { readonly role: string; readonly maxUses?: number; readonly expiresAtMs?: number; readonly accountId?: string; readonly signal?: AbortSignal }): Promise<LogInvitation> {
-    return (await devices()).createInvite(this.desk, params)
+    return (await devices()).createInvite(this.desk_, params)
   }
 
   /**
@@ -372,17 +372,17 @@ export class LogDevices {
   }
 
   /** Answer, count or say yes to what stands open about who signs. Without these there is nothing to do. */
-  async tendSigners(): Promise<void> {
+  async tendSigners_(): Promise<void> {
     const { signersAsks, signers, takeovers } = this.#signersDesk.regs()
-    if (signersAsks.size > 0 || signers.former.some(({ number }) => standsAlone(signers, number) && !takeovers.has(String(number)))) await (await devices()).tendSigners(this.desk)
+    if (signersAsks.size > 0 || signers.former.some(({ number }) => standsAlone(signers, number) && !takeovers.has(String(number)))) await (await devices()).tendSigners(this.desk_)
   }
 
   /** Get the code for `status.confirm`, where there is something to confirm. Only that waits for it: a sync that stopped for it would hold back everything after it. */
-  loadNeeds(): void {
+  loadNeeds_(): void {
     if (this.#deviceActs === null && this.#onlySignedIn()) this.#deviceActsComing ??= devices().then(acts => {
       if (this.#parts.life.closed || this.#deviceActs !== null) return
       this.#deviceActs = acts
-      this.#parts.status.emit()
+      this.#parts.status.emit_()
     }).catch(() => undefined).finally(() => { this.#deviceActsComing = null })
   }
 }

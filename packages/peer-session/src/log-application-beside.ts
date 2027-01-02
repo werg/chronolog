@@ -38,9 +38,9 @@ export interface LogBesideParts {
   readonly cas: ContentAddressedStore
   readonly life: LogLife
   readonly due: DueWork
-  readonly publishing: Pick<LogCheckpointPublishing, 'signRights'>
+  readonly publishing: Pick<LogCheckpointPublishing, 'signRights_'>
   readonly rights: Pick<LogRights, 'can'>
-  readonly status: Pick<LogStatusFeed, 'emit' | 'onStatus'>
+  readonly status: Pick<LogStatusFeed, 'emit_' | 'onStatus'>
 }
 
 /** Other logs open beside this one: what this log hears from them of rights, releases and messages. */
@@ -95,15 +95,15 @@ export class LogBeside {
    * without anybody; so this waits a little, and says only what nobody has said. Where bindings here follow a release line in it, this
    * device puts in what is out there, if it may write (§9). Returns how to stop.
    */
-  hearFrom(there: LogBeside): () => void {
+  hearFrom_(there: LogBeside): () => void {
     this.#beside.get(there)?.stop()
-    const off = there.#parts.status.onStatus(() => { this.hearSoon() }), stop = (): void => { off(); this.#beside.delete(there) }
+    const off = there.#parts.status.onStatus(() => { this.hearSoon_() }), stop = (): void => { off(); this.#beside.delete(there) }
     this.#beside.set(there, { stop, heard: [] })
-    this.hearSoon()
+    this.hearSoon_()
     return stop
   }
 
-  hearSoon(afterMs = 0): void {
+  hearSoon_(afterMs = 0): void {
     if (this.#beside.size > 0) this.#parts.due.in('hear', afterMs + Math.random() * HEAR_SPREAD_MS, () => {
       void this.#hearNow().catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-heard') })
     })
@@ -113,11 +113,11 @@ export class LogBeside {
    * Whose time here is over because the word of the other log aged (`age`) shows their seat anew before what they wrote meanwhile goes out, or
    * that would be refused. This device does it alone, as long as it has the other log.
    */
-  async hearFirst(): Promise<void> {
+  async hearFirst_(): Promise<void> {
     if (this.#beside.size === 0 || !this.#session.owesSeat) return
     for (const there of this.#beside.keys()) if (!there.#parts.life.closed) {
       await there.#session.syncWithHost()
-      await there.#parts.publishing.signRights()
+      await there.#parts.publishing.signRights_()
     }
     await this.#hearNow()
     // What was written in between is dated now, or its date would be one at which they were out
@@ -130,7 +130,7 @@ export class LogBeside {
       const now = [there.#session.rightsMark, this.#session.authority?.latest().registers]
       if (this.#parts.life.closed || there.#parts.life.closed || !(this.#parts.rights.can('read') || this.#session.owesSeat) || now.every((v, i) => v === at.heard[i])) continue
       try {
-        if (await this.#session.hearFrom(there.#session) > 0) { this.hearSoon(); continue }
+        if (await this.#session.hearFrom(there.#session) > 0) { this.hearSoon_(); continue }
       } catch (error) {
         // Refused is refused until something changes; what the network lost comes with the next sync
         if (!String((error as { readonly code?: unknown }).code).startsWith('AUTHORITY_')) throw error
@@ -143,7 +143,7 @@ export class LogBeside {
       if (!this.#parts.life.closed && !there.#parts.life.closed) {
         const { ackDeliveredOutbox, deliverPendingOutbox } = await import('./outbox-courier.js'), fails = (): void => { perfCount('session.outbox.failed') }
         const went = await deliverPendingOutbox(there.#parts.app, { to: this.#parts.app }).catch(fails)
-        if (went !== undefined && went.delivered > 0) this.hearSoon()
+        if (went !== undefined && went.delivered > 0) this.hearSoon_()
         await ackDeliveredOutbox(there.#parts.app, { to: this.#parts.app }).catch(fails)
       }
     }
@@ -156,12 +156,12 @@ export class LogBeside {
     const { releaseNews } = await import('./release-news.js')
     for (const { binding, seq, needs, says, shown, content } of await releaseNews(here, there.#parts.app)) {
       if (needs.length > 0) {
-        if (this.#releasesWaiting.get(binding.topics[0]!)?.seq !== seq) { this.#releasesWaiting.set(binding.topics[0]!, { seq, needs }); this.#parts.status.emit() }
+        if (this.#releasesWaiting.get(binding.topics[0]!)?.seq !== seq) { this.#releasesWaiting.set(binding.topics[0]!, { seq, needs }); this.#parts.status.emit_() }
         continue
       }
       if (!binding.topics.every(topic => this.#session.authority!.can(this.#parts.identity.id, 'write', `topic:${topic}`, Number.MAX_SAFE_INTEGER))) continue
       // Signed a little after it was written: nothing here changes when that happens
-      if (says === null || shown === null) { this.hearSoon(RELEASE_AGAIN_MS); continue }
+      if (says === null || shown === null) { this.hearSoon_(RELEASE_AGAIN_MS); continue }
       await there.#session.fetchContent(content)
       await this.#parts.cas.putManyVerified(await there.#parts.cas.collectSubgraph(content, { allowedPartition: 'public' }))
       if (this.#session.host) await this.#session.publishContent(content)
@@ -172,7 +172,7 @@ export class LogBeside {
   }
 
   /** Hear from no other log any more. */
-  close(): void { for (const { stop } of [...this.#beside.values()]) stop() }
+  close_(): void { for (const { stop } of [...this.#beside.values()]) stop() }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

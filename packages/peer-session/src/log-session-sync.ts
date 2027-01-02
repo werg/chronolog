@@ -45,7 +45,7 @@ export interface LogSessionSyncAccess {
   readonly pendingOutbox: PendingOutboxItem[]
   /** Remember that a write was refused for good, and why, also after a restart (`refusalOf`). */
   keepRefusal(domain: string, factId: string, entry: LogEntry, refusal: { readonly code: string; readonly reason?: string }): void
-  /** Writes of the outbox kept back for now (`SessionOwnWrites.heldBackWrites`): they stay in it. */
+  /** Writes of the outbox kept back for now (`SessionOwnWrites.heldBackWrites_`): they stay in it. */
   heldBackWrites(domain: string): ReadonlySet<string>
   /** Whether a write that names content which is nowhere waits until this device has caught up, since a run may make it. */
   mayStillMake(factId: string): boolean
@@ -83,6 +83,7 @@ export interface LogSessionSyncAccess {
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
   mayWriteIn(domain?: string): boolean
+  rewrappedTotal: number
   rebuildDomainEngine(domain: string): Promise<void>
 }
 /**
@@ -229,6 +230,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               if (res.ok) {
                 await settle(domain, item, res)
                 rewrappedCount += 1
+                session.rewrappedTotal += 1
               } else {
                 await refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
               }

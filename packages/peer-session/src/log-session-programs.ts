@@ -79,19 +79,19 @@ const decidesReducer: TopicIntroducer['decide'] = async asked => {
 /** What `SessionPrograms` uses of the session. */
 export interface SessionProgramsParts extends Pick<SessionBase, 'claimed' | 'entries' | 'genesis' | 'identity' | 'keyOf' | 'logId' | 'meter' | 'modulePrograms' | 'now' | 'options' | 'states'> {
   readonly host: Pick<SessionHost, 'nowMs'>
-  readonly guests: Pick<SessionGuests, 'noteSignedInGuest'>
-  readonly tables: Pick<SessionTables, 'deriveHost'>
-  readonly content: Pick<SessionContent, 'fetchContent' | 'fetchContentInto' | 'fetchOpen'>
-  readonly laws: Pick<SessionLaws, 'sources' | 'zkRuntime'>
-  readonly keyring: Pick<SessionKeyring, 'getGroupKey' | 'groupKeys'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly bases: Pick<SessionBases, 'checkpointBases'>
-  readonly work: Pick<SessionFoldWork, 'setInterruption'>
-  readonly folding: Pick<SessionFolding, 'settledHistory'>
-  readonly live: Pick<SessionLiveFolds, 'runs'>
-  readonly peers: Pick<SessionPeerAccess, 'bodyPeers'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines' | 'readRules' | 'specOf' | 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen' | 'notifyChange'>
+  readonly guests: Pick<SessionGuests, 'noteSignedInGuest_'>
+  readonly tables: Pick<SessionTables, 'deriveHost_'>
+  readonly content: Pick<SessionContent, 'fetchContent' | 'fetchContentInto_' | 'fetchOpen_'>
+  readonly laws: Pick<SessionLaws, 'sources_' | 'zkRuntime_'>
+  readonly keyring: Pick<SessionKeyring, 'getGroupKey' | 'groupKeys_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly bases: Pick<SessionBases, 'checkpointBases_'>
+  readonly work: Pick<SessionFoldWork, 'setInterruption_'>
+  readonly folding: Pick<SessionFolding, 'settledHistory_'>
+  readonly live: Pick<SessionLiveFolds, 'runs_'>
+  readonly peers: Pick<SessionPeerAccess, 'bodyPeers_'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines_' | 'readRules' | 'specOf_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_' | 'notifyChange_'>
 }
 
 /** The programs that topics run: what is bound, fetching them, and the engines they are registered in. */
@@ -101,59 +101,59 @@ export class SessionPrograms {
   constructor(parts: SessionProgramsParts) {
     this.#parts = parts
     const { options } = parts
-    this.onBindings = options.onBindings
+    this.onBindings_ = options.onBindings
     this.#residentTopics = options.residentTopics && new Set(options.residentTopics)
-    for (const program of options.programs ?? []) this.programs.set(program.hash, program)
+    for (const program of options.programs ?? []) this.programs_.set(program.hash, program)
   }
 
-  readonly initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
-  readonly programs = new Map<string, DomainProgram>()
+  readonly initialBindings_: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
+  readonly programs_ = new Map<string, DomainProgram>()
 
   readonly #residentTopics: ReadonlySet<string> | undefined
 
-  readonly onBindings: (() => void) | undefined
+  readonly onBindings_: (() => void) | undefined
 
   /** State promised to synchronous raw readers and worker mirrors. */
   mirrorsTopic(name: string): boolean { return this.#residentTopics?.has(name) ?? true }
 
   /** Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): `applyNewBindings` skips them. */
-  readonly bindingsAfterCheckpoint = new Set<string>()
+  readonly bindingsAfterCheckpoint_ = new Set<string>()
 
   /**
    * Whether `domain`'s bindings wait for the checkpoint this boot is installing, whose bundle
    * carries their programs: fetch nothing of them meanwhile (`onBindings` runs again once they bind).
    */
   bindingsAwaitCheckpoint(domain: string): boolean {
-    return this.bindingsAfterCheckpoint.has(domain)
+    return this.bindingsAfterCheckpoint_.has(domain)
   }
 
   /** Bind topics the authority bound since: their programs and initial states are readable at once. */
-  async applyNewBindings(): Promise<void> {
-    if (this.#parts.authority.view === null || this.#parts.modulePrograms === null) return
+  async applyNewBindings_(): Promise<void> {
+    if (this.#parts.authority.view_ === null || this.#parts.modulePrograms === null) return
     const changed: string[] = []
-    for (const [domain, engine] of this.#parts.domains.engines) {
+    for (const [domain, engine] of this.#parts.domains.engines_) {
       // A fold going on takes the latest bindings at its end
-      if (this.#parts.live.runs.has(domain)) continue
-      if (this.bindingsAfterCheckpoint.has(domain)) continue
+      if (this.#parts.live.runs_.has(domain)) continue
+      if (this.bindingsAfterCheckpoint_.has(domain)) continue
       const before = engine.topicPrograms()
-      try { await this.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER) }
+      try { await this.syncBindings_(engine, domain, Number.MAX_SAFE_INTEGER) }
       catch (err) {
         if (!(err instanceof FoldInterruptedError)) throw err
-        this.#parts.work.setInterruption(domain, err)
+        this.#parts.work.setInterruption_(domain, err)
         continue
       }
       if (engine.topicPrograms().changedSince(before).next().done !== true) changed.push(domain)
     }
-    if (changed.length > 0) this.#parts.life.notifyChange(changed)
+    if (changed.length > 0) this.#parts.life.notifyChange_(changed)
   }
 
   /**
    * Bring an engine's bindings to the log's on-log bindings at authority height `height`: each
    * topic bound in this domain runs its pinned module (fetched from the host when absent).
    */
-  async syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number, programs = this.#parts.modulePrograms, restoring = false): Promise<void> {
-    if (this.#parts.authority.view === null) return
-    const since = this.#parts.authority.view.boundSince(domain)
+  async syncBindings_(engine: DomainFoldEngine, domain: string, cutTimeMs: number, programs = this.#parts.modulePrograms, restoring = false): Promise<void> {
+    if (this.#parts.authority.view_ === null) return
+    const since = this.#parts.authority.view_.boundSince(domain)
     const last = engine.broughtTo as BroughtTo | undefined
     // When each topic is first bound, bound by `cutTimeMs` or later: a command dated before it is
     // refused alike in a live fold (bound now) and a settled one (not bound yet at that entry). A device without programs has to know that it can't tell
@@ -161,7 +161,7 @@ export class SessionPrograms {
       if (engine.boundSince(topic) !== ms) engine.setBoundSince(topic, ms)
     }
     if (programs === null) return
-    const bindingsAtCut = this.bindingsAt(cutTimeMs)
+    const bindingsAtCut = this.bindingsAt_(cutTimeMs)
     // Brought there before: only a topic that runs another program since can need anything
     const asBefore = last !== undefined && last.bindings === bindingsAtCut && last.programs === programs
     const pending = [...asBefore ? bindingsOf(engine.topicPrograms().changedSince(last.ran), domain, bindingsAtCut) : bindingsAtCut.values()].filter(b =>
@@ -176,11 +176,11 @@ export class SessionPrograms {
       if (missing.size > 0) await this.#fetchBound([...missing]).catch(() => undefined)
     }
     for (const b of pending) {
-      const program = await this.programFor(b, programs)
+      const program = await this.programFor_(b, programs)
       if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       // What each topic and each name with a star runs comes with the state
       if (restoring) continue
-      try { await syncBinding(engine, b, programs, exact, binding => this.programFor(binding, programs)) }
+      try { await syncBinding(engine, b, programs, exact, binding => this.programFor_(binding, programs)) }
       catch (cause) {
         if (b.takes === undefined || cause instanceof FoldInterruptedError) throw cause
         throw new FoldInterruptedError({ reason: 'host-fault', detail: 'BIND_MIGRATION_FAILED:' + b.topics[0]!, cause })
@@ -190,21 +190,21 @@ export class SessionPrograms {
   }
 
   /** Whether something was bound in `domain` by `atMs` that `engine` doesn't run yet: a fold does that at the next fact only. */
-  lagsBehind(engine: DomainFoldEngine, domain: string, atMs: number): boolean {
-    return [...this.bindingsAt(atMs).values()].some(b => b.domain === domain && needsBindingSync(engine, b))
+  lagsBehind_(engine: DomainFoldEngine, domain: string, atMs: number): boolean {
+    return [...this.bindingsAt_(atMs).values()].some(b => b.domain === domain && needsBindingSync(engine, b))
   }
 
   /**
    * `engine`, or a copy that runs what was bound by `atMs`. A state that is written down or read for `atMs` is the one there, whoever folded it and
    * whenever: each device comes to the same root, and who starts from there takes every change until then for tried (`startFrom`).
    */
-  async caughtUp(engine: DomainFoldEngine, domain: string, throughMs: number, atMs: number): Promise<DomainFoldEngine> {
-    const last = this.#parts.folding.settledHistory.get(domain)?.findLast(r => r.entry.head.at! <= throughMs)
-    const marks = (await this.marksAfter(domain, last && rowOf(last.entry))).filter(row => row.entry.head.at! <= throughMs)
-    if (marks.length === 0 && !this.lagsBehind(engine, domain, atMs)) return engine
+  async caughtUp_(engine: DomainFoldEngine, domain: string, throughMs: number, atMs: number): Promise<DomainFoldEngine> {
+    const last = this.#parts.folding.settledHistory_.get(domain)?.findLast(r => r.entry.head.at! <= throughMs)
+    const marks = (await this.marksAfter_(domain, last && rowOf(last.entry))).filter(row => row.entry.head.at! <= throughMs)
+    if (marks.length === 0 && !this.lagsBehind_(engine, domain, atMs)) return engine
     const copy = engine.clone()
     if (marks.length > 0) await copy.fold(marks)
-    await this.syncBindings(copy, domain, atMs)
+    await this.syncBindings_(copy, domain, atMs)
     return copy
   }
 
@@ -217,9 +217,9 @@ export class SessionPrograms {
    * this device is still to get.
    */
   async #requestsKept(domain: string): Promise<readonly LogEntry[]> {
-    const from = this.#parts.authority.view?.latest().registers.withdrawnRequests
+    const from = this.#parts.authority.view_?.latest().registers.withdrawnRequests
     if (from === undefined || from.size === 0) return []
-    const label = domainLabel(this.#parts.domains.specs.get(domain)), keys = label === undefined || label === 'public' ? 0 : this.#parts.keyring.groupKeys.get(label)?.size ?? 0
+    const label = domainLabel(this.#parts.domains.specs_.get(domain)), keys = label === undefined || label === 'public' ? 0 : this.#parts.keyring.groupKeys_.get(label)?.size ?? 0
     const known = this.#withdrawnRequests.get(domain)
     if (known?.count === from.size && known.keys === keys) return known.rows
     const rows: LogEntry[] = []
@@ -230,7 +230,7 @@ export class SessionPrograms {
         const epoch = bytesToHex(shown.epoch), key = label === undefined ? null : this.#parts.keyring.getGroupKey(label, epoch)
         if (key === null) {
           // Somebody who may not read the domain any more keeps what they have
-          const at = this.#parts.authority.view!.latest()
+          const at = this.#parts.authority.view_!.latest()
           if (label === undefined || !groupAdmits(authorityGenesisOf(this.#parts.genesis), at.registers, label, this.#parts.identity.id, Math.max(this.#parts.host.nowMs(), at.timeMs + 1))) continue
           throw new FoldInterruptedError({ reason: 'key-missing', key: { group: label, epoch }, detail: `a withdrawn request of ${domain}` })
         }
@@ -245,22 +245,22 @@ export class SessionPrograms {
   }
 
   /** Those of them that stand after `after`, the last entry that a fold has, or after what the domain starts from where it has none. */
-  async marksAfter(domain: string, after: FoldItem | undefined): Promise<FoldRow[]> {
+  async marksAfter_(domain: string, after: FoldItem | undefined): Promise<FoldRow[]> {
     const kept = await this.#requestsKept(domain)
     if (kept.length === 0) return []
-    const from = this.#parts.bases.checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY
+    const from = this.#parts.bases.checkpointBases_.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY
     return kept.filter(entry => after === undefined ? entry.head.at! > from : compareAuthored(rowOf(entry), after) > 0)
-      .map((entry): FoldRow => ({ ...this.trialOf(domain, entry, { position: entry.head.at! }), withdrawn: true }))
+      .map((entry): FoldRow => ({ ...this.trialOf_(domain, entry, { position: entry.head.at! }), withdrawn: true }))
   }
 
   /** Whether one of them stands after `after` and no later than `through`, or that isn't known yet. */
-  marksBetween(domain: string, after: FoldItem | undefined, through: { readonly t: number; readonly id: string }): boolean {
-    const count = this.#parts.authority.view?.latest().registers.withdrawnRequests.size ?? 0, known = this.#withdrawnRequests.get(domain)
+  marksBetween_(domain: string, after: FoldItem | undefined, through: { readonly t: number; readonly id: string }): boolean {
+    const count = this.#parts.authority.view_?.latest().registers.withdrawnRequests.size ?? 0, known = this.#withdrawnRequests.get(domain)
     if (count === 0) return false
     return known?.count !== count || known.rows.some(entry => (after === undefined || compareAuthored(rowOf(entry), after) > 0) && compareAuthored(rowOf(entry), through) <= 0)
   }
 
-  async programFor(b: BindRegister, programs = this.#parts.modulePrograms!): Promise<LogProgram> {
+  async programFor_(b: BindRegister, programs = this.#parts.modulePrograms!): Promise<LogProgram> {
     const missing = await programs.missing(b)
     if (missing.length > 0) {
       try { await this.#fetchBound(missing) }
@@ -279,30 +279,30 @@ export class SessionPrograms {
   }
 
   /** What a fold runs for what is dated `atMs`; for `MAX_SAFE_INTEGER`, what is bound and holds now. */
-  bindingsAt(atMs: number): ReadonlyMap<string, BindRegister> { return this.#parts.authority.view?.bindings(atMs, atMs === Number.MAX_SAFE_INTEGER ? this.#parts.now() : atMs) ?? NO_BINDINGS }
+  bindingsAt_(atMs: number): ReadonlyMap<string, BindRegister> { return this.#parts.authority.view_?.bindings(atMs, atMs === Number.MAX_SAFE_INTEGER ? this.#parts.now() : atMs) ?? NO_BINDINGS }
 
   /**
    * The log's on-log bindings as this session's authority view holds them now (empty before it has one). In a private domain content that
    * the binding names by its sealed copy stands here by its own hash, once this device opened it.
    */
   bindings(): readonly BindRegister[] {
-    this.#parts.life.assertOpen()
-    return this.#parts.authority.view === null ? [] : [...this.#parts.authority.view.bindings(Number.MAX_SAFE_INTEGER).values()].map(b => this.#runOf(b) ?? b)
+    this.#parts.life.assertOpen_()
+    return this.#parts.authority.view_ === null ? [] : [...this.#parts.authority.view_.bindings(Number.MAX_SAFE_INTEGER).values()].map(b => this.#runOf(b) ?? b)
   }
 
   /** The program a topic runs now, when it is bound on-log to a module. */
   programOf(topic: string): LogProgram | undefined {
-    const domain = this.#parts.domains.domainOf(topic), hash = this.#parts.domains.engines.get(domain)?.programAt(topic)
+    const domain = this.#parts.domains.domainOf(topic), hash = this.#parts.domains.engines_.get(domain)?.programAt(topic)
     return hash === undefined ? undefined : this.#parts.modulePrograms?.get(hash, domain)
   }
 
   /** Content that somebody names in a private domain, loaded with the first such name. */
-  ownContent(): Promise<OwnContent> {
+  ownContent_(): Promise<OwnContent> {
     this.#ownContentLoaded ??= import('./own-content.js').then(({ OwnContent }) => new OwnContent({
       states: this.#parts.states,
       cas: () => this.#parts.modulePrograms!.options.cas,
       fetchContent: hashes => this.#parts.content.fetchContent(hashes),
-      fetchOpen: (...asked) => this.#parts.content.fetchOpen(...asked),
+      fetchOpen: (...asked) => this.#parts.content.fetchOpen_(...asked),
       refusePrivate: async hashes => (await authoring()).refusePrivate(this.#parts.claimed, hashes),
       declaredAfter: (domain, atMs) => [...this.#parts.entries.known.get(domain)?.values() ?? []].flatMap(entry => entry.head.at! > atMs ? entry.content : []).slice(0, 256),
     }))
@@ -315,14 +315,14 @@ export class SessionPrograms {
   readonly #opened = new Map<string, Pick<BindRegister, 'module' | 'imports' | 'config'>>()
   #runOf(b: BindRegister): BindRegister | undefined {
     const own = this.#opened.get(`${b.domain} ${b.programHash}`)
-    return own !== undefined ? { ...b, ...own } : (domainLabel(this.#parts.domains.specs.get(b.domain)) ?? 'public') === 'public' ? b : undefined
+    return own !== undefined ? { ...b, ...own } : (domainLabel(this.#parts.domains.specs_.get(b.domain)) ?? 'public') === 'public' ? b : undefined
   }
 
   /** What such a binding runs, and names by a sealed copy only. */
   readonly #behindCopies = new Set<string>()
   async #opens(b: BindRegister): Promise<BindRegister> {
     if (this.#runOf(b) === undefined) {
-      const own = await (await this.ownContent()).runs(b), names = (of: Pick<BindRegister, 'module' | 'imports' | 'config'>) => contentResourceHashes([of.module, of.imports, of.config ?? null]), said = new Set(names(b))
+      const own = await (await this.ownContent_()).runs(b), names = (of: Pick<BindRegister, 'module' | 'imports' | 'config'>) => contentResourceHashes([of.module, of.imports, of.config ?? null]), said = new Set(names(b))
       for (const hash of names(own)) if (!said.has(hash)) this.#behindCopies.add(hash)
       this.#opened.set(`${b.domain} ${b.programHash}`, own)
     }
@@ -338,28 +338,28 @@ export class SessionPrograms {
 
   /** `program` as `bindTopic` names it in the log: whoever names it so beforehand names the same program. */
   asBound<T extends Omit<BindTopicParams, 'domain' | 'topic'>>(domain: string, program: T): Promise<T> {
-    this.#parts.life.assertOpen()
-    return this.nameable(domain, program)
+    this.#parts.life.assertOpen_()
+    return this.nameable_(domain, program)
   }
 
   /** `program` as a binding of `domain` may name it to anybody (`OwnContent.bound`). It throws where it names private content that would have to go out openly. */
-  async nameable<T extends Omit<BindTopicParams, 'domain' | 'topic'>>(domain: string, program: T): Promise<T> {
+  async nameable_<T extends Omit<BindTopicParams, 'domain' | 'topic'>>(domain: string, program: T): Promise<T> {
     const sealed = this.#parts.modulePrograms !== null && this.#parts.states.epochs(domain) !== null
     await (await authoring()).refusePrivate(this.#parts.claimed, sealed ? contentResourceHashes([program.initialState ?? null]) : bindContent(program))
-    return sealed ? (await this.ownContent()).bound(domain, program) : program
+    return sealed ? (await this.ownContent_()).bound(domain, program) : program
   }
 
   /** One entry to fold on its own, by the newest rules or as of `position`. `unlimited`: a guest may write as much as they like. */
-  trialOf(domain: string, entry: LogEntry, { position = Number.MAX_SAFE_INTEGER, unlimited }: { readonly position?: number; readonly unlimited?: boolean } = {}): FoldRow {
-    return { entry, rules: this.rulesAt(domain, { position, dateMs: entry.head.at! }, unlimited) }
+  trialOf_(domain: string, entry: LogEntry, { position = Number.MAX_SAFE_INTEGER, unlimited }: { readonly position?: number; readonly unlimited?: boolean } = {}): FoldRow {
+    return { entry, rules: this.rulesAt_(domain, { position, dateMs: entry.head.at! }, unlimited) }
   }
 
   /**
    * What the log's rules say in `domain` at a place (`LogAuthorityView.rulesAt`). A session that hasn't read them yet (simulation, peers that reconcile directly) decides nothing:
    * what it folds then is provisional, and is folded again under them once it syncs.
    */
-  rulesAt(domain: string, place: RulesPlace, unlimited = false): LogRules {
-    const view = this.#parts.authority.view, unread = this.#parts.domains.readRules ? {} : { unread: true as const }
+  rulesAt_(domain: string, place: RulesPlace, unlimited = false): LogRules {
+    const view = this.#parts.authority.view_, unread = this.#parts.domains.readRules ? {} : { unread: true as const }
     const fuel = this.#factFuel(domain, view?.atTime(place.position, place.placeMs).registers)
     if (view === null) return {
       ...unread, fuel: () => fuel, admit: () => ({}), standsAs: () => ({}), can: (_who, word) => (isWord(word) ? true : null), words: () => [...LOG_WORDS].sort(), holders: () => [], inCircle: () => false, domainOf: name => this.#parts.domains.domainOf(name),
@@ -367,13 +367,13 @@ export class SessionPrograms {
       interpreter: name => (name === DEFAULT_INTERPRETER ? this.#parts.genesis.interpreter : null),
     }
     const rules = view.rulesAt(domain, place, {
-      fuel: () => fuel, signedIn: entry => { this.#parts.guests.noteSignedInGuest(entry) },
+      fuel: () => fuel, signedIn: entry => { this.#parts.guests.noteSignedInGuest_(entry) },
       proven: (verifier, statement, stark) => {
         const regs = view.atTime(place.position, place.placeMs).registers
         if (domainUsesAt(regs, domain, place.position)?.includes(verifier) !== true) return 'unlisted'
         const seg = registryAt(regs, verifier, place.position, placeOfDomain(domain))
         if (seg === undefined || seg.registry !== 'proof' || seg.ref !== ZK_SHOWN_VERIFIER_REF || seg.profile !== ZK_SHOWN_PROFILE) return 'unlisted'
-        return this.#parts.laws.zkRuntime === null ? 'not-loaded' : this.#parts.laws.zkRuntime.checkRaw(statement, stark)
+        return this.#parts.laws.zkRuntime_ === null ? 'not-loaded' : this.#parts.laws.zkRuntime_.checkRaw(statement, stark)
       },
     })
     return { ...rules, ...unread, ...(!unlimited ? {} : {
@@ -387,7 +387,7 @@ export class SessionPrograms {
   }
 
   /** This build's standard programs, interpreter, and heavy builtins: it needs none of them from anybody. That list tells only which build asks. */
-  standardHere(): string[] {
+  standardHere_(): string[] {
     if (this.#parts.modulePrograms?.options.cas === undefined) return []
     const own = [...STANDARD_BY_HASH.keys(), parseCasRef(QUICKJS_INTERPRETER_REF), parseCasRef(SQLITE_BUILTIN_REF)]
     return [...new Set(own.map(hash => hash.slice(0, HAS_DIGITS)))]
@@ -408,7 +408,7 @@ export class SessionPrograms {
 
   /** Content that came along with checkpoints, from the service or a peer: each node is stored only if it hashes to its name. */
   async takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const cas = this.#parts.modulePrograms?.options.cas
     if (cas === undefined || nodes.length === 0) return
     const plain = await plainCasTransferBodies(nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536)
@@ -417,7 +417,7 @@ export class SessionPrograms {
 
   /** This device's copy of a program body: inline in its registry entry, in its own CAS, or the interpreter/builtin it was built with (never fetched from the log). */
   async #heldProgramBody(ref: string): Promise<Uint8Array | null> {
-    const held = this.#parts.authority.view?.programs.held(ref)
+    const held = this.#parts.authority.view_?.programs.held(ref)
     if (held !== undefined) return held
     const cas = this.#parts.modulePrograms?.options.cas, here = cas === undefined ? null : await readBlobDag(cas, parseCasRef(ref), 'public', { maxBytes: PROGRAM_MAX_BYTES })
     if (here !== null) return here
@@ -436,14 +436,14 @@ export class SessionPrograms {
 
   /** Whether an entry of the log's registry, at any position, names `ref` (as a program of `kind`). */
   #registryNames(ref: string, kind?: RegistryKind): boolean {
-    const registry = this.#parts.authority.view?.latest().registers.registry, standard = [...STANDARD_REGISTRY.values(), ...SEQUENCE_REGISTRY.values()]
+    const registry = this.#parts.authority.view_?.latest().registers.registry, standard = [...STANDARD_REGISTRY.values(), ...SEQUENCE_REGISTRY.values()]
     return [...(registry?.values() ?? []), standard].some(segments => segments.some(s => s.ref === ref && (kind === undefined || s.registry === kind)))
   }
 
   /** Put the interpreter `ref` where reducers read it, which is this device's CAS. One that can't be had stays missing, and what needs it waits. */
   async #interpreterHere(ref: string): Promise<void> {
-    const inline = this.#parts.authority.view?.programs.held(ref) !== undefined, cas = this.#parts.modulePrograms?.options.cas
-    const body = await this.loadProgramBody(ref).catch(() => null)
+    const inline = this.#parts.authority.view_?.programs.held(ref) !== undefined, cas = this.#parts.modulePrograms?.options.cas
+    const body = await this.loadProgramBody_(ref).catch(() => null)
     if (inline && body !== null && cas !== undefined) await putBlobDag(cas, body, 'public')
   }
 
@@ -459,7 +459,7 @@ export class SessionPrograms {
    * peers): `FINALITY_PROGRAM_UNAVAILABLE`, never a wait for a peer to appear. The runtime checks
    * the bytes against the ref again before it runs them.
    */
-  loadProgramBody(ref: string): Promise<Uint8Array> {
+  loadProgramBody_(ref: string): Promise<Uint8Array> {
     let pending = this.#bodyFetches.get(ref)
     if (pending === undefined) {
       pending = this.#fetchProgramBody(ref).finally(() => this.#bodyFetches.delete(ref))
@@ -474,9 +474,9 @@ export class SessionPrograms {
     const cas = this.#parts.modulePrograms?.options.cas
     const hash = parseCasRef(ref)
     const cancel = new AbortController()
-    const sources: Promise<Uint8Array | null>[] = [...this.#parts.peers.bodyPeers].map(peer => peer.fetchBody(ref, { signal: cancel.signal }))
+    const sources: Promise<Uint8Array | null>[] = [...this.#parts.peers.bodyPeers_].map(peer => peer.fetchBody(ref, { signal: cancel.signal }))
     if (cas !== undefined) {
-      sources.push(this.#parts.content.fetchContentInto(cas, [hash], { isPublic: true }).then(() => readBlobDag(cas, hash, 'public', { maxBytes: PROGRAM_MAX_BYTES })).catch(() => null))
+      sources.push(this.#parts.content.fetchContentInto_(cas, [hash], { isPublic: true }).then(() => readBlobDag(cas, hash, 'public', { maxBytes: PROGRAM_MAX_BYTES })).catch(() => null))
     }
     const bytes = await new Promise<Uint8Array | null>(resolve => {
       let open = sources.length
@@ -495,21 +495,21 @@ export class SessionPrograms {
   }
 
   /** The registry entry that a name has for `domain` at a position, as this replica's authority view folds it. */
-  registryOf(domain: string): ResolveRegistry { return (name, position) => {
-    const view = this.#parts.authority.view
+  registryOf_(domain: string): ResolveRegistry { return (name, position) => {
+    const view = this.#parts.authority.view_
     // A genesis segment starts before any position: the genesis seeds the registry at its own
     return view === null ? undefined : registryAt(view.latest().registers, name, Math.max(position, GENESIS_POSITION), placeOfDomain(domain))
   } }
 
   /** Most fuel one fact may spend folding in the domain of `name` now (`TopicSettings.limits`). */
-  factFuel(name: string = ROOT_TOPIC): number { return this.#factFuel(this.#parts.domains.domainOf(name), this.#parts.authority.view?.latest().registers) }
-  #factFuel(domain: string, rules: Pick<AuthorityRegisters, 'domains'> | undefined): number { return fuelOf(rules?.domains.get(domain)?.limits ?? this.#parts.domains.specOf(domain)?.limits) }
+  factFuel(name: string = ROOT_TOPIC): number { return this.#factFuel(this.#parts.domains.domainOf(name), this.#parts.authority.view_?.latest().registers) }
+  #factFuel(domain: string, rules: Pick<AuthorityRegisters, 'domains'> | undefined): number { return fuelOf(rules?.domains.get(domain)?.limits ?? this.#parts.domains.specOf_(domain)?.limits) }
 
   /** Put the state that `ref` names into `engine`. What a topic holds is loaded when somebody asks for it, but for the topics this device always has; if it names none, those that are here already. */
-  async startFrom(engine: DomainFoldEngine, domain: string, ref: StateRef, atMs: number): Promise<void> {
+  async startFrom_(engine: DomainFoldEngine, domain: string, ref: StateRef, atMs: number): Promise<void> {
     await perfTimeAsync('checkpoint.import', async () => { engine.start((await this.#parts.states.open(domain, ref)).rows) })
     // Each change until then was tried: what the state still runs is what goes on
-    engine.followed = new Map([...this.bindingsAt(atMs).values()].filter(b => b.domain === domain && takesOver(b)).flatMap(b =>
+    engine.followed = new Map([...this.bindingsAt_(atMs).values()].filter(b => b.domain === domain && takesOver(b)).flatMap(b =>
       {
       const runs = engine.programAt(b.topics[0]!), step = [b, ...[...b.earlier ?? []].reverse()].find(e => e.programHash === runs)
       return b.topics.map(t => [t, { revision: b.revision, refused: step === b ? null : 'unknown', form: step?.follows?.stateSchemaVersion }] as const)
@@ -522,19 +522,19 @@ export class SessionPrograms {
    * The engine a domain's settled fold starts from: its checkpoint's state when it booted from
    * one (with the programs its bindings name), else the genesis bindings.
    */
-  async baseEngine(domain: string): Promise<DomainFoldEngine> {
-    const engine = this.freshEngine(domain)
-    const cp = this.#parts.bases.checkpointBases.get(domain)
+  async baseEngine_(domain: string): Promise<DomainFoldEngine> {
+    const engine = this.freshEngine_(domain)
+    const cp = this.#parts.bases.checkpointBases_.get(domain)
     if (cp === undefined) return engine
-    if (this.#parts.authority.view !== null && this.#parts.modulePrograms !== null) {
-      for (const b of this.#parts.authority.view.bindings(cp.positionMs).values()) {
+    if (this.#parts.authority.view_ !== null && this.#parts.modulePrograms !== null) {
+      for (const b of this.#parts.authority.view_.bindings(cp.positionMs).values()) {
         if (b.domain !== domain) continue
-        const program = await this.programFor(b)
+        const program = await this.programFor_(b)
         if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       }
     }
-    await this.startFrom(engine, domain, cp.state!, cp.positionMs)
-    await this.registerStatePrograms(engine, domain)
+    await this.startFrom_(engine, domain, cp.state!, cp.positionMs)
+    await this.registerStatePrograms_(engine, domain)
     return engine
   }
 
@@ -547,8 +547,8 @@ export class SessionPrograms {
    * restore fetches nothing more. A program no binding the authority view holds names stays
    * missing (`TOPIC_PROGRAM_MISSING` when a command reaches its topic).
    */
-  async registerStatePrograms(engine: DomainFoldEngine, domain: string, programs = this.#parts.modulePrograms): Promise<void> {
-    const view = this.#parts.authority.view
+  async registerStatePrograms_(engine: DomainFoldEngine, domain: string, programs = this.#parts.modulePrograms): Promise<void> {
+    const view = this.#parts.authority.view_
     if (view === null || programs === null) return
     for (const own of engine.ownTopics().values()) {
       if (engine.hasProgram(own.programHash)) continue
@@ -572,7 +572,7 @@ export class SessionPrograms {
    * Compute candidate dual-blind salt-derived `once` marks (`BLAKE3_KEYED(K_TAG, rowSalt || context)`)
    * for a private domain's outbox row `out/<receiver>/<id>` (empty for public domains).
    */
-  #privateOutboxMarks(
+  privateOutboxMarks(
     domain: string,
     receiver: string,
     id: string,
@@ -622,7 +622,7 @@ export class SessionPrograms {
   outboxOnceMarkNames(sourceDomain: string, receiverKey: string, row: OutboxRow, targetTopic: string): readonly string[] {
     const logBytes = hexToBytes(this.#parts.logId)
     const place = `${this.#parts.logId}/${sourceDomain}`
-    const priv = this.#privateOutboxMarks(sourceDomain, receiverKey, row.id, row, targetTopic, logBytes)
+    const priv = this.privateOutboxMarks(sourceDomain, receiverKey, row.id, row, targetTopic, logBytes)
     if (priv.length > 0) return priv.map(mark => markName({ place, mark, ends: null }))
     return [markName({
       place,
@@ -634,32 +634,32 @@ export class SessionPrograms {
   /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
   #introducerMade: TopicIntroducer | null = null
   /** The program of an introduced topic. Its content, and what runs processes, are asked for by its first run. */
-  async ownProgram(binding: BindRegister): Promise<LogProgram> {
+  async ownProgram_(binding: BindRegister): Promise<LogProgram> {
     return this.#parts.modulePrograms!.prepare(binding)
   }
 
   /** Decides about `setReducer`, and makes the programs it names. */
   get #introducer(): TopicIntroducer | null {
-    if (this.#introducerMade === null && this.#parts.modulePrograms !== null) this.#introducerMade = { decide: decidesReducer, program: async (own, domain) => await this.ownProgram(bindingOfOwn(own, domain)) as DomainProgram }
+    if (this.#introducerMade === null && this.#parts.modulePrograms !== null) this.#introducerMade = { decide: decidesReducer, program: async (own, domain) => await this.ownProgram_(bindingOfOwn(own, domain)) as DomainProgram }
     return this.#introducerMade
   }
 
   #foldLog(): Parameters<typeof foldEngineOptionsOf>[1] {
     return {
       logId: this.#parts.logId,
-      shown: this.#parts.laws.sources,
+      shown: this.#parts.laws.sources_,
       ...(this.#introducer === null ? {} : { introducer: this.#introducer }),
       familyRootLogId: familyRootOf(this.#parts.genesis),
-      privateOutboxMarks: (domain, receiver, id, row, targetTopic, ownLog) => this.#privateOutboxMarks(domain, receiver, id, row, targetTopic, ownLog),
+      privateOutboxMarks: (domain, receiver, id, row, targetTopic, ownLog) => this.privateOutboxMarks(domain, receiver, id, row, targetTopic, ownLog),
     }
   }
 
   /** An engine with the domain's programs and initial bindings, nothing applied. */
-  freshEngine(domain: string): DomainFoldEngine {
-    const spec = this.#parts.domains.specs.get(domain)!
+  freshEngine_(domain: string): DomainFoldEngine {
+    const spec = this.#parts.domains.specs_.get(domain)!
     const engine = new DomainFoldEngine(foldEngineOptionsOf(spec, this.#foldLog()))
-    for (const prog of this.programs.values()) engine.registerProgram(prog)
-    for (const b of this.initialBindings) {
+    for (const prog of this.programs_.values()) engine.registerProgram(prog)
+    for (const b of this.initialBindings_) {
       if (b.domain === domain) {
         engine.bindInitial(b.topic, b.programHash, b.initialState)
       }
@@ -668,7 +668,7 @@ export class SessionPrograms {
   }
 
   /** The programs of the log, over the content this device has (`LogSessionOptions.modules`). */
-  makePrograms(modules: SessionModules): ModulePrograms {
+  makePrograms_(modules: SessionModules): ModulePrograms {
     return new ModulePrograms({
       logId: this.#parts.logId,
       cas: modules.cas,
@@ -678,17 +678,17 @@ export class SessionPrograms {
       batch: new BatchSource(modules.cas, {
         creator: async () => hexToBytes(this.#parts.genesis.creator),
         key: this.#parts.keyOf,
-        label: domain => domainLabel(this.#parts.domains.specs.get(domain)) ?? 'public',
+        label: domain => domainLabel(this.#parts.domains.specs_.get(domain)) ?? 'public',
         topics: domain => this.#parts.states.topics(domain),
         topicsReady: () => this.#parts.states.topicsReady(),
         parts: (domain, hashes) => this.#parts.states.nodes(domain, hashes),
         bad: (domain, hash) => { this.#parts.states.parts(domain).bad(hash) },
         epoch: (domain, atMs) => this.#parts.states.epochOf(domain, atMs),
         keys: (domain, epoch) => this.#parts.states.topicKeys(domain, epoch),
-        declared: async (domain, ids, atMs) => (await this.ownContent()).declared(modules.cas, domain, ids, atMs, true),
+        declared: async (domain, ids, atMs) => (await this.ownContent_()).declared(modules.cas, domain, ids, atMs, true),
         content: async (domain, hash) => {
           if (await modules.cas.get(hash, 'public') !== null) return
-          const isPublic = domainLabel(this.#parts.domains.specOf(domain)) === 'public'
+          const isPublic = domainLabel(this.#parts.domains.specOf_(domain)) === 'public'
           if (isPublic) await this.#parts.states.refuseForeign([hash])
           await this.#parts.content.fetchContent([hash], undefined, { isPublic })
         },
@@ -696,11 +696,11 @@ export class SessionPrograms {
       ...(modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: modules.maxMemoryBytes } : {}),
       runs: binding => this.#runOf(binding),
       opens: binding => this.#opens(binding),
-      declared: async (...asked) => (await this.ownContent()).read(...asked),
-      deriveHost: binding => this.#parts.tables.deriveHost(binding, modules),
+      declared: async (...asked) => (await this.ownContent_()).read(...asked),
+      deriveHost: binding => this.#parts.tables.deriveHost_(binding, modules),
     })
   }
 }
 
 /** What `LogSession` hands on to `SessionPrograms`. */
-export type SessionProgramsCalls = Pick<SessionPrograms, 'mirrorsTopic' | 'bindingsAwaitCheckpoint' | 'bindings' | 'programOf' | 'asBound' | 'takeCheckpointContent' | 'peerProgramBody' | 'factFuel' | 'outboxOnceMarkNames'>
+export type SessionProgramsCalls = Pick<SessionPrograms, 'mirrorsTopic' | 'bindingsAwaitCheckpoint' | 'bindings' | 'programOf' | 'asBound' | 'takeCheckpointContent' | 'peerProgramBody' | 'factFuel' | 'outboxOnceMarkNames' | 'takeStandardPrograms' | 'privateOutboxMarks'>

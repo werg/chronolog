@@ -144,17 +144,17 @@ export interface LogStatusFeedParts {
   readonly session: LogSession
   readonly identity: LogPrincipalIdentity
   readonly life: LogLife
-  readonly content: Pick<LogContentStore, 'error'>
-  readonly delivery: Pick<LogKeyDelivery, 'owed'>
-  readonly devices: Pick<LogDevices, 'confirmNeeds'>
-  readonly groups: Pick<LogGroupKeys, 'missingKeys'>
-  readonly operations: Pick<LogOperations, 'wakeFolded'>
-  readonly outbox: Pick<LogOutbox, 'lastError'>
-  readonly peers: Pick<LogPeers, 'authorityChanged' | 'linkCount'>
-  readonly signals: Pick<LogLiveSignals, 'engine'>
-  readonly starts: Pick<LogCheckpointStarts, 'readable'>
-  readonly stream: Pick<LogSignalStream, 'pushed'>
-  readonly sync: Pick<LogSync, 'error' | 'hostGone' | 'lastSyncAtMs' | 'paused'>
+  readonly content: Pick<LogContentStore, 'error_'>
+  readonly delivery: Pick<LogKeyDelivery, 'owed_'>
+  readonly devices: Pick<LogDevices, 'confirmNeeds_'>
+  readonly groups: Pick<LogGroupKeys, 'missingKeys_'>
+  readonly operations: Pick<LogOperations, 'wakeFolded_'>
+  readonly outbox: Pick<LogOutbox, 'lastError_'>
+  readonly peers: Pick<LogPeers, 'authorityChanged_' | 'linkCount_'>
+  readonly signals: Pick<LogLiveSignals, 'engine_'>
+  readonly starts: Pick<LogCheckpointStarts, 'readable_'>
+  readonly stream: Pick<LogSignalStream, 'pushed_'>
+  readonly sync: Pick<LogSync, 'error_' | 'hostGone_' | 'lastSyncAtMs_' | 'paused_'>
 }
 
 /** The state of the session as an application shows it, and who hears of it. */
@@ -171,38 +171,38 @@ export class LogStatusFeed {
 
   #lastPrefetchError: string | null = null
 
-  get current(): LogApplicationStatus {
-    const missingKeys = this.#parts.groups.missingKeys()
+  get current_(): LogApplicationStatus {
+    const missingKeys = this.#parts.groups.missingKeys_()
     const outboxPlan = this.#parts.life.closed ? null : hasPendingOutbox(this.#parts.app)
     return {
       phase: this.#parts.life.closed ? 'closed' : 'ready',
       database: 'ready',
       online: this.#session.online,
-      network: this.#parts.sync.paused ? 'paused' : this.#session.online ? 'online' : 'offline',
-      links: this.#parts.peers.linkCount,
-      signalStream: this.#parts.stream.pushed && !this.#parts.sync.paused,
+      network: this.#parts.sync.paused_ ? 'paused' : this.#session.online ? 'online' : 'offline',
+      links: this.#parts.peers.linkCount_,
+      signalStream: this.#parts.stream.pushed_ && !this.#parts.sync.paused_,
       pendingOperations: this.#session.pendingCount + this.#session.rewritesDue,
-      outbox: { pending: outboxPlan?.pendingCount ?? 0, ackDue: outboxPlan?.ackCount ?? 0, lastError: this.#parts.outbox.lastError },
-      lastSyncAtMs: this.#parts.sync.lastSyncAtMs,
-      syncError: this.#parts.sync.error,
+      outbox: { pending: outboxPlan?.pendingCount ?? 0, ackDue: outboxPlan?.ackCount ?? 0, lastError: this.#parts.outbox.lastError_ },
+      lastSyncAtMs: this.#parts.sync.lastSyncAtMs_,
+      syncError: this.#parts.sync.error_,
       standing: this.#session.outside,
-      confirm: this.#parts.devices.confirmNeeds(),
-      ...(this.#parts.content.error !== null && { contentPublishError: this.#parts.content.error }),
+      confirm: this.#parts.devices.confirmNeeds_(),
+      ...(this.#parts.content.error_ !== null && { contentPublishError: this.#parts.content.error_ }),
       ...(this.#lastPrefetchError !== null && { lastPrefetchError: this.#lastPrefetchError }),
       canAuthor: this.#session.outside === null && (this.#session.authority === null || this.#session.authority.writes(this.#parts.identity.id) || (!this.#session.authority.latest().registers.banned.has(this.#parts.identity.id) && opensWrites(this.#session.authority.latest().registers, ANYONE))),
       awaitingKeys: missingKeys.length > 0,
       missingKeys,
-      arriving: this.#session.peerDomains().map(spec => spec.domain).filter(domain => this.#session.heldForCheckpoint(domain) && this.#parts.starts.readable(domain)).sort(),
-      owedKeys: this.#parts.delivery.owed.map(({ group, epoch, member }) => ({ group, epoch, principalHex: member.principalHex })),
+      arriving: this.#session.peerDomains().map(spec => spec.domain).filter(domain => this.#session.heldForCheckpoint(domain) && this.#parts.starts.readable_(domain)).sort(),
+      owedKeys: this.#parts.delivery.owed_.map(({ group, epoch, member }) => ({ group, epoch, principalHex: member.principalHex })),
       interruptedFolds: [...this.#session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
       unsavedFolds: [...this.#session.unsavedFolds].map(([domain, reason]) => ({ domain, reason })),
       wrongRoots: [...this.#session.wrongRoots],
       hostLacks: this.#session.hostLacks,
-      hostMissing: this.#parts.sync.error?.startsWith('LOG_NOT_FOUND') === true,
+      hostMissing: this.#parts.sync.error_?.startsWith('LOG_NOT_FOUND') === true,
       hostRestored: this.#session.hostRestored !== null,
       onlyHere: this.#session.onlyHere,
       ownChanges: this.#session.ownChanges().length,
-      hostGone: this.#parts.sync.hostGone,
+      hostGone: this.#parts.sync.hostGone_,
       canRestoreHost: this.#session.canRestoreHost,
     }
   }
@@ -212,27 +212,27 @@ export class LogStatusFeed {
     return () => this.#statusListeners.delete(listener)
   }
 
-  emit(): void {
-    const status = this.current
+  emit_(): void {
+    const status = this.current_
     for (const l of this.#statusListeners) l(status)
-    this.#parts.operations.wakeFolded()
+    this.#parts.operations.wakeFolded_()
     // Who may signal and who is a reader follow the authority this sync may have advanced
     const authority = (this.#session.authority?.size ?? 0) + this.#session.signedInGuestsVersion
     if (authority !== this.#authoritySeen) {
       this.#authoritySeen = authority
-      this.#parts.signals.engine?.authorityChanged()
-      this.#parts.peers.authorityChanged()
+      this.#parts.signals.engine_?.authorityChanged()
+      this.#parts.peers.authorityChanged_()
     }
   }
 
   #authoritySeen = -1
 
   /** An idle job failed. */
-  prefetchFailed(error: unknown): void {
+  prefetchFailed_(error: unknown): void {
     const message = error instanceof Error ? error.message : String(error)
     if (this.#parts.life.closed || this.#lastPrefetchError === message) return
     this.#lastPrefetchError = message
-    this.emit()
+    this.emit_()
   }
 }
 

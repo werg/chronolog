@@ -72,7 +72,7 @@ export interface LogSessionPersistenceAccess {
   readonly keys: LogKeys
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
-  /** Loads what the folds of these need (`SessionLaws.readyFor`). */
+  /** Loads what the folds of these need (`SessionLaws.readyFor_`). */
   readyFor(entries: readonly LogEntry[], registers?: FoldsOnto): Promise<void>
   readonly pendingOutbox: PendingOutboxItem[]
   /** Take over a sibling's unsent writes once it is gone (`OutboxWriters.watch`). */

@@ -13,11 +13,11 @@ import type { DomainRecord } from './log-session-types.js'
 
 /** What `SessionGuests` uses of the session. */
 export interface SessionGuestsParts extends Pick<SessionBase, 'genesis' | 'identity' | 'logId'> {
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly own: Pick<SessionOwnWrites, 'ownUndecided'>
-  readonly rewriting: Pick<SessionRewriting, 'scheduleRequeue'>
-  readonly times: Pick<SessionTimes, 'nextTime'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines' | 'specs'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly own: Pick<SessionOwnWrites, 'ownUndecided_'>
+  readonly rewriting: Pick<SessionRewriting, 'scheduleRequeue_'>
+  readonly times: Pick<SessionTimes, 'nextTime_'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines_' | 'specs_'>
 }
 
 /** Who writes without a place in the rules: this device's credential as a guest, and what guests may still write. */
@@ -32,21 +32,21 @@ export class SessionGuests {
    * Whether it lets this device write anything in `domain`, or anywhere: somebody may hold `write` for one topic alone. One that has
    * not joined writes what a grant to `@anyone` opens as a guest (`guestStanding`).
    */
-  mayWriteIn(domain?: string): boolean {
-    const view = this.#parts.authority.view
+  mayWriteIn_(domain?: string): boolean {
+    const view = this.#parts.authority.view_
     return view !== null && isJoined(view.latest().registers, this.#parts.identity.id) && view.writes(this.#parts.identity.id, domain)
   }
 
-  guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
+  guestCredential_: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
 
   /** What a guest's entry says of its sign-in and its name, attached when this device writes as a guest (`opensWrites`). */
-  guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[] {
-    const asGuest = domainLabel(spec) === 'public' && this.#parts.authority.view !== null && !this.mayWriteIn(spec.domain) &&
-      opensWrites(this.#parts.authority.view.latest().registers)
-    return asGuest && this.guestCredential !== null ? [
-      credentialNote(this.guestCredential.accountId, this.guestCredential.attestation),
+  guestCredentialNotes_(spec: DomainRecord): readonly EntryStatement[] {
+    const asGuest = domainLabel(spec) === 'public' && this.#parts.authority.view_ !== null && !this.mayWriteIn_(spec.domain) &&
+      opensWrites(this.#parts.authority.view_.latest().registers)
+    return asGuest && this.guestCredential_ !== null ? [
+      credentialNote(this.guestCredential_.accountId, this.guestCredential_.attestation),
       // The name it writes under, unless it stays anonymous
-      ...(this.guestCredential.displayName !== undefined ? [guestNameNote(this.guestCredential.displayName)] : []),
+      ...(this.guestCredential_.displayName !== undefined ? [guestNameNote(this.guestCredential_.displayName)] : []),
     ] : []
   }
 
@@ -56,21 +56,21 @@ export class SessionGuests {
    * under when it keeps one (`guestNameNote`). `null` writes as anyone.
    */
   setGuestCredential(credential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null): void {
-    this.guestCredential = credential
+    this.guestCredential_ = credential
     // What waited for it goes now
-    if (this.#parts.own.ownUndecided.size > 0) this.#parts.rewriting.scheduleRequeue()
+    if (this.#parts.own.ownUndecided_.size > 0) this.#parts.rewriting.scheduleRequeue_()
   }
 
   /** How many entries this device can still write as a guest in `domain`, as it holds the domain, and when the next window begins; null where it is none. */
   guestAllowance(name = ROOT_TOPIC): { readonly left: number; readonly again: number } | null {
     const domain = this.#parts.domains.domainOf(name)
-    const allowance = this.allowance(domain, this.guestCredential === null ? null : { accountId: this.guestCredential.accountId, ...this.guestCredential.attestation })
+    const allowance = this.allowance_(domain, this.guestCredential_ === null ? null : { accountId: this.guestCredential_.accountId, ...this.guestCredential_.attestation })
     return allowance === 'none' ? null : allowance
   }
 
   /** The same under `credential`; null for whoever isn't counted, 'none' for whoever may write nothing (as far as this device knows). */
-  allowance(domain: string, credential: ReturnType<typeof credentialOf>): { readonly left: number; readonly again: number } | 'none' | null {
-    const view = this.#parts.authority.view, engine = this.#parts.domains.engines.get(domain), at = this.#parts.times.nextTime(domain), key = this.#parts.identity.id
+  allowance_(domain: string, credential: ReturnType<typeof credentialOf>): { readonly left: number; readonly again: number } | 'none' | null {
+    const view = this.#parts.authority.view_, engine = this.#parts.domains.engines_.get(domain), at = this.#parts.times.nextTime_(domain), key = this.#parts.identity.id
     if (view === null || engine === undefined) return 'none'
     const { registers } = view.latest(), genesis = authorityGenesisOf(this.#parts.genesis)
     if (isJoined(registers, key)) return null
@@ -84,7 +84,7 @@ export class SessionGuests {
   #signedInGuestsVersion = 0
 
   /** A guest entry folded here with standing under an account: its author signed in, for its credential's window. */
-  noteSignedInGuest(entry: LogEntry): void {
+  noteSignedInGuest_(entry: LogEntry): void {
     const signedIn = signedInGuestOf(entry)
     if (signedIn === null) return
     const author = entry.by
@@ -111,12 +111,12 @@ export class SessionGuests {
 
   /** The request of this person that is called `name`, on each of their devices the same: the domain counts it once (docs/ENTRY_FORMAT.md §3). */
   requestNamed(name: string, ends: number | null): EntryRequest {
-    const person = this.#parts.authority.view?.account(this.#parts.identity.id, Number.MAX_SAFE_INTEGER) ?? this.guestCredential?.accountId ?? hexToBytes(this.#parts.identity.id)
+    const person = this.#parts.authority.view_?.account(this.#parts.identity.id, Number.MAX_SAFE_INTEGER) ?? this.guestCredential_?.accountId ?? hexToBytes(this.#parts.identity.id)
     return { id: requestId(hexToBytes(this.#parts.logId), person, name, ends), ends }
   }
 
   /** What entries of this device in `domain` say of it as a guest now. */
-  guestNotes(domain: string): readonly EntryStatement[] { return this.guestCredentialNotes(this.#parts.domains.specs.get(domain)!) }
+  guestNotes(domain: string): readonly EntryStatement[] { return this.guestCredentialNotes_(this.#parts.domains.specs_.get(domain)!) }
 }
 
 /** What `LogSession` hands on to `SessionGuests`. */

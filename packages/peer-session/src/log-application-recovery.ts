@@ -58,12 +58,12 @@ export interface LogRecoveryDeskParts {
   readonly genesis: DomainLogGenesis
   readonly identity: LogPrincipalIdentity
   readonly store: BytesStore
-  readonly authority: Pick<LogAuthorityWriter, 'say'>
-  readonly boot: Pick<LogBoot, 'once'>
-  readonly entering: Pick<LogEntering, 'hear'>
-  readonly hosts: Pick<LogHostDesk, 'atSome'>
-  readonly rights: Pick<LogRights, 'authorityGenesis'>
-  readonly rules: Pick<LogRules, 'say'>
+  readonly authority: Pick<LogAuthorityWriter, 'say_'>
+  readonly boot: Pick<LogBoot, 'once_'>
+  readonly entering: Pick<LogEntering, 'hear_'>
+  readonly hosts: Pick<LogHostDesk, 'atSome_'>
+  readonly rights: Pick<LogRights, 'authorityGenesis_'>
+  readonly rules: Pick<LogRules, 'say_'>
   readonly sync: Pick<LogSync, 'sync'>
 }
 
@@ -105,8 +105,8 @@ export class LogRecoveryDesk {
       const { createGuardians } = await import('./recovery-shares.js')
       assertion = { relation: 'guardians', guardians: await createGuardians({ logId: this.#parts.genesis.logId, guardians: setup.guardians, threshold: setup.threshold, delayMs: setup.delayMs ?? DEFAULT_RECOVERY_DELAY_MS }) }
     }
-    // The replaced keyring held the current keys: `LogRules.say` rotates them, and the new one gets every epoch's keys
-    return this.#parts.rules.say([assertion], setup?.expiresAtMs !== undefined ? { expiresAtMs: setup.expiresAtMs } : {})
+    // The replaced keyring held the current keys: `LogRules.say_` rotates them, and the new one gets every epoch's keys
+    return this.#parts.rules.say_([assertion], setup?.expiresAtMs !== undefined ? { expiresAtMs: setup.expiresAtMs } : {})
   }
 
   /** Pending recovery requests, oldest first: a live device of the account sees them and can cancel one. */
@@ -125,17 +125,17 @@ export class LogRecoveryDesk {
 
   /** Ask the log's guardians to recover its recovery role onto this device (`LogEntrance.requestRecovery`). */
   async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation } = {}): Promise<{ readonly code: string; readonly readyAtMs: number }> {
-    const { standing, ...res } = await this.#parts.hosts.atSome(async () => (await this.#session.entrance()).requestRecovery({ ...options, numbers: await this.#ownNumbers() }))
-    await this.#parts.entering.hear(standing)
+    const { standing, ...res } = await this.#parts.hosts.atSome_(async () => (await this.#session.entrance()).requestRecovery({ ...options, numbers: await this.#ownNumbers() }))
+    await this.#parts.entering.hear_(standing)
     return res
   }
 
   /** The four digits each guardian that has begun to answer compares with this device (`LogEntrance.recoveryNumbers`). Ask again while the request is shown. */
-  async recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.#parts.hosts.atSome(async () => (await this.#session.entrance()).recoveryNumbers(await this.#ownNumbers())) }
+  async recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.#parts.hosts.atSome_(async () => (await this.#session.entrance()).recoveryNumbers(await this.#ownNumbers())) }
 
   /** Cancel a pending recovery request (an admitter, a device of the recovered account, or the requesting device). */
   async cancelRecovery(requestDeviceHex: string): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'cancel_recovery', principalHex: requestDeviceHex }])
+    await this.#parts.authority.say_([{ relation: 'cancel_recovery', principalHex: requestDeviceHex }])
   }
 
   /**
@@ -145,13 +145,13 @@ export class LogRecoveryDesk {
    * Optional `onKeyring` runs in-memory after keys are adopted and synced, before the keyring is wiped.
    */
   async completeRecovery(options?: { readonly onKeyring?: (keyring: LogPrincipalIdentity) => Promise<void> | void }): Promise<{ readonly role: string | null; readonly keys: number }> {
-    const keyring = await this.#parts.hosts.atSome(async () => (await this.#session.entrance()).completeRecovery())
+    const keyring = await this.#parts.hosts.atSome_(async () => (await this.#session.entrance()).completeRecovery())
     try {
-      await this.#parts.boot.once()
+      await this.#parts.boot.once_()
       const keys = await this.#session.adoptGroupKeys(keyring)
       await this.#parts.sync.sync()
       if (options?.onKeyring) await options.onKeyring(keyring)
-      return { role: pageRoleOf(this.#parts.rights.authorityGenesis, this.#session.authority!.latest().registers, this.#parts.identity.id), keys }
+      return { role: pageRoleOf(this.#parts.rights.authorityGenesis_, this.#session.authority!.latest().registers, this.#parts.identity.id), keys }
     } finally {
       keyring.signingSeed.fill(0)
       keyring.wrapSecretKey.fill(0)

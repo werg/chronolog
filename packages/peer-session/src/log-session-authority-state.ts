@@ -32,24 +32,24 @@ const authorityHistory = () => import('./authority-history.js')
 
 /** What `SessionAuthority` uses of the session. */
 export interface SessionAuthorityParts extends Pick<SessionBase, 'entries' | 'genesis' | 'store'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'online' | 'reader'>
-  readonly standing: Pick<SessionStanding, 'authorityAccess'>
-  readonly laws: Pick<SessionLaws, 'shownCheck'>
-  readonly keyring: Pick<SessionKeyring, 'openHeldPeerLockboxes'>
-  readonly bases: Pick<SessionBases, 'awaited' | 'checkpointBases'>
-  readonly roots: Pick<SessionRoots, 'noteWrongRoot'>
-  readonly checking: Pick<SessionChecking, 'historyAccess'>
-  readonly judging: Pick<SessionJudging, 'lookAgain'>
-  readonly lanes: Pick<SessionBatchLanes, 'lanePositions' | 'lanes' | 'pullCertificatesOf'>
-  readonly decisions: Pick<SessionDecisions, 'byDomain' | 'cutReached' | 'finalityBindings' | 'startVotes'>
-  readonly voting: Pick<SessionVoting, 'noteKnown'>
-  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine' | 'shownFolds'>
-  readonly live: Pick<SessionLiveFolds, 'dropFolds'>
-  readonly saving: Pick<SessionFoldSaving, 'foldSnapshots'>
-  readonly earlier: Pick<SessionOwnBases, 'holdEarlier' | 'startedOwn'>
-  readonly sync: Pick<SessionSyncing, 'pullDomain' | 'withOwn'>
-  readonly domains: Pick<SessionDomains, 'specs'>
-  readonly life: Pick<SessionLife, 'notifyChange'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'online' | 'reader'>
+  readonly standing: Pick<SessionStanding, 'authorityAccess_'>
+  readonly laws: Pick<SessionLaws, 'shownCheck_'>
+  readonly keyring: Pick<SessionKeyring, 'openHeldPeerLockboxes_'>
+  readonly bases: Pick<SessionBases, 'awaited_' | 'checkpointBases_'>
+  readonly roots: Pick<SessionRoots, 'noteWrongRoot_'>
+  readonly checking: Pick<SessionChecking, 'historyAccess_'>
+  readonly judging: Pick<SessionJudging, 'lookAgain_'>
+  readonly lanes: Pick<SessionBatchLanes, 'lanePositions_' | 'lanes_' | 'pullCertificatesOf_'>
+  readonly decisions: Pick<SessionDecisions, 'byDomain_' | 'cutReached_' | 'finalityBindings_' | 'startVotes_'>
+  readonly voting: Pick<SessionVoting, 'noteKnown_'>
+  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine_' | 'shownFolds_'>
+  readonly live: Pick<SessionLiveFolds, 'dropFolds_'>
+  readonly saving: Pick<SessionFoldSaving, 'foldSnapshots_'>
+  readonly earlier: Pick<SessionOwnBases, 'holdEarlier' | 'startedOwn_'>
+  readonly sync: Pick<SessionSyncing, 'pullDomain_' | 'withOwn_'>
+  readonly domains: Pick<SessionDomains, 'specs_'>
+  readonly life: Pick<SessionLife, 'notifyChange_'>
 }
 
 /** The authority as this device knows it: its view, its pulls and its history. */
@@ -61,50 +61,50 @@ export class SessionAuthority {
   }
 
   /** This session's own fold of the log's authority domain (from the host), once it has the genesis. */
-  view: LogAuthorityView | null = null
+  view_: LogAuthorityView | null = null
 
   /** The log's authority as this session folded it from the host (null before the first sync). */
   get authority(): LogAuthorityView | null {
-    return this.view
+    return this.view_
   }
 
-  ensureAuthorityView(): LogAuthorityView {
-    if (this.view === null) {
-      this.view = new LogAuthorityView(this.#parts.genesis, id => { this.#parts.voting.noteKnown(AUTHORITY_DOMAIN, id) }, () => this.#parts.laws.shownCheck ?? undefined)
+  ensureAuthorityView_(): LogAuthorityView {
+    if (this.view_ === null) {
+      this.view_ = new LogAuthorityView(this.#parts.genesis, id => { this.#parts.voting.noteKnown_(AUTHORITY_DOMAIN, id) }, () => this.#parts.laws.shownCheck_ ?? undefined)
       // Folds made without the log's authority are redone under it
-      this.#parts.live.dropFolds()
+      this.#parts.live.dropFolds_()
     }
-    return this.view
+    return this.view_
   }
 
   /** Pull the authority domain's new entries and fold them; returns how many were new. One pull at a time. */
-  pullAuthority(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }, told = false): Promise<number> {
-    const asks = !told || !this.#parts.host.at.atEnd.has(AUTHORITY_DOMAIN)
+  pullAuthority_(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }, told = false): Promise<number> {
+    const asks = !told || !this.#parts.host.at_.atEnd.has(AUTHORITY_DOMAIN)
     // Folded again after the pull has ended: a fold may have to wait for the next one
     return this.#pullAuthorityFacts(reply, told).then(async ({ added, withdrew }) => {
-      if (asks) await this.#parts.lanes.pullCertificatesOf(AUTHORITY_DOMAIN)
-      if (withdrew) await foldWithoutWithdrawn(this.#parts.standing.authorityAccess)
+      if (asks) await this.#parts.lanes.pullCertificatesOf_(AUTHORITY_DOMAIN)
+      if (withdrew) await foldWithoutWithdrawn(this.#parts.standing.authorityAccess_)
       // Boxes a link or the join's answer brought before the epoch they key was here
-      await this.#parts.keyring.openHeldPeerLockboxes()
+      await this.#parts.keyring.openHeldPeerLockboxes_()
       // Some may have waited for the one who signed them to be known
-      if (added > 0) await this.#parts.judging.lookAgain()
+      if (added > 0) await this.#parts.judging.lookAgain_()
       return added
     })
   }
 
   #pullAuthorityFacts(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }, told = false): ReturnType<typeof pullAuthorityNow> {
-    const run = this.authorityPull.then(() => {
+    const run = this.authorityPull_.then(() => {
       const current = this.#authorityPosition()
       // A pull that ran while the request was in flight may have advanced either cursor.
       const page = reply !== undefined && reply.from.entries === current.entries && reply.from.votes === current.votes
         ? reply.page : undefined
-      return pullAuthorityNow(this.#parts.standing.authorityAccess, page, told)
+      return pullAuthorityNow(this.#parts.standing.authorityAccess_, page, told)
     })
-    this.authorityPull = run.then(() => undefined, () => undefined)
+    this.authorityPull_ = run.then(() => undefined, () => undefined)
     return run
   }
 
-  authorityPull: Promise<void> = Promise.resolve()
+  authorityPull_: Promise<void> = Promise.resolve()
 
   // --- Starting the authority from a root its signers signed ---
   //
@@ -119,26 +119,26 @@ export class SessionAuthority {
   // who signed lied: every state under them goes, and all is folded from the start (`wrongRoots`).
 
   /** The read of the authority's history before its base under way, if any, and the replay it may end in (`loadAuthorityHistory`). */
-  authorityHistory: Promise<void> | null = null
+  authorityHistory_: Promise<void> | null = null
   /** The read alone: ends when the history is stored, or was not to be had. Waits for no domain. */
   #authorityRead: Promise<boolean> | null = null
   /** The last try to read it failed: a domain that can go on without it does not wait for another. */
-  authorityReadFailed = false
-  readonly historyListeners = new Set<() => void>()
+  authorityReadFailed_ = false
+  readonly historyListeners_ = new Set<() => void>()
   /** Call `listener` when the authority's history before its checkpoint is here: what couldn't be judged without it can now. */
   onAuthorityHistory(listener: () => void): () => void {
-    this.historyListeners.add(listener)
-    return () => { this.historyListeners.delete(listener) }
+    this.historyListeners_.add(listener)
+    return () => { this.historyListeners_.delete(listener) }
   }
 
   /** The authority being replayed from its history, until it is whole again (`#replayFromHistory`). */
-  authorityReplay: Promise<unknown> | null = null
+  authorityReplay_: Promise<unknown> | null = null
   /** Domains whose history is being read again after the authority's was: not folded until it is here. */
-  readonly rereading = new Set<string>()
+  readonly rereading_ = new Set<string>()
   /** Whether this device shows something of `domain`: folded in this session, or kept since an earlier one. */
-  shows(domain: string): boolean {
-    const shown = this.#parts.folding.shownFolds.get(domain)
-    return this.#parts.saving.foldSnapshots.has(domain) || (shown !== undefined && shown.settled.length + shown.provisional.length > 0)
+  shows_(domain: string): boolean {
+    const shown = this.#parts.folding.shownFolds_.get(domain)
+    return this.#parts.saving.foldSnapshots_.has(domain) || (shown !== undefined && shown.settled.length + shown.provisional.length > 0)
   }
 
   /**
@@ -146,45 +146,45 @@ export class SessionAuthority {
    * of it, or `finality`: it folds what is dated after that checkpoint, older entries wait
    * (`waitsThrough`), and none of it is decided.
    */
-  lacksHistory(domain: string): 'fold' | 'finality' | null {
-    const from = this.view?.startsAtMs ?? Number.NEGATIVE_INFINITY
+  lacksHistory_(domain: string): 'fold' | 'finality' | null {
+    const from = this.view_?.startsAtMs ?? Number.NEGATIVE_INFINITY
     if (from === Number.NEGATIVE_INFINITY) return null
-    const base = this.#parts.bases.checkpointBases.get(domain)
+    const base = this.#parts.bases.checkpointBases_.get(domain)
     if (base !== undefined) return base.throughMs < from ? 'fold' : null
-    for (const entry of this.#parts.entries.known.get(domain)?.values() ?? []) if (entry.head.at! <= from) return this.shows(domain) ? 'finality' : 'fold'
+    for (const entry of this.#parts.entries.known.get(domain)?.values() ?? []) if (entry.head.at! <= from) return this.shows_(domain) ? 'finality' : 'fold'
     // Decided from its first statement on, by whoever held a signer's role then, or was there
     const byState = (policy: ResolvedSettlement | null): boolean => policy !== null && (policy.roles.length > 0 || policy.oneLiarIn !== null)
-    return !this.#parts.bases.awaited.has(domain) && this.#parts.decisions.finalityBindings(domain).some(b => byState(settlementOf(b.verifier))) ? 'finality' : null
+    return !this.#parts.bases.awaited_.has(domain) && this.#parts.decisions.finalityBindings_(domain).some(b => byState(settlementOf(b.verifier))) ? 'finality' : null
   }
 
   /** Entries of `domain` dated at or before this time wait for the authority's history: they are held, and not folded. */
-  waitsThrough(domain: string): number {
-    return this.#parts.bases.checkpointBases.has(domain) || this.lacksHistory(domain) !== 'finality' ? Number.NEGATIVE_INFINITY : this.view!.startsAtMs
+  waitsThrough_(domain: string): number {
+    return this.#parts.bases.checkpointBases_.has(domain) || this.lacksHistory_(domain) !== 'finality' ? Number.NEGATIVE_INFINITY : this.view_!.startsAtMs
   }
 
   /**
    * Have the authority answer from `fromMs` on, and for all of `domains`: its history is loaded
    * where its checkpoint is newer. Throws `AUTHORITY_HISTORY_UNAVAILABLE` when nobody gives it.
    */
-  async coverAuthority(domains: Iterable<string> = this.#parts.domains.specs.keys(), fromMs = Number.POSITIVE_INFINITY): Promise<void> {
-    await this.authorityReplay
-    if (fromMs >= (this.view?.startsAtMs ?? Number.NEGATIVE_INFINITY) && [...domains].every(d => this.lacksHistory(d) === null)) return
-    try { await this.loadAuthorityHistory() }
+  async coverAuthority_(domains: Iterable<string> = this.#parts.domains.specs_.keys(), fromMs = Number.POSITIVE_INFINITY): Promise<void> {
+    await this.authorityReplay_
+    if (fromMs >= (this.view_?.startsAtMs ?? Number.NEGATIVE_INFINITY) && [...domains].every(d => this.lacksHistory_(d) === null)) return
+    try { await this.loadAuthorityHistory_() }
     catch (cause) { throw new Error(`AUTHORITY_HISTORY_UNAVAILABLE: ${errorMessage(cause)}`, { cause }) }
   }
 
   /** Load the authority's history through its base (one load at a time) and check that it makes the base. */
-  loadAuthorityHistory(): Promise<void> {
-    if (this.authorityHistory !== null) return this.authorityHistory
-    const read = this.#authorityRead = authorityHistory().then(({ loadHistory }) => loadHistory(this.#parts.checking.historyAccess))
-    void read.then(() => { this.authorityReadFailed = false }, () => { this.authorityReadFailed = true })
-    const run: Promise<void> = this.authorityHistory = read.then(wrong => {
+  loadAuthorityHistory_(): Promise<void> {
+    if (this.authorityHistory_ !== null) return this.authorityHistory_
+    const read = this.#authorityRead = authorityHistory().then(({ loadHistory }) => loadHistory(this.#parts.checking.historyAccess_))
+    void read.then(() => { this.authorityReadFailed_ = false }, () => { this.authorityReadFailed_ = true })
+    const run: Promise<void> = this.authorityHistory_ = read.then(wrong => {
       if (!wrong) return undefined
-      const { cut, stateRoot, signedBy } = this.#parts.bases.checkpointBases.get(AUTHORITY_DOMAIN)!
-      this.#parts.roots.noteWrongRoot({ domain: AUTHORITY_DOMAIN, ...cut, stateRoot, signedBy: signedBy ?? [] })
+      const { cut, stateRoot, signedBy } = this.#parts.bases.checkpointBases_.get(AUTHORITY_DOMAIN)!
+      this.#parts.roots.noteWrongRoot_({ domain: AUTHORITY_DOMAIN, ...cut, stateRoot, signedBy: signedBy ?? [] })
       return this.#replayFromHistory()
     })
-      .finally(() => { if (this.authorityHistory === run) this.authorityHistory = null })
+      .finally(() => { if (this.authorityHistory_ === run) this.authorityHistory_ = null })
     return run
   }
 
@@ -193,11 +193,11 @@ export class SessionAuthority {
    * judges them. Writes go to the store in order, so whatever a reopened device finds of the domain
    * it can fold, wherever the store stopped (full, or the device switched off).
    */
-  async storeHistoryFirst(domain: string, times: Iterable<number>): Promise<void> {
-    const from = this.view?.startsAtMs ?? Number.NEGATIVE_INFINITY
-    if (from === Number.NEGATIVE_INFINITY || this.#parts.store === null || !this.#parts.host.online || domain === AUTHORITY_DOMAIN || this.#parts.bases.checkpointBases.has(domain)) return
+  async storeHistoryFirst_(domain: string, times: Iterable<number>): Promise<void> {
+    const from = this.view_?.startsAtMs ?? Number.NEGATIVE_INFINITY
+    if (from === Number.NEGATIVE_INFINITY || this.#parts.store === null || !this.#parts.host.online || domain === AUTHORITY_DOMAIN || this.#parts.bases.checkpointBases_.has(domain)) return
     if (![...times].some(t => t <= from) || [...this.#parts.entries.known.get(domain)?.values() ?? []].some(f => f.head.at! <= from)) return
-    this.loadAuthorityHistory().catch(() => undefined)
+    this.loadAuthorityHistory_().catch(() => undefined)
     // Without it they are stored all the same, and wait
     await this.#authorityRead?.catch(() => undefined)
   }
@@ -209,45 +209,45 @@ export class SessionAuthority {
    */
   async #replayFromHistory(): Promise<void> {
     perfCount('session.checkpoint.authority.wrong')
-    for (const domain of [...this.#parts.earlier.startedOwn.keys()]) await this.#parts.earlier.holdEarlier(domain)
-    const domains = [...this.#parts.bases.checkpointBases.keys()]
+    for (const domain of [...this.#parts.earlier.startedOwn_.keys()]) await this.#parts.earlier.holdEarlier(domain)
+    const domains = [...this.#parts.bases.checkpointBases_.keys()]
     // First of all, and of domains without a base too: their entries were judged by its registers
-    this.#parts.live.dropFolds()
-    this.#parts.saving.foldSnapshots.clear()
-    for (const domain of this.#parts.domains.specs.keys()) this.#parts.store?.dropFoldSnapshot(domain)
-    for (const domain of domains) this.dropBase(domain)
+    this.#parts.live.dropFolds_()
+    this.#parts.saving.foldSnapshots_.clear()
+    for (const domain of this.#parts.domains.specs_.keys()) this.#parts.store?.dropFoldSnapshot(domain)
+    for (const domain of domains) this.dropBase_(domain)
     // The authority entries held past the cut were checked when taken; the rest come with the pull
     const held = this.#parts.entries.of(AUTHORITY_DOMAIN)
-    this.view = null
-    this.ensureAuthorityView().ingest(held)
+    this.view_ = null
+    this.ensureAuthorityView_().ingest(held)
     const replay = this.#pullAuthorityFacts()
-    const over = this.authorityReplay = replay.catch(() => undefined).then(() => { if (this.authorityReplay === over) this.authorityReplay = null })
-    if ((await replay).withdrew) await foldWithoutWithdrawn(this.#parts.standing.authorityAccess)
-    for (const domain of domains) if (domain !== AUTHORITY_DOMAIN && this.#parts.domains.specs.has(domain)) await this.#parts.sync.pullDomain(domain)
-    for (const domain of this.#parts.domains.specs.keys()) await this.#parts.folding.rebuildDomainEngine(domain)
-    this.#parts.life.notifyChange([...this.#parts.domains.specs.keys()])
+    const over = this.authorityReplay_ = replay.catch(() => undefined).then(() => { if (this.authorityReplay_ === over) this.authorityReplay_ = null })
+    if ((await replay).withdrew) await foldWithoutWithdrawn(this.#parts.standing.authorityAccess_)
+    for (const domain of domains) if (domain !== AUTHORITY_DOMAIN && this.#parts.domains.specs_.has(domain)) await this.#parts.sync.pullDomain_(domain)
+    for (const domain of this.#parts.domains.specs_.keys()) await this.#parts.folding.rebuildDomainEngine_(domain)
+    this.#parts.life.notifyChange_([...this.#parts.domains.specs_.keys()])
   }
 
   /** Read `domain` from its start again, and no more from the checkpoint it started at. */
-  dropBase(domain: string): void {
-    if (domain !== AUTHORITY_DOMAIN && this.#parts.host.host !== null) this.rereading.add(domain)
-    if ((this.#parts.bases.checkpointBases.get(domain)?.log.chain ?? null) !== null) {
-      this.#parts.lanes.lanes.startAt(domain, null)
-      this.#parts.lanes.lanePositions.delete(domain)
+  dropBase_(domain: string): void {
+    if (domain !== AUTHORITY_DOMAIN && this.#parts.host.host !== null) this.rereading_.add(domain)
+    if ((this.#parts.bases.checkpointBases_.get(domain)?.log.chain ?? null) !== null) {
+      this.#parts.lanes.lanes_.startAt(domain, null)
+      this.#parts.lanes.lanePositions_.delete(domain)
     }
-    this.#parts.bases.checkpointBases.delete(domain)
-    this.#parts.host.at.cursors.delete(domain)
-    this.#parts.host.at.voteCursors.delete(domain)
-    this.#parts.decisions.startVotes(domain, undefined)
-    this.#parts.decisions.cutReached.delete(domain)
-    this.#parts.decisions.byDomain.delete(domain)
+    this.#parts.bases.checkpointBases_.delete(domain)
+    this.#parts.host.at_.cursors.delete(domain)
+    this.#parts.host.at_.voteCursors.delete(domain)
+    this.#parts.decisions.startVotes_(domain, undefined)
+    this.#parts.decisions.cutReached_.delete(domain)
+    this.#parts.decisions.byDomain_.delete(domain)
     this.#parts.store?.dropCheckpointBase(domain)
   }
 
   /** This device's authority submissions under way, each until the pull that brings it back in ended. */
   readonly #authorityWrites = new Set<Promise<unknown>>()
 
-  trackAuthorityWrite<T>(write: Promise<T>): Promise<T> {
+  trackAuthorityWrite_<T>(write: Promise<T>): Promise<T> {
     const settled = write.then(() => undefined, () => undefined)
     this.#authorityWrites.add(settled)
     void settled.then(() => { this.#authorityWrites.delete(settled) })
@@ -261,21 +261,21 @@ export class SessionAuthority {
    */
   async ownWritesSettled(): Promise<void> {
     await Promise.all([...this.#authorityWrites])
-    await this.authorityPull
+    await this.authorityPull_
   }
 
-  authorityCursor(): ServiceCursor & LogReader {
+  authorityCursor_(): ServiceCursor & LogReader {
     return { ...this.#authorityPosition(), ...this.#parts.host.reader(AUTHORITY_DOMAIN) }
   }
 
   #authorityPosition(): ServiceCursor {
-    return { entries: this.#parts.host.at.cursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#parts.host.at.voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
+    return { entries: this.#parts.host.at_.cursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#parts.host.at_.voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
   }
 
-  pullAfterAuthorityWrite(from: ServiceCursor, result: Extract<SubmitEntryResult, { ok: true }>): Promise<number> {
-    const page = result.page === undefined ? undefined : this.#parts.sync.withOwn(AUTHORITY_DOMAIN, result.page, [])
+  pullAfterAuthorityWrite_(from: ServiceCursor, result: Extract<SubmitEntryResult, { ok: true }>): Promise<number> {
+    const page = result.page === undefined ? undefined : this.#parts.sync.withOwn_(AUTHORITY_DOMAIN, result.page, [])
     // A complete page must cover the write it came back with. Without one (the host could not read it), pull.
-    return this.pullAuthority(page !== undefined && (page.more || page.entries.some(({ copy }) => copy === result.entry.copy))
+    return this.pullAuthority_(page !== undefined && (page.more || page.entries.some(({ copy }) => copy === result.entry.copy))
       ? { from, page } : undefined)
   }
 }

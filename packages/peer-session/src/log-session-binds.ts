@@ -94,14 +94,14 @@ function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { r
 
 /** What `SessionBinds` uses of the session. */
 export interface SessionBindsParts extends Pick<SessionBase, 'identity' | 'modulePrograms' | 'now' | 'states'> {
-  readonly programs: Pick<SessionPrograms, 'bindingsAt' | 'nameable' | 'ownProgram' | 'registryOf' | 'rulesAt'>
+  readonly programs: Pick<SessionPrograms, 'bindingsAt_' | 'nameable_' | 'ownProgram_' | 'registryOf_' | 'rulesAt_'>
   readonly reads: Pick<SessionReads, 'getEngine'>
-  readonly batches: Pick<SessionBatchReads, 'batchCalls'>
-  readonly changes: Pick<SessionChanges, 'contentAhead' | 'submit'>
-  readonly authority: Pick<SessionAuthority, 'view'>
+  readonly batches: Pick<SessionBatchReads, 'batchCalls_'>
+  readonly changes: Pick<SessionChanges, 'contentAhead_' | 'submit_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
   readonly writing: Pick<SessionWriting, 'authorCommand'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines' | 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_'>
 }
 
 /** Binding topics to programs. */
@@ -125,16 +125,16 @@ export class SessionBinds {
    * either way: a binding change never re-seeds a topic.
    */
   async bindTopic(params: BindTopicParams): Promise<BindTopicResult> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     assertBindConfig(params)
     const domain = this.#parts.domains.domainOf(namesOf(params)[0]!)
-    params = await this.#parts.programs.nameable(domain, params)
-    if (this.#parts.authority.view?.latest().registers.bindingsOf(namesOf(params))[0] !== undefined) return this.rebindTopic(params)
-    const problem = await this.batchProblem(bindAssertion(params), domain)
+    params = await this.#parts.programs.nameable_(domain, params)
+    if (this.#parts.authority.view_?.latest().registers.bindingsOf(namesOf(params))[0] !== undefined) return this.rebindTopic(params)
+    const problem = await this.batchProblem_(bindAssertion(params), domain)
     if (problem !== null) return problem
     // The binding declares what it names: the service settles it only once it holds all of it
-    await this.#parts.changes.contentAhead(bindContent(params))
-    return this.#parts.changes.submit([bindAssertion(params)], withApproval(params))
+    await this.#parts.changes.contentAhead_(bindContent(params))
+    return this.#parts.changes.submit_([bindAssertion(params)], withApproval(params))
   }
 
   /**
@@ -148,7 +148,7 @@ export class SessionBinds {
 
   /** The command of `setReducer`, for a write that has others too. The content it names is on its way to the service. */
   async reducerCommand({ topic, state, sealed, owner, below, ...program }: SetReducerParams): Promise<{ readonly topic: string; readonly command: string; readonly input: SetReducerInput; readonly content: readonly string[] }> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     assertBindConfig(program)
     const was = this.#parts.reads.getEngine(topic).ownTopic(topic), { module } = program
     const input: SetReducerInput = {
@@ -159,7 +159,7 @@ export class SessionBinds {
     const content = contentResourceHashes([input]), isPrivate = this.#parts.modulePrograms !== null && this.#parts.states.epochs(this.#parts.domains.domainOf(topic)) !== null
     if (input.program !== undefined) await this.#refuseUnreadableNeeds(topic, input.program)
     // In a private domain it goes out with the write, what is private of it as sealed copies (`authorCommand`)
-    if (content.length > 0 && !isPrivate) await this.#parts.changes.contentAhead(content)
+    if (content.length > 0 && !isPrivate) await this.#parts.changes.contentAhead_(content)
     return { topic, command: SET_REDUCER, input, content }
   }
 
@@ -169,12 +169,12 @@ export class SessionBinds {
    */
   async #refuseUnreadableNeeds(topic: string, program: ReducerProgram): Promise<void> {
     const domain = this.#parts.domains.domainOf(topic)
-    const ref = this.#parts.programs.rulesAt(domain, { position: Number.MAX_SAFE_INTEGER, dateMs: this.#parts.now() }).interpreter?.(program.interpreter) ?? null
+    const ref = this.#parts.programs.rulesAt_(domain, { position: Number.MAX_SAFE_INTEGER, dateMs: this.#parts.now() }).interpreter?.(program.interpreter) ?? null
     if (this.#parts.modulePrograms === null || ref === null || ref === BATCH_INTERPRETER_REF) return
     const kept: KeptProgram = { ...program, interpreterHash: ref.slice('cas:sha256-'.length) }
     try {
-      const made = await this.#parts.programs.ownProgram(bindingOfOwn({ programHash: bindingProgramHash({ ...program, interpreterRef: ref }), program: kept, revision: 0 }, domain))
-      if (!isBatch(made)) await made.needsOf?.('', null, domainLabel(this.#parts.domains.specs.get(domain)!))
+      const made = await this.#parts.programs.ownProgram_(bindingOfOwn({ programHash: bindingProgramHash({ ...program, interpreterRef: ref }), program: kept, revision: 0 }, domain))
+      if (!isBatch(made)) await made.needsOf?.('', null, domainLabel(this.#parts.domains.specs_.get(domain)!))
     } catch (error) {
       if (error instanceof ProgramRejectedError) throw error
     }
@@ -186,10 +186,10 @@ export class SessionBinds {
    * atomically. Unchanged, permitted bindings need no submission.
    */
   async bindTopics(list: readonly BindTopicParams[]): Promise<BindTopicResult[]> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     for (const params of list) assertBindConfig(params)
-    list = await Promise.all(list.map(params => this.#parts.programs.nameable(this.#parts.domains.domainOf(namesOf(params)[0]!), params)))
-    const view = this.#parts.authority.view
+    list = await Promise.all(list.map(params => this.#parts.programs.nameable_(this.#parts.domains.domainOf(namesOf(params)[0]!), params)))
+    const view = this.#parts.authority.view_
     const registers = view?.latest().registers
     const results: (BindTopicResult | undefined)[] = list.map(() => undefined)
     type PendingBind =
@@ -200,11 +200,11 @@ export class SessionBinds {
       const bound = registers?.bindingsOf(namesOf(params))[0]
       if (bound !== undefined) {
         const plan = this.#planRebind(params, bound)
-        const problem = 'assertion' in plan ? await this.batchProblem(plan.assertion, bound.domain, bound) : null
+        const problem = 'assertion' in plan ? await this.batchProblem_(plan.assertion, bound.domain, bound) : null
         if (problem !== null || !('assertion' in plan)) results[i] = problem ?? plan as BindTopicResult
         else pending.push({ kind: 'rebind', index: i, ...plan })
       } else {
-        const problem = await this.batchProblem(bindAssertion(params), this.#parts.domains.domainOf(namesOf(params)[0]!))
+        const problem = await this.batchProblem_(bindAssertion(params), this.#parts.domains.domainOf(namesOf(params)[0]!))
         if (problem !== null) { results[i] = problem; continue }
         pending.push({
           kind: 'bind',
@@ -215,7 +215,7 @@ export class SessionBinds {
       }
     }
     if (pending.length > 0) {
-      await this.#parts.changes.contentAhead([...new Set(pending.flatMap(item => item.hashes))])
+      await this.#parts.changes.contentAhead_([...new Set(pending.flatMap(item => item.hashes))])
       // Entries within a request body: half of it for the assertions leaves room for the signature
       const groups: PendingBind[][] = []
       let bytes = 0
@@ -226,7 +226,7 @@ export class SessionBinds {
         bytes += size
       }
       for (const group of groups) {
-        const res = await this.#parts.changes.submit(group.map(item => item.assertion))
+        const res = await this.#parts.changes.submit_(group.map(item => item.assertion))
         for (const item of group) {
           results[item.index] = item.kind === 'rebind' && res.ok
             ? { ok: true, submitted: true, programHash: item.programHash, factId: res.factId }
@@ -251,24 +251,24 @@ export class SessionBinds {
    * recorded initial state; the topic's live state is kept (a rebind never re-seeds a topic).
    */
   async rebindTopic(params: BindTopicParams): Promise<RebindTopicResult> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     assertBindConfig(params)
-    const bound = this.#parts.authority.view?.latest().registers.bindingsOf(namesOf(params))[0]
+    const bound = this.#parts.authority.view_?.latest().registers.bindingsOf(namesOf(params))[0]
     if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${namesOf(params).join(', ')} is not bound` }
-    params = await this.#parts.programs.nameable(bound.domain, params)
+    params = await this.#parts.programs.nameable_(bound.domain, params)
     const plan = this.#planRebind(params, bound)
     if (!('assertion' in plan)) return plan
-    const problem = await this.batchProblem(plan.assertion, bound.domain, bound)
+    const problem = await this.batchProblem_(plan.assertion, bound.domain, bound)
     if (problem !== null) return problem
-    await this.#parts.changes.contentAhead(plan.hashes)
-    const res = await this.#parts.changes.submit([plan.assertion], withApproval(params))
+    await this.#parts.changes.contentAhead_(plan.hashes)
+    const res = await this.#parts.changes.submit_([plan.assertion], withApproval(params))
     return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : res
   }
 
   /** What a topic would run that is bound like this in `domain` (by default the page's): `program` is what a law is shown of, and `bound` what that is the hash of, for whoever proves or checks it. */
   programToBind({ domain = ROOT_TOPIC, ...params }: Omit<BindTopicParams, 'topic'> & { readonly domain?: string }): { readonly program: string; readonly bound: Uint8Array } {
     const { module, exportName = 'default', imports = {}, builtins = {}, config, interpreter = DEFAULT_INTERPRETER } = params
-    const bound = programBytes({ module, exportName, imports, builtins, ...(config === undefined || config === null ? {} : { config }), interpreterRef: this.#parts.programs.registryOf(domain)(interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? '' })
+    const bound = programBytes({ module, exportName, imports, builtins, ...(config === undefined || config === null ? {} : { config }), interpreterRef: this.#parts.programs.registryOf_(domain)(interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? '' })
     return { program: bytesToHex(sha256Sync(bound)), bound }
   }
 
@@ -284,12 +284,12 @@ export class SessionBinds {
       interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
     }
     // The interpreter as the registry names it now (the fold resolves it again where the entry lands)
-    const interpreterRef = this.#parts.programs.registryOf(bound.domain)(program.interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? ''
+    const interpreterRef = this.#parts.programs.registryOf_(bound.domain)(program.interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? ''
     const programHash = bindingProgramHash({ ...program, interpreterRef })
     const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
     // A no-op answered here only where the fold would call it one: it checks `bind` on the topic and
     // its seal first, so a caller without `bind`, or a sealed binding, submits and gets the fold's refusal
-    const view = this.#parts.authority.view, topics = namesOf(params)
+    const view = this.#parts.authority.view_, topics = namesOf(params)
     const mayNoOp = view !== null && topics.join() === bound.topics.join() && topics.every(t =>
       view.can(this.#parts.identity.publicKeyHex, 'bind', targetOfName(t), Number.MAX_SAFE_INTEGER) && !view.isBindSealed(t))
     const { withdrawn: _, ...line } = bound.follows ?? {}, follows = params.follows === undefined && params.module === bound.module && bound.follows ? line as Omit<FollowedLine, 'withdrawn'> : params.follows ?? undefined
@@ -304,16 +304,16 @@ export class SessionBinds {
   }
 
   /** What stands against binding a batch program as `a` says, in place of `bound` or as the first (`BatchCalls.problem`), or null, as for any other. */
-  async batchProblem(a: BindAssertion, domain: string, bound?: BindRegister): Promise<BatchBindRefused | null> {
-    const ref = this.#parts.programs.registryOf(domain)(a.interpreter ?? DEFAULT_INTERPRETER, Number.MAX_SAFE_INTEGER)?.ref
-    return ref !== BATCH_INTERPRETER_REF && (bound === undefined || !takesOver(bound)) || this.#parts.modulePrograms === null ? null : (await this.#parts.batches.batchCalls()).problem(a, domain, bound)
+  async batchProblem_(a: BindAssertion, domain: string, bound?: BindRegister): Promise<BatchBindRefused | null> {
+    const ref = this.#parts.programs.registryOf_(domain)(a.interpreter ?? DEFAULT_INTERPRETER, Number.MAX_SAFE_INTEGER)?.ref
+    return ref !== BATCH_INTERPRETER_REF && (bound === undefined || !takesOver(bound)) || this.#parts.modulePrograms === null ? null : (await this.#parts.batches.batchCalls_()).problem(a, domain, bound)
   }
 
   /** The bindings in force of `domain` whose program couldn't take over from the one before, which runs on (`runs`). Bind another that can. `reason` is `unknown` on a device that started from a state after that. */
   refusedPrograms(name = ROOT_TOPIC): readonly { readonly binding: BindRegister; readonly runs: string; readonly reason: string }[] {
     const domain = this.#parts.domains.domainOf(name)
-    const engine = this.#parts.domains.engines.get(domain)
-    return [...this.#parts.programs.bindingsAt(Number.MAX_SAFE_INTEGER).values()].flatMap(binding => {
+    const engine = this.#parts.domains.engines_.get(domain)
+    return [...this.#parts.programs.bindingsAt_(Number.MAX_SAFE_INTEGER).values()].flatMap(binding => {
       const at = binding.domain === domain ? engine?.followed.get(binding.topics[0]!) : undefined, runs = binding.topics.map(t => engine?.getBinding(t)).find(hash => hash !== undefined)
       return at?.revision === binding.revision && at.refused !== null && runs !== undefined ? [{ binding, runs, reason: at.refused }] : []
     })

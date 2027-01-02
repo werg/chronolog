@@ -43,27 +43,27 @@ const MAX_LATE_CHECKS = 256
 
 /** What `SessionRewriting` uses of the session. */
 export interface SessionRewritingParts extends Pick<SessionBase, 'entries' | 'now' | 'store'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'online'>
-  readonly standing: Pick<SessionStanding, 'refreshAuthority'>
-  readonly guests: Pick<SessionGuests, 'mayWriteIn'>
-  readonly claims: Pick<SessionClaims, 'abortable' | 'due'>
-  readonly steps: Pick<SessionSteps, 'factSteps'>
-  readonly programs: Pick<SessionPrograms, 'syncBindings' | 'trialOf'>
-  readonly outbox: Pick<SessionOutbox, 'pendingOutbox' | 'writers'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly bases: Pick<SessionBases, 'awaited'>
-  readonly decisions: Pick<SessionDecisions, 'byDomain' | 'settlement'>
-  readonly asks: Pick<SessionAsks, 'askThrough'>
-  readonly own: Pick<SessionOwnWrites, 'againAt' | 'agedAt' | 'awayUntil' | 'forgetOwn' | 'lateRewritable' | 'madeWhileOut' | 'noteAway' | 'noteMoved' | 'noteOwnWrite' | 'origins' | 'ownUndecided' | 'ownWritesAfter' | 'pastLimit' | 'refusedWrites' | 'releaseHeldBack' | 'rowOf' | 'signInOf' | 'sweepOwnWrites' | 'unsent' | 'withdrawal'>
-  readonly times: Pick<SessionTimes, 'authorNow' | 'noteAuthored' | 'startWriting' | 'writingNow'>
-  readonly work: Pick<SessionFoldWork, 'fold' | 'interrupted'>
-  readonly folding: Pick<SessionFolding, 'heldRows' | 'rebuildDomainEngine' | 'rebuildDomainEngineNow' | 'withDomainLock'>
-  readonly live: Pick<SessionLiveFolds, 'epochAt'>
-  readonly past: Pick<SessionPast, 'past'>
-  readonly sync: Pick<SessionSyncing, 'pullDomain' | 'pullVotes'>
-  readonly writing: Pick<SessionWriting, 'authoringAccess'>
-  readonly domains: Pick<SessionDomains, 'engines' | 'specs'>
-  readonly life: Pick<SessionLife, 'notifyChange' | 'persistenceAccess'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'online'>
+  readonly standing: Pick<SessionStanding, 'refreshAuthority_'>
+  readonly guests: Pick<SessionGuests, 'mayWriteIn_'>
+  readonly claims: Pick<SessionClaims, 'abortable_' | 'due_'>
+  readonly steps: Pick<SessionSteps, 'factSteps_'>
+  readonly programs: Pick<SessionPrograms, 'syncBindings_' | 'trialOf_'>
+  readonly outbox: Pick<SessionOutbox, 'pendingOutbox_' | 'writers_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly bases: Pick<SessionBases, 'awaited_'>
+  readonly decisions: Pick<SessionDecisions, 'byDomain_' | 'settlement_'>
+  readonly asks: Pick<SessionAsks, 'askThrough_'>
+  readonly own: Pick<SessionOwnWrites, 'againAt_' | 'agedAt_' | 'awayUntil_' | 'forgetOwn_' | 'lateRewritable_' | 'madeWhileOut_' | 'noteAway_' | 'noteMoved_' | 'noteOwnWrite_' | 'origins_' | 'ownUndecided_' | 'ownWritesAfter_' | 'pastLimit_' | 'refusedWrites_' | 'releaseHeldBack_' | 'rowOf_' | 'signInOf_' | 'sweepOwnWrites_' | 'unsent_' | 'withdrawal'>
+  readonly times: Pick<SessionTimes, 'authorNow_' | 'noteAuthored_' | 'startWriting_' | 'writingNow_'>
+  readonly work: Pick<SessionFoldWork, 'fold_' | 'interrupted_'>
+  readonly folding: Pick<SessionFolding, 'heldRows_' | 'rebuildDomainEngine_' | 'rebuildDomainEngineNow_' | 'withDomainLock_'>
+  readonly live: Pick<SessionLiveFolds, 'epochAt_'>
+  readonly past: Pick<SessionPast, 'past_'>
+  readonly sync: Pick<SessionSyncing, 'pullDomain_' | 'pullVotes_'>
+  readonly writing: Pick<SessionWriting, 'authoringAccess_'>
+  readonly domains: Pick<SessionDomains, 'engines_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'notifyChange_' | 'persistenceAccess_'>
 }
 
 /** Writing again what came too late or was not counted. */
@@ -79,26 +79,26 @@ export class SessionRewriting {
    * only the log can withdraw it.
    */
   async takeBack(factId: string): Promise<boolean> {
-    const domain = this.#parts.own.unsent.get(factId)
+    const domain = this.#parts.own.unsent_.get(factId)
     if (domain === undefined) return false
-    return this.#parts.folding.withDomainLock(domain, async () => {
+    return this.#parts.folding.withDomainLock_(domain, async () => {
       const from = this.#parts.entries.known.get(domain)?.get(factId)
-      if (from === undefined || !this.#parts.own.unsent.has(factId)) return false
-      const move: OwnMove = { domain, from, row: this.#parts.own.rowOf(domain, factId), onlyUnsent: true, origin: null, serving: [], to: [], code: 'withdrawn', reason: 'its author took it back' }
+      if (from === undefined || !this.#parts.own.unsent_.has(factId)) return false
+      const move: OwnMove = { domain, from, row: this.#parts.own.rowOf_(domain, factId), onlyUnsent: true, origin: null, serving: [], to: [], code: 'withdrawn', reason: 'its author took it back' }
       if (this.#parts.store !== null && await this.#parts.store.moveAuthored([move]) === null) return false
-      this.#parts.own.noteMoved(domain, from, move.code, move.reason)
-      this.#parts.own.forgetOwn(domain, factId)
-      await this.#parts.folding.rebuildDomainEngineNow(domain)
-      this.#parts.life.notifyChange([domain])
+      this.#parts.own.noteMoved_(domain, from, move.code, move.reason)
+      this.#parts.own.forgetOwn_(domain, factId)
+      await this.#parts.folding.rebuildDomainEngineNow_(domain)
+      this.#parts.life.notifyChange_([domain])
       return true
     })
   }
 
   /** Refused writes of this device whose withdrawal is open: written again only if it is refused (`#requeueNow`). */
-  readonly withdrawalOpen = new Map<string, string>()
+  readonly withdrawalOpen_ = new Map<string, string>()
 
   /** Late writes of this device that stay refused: written again, each would undo a newer write of it. */
-  readonly superseded = new Set<string>()
+  readonly superseded_ = new Set<string>()
 
   /**
    * This device's live writes after its write `factId` on a topic that one writes, in log order.
@@ -106,15 +106,15 @@ export class SessionRewriting {
    */
   #newerOwnWrites(domain: string, factId: string): LogRow[] {
     const facts = this.#parts.entries.known.get(domain)
-    const entry = facts?.get(factId), origin = this.#parts.own.origins.get(factId)
+    const entry = facts?.get(factId), origin = this.#parts.own.origins_.get(factId)
     if (facts === undefined || entry === undefined || origin == null) return []
     const topics = new Set(commandTopics(entry)), command = entry.request?.id
     const newer: LogRow[] = []
     for (const [id, f] of facts) {
-      const made = this.#parts.own.origins.get(id)
+      const made = this.#parts.own.origins_.get(id)
       // One dated at a time asked for stands at that time
       if (id === factId || made === undefined || (made ?? f.head.at!) <= origin || f.request?.id === command) continue
-      if (this.#parts.own.refusedWrites.has(id) || this.#parts.decisions.byDomain.get(domain)?.decisions.get(id) === 'refused') continue
+      if (this.#parts.own.refusedWrites_.has(id) || this.#parts.decisions.byDomain_.get(domain)?.decisions.get(id) === 'refused') continue
       if (commandTopics(f).some(t => topics.has(t))) newer.push({ id, entry: f, t: f.head.at! })
     }
     return newer.sort(compareAuthored)
@@ -135,11 +135,11 @@ export class SessionRewriting {
     const engine = state.trial()
     // What a guest has left is asked before (`againAt`), and is less here by the writes that are tried again
     const tryOn = async (f: LogEntry): Promise<boolean> => {
-      const outcomes = await this.#parts.work.fold(engine, [this.#parts.programs.trialOf(domain, f, { unlimited: true })])
+      const outcomes = await this.#parts.work.fold_(engine, [this.#parts.programs.trialOf_(domain, f, { unlimited: true })])
       return outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
     }
     try {
-      await this.#parts.programs.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+      await this.#parts.programs.syncBindings_(engine, domain, Number.MAX_SAFE_INTEGER)
       // Refused by its own program it changes nothing: written again, it says why
       let changes = false
       for (const f of moved) if (await tryOn(f)) changes = true
@@ -162,16 +162,16 @@ export class SessionRewriting {
    * write read what a late one wrote, so that it can't be folded without it unless its programs run again: it goes behind it then.
    */
   async #withoutLate(domain: string, beside: LateTrial): Promise<DomainFoldEngine | true> {
-    const live = this.#parts.domains.engines.get(domain)
+    const live = this.#parts.domains.engines_.get(domain)
     if (live === undefined) return true
     if (beside.engine === null) {
-      const late = new Set(this.#parts.folding.heldRows(domain).rows.flatMap(r => r.late === true ? [r.id] : []))
-      const engine = late.size === 0 || this.#parts.work.interrupted.has(domain) ? live.trial() : await this.#foldWithout(domain, late)
+      const late = new Set(this.#parts.folding.heldRows_(domain).rows.flatMap(r => r.late === true ? [r.id] : []))
+      const engine = late.size === 0 || this.#parts.work.interrupted_.has(domain) ? live.trial() : await this.#foldWithout(domain, late)
       if (engine === null) return true
-      await this.#parts.programs.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+      await this.#parts.programs.syncBindings_(engine, domain, Number.MAX_SAFE_INTEGER)
       beside.engine = engine
     }
-    for (const entry of beside.entries.splice(0)) await this.#parts.work.fold(beside.engine, [this.#parts.programs.trialOf(domain, entry, { unlimited: true })])
+    for (const entry of beside.entries.splice(0)) await this.#parts.work.fold_(beside.engine, [this.#parts.programs.trialOf_(domain, entry, { unlimited: true })])
     return beside.engine
   }
 
@@ -179,29 +179,29 @@ export class SessionRewriting {
    * Before the outbox goes: where a write of it is older than its window, or the service did not
    * answer last, read what the signers said and settle the late ones. When this looked.
    */
-  async checkLateWrites(): Promise<number> {
+  async checkLateWrites_(): Promise<number> {
     const at = this.#parts.now()
     if (this.#parts.host.host === null || !this.#parts.host.online) return at
-    if (!this.#parts.host.at.answers || this.#parts.own.awayUntil === Number.NEGATIVE_INFINITY) this.#parts.own.noteAway(at)
-    const old = new Set(this.#parts.outbox.pendingOutbox.filter(item => this.#parts.own.agedAt(item, at)).map(item => item.domain))
+    if (!this.#parts.host.at_.answers || this.#parts.own.awayUntil_ === Number.NEGATIVE_INFINITY) this.#parts.own.noteAway_(at)
+    const old = new Set(this.#parts.outbox.pendingOutbox_.filter(item => this.#parts.own.agedAt_(item, at)).map(item => item.domain))
     // A request that says nothing about the writes goes first: while it fails, none of them counts as given away
-    if (old.size > 0 || (!this.#parts.host.at.answers && this.#parts.outbox.pendingOutbox.length > 0)) {
-      const reads = await this.#parts.standing.refreshAuthority()
-      this.#parts.host.at.answers = true
+    if (old.size > 0 || (!this.#parts.host.at_.answers && this.#parts.outbox.pendingOutbox_.length > 0)) {
+      const reads = await this.#parts.standing.refreshAuthority_()
+      this.#parts.host.at_.answers = true
       // The service refuses each write by itself: nothing of the log can be read first
       if (!reads) return at
     }
     for (const domain of old) {
       try {
-        await this.#parts.sync.pullDomain(domain)
+        await this.#parts.sync.pullDomain_(domain)
       } catch (err) {
         if (!isReadRefused(err)) throw err
       }
-      if (!this.#parts.host.at.prunedBehind.has(domain) && !this.#parts.bases.awaited.has(domain)) continue
-      await this.#parts.sync.pullVotes(domain)
-      await this.#parts.folding.rebuildDomainEngine(domain)
+      if (!this.#parts.host.at_.prunedBehind.has(domain) && !this.#parts.bases.awaited_.has(domain)) continue
+      await this.#parts.sync.pullVotes_(domain)
+      await this.#parts.folding.rebuildDomainEngine_(domain)
     }
-    if ([...this.#parts.own.ownUndecided.keys()].some(d => this.#parts.own.sweepOwnWrites(d).length > 0)) await this.writeLateAgain()
+    if ([...this.#parts.own.ownUndecided_.keys()].some(d => this.#parts.own.sweepOwnWrites_(d).length > 0)) await this.writeLateAgain()
     return at
   }
 
@@ -213,14 +213,14 @@ export class SessionRewriting {
    * - `soon`: asked again shortly. `gone`: nothing to do any more.
    */
   async #judgeLate(domain: string, factId: string, beside: LateTrial): Promise<{ readonly kind: 'again'; readonly following: readonly OwnWrite[]; readonly after: readonly OwnWrite[] } | { readonly kind: 'waits'; readonly following: readonly OwnWrite[] } | { readonly kind: 'stays' } | { readonly kind: 'soon' } | { readonly kind: 'gone' }> {
-    if (this.#parts.own.againAt(domain, factId) === null) return { kind: 'gone' }
+    if (this.#parts.own.againAt_(domain, factId) === null) return { kind: 'gone' }
     const entry = this.#parts.entries.known.get(domain)!.get(factId)!, newer = this.#newerOwnWrites(domain, factId).map(r => r.entry)
     const tried = newer.length <= MAX_LATE_CHECKS
     const undoes = tried ? await this.#undoesNewer(domain, [entry], newer, beside) : true
     if (undoes === null) return { kind: 'soon' }
     // The later ones keep their dates
     if (!undoes) return { kind: 'again', following: [], after: [] }
-    const after = this.#parts.own.ownWritesAfter(domain, factId)
+    const after = this.#parts.own.ownWritesAfter_(domain, factId)
     const free = after.filter(w => w.standing === 'free'), taken = after.filter(w => w.standing === 'taken')
     // None of them goes past a write that keeps its place, where it would undo that one. Those between the same two such writes are tried together
     for (let from = Number.NEGATIVE_INFINITY; ;) {
@@ -237,25 +237,25 @@ export class SessionRewriting {
       }
       from = until
     }
-    if (after.some(w => w.standing === 'out')) return { kind: this.#parts.decisions.settlement(domain) === null ? 'stays' : 'waits', following: after }
+    if (after.some(w => w.standing === 'out')) return { kind: this.#parts.decisions.settlement_(domain) === null ? 'stays' : 'waits', following: after }
     // Under its old date a later one may still count where a new one would not
     if (free.length > 0 && (!this.#mayWriteNow(domain, free.flatMap(w => w.topics)) || !this.#expectationsHold(domain, factId, free))) return { kind: 'stays' }
     return { kind: 'again', following: free, after }
   }
 
   #mayWriteNow(domain: string, topics: readonly string[]): boolean {
-    if (this.#parts.guests.mayWriteIn(domain) || this.#parts.authority.view?.latest().registers.programsDecide(domain, topics) === true) return true
-    return domainLabel(this.#parts.domains.specs.get(domain)) === 'public' && this.#parts.authority.view != null && opensWrites(this.#parts.authority.view.latest().registers)
+    if (this.#parts.guests.mayWriteIn_(domain) || this.#parts.authority.view_?.latest().registers.programsDecide(domain, topics) === true) return true
+    return domainLabel(this.#parts.domains.specs_.get(domain)) === 'public' && this.#parts.authority.view_ != null && opensWrites(this.#parts.authority.view_.latest().registers)
   }
 
   /** Whether each of `free` still finds what it expects (`LogEntry.expects`) once written again behind everything held now. */
   #expectationsHold(domain: string, factId: string, free: readonly OwnWrite[]): boolean {
     const moving = new Set([factId, ...free.map(w => w.id)])
-    const expected = free.flatMap(w => this.#parts.decisions.byDomain.get(domain)?.decisions.get(w.id) === 'refused' ? [] : w.entry.expects).filter(e => e.entry === null || !moving.has(e.entry))
+    const expected = free.flatMap(w => this.#parts.decisions.byDomain_.get(domain)?.decisions.get(w.id) === 'refused' ? [] : w.entry.expects).filter(e => e.entry === null || !moving.has(e.entry))
     if (expected.length === 0) return true
     const last = new Map<string, LogRow>()
-    const engine = this.#parts.domains.engines.get(domain)?.ahead
-    for (const row of this.#parts.folding.heldRows(domain).rows) {
+    const engine = this.#parts.domains.engines_.get(domain)?.ahead
+    for (const row of this.#parts.folding.heldRows_(domain).rows) {
       if (row.late !== true && !moving.has(row.id) && engine?.getOutcome(row.id, 0)?.status === 'accepted') for (const t of commandTopics(row.entry)) last.set(t, row)
     }
     return expected.every(e => {
@@ -272,32 +272,32 @@ export class SessionRewriting {
    */
   async #writeAgain(domain: string, first: readonly string[], following: readonly OwnWrite[], after: readonly OwnWrite[]): Promise<number> {
     let taken = false
-    const written = await this.#parts.folding.withDomainLock(domain, async () => {
+    const written = await this.#parts.folding.withDomainLock_(domain, async () => {
       const facts = this.#parts.entries.known.get(domain)!
       // One being written now has its date already and must not come before these
-      const due = first.filter(id => this.#parts.own.againAt(domain, id) !== null && this.#parts.own.withdrawal(domain, id) === 'none'), factId = due[0]
-      if (this.#parts.times.writingNow(domain).length > 0 || factId === undefined) return []
-      const now = following.length > 0 ? this.#parts.own.ownWritesAfter(domain, factId) : []
+      const due = first.filter(id => this.#parts.own.againAt_(domain, id) !== null && this.#parts.own.withdrawal(domain, id) === 'none'), factId = due[0]
+      if (this.#parts.times.writingNow_(domain).length > 0 || factId === undefined) return []
+      const now = following.length > 0 ? this.#parts.own.ownWritesAfter_(domain, factId) : []
       if (following.length > 0 && (now.length !== after.length || now.some((w, i) => w.id !== after[i]!.id || w.standing !== after[i]!.standing))) return []
       const renamed = new Map<string, string>(), made: { readonly from: LogEntry; readonly open: ReturnType<typeof OpenOwnFn> }[] = []
       // By date, the entries that serve a write (previews, claims): they carry its date
       const serving = new Map<number, string[]>()
-      for (const { domain: d, factId: id, entry } of this.#parts.outbox.pendingOutbox) {
+      for (const { domain: d, factId: id, entry } of this.#parts.outbox.pendingOutbox_) {
         if (d !== domain || commandTopics(entry).length > 0) continue
         const at = entry.head.at!, ids = serving.get(at)
         if (ids === undefined) serving.set(at, [id])
         else ids.push(id)
       }
       const ids = [...due, ...following.map(w => w.id)]
-      const from = this.#parts.times.authorNow(domain, this.#parts.own.lateRewritable(domain, factId) ? facts.get(factId) : undefined), writing = this.#parts.times.startWriting(domain, from)
+      const from = this.#parts.times.authorNow_(domain, this.#parts.own.lateRewritable_(domain, factId) ? facts.get(factId) : undefined), writing = this.#parts.times.startWriting_(domain, from)
       // Whatever is written while these are signed is dated after all of them
-      this.#parts.times.noteAuthored(from + ids.length - 1)
+      this.#parts.times.noteAuthored_(from + ids.length - 1)
       try {
         const again = await this.#runsAgain(domain, ids)
         for (const [i, id] of ids.entries()) {
           const old = facts.get(id)
           // Of what it expects, one of these goes by its new id
-          const open = old === undefined ? null : await again.of(old, { ...draftOf(old), at: from + i, notes: this.#parts.own.signInOf(old).notes,
+          const open = old === undefined ? null : await again.of(old, { ...draftOf(old), at: from + i, notes: this.#parts.own.signInOf_(old).notes,
             expects: old.expects.map(e => ({ ...e, entry: e.entry === null ? null : renamed.get(e.entry) ?? e.entry })) })
           if (open === null) {
             if (following.length > 0) return []
@@ -307,34 +307,34 @@ export class SessionRewriting {
           made.push({ from: old!, open })
         }
         if (made.length === 0) return []
-        const items = await (await authoring()).signAgain(this.#parts.writing.authoringAccess, domain, made.map(({ open }) => open)), moves: OwnMove[] = made.map(({ from }, i) => {
-          const late = this.#parts.decisions.byDomain.get(domain)?.decisions.get(from.id) === 'refused', limited = !late && this.#parts.own.pastLimit(domain, from.id) !== null, { entry, row } = items[i]!
+        const items = await (await authoring()).signAgain(this.#parts.writing.authoringAccess_, domain, made.map(({ open }) => open)), moves: OwnMove[] = made.map(({ from }, i) => {
+          const late = this.#parts.decisions.byDomain_.get(domain)?.decisions.get(from.id) === 'refused', limited = !late && this.#parts.own.pastLimit_(domain, from.id) !== null, { entry, row } = items[i]!
           return {
-            domain, from, row: this.#parts.own.rowOf(domain, from.id), onlyUnsent: !late && !(limited && !this.#parts.own.unsent.has(from.id)), origin: this.#parts.own.origins.get(from.id)!,
+            domain, from, row: this.#parts.own.rowOf_(domain, from.id), onlyUnsent: !late && !(limited && !this.#parts.own.unsent_.has(from.id)), origin: this.#parts.own.origins_.get(from.id)!,
             serving: (serving.get(from.head.at!) ?? []).filter(s => s !== from.id),
-            to: [{ domain, entry, row: { ...row, unsent: true as const }, ...(this.#parts.outbox.writers === null ? {} : { writer: this.#parts.outbox.writers.id }) }],
+            to: [{ domain, entry, row: { ...row, unsent: true as const }, ...(this.#parts.outbox.writers_ === null ? {} : { writer: this.#parts.outbox.writers_.id }) }],
             ...(late ? { code: 'late', reason: 'authored before a closed window' } : limited ? { code: 'limit', reason: 'past what a guest may write in its window' } : { code: 'moved', reason: 'written again behind an earlier write that came too late' }),
           }
         })
         let forgotten: ReadonlySet<string>, seqs: readonly number[] = []
         if (this.#parts.store === null) {
-          if (moves.some(m => m.onlyUnsent && !this.#parts.own.unsent.has(m.from.id))) return []
-          forgotten = new Set(moves.flatMap(m => [m.from.id, ...m.serving]).filter(id => this.#parts.own.unsent.has(id)))
+          if (moves.some(m => m.onlyUnsent && !this.#parts.own.unsent_.has(m.from.id))) return []
+          forgotten = new Set(moves.flatMap(m => [m.from.id, ...m.serving]).filter(id => this.#parts.own.unsent_.has(id)))
         } else {
           const stored = await this.#parts.store.moveAuthored(moves)
           if (stored === null) { taken = true; return [] }
           ;({ forgotten, seqs } = stored)
         }
-        for (const m of moves) this.#parts.own.noteMoved(domain, m.from, m.code, m.reason)
-        for (const id of forgotten) this.#parts.own.forgetOwn(domain, id)
+        for (const m of moves) this.#parts.own.noteMoved_(domain, m.from, m.code, m.reason)
+        for (const id of forgotten) this.#parts.own.forgetOwn_(domain, id)
         for (const [i, item] of items.entries()) {
           const seq = seqs[i], { factId: id, entry, row } = item
           this.#parts.entries.hold(domain, row, entry)
-          if (commandTopics(entry).length > 0) this.#parts.own.noteOwnWrite(domain, id, moves[i]!.origin)
-          this.#parts.own.unsent.set(id, domain)
-          this.#parts.outbox.pendingOutbox.push(seq === undefined ? item : { ...item, seq })
+          if (commandTopics(entry).length > 0) this.#parts.own.noteOwnWrite_(domain, id, moves[i]!.origin)
+          this.#parts.own.unsent_.set(id, domain)
+          this.#parts.outbox.pendingOutbox_.push(seq === undefined ? item : { ...item, seq })
         }
-        await this.#parts.folding.rebuildDomainEngineNow(domain)
+        await this.#parts.folding.rebuildDomainEngineNow_(domain)
         for (const m of moves) perfCount(`session.ownWrite.rewritten:${m.code}`)
         return items.map(item => item.factId)
       } finally {
@@ -342,8 +342,8 @@ export class SessionRewriting {
       }
     })
     // One was handed out meanwhile, or a sibling tab was faster: take what the store has
-    if (taken) await syncFromStore(this.#parts.life.persistenceAccess)
-    if (written.length > 0) this.#parts.writing.authoringAccess.notifyAuthored(domain, written)
+    if (taken) await syncFromStore(this.#parts.life.persistenceAccess_)
+    if (written.length > 0) this.#parts.writing.authoringAccess_.notifyAuthored(domain, written)
     return written.length
   }
 
@@ -353,48 +353,48 @@ export class SessionRewriting {
    */
   async #runsAgain(domain: string, ids: readonly string[]): Promise<{ of(from: LogEntry, draft: OwnDraft): Promise<ReturnType<typeof OpenOwnFn> | null> }> {
     const { openOwn } = await authoring()
-    const ran = (from: LogEntry): boolean => from.clock !== null || claimed(from) || (this.#parts.steps.factSteps.get(from.id)?.size ?? 0) > 0
+    const ran = (from: LogEntry): boolean => from.clock !== null || claimed(from) || (this.#parts.steps.factSteps_.get(from.id)?.size ?? 0) > 0
     const known = this.#parts.entries.known.get(domain)!, engine = ids.some(id => ran(known.get(id)!)) ? await this.#foldWithout(domain, new Set(ids)) : null
     const folds = async (entry: LogEntry): Promise<boolean | null> => {
       // The run that is stopped before it begins is the one nobody has an answer for
-      this.#parts.claims.abortable.set(entry.id, AbortSignal.abort())
+      this.#parts.claims.abortable_.set(entry.id, AbortSignal.abort())
       try {
-        await this.#parts.work.fold(engine!, [this.#parts.programs.trialOf(domain, entry)])
+        await this.#parts.work.fold_(engine!, [this.#parts.programs.trialOf_(domain, entry)])
         return true
       } catch (error) {
         return error instanceof FoldInterruptedError && error.reason === 'fact-unfinished' ? null : false
-      } finally { this.#parts.claims.abortable.delete(entry.id) }
+      } finally { this.#parts.claims.abortable_.delete(entry.id) }
     }
     return {
       of: async (from, draft) => {
         const saw = from.clock ?? from.head.at!, topics = commandTopics(from)
-        const kept = ran(from) && draft.at - saw <= (this.#parts.domains.engines.get(domain)?.clockBehindMs(topics) ?? 0)
+        const kept = ran(from) && draft.at - saw <= (this.#parts.domains.engines_.get(domain)?.clockBehindMs(topics) ?? 0)
         const unclaimed = draft.notes!.filter(n => n.relation !== 'claim')
         // In a private domain what it claims is sealed for who could read at its date. Another epoch by now: it is claimed once more
-        const stays = this.#parts.live.epochAt(domain, from.head.at!) === this.#parts.live.epochAt(domain, draft.at)
-        const same = openOwn(this.#parts.writing.authoringAccess, domain, { ...draft, clock: kept ? saw : null, ...(stays ? {} : { notes: unclaimed }) })
+        const stays = this.#parts.live.epochAt_(domain, from.head.at!) === this.#parts.live.epochAt_(domain, draft.at)
+        const same = openOwn(this.#parts.writing.authoringAccess_, domain, { ...draft, clock: kept ? saw : null, ...(stays ? {} : { notes: unclaimed }) })
         if (engine === null) return same
         const holds = await folds(same.entry)
         if (holds !== false) return holds === null ? null : same
-        return openOwn(this.#parts.writing.authoringAccess, domain, { ...draft, clock: null, notes: unclaimed })
+        return openOwn(this.#parts.writing.authoringAccess_, domain, { ...draft, clock: null, notes: unclaimed })
       },
     }
   }
 
   /** A copy of the domain's fold without `ids`, to try facts on. */
   async #foldWithout(domain: string, ids: ReadonlySet<string>): Promise<DomainFoldEngine | null> {
-    if (!this.#parts.folding.heldRows(domain).rows.some(r => ids.has(r.id))) return this.#parts.domains.engines.get(domain)?.trial() ?? null
-    return (await this.#parts.past.past()).foldWithout(domain, ids)
+    if (!this.#parts.folding.heldRows_(domain).rows.some(r => ids.has(r.id))) return this.#parts.domains.engines_.get(domain)?.trial() ?? null
+    return (await this.#parts.past.past_()).foldWithout(domain, ids)
   }
 
   #requeueing: Promise<void> | null = null
 
   /** A refusal read back from the store. */
-  restoreRefusal({ domain, factId, row, code, reason }: StoredRefusal): void {
-    this.#parts.own.refusedWrites.set(factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: keptEntry(row)!.request!.id })
+  restoreRefusal_({ domain, factId, row, code, reason }: StoredRefusal): void {
+    this.#parts.own.refusedWrites_.set(factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: keptEntry(row)!.request!.id })
   }
 
-  scheduleRequeue(): void {
+  scheduleRequeue_(): void {
     if (this.#requeueing !== null) return
     this.#requeueing = new Promise<void>(resolve => setTimeout(resolve, 0))
       .then(async () => { await this.#requeueNow() })
@@ -413,14 +413,14 @@ export class SessionRewriting {
    * first entry stays refused (`late`, `limit`); `revisedWrite` names the new one. Returns how many it wrote.
    */
   async #requeueNow(before?: { readonly domain: string; readonly throughMs: number }): Promise<number> {
-    this.withdrawalOpen.clear()
+    this.withdrawalOpen_.clear()
     let written = 0, waiting = false
     const moved = new Set<string>(), superseded = new Set<string>(), behind = new Set<string>()
     // A restart enumerates stored entries by hash. Preserve the fold's original
     // order when assigning fresh times, or an older edit can overwrite a later one.
-    const due = [...this.#parts.own.ownUndecided.keys()].flatMap(d => this.#parts.own.sweepOwnWrites(d, d === before?.domain ? before.throughMs : undefined)), swept = new Set(due.map(w => w.id))
-    for (const { domain, factId: id, entry } of this.#parts.outbox.pendingOutbox) if (!swept.has(id) && this.#parts.own.madeWhileOut(domain, entry) && this.#parts.own.againAt(domain, id) === 0) due.push({ domain, id, entry })
-    const retries = due.map(({ id, domain, entry }) => ({ id, domain, t: this.#parts.own.origins.get(id) ?? entry.head.at! }))
+    const due = [...this.#parts.own.ownUndecided_.keys()].flatMap(d => this.#parts.own.sweepOwnWrites_(d, d === before?.domain ? before.throughMs : undefined)), swept = new Set(due.map(w => w.id))
+    for (const { domain, factId: id, entry } of this.#parts.outbox.pendingOutbox_) if (!swept.has(id) && this.#parts.own.madeWhileOut_(domain, entry) && this.#parts.own.againAt_(domain, id) === 0) due.push({ domain, id, entry })
+    const retries = due.map(({ id, domain, entry }) => ({ id, domain, t: this.#parts.own.origins_.get(id) ?? entry.head.at! }))
     retries.sort(compareAuthored)
     // Late writes that go without any later one are written together, in one step and with one fold: a device may be back with hundreds
     const alone = new Map<string, string[]>(), trials = new Map<string, LateTrial>()
@@ -439,20 +439,20 @@ export class SessionRewriting {
     for (const { id, domain } of retries) {
       // It goes with an earlier late write, or waits with it
       if (behind.has(id)) continue
-      if (this.#parts.own.withdrawal(domain, id) === 'open') { this.withdrawalOpen.set(id, domain); continue }
+      if (this.#parts.own.withdrawal(domain, id) === 'open') { this.withdrawalOpen_.set(id, domain); continue }
       let beside = trials.get(domain)
       if (beside === undefined) trials.set(domain, beside = { engine: null, entries: [] })
       const verdict = await this.#judgeLate(domain, id, beside)
       if (verdict.kind === 'gone') continue
-      if (verdict.kind === 'stays') { this.superseded.add(id); superseded.add(domain); continue }
+      if (verdict.kind === 'stays') { this.superseded_.add(id); superseded.add(domain); continue }
       // What it rests on is still folding: again shortly
       if (verdict.kind === 'soon') { waiting = true; continue }
       for (const w of verdict.following) {
         behind.add(w.id)
-        if (this.#parts.own.withdrawal(domain, w.id) === 'open') this.withdrawalOpen.set(w.id, domain)
+        if (this.#parts.own.withdrawal(domain, w.id) === 'open') this.withdrawalOpen_.set(w.id, domain)
       }
       // Once its date is closed it is decided, also where nobody ever got it
-      if (verdict.kind === 'waits') { const last = latestOut(verdict.following)!; this.#parts.asks.askThrough(domain, last.id, last.entry.head.at!); continue }
+      if (verdict.kind === 'waits') { const last = latestOut(verdict.following)!; this.#parts.asks.askThrough_(domain, last.id, last.entry.head.at!); continue }
       if (verdict.following.length === 0) {
         const ids = alone.get(domain), entry = this.#parts.entries.known.get(domain)?.get(id)
         if (ids === undefined) alone.set(domain, [id])
@@ -466,20 +466,20 @@ export class SessionRewriting {
     }
     for (const domain of [...alone.keys()]) await writeAlone(domain)
     // One whose withdrawal is open waits for the authority's signers instead (`decideAuthority`)
-    if (waiting) this.#parts.claims.due.in('write again', 250, () => { this.scheduleRequeue() })
+    if (waiting) this.#parts.claims.due_.in('write again', 250, () => { this.scheduleRequeue_() })
     // Refused for good now: it shows no more, is counted, and its outcome reads as refused
     for (const domain of superseded) {
-      this.#parts.own.sweepOwnWrites(domain)
-      await this.#parts.folding.rebuildDomainEngine(domain)
+      this.#parts.own.sweepOwnWrites_(domain)
+      await this.#parts.folding.rebuildDomainEngine_(domain)
     }
-    for (const domain of this.#parts.domains.specs.keys()) if (this.#parts.own.releaseHeldBack(domain)) superseded.add(domain)
-    if (moved.size + superseded.size > 0) this.#parts.life.notifyChange([...new Set([...moved, ...superseded])])
+    for (const domain of this.#parts.domains.specs_.keys()) if (this.#parts.own.releaseHeldBack_(domain)) superseded.add(domain)
+    if (moved.size + superseded.size > 0) this.#parts.life.notifyChange_([...new Set([...moved, ...superseded])])
     return written
   }
 
   /** Whether this device's write `factId` is still to be written again (`againAt`). */
   requeuePending(factId: string): boolean {
-    for (const [domain, ids] of this.#parts.own.ownUndecided) if (ids.has(factId) && this.#parts.own.againAt(domain, factId) !== null) return true
+    for (const [domain, ids] of this.#parts.own.ownUndecided_) if (ids.has(factId) && this.#parts.own.againAt_(domain, factId) !== null) return true
     return false
   }
 }

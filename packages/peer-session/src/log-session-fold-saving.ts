@@ -28,21 +28,21 @@ const SAVE_FOLD_MS = 1_000
 
 /** What `SessionFoldSaving` uses of the session. */
 export interface SessionFoldSavingParts extends Pick<SessionBase, 'entries' | 'logId' | 'modulePrograms' | 'states' | 'store'> {
-  readonly claims: Pick<SessionClaims, 'due'>
-  readonly steps: Pick<SessionSteps, 'keepSteps' | 'restoreSteps'>
-  readonly programs: Pick<SessionPrograms, 'freshEngine' | 'registerStatePrograms' | 'startFrom' | 'syncBindings'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly bases: Pick<SessionBases, 'checkpointBases' | 'madeCheckpoints'>
-  readonly lanes: Pick<SessionBatchLanes, 'laneRecord'>
-  readonly own: Pick<SessionOwnWrites, 'ownUndecided'>
-  readonly work: Pick<SessionFoldWork, 'interrupted'>
-  readonly folding: Pick<SessionFolding, 'settledHistory' | 'withDomainLock'>
-  readonly live: Pick<SessionLiveFolds, 'bindingsStand' | 'folding' | 'liveFolds' | 'liveStanding'>
-  readonly earlier: Pick<SessionOwnBases, 'foldAnew' | 'ownBaseFor'>
-  readonly past: Pick<SessionPast, 'pastCheckpoints' | 'pastReads'>
-  readonly peers: Pick<SessionPeerAccess, 'peerCheckpoints'>
-  readonly domains: Pick<SessionDomains, 'specs'>
-  readonly life: Pick<SessionLife, 'closing'>
+  readonly claims: Pick<SessionClaims, 'due_'>
+  readonly steps: Pick<SessionSteps, 'keepSteps_' | 'restoreSteps_'>
+  readonly programs: Pick<SessionPrograms, 'freshEngine_' | 'registerStatePrograms_' | 'startFrom_' | 'syncBindings_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly bases: Pick<SessionBases, 'checkpointBases_' | 'madeCheckpoints_'>
+  readonly lanes: Pick<SessionBatchLanes, 'laneRecord_'>
+  readonly own: Pick<SessionOwnWrites, 'ownUndecided_'>
+  readonly work: Pick<SessionFoldWork, 'interrupted_'>
+  readonly folding: Pick<SessionFolding, 'settledHistory_' | 'withDomainLock_'>
+  readonly live: Pick<SessionLiveFolds, 'bindingsStand_' | 'folding_' | 'liveFolds_' | 'liveStanding_'>
+  readonly earlier: Pick<SessionOwnBases, 'foldAnew_' | 'ownBaseFor_'>
+  readonly past: Pick<SessionPast, 'pastCheckpoints_' | 'pastReads_'>
+  readonly peers: Pick<SessionPeerAccess, 'peerCheckpoints_'>
+  readonly domains: Pick<SessionDomains, 'specs_'>
+  readonly life: Pick<SessionLife, 'closing_'>
 }
 
 /** Keeping folds in the store, and taking them up again. */
@@ -56,22 +56,22 @@ export class SessionFoldSaving {
   // --- This device's own fold, kept across reopen (log-session-fold-snapshot.ts) ---
 
   /** Folds reopened from the store, each tried once by its domain's first fold. */
-  readonly foldSnapshots = new Map<string, LogFoldSnapshot>()
+  readonly foldSnapshots_ = new Map<string, LogFoldSnapshot>()
   /** Domains whose fold changed since it was last saved. */
   readonly #foldCaptures = new Set<string>()
   /** The digests last saved for each domain (`settled live`), so an unchanged fold is not written again. */
-  readonly foldSaved = new Map<string, string>()
+  readonly foldSaved_ = new Map<string, string>()
   /** The parts with outcomes last written for each domain: of its final fold, and of the one shown. */
   readonly #keptOutcomes = new Map<string, readonly [ReturnType<typeof outcomeParts>['made'], ReturnType<typeof outcomeParts>['made']]>()
 
   /** The states of the checkpoints a domain stands on or keeps, of the one it offers its peers, and of the one it made that waits for votes or the service: their parts stay. */
   #checkpointParts(domain: string): string[] {
-    const base = this.#parts.bases.checkpointBases.get(domain), made = this.#parts.bases.madeCheckpoints.get(domain)?.state
-    return [...(base === undefined ? [] : [base]), ...(this.#parts.past.pastCheckpoints.get(domain) ?? [])].flatMap(c => c.state?.hash ?? []).concat(this.#parts.peers.peerCheckpoints.get(domain)?.bundle?.first ?? [], made ?? [])
+    const base = this.#parts.bases.checkpointBases_.get(domain), made = this.#parts.bases.madeCheckpoints_.get(domain)?.state
+    return [...(base === undefined ? [] : [base]), ...(this.#parts.past.pastCheckpoints_.get(domain) ?? [])].flatMap(c => c.state?.hash ?? []).concat(this.#parts.peers.peerCheckpoints_.get(domain)?.bundle?.first ?? [], made ?? [])
   }
 
-  foldAuthority(): FoldAuthority | null {
-    const view = this.#parts.authority.view
+  foldAuthority_(): FoldAuthority | null {
+    const view = this.#parts.authority.view_
     if (view === null) return null
     return { historyThrough: ms => view.historyThrough(ms) }
   }
@@ -81,13 +81,13 @@ export class SessionFoldSaving {
    * the settled engine at its count of final entries and, when every final entry is in it, the live
    * engine at its count of provisional ones. A fold that no longer matches is discarded.
    */
-  async restoreFold(domain: string, base: LogCheckpointBase | undefined, final: readonly FoldItem[], provisional: readonly FoldItem[], fresh: () => Promise<DomainFoldEngine>): Promise<{
+  async restoreFold_(domain: string, base: LogCheckpointBase | undefined, final: readonly FoldItem[], provisional: readonly FoldItem[], fresh: () => Promise<DomainFoldEngine>): Promise<{
     readonly settled: DomainFoldEngine; readonly applied: number; readonly live?: { readonly engine: DomainFoldEngine; readonly count: number }
   } | null> {
-    const snapshot = this.foldSnapshots.get(domain)
+    const snapshot = this.foldSnapshots_.get(domain)
     if (snapshot === undefined) return null
-    this.foldSnapshots.delete(domain)
-    const authority = this.foldAuthority(), { settled: s, own } = snapshot
+    this.foldSnapshots_.delete(domain)
+    const authority = this.foldAuthority_(), { settled: s, own } = snapshot
     // It counts from this device's own base, if it names one. A session that holds the entries before that as well has what became of them from there
     const kept = own === undefined ? null : readCheckpointBaseRecord(own), before = own === undefined || base?.stateRoot === kept?.stateRoot ? 0 : own.count, from = before === 0 ? base : kept ?? undefined
     const earlier = before === 0 ? [] : await readEarlier(own!.earlier, hashes => this.#parts.states.parts(domain).read(hashes))
@@ -101,15 +101,15 @@ export class SessionFoldSaving {
     const earlierOutcomes = earlier!.flatMap(e => e.outcomes)
     const engineAt = async (part: FoldSnapshotPart, items: readonly FoldItem[]) => {
       if (part.count === 0 && items.length === 0) return fresh()
-      const engine = this.#parts.programs.freshEngine(domain)
+      const engine = this.#parts.programs.freshEngine_(domain)
       const atMs = items.length > 0 ? positionOf(items[items.length - 1]!) : base !== undefined ? base.positionMs : 0
-      await this.#parts.programs.syncBindings(engine, domain, atMs, this.#parts.modulePrograms, true)
+      await this.#parts.programs.syncBindings_(engine, domain, atMs, this.#parts.modulePrograms, true)
       const outcomes = readOutcomes(part.outcomes, await this.#parts.states.parts(domain).read(part.outcomes))
       if (outcomes === null) return null
       // A part that is neither here nor to be had: the domain is folded again
-      try { await this.#parts.programs.startFrom(engine, domain, part.state, atMs) } catch { return null }
+      try { await this.#parts.programs.startFrom_(engine, domain, part.state, atMs) } catch { return null }
       engine.restoreHistory({ outcomes: [...earlierOutcomes, ...outcomes] })
-      await this.#parts.programs.registerStatePrograms(engine, domain)
+      await this.#parts.programs.registerStatePrograms_(engine, domain)
       return engine
     }
     this.#parts.states.parts(domain).resume(snapshot.size)
@@ -131,16 +131,16 @@ export class SessionFoldSaving {
       }
     }
     perfCount('session.fold-snapshot.restored')
-    for (const e of earlier!) this.#parts.steps.restoreSteps(e.steps)
-    this.#parts.steps.restoreSteps(snapshot.steps)
+    for (const e of earlier!) this.#parts.steps.restoreSteps_(e.steps)
+    this.#parts.steps.restoreSteps_(snapshot.steps)
     return { settled, applied, ...(live !== undefined ? { live } : {}) }
   }
 
   /** Save this domain's fold shortly (`#saveFolds`): a rebuild or a write changed it. The longer it `took`, the sooner: a page that ends before folds it again. */
-  captureFold(domain: string, tookMs = 0): void {
-    if (this.#parts.store === null || this.#parts.authority.view === null) return
+  captureFold_(domain: string, tookMs = 0): void {
+    if (this.#parts.store === null || this.#parts.authority.view_ === null) return
     this.#foldCaptures.add(domain)
-    this.#parts.claims.due.in('save', Math.max(0, SAVE_FOLD_MS - tookMs), () => { this.#saveFolds() })
+    this.#parts.claims.due_.in('save', Math.max(0, SAVE_FOLD_MS - tookMs), () => { this.#saveFolds() })
   }
 
   /**
@@ -149,8 +149,8 @@ export class SessionFoldSaving {
    * (a rebuild after an authority change captures again).
    */
   #saveFolds(): void {
-    this.#parts.claims.due.drop('save')
-    const authority = this.foldAuthority(), cas = this.#parts.modulePrograms?.options.cas
+    this.#parts.claims.due_.drop('save')
+    const authority = this.foldAuthority_(), cas = this.#parts.modulePrograms?.options.cas
     for (const domain of this.#foldCaptures) {
       this.#foldCaptures.delete(domain)
       if (cas?.storing === true) {
@@ -159,7 +159,7 @@ export class SessionFoldSaving {
           if (whole) {
             this.#foldCaptures.add(domain)
             // It waited already. One that closes saves them itself
-            if (this.#parts.life.closing === null) this.#saveFolds()
+            if (this.#parts.life.closing_ === null) this.#saveFolds()
           } else { perfCount('session.fold-snapshot.content-missing'); this.#noteUnsaved(domain, 'CONTENT_NOT_STORED') }
         }).finally(() => { this.#placing.delete(storing) })
         this.#placing.add(storing)
@@ -169,7 +169,7 @@ export class SessionFoldSaving {
       try { this.#saveFold(domain, authority) } catch (error) {
         if (!(error instanceof ContentPlaceMissing)) { this.#foldNotSaved(domain, error); continue }
         // A private state names new content, which has to be sealed first: then the fold is saved as it stands by then
-        const placing = this.#parts.states.placeContent(domain).then(() => { this.captureFold(domain) }, () => { perfCount('session.fold-snapshot.content-missing') })
+        const placing = this.#parts.states.placeContent(domain).then(() => { this.captureFold_(domain) }, () => { perfCount('session.fold-snapshot.content-missing') })
           .finally(() => { this.#placing.delete(placing) })
         this.#placing.add(placing)
       }
@@ -180,7 +180,7 @@ export class SessionFoldSaving {
   readonly #unsavedFoldListeners = new Set<() => void>()
   /** Domains whose last save failed: what is in memory of their state's parts may be wrong. */
   readonly #foldBroken = new Set<string>()
-  readonly foldingAnew = new Map<string, Promise<void>>()
+  readonly foldingAnew_ = new Map<string, Promise<void>>()
 
   /** By domain, why this device couldn't save its fold. The entries are all kept, and what is shown is right. Until a save succeeds the log opens slower here: from the last fold that was saved, or from the start. */
   get unsavedFolds(): ReadonlyMap<string, string> { return this.#unsavedFolds }
@@ -201,7 +201,7 @@ export class SessionFoldSaving {
   /** A fault of ours, which must end neither a process that has other logs too nor go unseen. */
   #foldNotSaved(domain: string, error: unknown): void {
     this.#foldBroken.add(domain)
-    this.foldSaved.delete(domain)
+    this.foldSaved_.delete(domain)
     this.#keptOutcomes.delete(domain)
     this.#noteUnsaved(domain, error instanceof Error ? error.message : String(error))
     reportFault(error)
@@ -209,22 +209,22 @@ export class SessionFoldSaving {
 
   /** Folds `domain` once more from its base and saves that. Where this fails too, the next change tries again, and nothing before it. */
   #saveAnew(domain: string): void {
-    if (this.#parts.life.closing !== null || this.foldingAnew.has(domain)) return
-    const run = this.#parts.folding.withDomainLock(domain, async () => {
+    if (this.#parts.life.closing_ !== null || this.foldingAnew_.has(domain)) return
+    const run = this.#parts.folding.withDomainLock_(domain, async () => {
       this.#foldBroken.delete(domain)
-      this.#parts.past.pastReads?.forget(domain)
+      this.#parts.past.pastReads_?.forget(domain)
       const release = this.#parts.states.renew(domain)
-      try { await this.#parts.earlier.foldAnew(domain) } finally { release() }
-      this.captureFold(domain)
-    }).catch((error: unknown) => { if (this.#parts.life.closing === null) this.#foldNotSaved(domain, error) }).finally(() => { this.foldingAnew.delete(domain) })
-    this.foldingAnew.set(domain, run)
+      try { await this.#parts.earlier.foldAnew_(domain) } finally { release() }
+      this.captureFold_(domain)
+    }).catch((error: unknown) => { if (this.#parts.life.closing_ === null) this.#foldNotSaved(domain, error) }).finally(() => { this.foldingAnew_.delete(domain) })
+    this.foldingAnew_.set(domain, run)
   }
 
   /** Content being sealed or stored for folds that wait to be saved (`#saveFolds`). */
   readonly #placing = new Set<Promise<void>>()
 
   /** The folds that can be saved, with the content that some of them wait for. */
-  async saveFoldsWhole(): Promise<void> {
+  async saveFoldsWhole_(): Promise<void> {
     this.#saveFolds()
     while (this.#placing.size > 0) {
       await Promise.all(this.#placing)
@@ -234,31 +234,31 @@ export class SessionFoldSaving {
 
   #saveFold(domain: string, authority: FoldAuthority | null): void {
     // Folding right now: the fold's end captures it again
-    if (this.#parts.live.folding.has(domain)) return
-    const held = this.#parts.live.liveFolds.get(domain)
+    if (this.#parts.live.folding_.has(domain)) return
+    const held = this.#parts.live.liveFolds_.get(domain)
     const cached = held?.settled
     // Folded under an authority since changed for its entries: the rebuild that change causes captures again
-    if (authority === null || held === undefined || cached === undefined || this.#parts.live.liveStanding(domain, held) !== held.items.length) return
+    if (authority === null || held === undefined || cached === undefined || this.#parts.live.liveStanding_(domain, held) !== held.items.length) return
     // A read failed while the last sums were made: the fold that tries again captures it
     if (cached.engine.whole !== cached.engine || held.engine.whole !== held.engine) return
-    const from = this.#parts.bases.checkpointBases.get(domain)
-    const lane = this.#parts.lanes.laneRecord(domain), places = lane === undefined ? undefined : new Map(lane.order.map((id, i) => [id, { at: lane.cuts[i]!, ms: lane.times[i]! }]))
-    const settledItems = positioned((this.#parts.folding.settledHistory.get(domain) ?? []).slice(0, cached.applied).map(r => ({ id: r.factId, t: r.entry.head.at!, ...places?.get(r.factId) })), placeAfter(from))
+    const from = this.#parts.bases.checkpointBases_.get(domain)
+    const lane = this.#parts.lanes.laneRecord_(domain), places = lane === undefined ? undefined : new Map(lane.order.map((id, i) => [id, { at: lane.cuts[i]!, ms: lane.times[i]! }]))
+    const settledItems = positioned((this.#parts.folding.settledHistory_.get(domain) ?? []).slice(0, cached.applied).map(r => ({ id: r.factId, t: r.entry.head.at!, ...places?.get(r.factId) })), placeAfter(from))
     if (settledItems.length !== cached.applied) return
-    const standing = !this.#parts.work.interrupted.has(domain)
-      && cached.applied === (this.#parts.folding.settledHistory.get(domain)?.length ?? 0) && held.items.length > cached.applied
-      && settledItems.every((r, i) => held.items[i]!.id === r.id) && this.#parts.live.bindingsStand(domain, positionOf(held.items[held.items.length - 1]!))
+    const standing = !this.#parts.work.interrupted_.has(domain)
+      && cached.applied === (this.#parts.folding.settledHistory_.get(domain)?.length ?? 0) && held.items.length > cached.applied
+      && settledItems.every((r, i) => held.items[i]!.id === r.id) && this.#parts.live.bindingsStand_(domain, positionOf(held.items[held.items.length - 1]!))
     if (settledItems.length + (standing ? held.items.length - cached.applied : 0) < FOLD_SNAPSHOT_MIN_FACTS) return
-    const { own, before } = this.#parts.earlier.ownBaseFor(domain, settledItems, held, cached.engine)
+    const { own, before } = this.#parts.earlier.ownBaseFor_(domain, settledItems, held, cached.engine)
     const base = own?.base ?? from, count = settledItems.length - before
     // An empty sync can capture the same fold again. Check its inputs before exporting
     // and hashing either engine's entire state (including process and filesystem data).
     const settledDigest = foldDigest(this.#parts.logId, domain, base, settledItems.slice(before), count, authority)
     const liveDigest = standing ? foldDigest(this.#parts.logId, domain, base, held.items.slice(before), count, authority) : undefined
     const key = `${settledDigest} ${liveDigest ?? ''}`
-    if (this.foldSaved.get(domain) === key) return
+    if (this.foldSaved_.get(domain) === key) return
     // Nothing is settled yet: as of where the authority starts here
-    const authorityStart = this.#parts.authority.view!.startsAtMs, parts = this.#parts.states.parts(domain), finalMs = settledItems.length > 0 ? positionOf(settledItems.at(-1)!) : Math.max(base?.positionMs ?? 0, authorityStart)
+    const authorityStart = this.#parts.authority.view_!.startsAtMs, parts = this.#parts.states.parts(domain), finalMs = settledItems.length > 0 ? positionOf(settledItems.at(-1)!) : Math.max(base?.positionMs ?? 0, authorityStart)
     const gone = new Set(settledItems.slice(0, before).map(r => r.id))
     const part = (digest: string, engine: DomainFoldEngine, count: number, atMs: number, which: 0 | 1): FoldSnapshotPart => {
       const { nodes, made } = outcomeParts(engine.listOutcomes().filter(o => !gone.has(o.factId)), this.#keptOutcomes.get(domain)?.[which])
@@ -269,15 +269,15 @@ export class SessionFoldSaving {
     const settled = part(settledDigest, cached.engine, count, finalMs, 0)
     const live = liveDigest === undefined ? undefined : part(liveDigest, held.engine, held.items.length - settledItems.length, Number.MAX_SAFE_INTEGER, 1)
     const snapshot: LogFoldSnapshot = { format: LOG_FOLD_SNAPSHOT_FORMAT, logId: this.#parts.logId, domain, ...(own !== undefined ? { own: own.record } : {}), settled, ...(live !== undefined ? { live } : {}),
-      steps: this.#parts.steps.keepSteps((standing ? held.items : settledItems).slice(before)), size: parts.size }
+      steps: this.#parts.steps.keepSteps_((standing ? held.items : settledItems).slice(before)), size: parts.size }
     this.#parts.store?.putFoldSnapshot(domain, snapshot)
     // The trees its results name, which the next page opens
     void this.#parts.modulePrograms?.options.cas.keepWhole().catch(() => {})
-    this.foldSaved.set(domain, key)
+    this.foldSaved_.set(domain, key)
     this.#noteUnsaved(domain, null)
     perfCount('session.fold-snapshot.saved')
     // The claims of this device's own writes go to the service after them
-    const entries = this.#parts.entries.known.get(domain), claimed = [...this.#parts.own.ownUndecided.get(domain) ?? []].flatMap(id => { const entry = entries?.get(id); return entry === undefined ? [] : claimedContent(entry, domainLabel(this.#parts.domains.specs.get(domain))!) })
+    const entries = this.#parts.entries.known.get(domain), claimed = [...this.#parts.own.ownUndecided_.get(domain) ?? []].flatMap(id => { const entry = entries?.get(id); return entry === undefined ? [] : claimedContent(entry, domainLabel(this.#parts.domains.specs_.get(domain))!) })
     // A live fold that isn't saved is folded anew soon, and saved then. Until then its parts are only in this store
     if (live !== undefined || held.items.length === cached.applied) this.#parts.states.sweep(domain, finalMs, [...partsNamed(snapshot), ...this.#checkpointParts(domain), ...claimed], async () => await this.#parts.store?.namedParts(domain) ?? [])
   }

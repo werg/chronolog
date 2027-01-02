@@ -26,12 +26,12 @@ const CAS_REF_HEX = /^cas:sha256-([0-9a-f]{64})$/u
 
 /** What `SessionIdle` uses of the session. */
 export interface SessionIdleParts extends Pick<SessionBase, 'interests' | 'meter' | 'modulePrograms' | 'options' | 'states'> {
-  readonly host: Pick<SessionHost, 'at' | 'host'>
+  readonly host: Pick<SessionHost, 'at_' | 'host'>
   readonly claims: Pick<SessionClaims, 'demand'>
-  readonly tables: Pick<SessionTables, 'tableTopics'>
-  readonly content: Pick<SessionContent, 'blobOf' | 'fetchNodesInto' | 'imageNamed'>
-  readonly live: Pick<SessionLiveFolds, 'folding'>
-  readonly life: Pick<SessionLife, 'assertOpen' | 'closing'>
+  readonly tables: Pick<SessionTables, 'tableTopics_'>
+  readonly content: Pick<SessionContent, 'blobOf_' | 'fetchNodesInto_' | 'imageNamed'>
+  readonly live: Pick<SessionLiveFolds, 'folding_'>
+  readonly life: Pick<SessionLife, 'assertOpen_' | 'closing_'>
 }
 
 /** What is fetched while nobody waits, and whether somebody does. */
@@ -41,40 +41,40 @@ export class SessionIdle {
   constructor(parts: SessionIdleParts) {
     this.#parts = parts
     const { options } = parts, { saveData, storageFree: free } = options.idlePrefetch === false ? {} : options.idlePrefetch ?? {}
-    this.savesData = saveData === undefined ? deviceSavesData : typeof saveData === 'function' ? saveData : () => saveData
-    this.storageFree = free ?? storageFree
-    this.prefetcher = this.#openIdlePrefetch(options)
+    this.savesData_ = saveData === undefined ? deviceSavesData : typeof saveData === 'function' ? saveData : () => saveData
+    this.storageFree_ = free ?? storageFree
+    this.prefetcher_ = this.#openIdlePrefetch(options)
   }
 
   /** Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch); null when off or without a host or a store for content. */
-  readonly prefetcher: IdlePrefetcher | null
+  readonly prefetcher_: IdlePrefetcher | null
   /** Whether what nobody waits for is to be left for another time. */
-  readonly savesData: () => boolean
+  readonly savesData_: () => boolean
   /** The bytes that the device has room for, or undefined where it doesn't say. */
-  readonly storageFree: () => Promise<number | undefined>
+  readonly storageFree_: () => Promise<number | undefined>
   /** Content requests in flight that someone waits on (not idle prefetch's own). */
   #demandReads = 0
 
   /** Somebody waits for content from now on: what is only fetched ahead steps aside. Call what it returns once it is there. */
-  reading(): () => void {
+  reading_(): () => void {
     this.#demandReads++
-    this.prefetcher?.preempt()
-    return () => { if (--this.#demandReads === 0) this.prefetcher?.poke() }
+    this.prefetcher_?.preempt()
+    return () => { if (--this.#demandReads === 0) this.prefetcher_?.poke() }
   }
-  foreground = 0
+  foreground_ = 0
 
   get foregroundBusy(): boolean {
-    return this.foreground > 0 || this.#demandReads > 0 || this.#parts.live.folding.size > 0
+    return this.foreground_ > 0 || this.#demandReads > 0 || this.#parts.live.folding_.size > 0
   }
 
-  async requested<T>(work: () => Promise<T>): Promise<T> {
-    this.foreground++
-    this.prefetcher?.preempt('speculative', 'finish')
-    try { return await work() } finally { if (--this.foreground === 0) this.prefetcher?.poke() }
+  async requested_<T>(work: () => Promise<T>): Promise<T> {
+    this.foreground_++
+    this.prefetcher_?.preempt('speculative', 'finish')
+    try { return await work() } finally { if (--this.foreground_ === 0) this.prefetcher_?.poke() }
   }
 
   /** The request options of idle prefetch's own content requests. */
-  readonly idleRequests = new WeakSet<object>()
+  readonly idleRequests_ = new WeakSet<object>()
   /** Content the latest entries of each public topic name, newest last (`prefetch({ topic })`). */
   readonly #recentContent = new Map<string, string[]>()
   /** Roots a claimed answer of each topic resumes from next, with advice (`prefetch({ topic })`). */
@@ -96,15 +96,15 @@ export class SessionIdle {
     return new IdlePrefetcher({
       fetch: async (hashes, request) => {
         const host = this.#parts.host.host
-        if (host === null || this.#parts.life.closing !== null) return
+        if (host === null || this.#parts.life.closing_ !== null) return
         const known = await this.#parts.states.askable(hashes)
-        if (known.length > 0) await this.#parts.content.fetchNodesInto(cas, host, known, null, { ...request, idle: true, idlePriority: request.priority })
+        if (known.length > 0) await this.#parts.content.fetchNodesInto_(cas, host, known, null, { ...request, idle: true, idlePriority: request.priority })
       },
       busy: priority => ((priority === 'active' || priority === 'explicit') ? this.#demandReads > 0 : this.foregroundBusy) || !visible(),
-      saveData: () => this.savesData(),
+      saveData: () => this.savesData_(),
       ...(idle?.budget !== undefined ? { budget: idle.budget } : {}),
       ...(schedule !== undefined ? { schedule } : {}),
-      storageFree: () => this.storageFree(),
+      storageFree: () => this.storageFree_(),
       onBytes: bytes => this.#parts.meter.add('idleFetchedBytes', bytes),
       ...(idle?.onError !== undefined ? { onError: idle.onError } : {}),
       onPreempt: () => this.#parts.meter.add('idlePreempted'),
@@ -119,11 +119,11 @@ export class SessionIdle {
    * holds changes. A no-op when idle prefetch is off; held back while the user saves data.
    */
   prefetch(target: readonly string[] | { readonly topic: string }, options: { readonly priority?: 'idle' | 'explicit' | 'active' } = {}): IdleHandle {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     if (options.priority !== undefined && options.priority !== 'idle' && options.priority !== 'explicit' && options.priority !== 'active') {
       throw new Error('PREFETCH_PRIORITY_INVALID')
     }
-    const idle = this.prefetcher
+    const idle = this.prefetcher_
     if (idle === null) return { cancel: () => {}, onRelease: listener => listener() }
     let hashes: string[]
     let advice: { readonly hotPages: string; readonly table: DerivationTable } | undefined
@@ -148,23 +148,23 @@ export class SessionIdle {
   }
 
   #idleEnqueue(job: IdleJob): void {
-    if (this.#parts.life.closing === null) this.prefetcher?.enqueue(job)
+    if (this.#parts.life.closing_ === null) this.prefetcher_?.enqueue(job)
   }
 
   /** A claimed answer of `binding`'s program came with its claimers' working set: the pages its next resume reads may come while idle. */
-  idleAdvice(binding: BindRegister, table: DerivationTable, hotPages: string): void {
+  idleAdvice_(binding: BindRegister, table: DerivationTable, hotPages: string): void {
     const topic = binding.topics[0]!
-    if (this.prefetcher === null) return
-    if (this.#parts.life.closing !== null) return
+    if (this.prefetcher_ === null) return
+    if (this.#parts.life.closing_ !== null) return
     const prior = this.#recentAdvice.get(topic)
     if (prior?.hotPages === hotPages && prior.table === table) return
     this.#recentAdvice.delete(topic)
     this.#recentAdvice.set(topic, { hotPages, table })
     while (this.#recentAdvice.size > IDLE_TOPICS) this.#recentAdvice.delete(this.#recentAdvice.keys().next().value!)
-    const active = this.#parts.tables.tableTopics(table, binding.domain).some(t => this.#parts.claims.demand.observes(binding.domain, t)) ||
+    const active = this.#parts.tables.tableTopics_(table, binding.domain).some(t => this.#parts.claims.demand.observes(binding.domain, t)) ||
       (this.#parts.interests.mode === 'focused' && binding.topics.some(t => this.#parts.interests.isInterested(t)))
     const priority = active ? 'active' : 'advice'
-    this.prefetcher.enqueue({ key: `advice:${topic}`, priority, run: fetch => table.prefetchAdvised(hotPages, h => fetch(h, { links: false })) }, { replace: true })
+    this.prefetcher_.enqueue({ key: `advice:${topic}`, priority, run: fetch => table.prefetchAdvised(hotPages, h => fetch(h, { links: false })) }, { replace: true })
   }
 
   /**
@@ -172,7 +172,7 @@ export class SessionIdle {
    * closure answers. Its next steps read it, so it is not speculative (it runs with data saver on
    * too), and it stops at the image's size (at most `MAX_IDLE_ALLOWANCE`).
    */
-  idleImage(root: string, memoryBytes: number): void {
+  idleImage_(root: string, memoryBytes: number): void {
     // With its tree's interior nodes: 32 bytes per page and level, under 1/64 of the pages' bytes
     this.#idleEnqueue({
       key: `image:${root}`,
@@ -193,10 +193,10 @@ export class SessionIdle {
     const parts = this.#parts
     this.#processPrefetchLoaded ??= import('./process-prefetch.js').then(({ ProcessPrefetch }) => new ProcessPrefetch({
       get host() { return parts.host.host },
-      blob: (...asked) => parts.content.blobOf(...asked),
-      get closed() { return parts.life.closing !== null },
+      blob: (...asked) => parts.content.blobOf_(...asked),
+      get closed() { return parts.life.closing_ !== null },
       get sandbox() { return parts.modulePrograms?.options.sandbox },
-      hostHolds: hashes => { for (const h of hashes) parts.host.at.holds.add(h) },
+      hostHolds: hashes => { for (const h of hashes) parts.host.at_.holds.add(h) },
       imageNamed: hash => parts.content.imageNamed(hash),
     }))
     this.#processPrefetchLoaded.catch(() => { this.#processPrefetchLoaded = null })
@@ -218,8 +218,8 @@ export class SessionIdle {
     readonly driveDirs?: readonly string[]
     readonly priority?: 'idle' | 'explicit' | 'active'
   }): IdleHandle {
-    this.#parts.life.assertOpen()
-    const idle = this.prefetcher
+    this.#parts.life.assertOpen_()
+    const idle = this.prefetcher_
     const cas = this.#parts.modulePrograms?.options.cas
     const h = CAS_REF_HEX.exec(target.descriptorRef)?.[1]
     if (idle === null || cas === undefined || h === undefined) return { cancel: () => {}, onRelease: listener => listener() }
@@ -244,7 +244,7 @@ export class SessionIdle {
   }
 
   /** A process this replica follows: its descriptor, then its program and package roots (never unused image bodies). */
-  idleProgram(binding: BindRegister, descriptorRef: string): void {
+  idleProgram_(binding: BindRegister, descriptorRef: string): void {
     if (this.#parts.interests.mode === 'focused' && !binding.topics.some(t => this.#parts.interests.isInterested(t))) return
     const cas = this.#parts.modulePrograms?.options.cas
     const h = CAS_REF_HEX.exec(descriptorRef)?.[1]
@@ -276,8 +276,8 @@ export class SessionIdle {
   }
 
   /** The content the latest public entries name, kept per topic (`prefetch({ topic })`) and fetched while idle. */
-  idleRecent(facts: readonly LogEntry[]): void {
-    if (this.prefetcher === null) return
+  idleRecent_(facts: readonly LogEntry[]): void {
+    if (this.prefetcher_ === null) return
     const focused = this.#parts.interests.mode === 'focused'
     for (const entry of facts.slice(-IDLE_RECENT_FACTS)) {
       const declared = entry.content.slice(0, IDLE_REFS_PER_FACT)

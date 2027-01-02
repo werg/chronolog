@@ -126,7 +126,7 @@ export interface LogSessionBranchesAccess {
   provisionalFacts(domain: string): readonly LogEntry[]
   /** Every entry of the domain this device holds and can read, by id. */
   entriesOf(domain: string): ReadonlyMap<string, LogEntry>
-  /** Loads what the folds of these need (`SessionLaws.readyFor`). */
+  /** Loads what the folds of these need (`SessionLaws.readyFor_`). */
   readyFor(entries: readonly LogEntry[]): Promise<void>
   readonly groupKeys: Map<string, Map<string, Uint8Array>>
   readonly host: LogSession['host']

@@ -133,11 +133,11 @@ export interface LogContentStoreParts {
   readonly cas: ContentAddressedStore
   readonly options: Pick<OpenLogApplicationOptions, 'host'>
   readonly life: LogLife
-  readonly boot: Pick<LogBoot, 'needed'>
+  readonly boot: Pick<LogBoot, 'needed_'>
   readonly rights: Pick<LogRights, 'can'>
-  readonly starts: Pick<LogCheckpointStarts, 'installing' | 'reading'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
-  readonly sync: Pick<LogSync, 'caughtUp' | 'running'>
+  readonly starts: Pick<LogCheckpointStarts, 'installing_' | 'reading_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
+  readonly sync: Pick<LogSync, 'caughtUp' | 'running_'>
 }
 
 /** The content of a log for an application: kept on this device and on the service, where what could not be sent waits. */
@@ -148,7 +148,7 @@ export class LogContentStore {
   constructor(parts: LogContentStoreParts) {
     this.#parts = parts
     this.#session = parts.session
-    this.api = this.#makeApi()
+    this.api_ = this.#makeApi()
     parts.session.setPrivateContentBridge({
       get: async ref => {
         const target = ref as unknown as Parameters<LogContent['get']>[0]
@@ -159,7 +159,7 @@ export class LogContentStore {
     })
   }
 
-  readonly api: LogContent
+  readonly api_: LogContent
   /** The store of this device, once it was used first (`store`). */
   #made: ApplicationContent | null = null
   #making: Promise<ApplicationContent> | null = null
@@ -169,10 +169,10 @@ export class LogContentStore {
   #publishError: string | null = null
 
   /** Why content put here last failed to reach the service, while some still waits. */
-  get error(): string | null { return this.#publishError }
+  get error_(): string | null { return this.#publishError }
 
   /** The content store of this device. Its code loads after the session opened, or with its first use. */
-  store(): Promise<ApplicationContent> {
+  store_(): Promise<ApplicationContent> {
     if (this.#making !== null) return this.#making
     if (this.#closed) return Promise.reject(new Error('CONTENT_CLOSED'))
     const making = this.#make().then(content => this.#made = content)
@@ -196,7 +196,7 @@ export class LogContentStore {
         // content, a public checkpoint among it); private content still needs the group's key.
         // While starting from checkpoints the authority is not pulled yet: the group key the boot
         // answer's lockbox gave is what opens a private bundle
-        isReader: pk => this.#parts.rights.can('read', { who: pk }) || this.#parts.starts.reading || session.domains.some(d => domainLabel(d) === 'public'),
+        isReader: pk => this.#parts.rights.can('read', { who: pk }) || this.#parts.starts.reading_ || session.domains.some(d => domainLabel(d) === 'public'),
         currentEpoch: group => {
           const g = group ?? this.#defaultGroup()
           return g === undefined ? null : session.authority?.latest().registers.groups.get(g)?.currentEpoch ?? null
@@ -221,7 +221,7 @@ export class LogContentStore {
 
   /** Directly once it is there: a caller may use its buffer again as soon as `put` returned. */
   #inStore<T>(work: (store: ApplicationContent) => Promise<T>): Promise<T> {
-    return this.#made === null ? this.store().then(work) : work(this.#made)
+    return this.#made === null ? this.store_().then(work) : work(this.#made)
   }
 
   async #publish(root: string): Promise<void> {
@@ -236,17 +236,17 @@ export class LogContentStore {
       const message = error instanceof Error ? error.message : String(error)
       if (this.#publishError === message) return
       this.#publishError = message
-      this.#parts.status.emit()
+      this.#parts.status.emit_()
       return
     }
     if (!this.#parts.life.closed && !this.#unpublished.size && this.#publishError !== null) {
       this.#publishError = null
-      this.#parts.status.emit()
+      this.#parts.status.emit_()
     }
   }
 
   /** What waited (put offline, or refused) goes in few requests, not one per root. */
-  async publishWaiting(): Promise<void> {
+  async publishWaiting_(): Promise<void> {
     const waiting = [...this.#unpublished]
     for (let i = 0; i < waiting.length; i += PUBLISH_ROOTS_PER_REQUEST) {
       const roots = waiting.slice(i, i + PUBLISH_ROOTS_PER_REQUEST)
@@ -263,7 +263,7 @@ export class LogContentStore {
   /** A new device has no state yet that says where the content lies: that comes with the first sync. */
   async #whenNamed<T>(ask: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     try { return await ask() } catch (error) {
-      if ((error as { readonly code?: unknown } | null)?.code !== 'CONTENT_MISSING' || !(this.#parts.boot.needed || this.#parts.sync.running !== null || this.#parts.starts.installing !== null)) throw error
+      if ((error as { readonly code?: unknown } | null)?.code !== 'CONTENT_MISSING' || !(this.#parts.boot.needed_ || this.#parts.sync.running_ !== null || this.#parts.starts.installing_ !== null)) throw error
       await (await import('./private-content.js')).unlessEnded(this.#parts.sync.caughtUp(), [this.#parts.life.signal, ...signal === undefined ? [] : [signal]])
       return ask()
     }
@@ -280,7 +280,7 @@ export class LogContentStore {
       unpin: target => this.#inStore(store => store.unpin(target)),
       isPinned: target => this.#inStore(store => store.isPinned(target)),
       get unpublished() { return count() },
-      store: () => this.store(),
+      store: () => this.store_(),
     }
   }
 
@@ -355,7 +355,7 @@ export class LogContentStore {
     return isPrivateContentReference(target) ? this.#inStore(store => store.has(target)) : (await this.#parts.cas.get(rootOf(target), 'public')) !== null
   }
 
-  async close(): Promise<void> {
+  async close_(): Promise<void> {
     this.#closed = true
     await (await this.#making?.catch(() => null))?.close()
   }

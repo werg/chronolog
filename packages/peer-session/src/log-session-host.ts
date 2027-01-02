@@ -19,13 +19,13 @@ import { REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 
 /** What `SessionHost` uses of the session. */
 export interface SessionHostParts extends Pick<SessionBase, 'genesis' | 'identity' | 'keyOf' | 'logId' | 'meter' | 'now' | 'options' | 'readAt'> {
-  readonly standing: Pick<SessionStanding, 'standAnew'>
-  readonly idle: Pick<SessionIdle, 'idleRequests' | 'reading'>
-  readonly authority: Pick<SessionAuthority, 'view'>
+  readonly standing: Pick<SessionStanding, 'standAnew_'>
+  readonly idle: Pick<SessionIdle, 'idleRequests_' | 'reading_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
   readonly givenUp: Pick<SessionGivenUp, 'heardFrom'>
-  readonly own: Pick<SessionOwnWrites, 'noteAway'>
-  readonly domains: Pick<SessionDomains, 'specOf'>
-  readonly life: Pick<SessionLife, 'assertOpen' | 'closing'>
+  readonly own: Pick<SessionOwnWrites, 'noteAway_'>
+  readonly domains: Pick<SessionDomains, 'specOf_'>
+  readonly life: Pick<SessionLife, 'assertOpen_' | 'closing_'>
 }
 
 /** The host in use: where it is, whether it is reached, its clock, and how a request to it is signed. */
@@ -34,30 +34,30 @@ export class SessionHost {
 
   constructor(parts: SessionHostParts) {
     this.#parts = parts
-    this.firstHost = parts.options.host ?? null
-    const host = parts.readAt ?? this.firstHost
-    this.at = new AtHost(host === null ? null : this.metered(host), false, () => this.#hostWatch)
+    this.firstHost_ = parts.options.host ?? null
+    const host = parts.readAt ?? this.firstHost_
+    this.at_ = new AtHost(host === null ? null : this.metered_(host), false, () => this.#hostWatch)
   }
 
   /** The service this session syncs with. */
   get host(): LogServiceApi | null {
-    return this.at.api
+    return this.at_.api
   }
 
   /** The host in use, and what this device knows of it. */
-  at: AtHost
+  at_: AtHost
   /** The host the log was opened at. */
-  readonly firstHost: LogServiceApi | null
+  readonly firstHost_: LogServiceApi | null
 
   /** What a host is to this session, which counts what it costs (`costs()`). */
-  readonly metered = (host: LogServiceApi): LogServiceApi => meteredHost(host, this.#parts.meter, request => {
-    if (request !== undefined && this.#parts.idle.idleRequests.has(request)) return undefined
-    return this.#parts.idle.reading()
+  readonly metered_ = (host: LogServiceApi): LogServiceApi => meteredHost(host, this.#parts.meter, request => {
+    if (request !== undefined && this.#parts.idle.idleRequests_.has(request)) return undefined
+    return this.#parts.idle.reading_()
   })
 
   /** The addresses of the hosts that keep all of the log, in the order its authority lists them (`hosts`); none where it has only the one it was opened at. */
   get hosts(): readonly string[] {
-    return (this.#parts.authority.view?.latest().registers.hosts ?? []).flatMap(h => (h.keeps === 'all' ? [h.address] : []))
+    return (this.#parts.authority.view_?.latest().registers.hosts ?? []).flatMap(h => (h.keeps === 'all' ? [h.address] : []))
   }
 
   /**
@@ -65,46 +65,46 @@ export class SessionHost {
    * compares all that it has with what that host has, in one request, and each gets what it lacks (`meetHost`).
    */
   useHost(host: LogServiceApi): void {
-    this.#parts.life.assertOpen()
-    this.at.leave()
-    this.at = new AtHost(this.metered(host), true, () => this.#hostWatch)
-    this.#parts.standing.standAnew()
+    this.#parts.life.assertOpen_()
+    this.at_.leave()
+    this.at_ = new AtHost(this.metered_(host), true, () => this.#hostWatch)
+    this.#parts.standing.standAnew_()
   }
 
   /** Go no further with the host in use, which keeps silent: what waits for it fails. */
-  leaveHost(): void { this.at.leave() }
+  leaveHost(): void { this.at_.leave() }
 
   #hostWatch: HostWatch | null = null
   /** Tell `watch` of calls that wait long. What takes this device's copy to another host is loaded now: the one that keeps silent then may be the one it comes from. */
   watchHost(watch: HostWatch): void {
     this.#hostWatch = watch
-    this.at.watched()
+    this.at_.watched()
     void recovery()
   }
 
   /** `ServiceCursor.host` of what is read now. */
-  get otherHost(): { readonly host?: string } {
+  get otherHost_(): { readonly host?: string } {
     const url = this.host?.url
-    return url === undefined || url === this.firstHost?.url ? {} : { host: url }
+    return url === undefined || url === this.firstHost_?.url ? {} : { host: url }
   }
 
   online = true
 
   setOnline(online: boolean): void {
-    if (online && !this.online) this.#parts.own.noteAway(this.#parts.now())
+    if (online && !this.online) this.#parts.own.noteAway_(this.#parts.now())
     this.online = online
   }
 
   get lastBootResponse(): BootResponse | null {
-    return this.at.lastBoot
+    return this.at_.lastBoot
   }
 
   /** Relay a signed signal frame on the signal stream (the frame authenticates it: no request signature). */
   async relaySignalFrame(frame: Uint8Array, to: string | null = null, withKey = false): Promise<{ readonly ring: string; readonly seq: number }> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     if (!this.host) throw new Error('SESSION_NO_HOST')
     if (this.host.relaySignalFrame === undefined) throw new Error('SIGNALS_UNAVAILABLE: this connection carries no signals')
-    return this.withHostClock(() => this.host!.relaySignalFrame!(this.#parts.logId, frame, to, withKey ? wholeKeys([this.#parts.identity.id], this.#parts.keyOf) : []))
+    return this.withHostClock_(() => this.host!.relaySignalFrame!(this.#parts.logId, frame, to, withKey ? wholeKeys([this.#parts.identity.id], this.#parts.keyOf) : []))
   }
 
   /** Whether the service connection carries signals (a stream to hear and send them on; see `LogServiceApi.watchSignals`). */
@@ -117,13 +117,13 @@ export class SessionHost {
     onSignals: (batch: { readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }) => void,
     signal: AbortSignal,
   ): Promise<void> {
-    if (this.#parts.life.closing !== null) return Promise.reject(sessionClosed())
+    if (this.#parts.life.closing_ !== null) return Promise.reject(sessionClosed())
     if (this.host?.watchSignals === undefined) return Promise.reject(new Error('SIGNAL_WATCH_UNAVAILABLE'))
-    return this.withHostClock(() => this.host!.watchSignals!(this.request('signal_poll', this.#parts.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal))
+    return this.withHostClock_(() => this.host!.watchSignals!(this.request_('signal_poll', this.#parts.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal))
   }
 
-  hostNow(): number {
-    return this.#parts.now() + this.at.skewMs
+  hostNow_(): number {
+    return this.#parts.now() + this.at_.skewMs
   }
 
   /** This device's clock (what it authors with and dates expiries by; no service clock is trusted). */
@@ -136,7 +136,7 @@ export class SessionHost {
    * requests the service finds stale: then take the service's time once and run it again (it signs
    * anew, with a fresh nonce). Every signed request to this session's service goes through here.
    */
-  async withHostClock<T>(call: () => Promise<T>): Promise<T> {
+  async withHostClock_<T>(call: () => Promise<T>): Promise<T> {
     try {
       const answer = await call()
       this.#parts.givenUp.heardFrom()
@@ -145,34 +145,34 @@ export class SessionHost {
       const at = err instanceof Error ? /\b(?:SIGNAL_)?REQUEST_STALE:(\d+)/u.exec(err.message)?.[1] : undefined
       if (at === undefined) throw err
       // The refusal tells the service's time: signed anew by that, once
-      this.at.skewMs = Number(at) - this.#parts.now()
-      this.at.reading = null
+      this.at_.skewMs = Number(at) - this.#parts.now()
+      this.at_.reading = null
       return call()
     }
   }
 
   /** Learn the service's clock (after a request was refused as stale). */
-  async syncClock(): Promise<void> {
+  async syncClock_(): Promise<void> {
     if (!this.host) return
     const sentAt = this.#parts.now()
     const info = await this.host.info()
-    this.at.skewMs = info.nowMs - Math.round((sentAt + this.#parts.now()) / 2)
+    this.at_.skewMs = info.nowMs - Math.round((sentAt + this.#parts.now()) / 2)
   }
 
   /** Who asks for `domain`, where not anybody may read it (`isOpen`). */
   reader(domain: string): LogReader {
-    return (domain === AUTHORITY_DOMAIN ? isOpen(this.#parts.genesis) : domainLabel(this.#parts.domains.specOf(domain)) === 'public') ? {} : { reader: this.readRequest() }
+    return (domain === AUTHORITY_DOMAIN ? isOpen(this.#parts.genesis) : domainLabel(this.#parts.domains.specOf_(domain)) === 'public') ? {} : { reader: this.readRequest_() }
   }
 
   /** What this device reads the log with, signed anew a little before the service would refuse it. */
-  readRequest(): SignedHostRequest<null> {
-    const age = this.hostNow() - (this.at.reading?.issuedAtMs ?? 0)
-    if (this.at.reading === null || this.at.reading.to !== this.host?.address || age < 0 || age >= REQUEST_FRESHNESS_MS * 0.9) this.at.reading = this.request('read', this.#parts.logId, null)
-    return this.at.reading
+  readRequest_(): SignedHostRequest<null> {
+    const age = this.hostNow_() - (this.at_.reading?.issuedAtMs ?? 0)
+    if (this.at_.reading === null || this.at_.reading.to !== this.host?.address || age < 0 || age >= REQUEST_FRESHNESS_MS * 0.9) this.at_.reading = this.request_('read', this.#parts.logId, null)
+    return this.at_.reading
   }
 
-  request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B> {
-    return signHostRequest({ action, to: this.host!.address, logId, body, issuedAtMs: this.hostNow(), signer: this.#parts.identity })
+  request_<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B> {
+    return signHostRequest({ action, to: this.host!.address, logId, body, issuedAtMs: this.hostNow_(), signer: this.#parts.identity })
   }
 }
 

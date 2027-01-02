@@ -25,10 +25,10 @@ export interface SessionLawsParts extends Pick<SessionBase, 'identity' | 'keyOf'
   readonly content: Pick<SessionContent, 'fetchContent'>
   readonly publishing: Pick<SessionPublishing, 'publishContent'>
   readonly changes: Pick<SessionChanges, 'submitAuthority'>
-  readonly authority: Pick<SessionAuthority, 'view'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
   readonly judging: Pick<SessionJudging, 'passKeys'>
-  readonly lanes: Pick<SessionBatchLanes, 'laneRuntime' | 'ordersCode' | 'readyOrders'>
-  readonly life: Pick<SessionLife, 'assertOpen'>
+  readonly lanes: Pick<SessionBatchLanes, 'laneRuntime_' | 'ordersCode_' | 'readyOrders_'>
+  readonly life: Pick<SessionLife, 'assertOpen_'>
 }
 
 /** Laws and what is shown to satisfy them, and the checks that entries need loaded before they are judged. */
@@ -41,28 +41,28 @@ export class SessionLaws {
 
   /** Who checks the laws that are asked at `at`, and how many of them may lie (`law_policy`): what is said there or at the nearest place above. Null: nobody. */
   lawPolicy(at: Place = '/'): LawPolicy | null {
-    this.#parts.life.assertOpen()
-    const registers = this.#parts.authority.view?.latest().registers
+    this.#parts.life.assertOpen_()
+    const registers = this.#parts.authority.view_?.latest().registers
     return registers === undefined ? null : lawPolicyAt(registers, at)
   }
 
   /** The `ShownRecord` for `(program, law)`, or null if never shown. */
   shownLaw(program: string, law: string): ShownRecord | null {
-    this.#parts.life.assertOpen()
-    return this.#parts.authority.view?.latest().registers.shown.get(shownId(program, law)) ?? null
+    this.#parts.life.assertOpen_()
+    return this.#parts.authority.view_?.latest().registers.shown.get(shownId(program, law)) ?? null
   }
 
   /** Whether `program` is currently shown to keep `law`, accounting for convictions and transitive lemmas. */
   isLawShown(program: string, law: string): boolean {
-    this.#parts.life.assertOpen()
-    const shown = this.#parts.authority.view?.latest().registers.shown
+    this.#parts.life.assertOpen_()
+    const shown = this.#parts.authority.view_?.latest().registers.shown
     return shown !== undefined && lawShownIn(shown, program, law)
   }
 
   /** Enumerate authority `shown` law rows, optionally filtered by `program`, `law`, and/or `standingOnly`. */
   shownLaws(filter: { readonly program?: string; readonly law?: string; readonly standingOnly?: boolean } = {}): readonly ShownRecord[] {
-    this.#parts.life.assertOpen()
-    const shown = this.#parts.authority.view?.latest().registers.shown
+    this.#parts.life.assertOpen_()
+    const shown = this.#parts.authority.view_?.latest().registers.shown
     if (shown === undefined) return []
     const out: ShownRecord[] = []
     for (const record of shown.values()) {
@@ -76,8 +76,8 @@ export class SessionLaws {
 
   /** Enumerate phase-1 anti-copying commitments (`law_commit`), optionally filtered by `(program, law)`. */
   lawCommits(filter: { readonly program?: string; readonly law?: string } = {}): readonly { readonly shownKey: string; readonly checker: string; readonly commit: string }[] {
-    this.#parts.life.assertOpen()
-    const commits = this.#parts.authority.view?.latest().registers.lawCommits
+    this.#parts.life.assertOpen_()
+    const commits = this.#parts.authority.view_?.latest().registers.lawCommits
     if (commits === undefined) return []
     const wantKey = filter.program !== undefined && filter.law !== undefined ? shownId(filter.program, filter.law) : undefined
     const out: { readonly shownKey: string; readonly checker: string; readonly commit: string }[] = []
@@ -143,7 +143,7 @@ export class SessionLaws {
         },
     options?: SubmitAuthorityOptions,
   ): Promise<ShownRecord> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     let output = params.by === 'claims' ? params.output : undefined, bound: string | undefined
     if (params.by === 'proof') {
       const cas = this.#parts.modulePrograms?.options.cas
@@ -219,36 +219,36 @@ export class SessionLaws {
     },
     options?: SubmitAuthorityOptions,
   ): Promise<ShownRecord> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const res = await this.#parts.changes.submitAuthority([{ relation: 'law_convict', ...params }], options)
     if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? res.reason : ''}`), { code: res.code })
     return this.shownLaw(params.program, params.law)!
   }
 
   /** Judges what an entry brings of other logs (docs/SHOWN.md). Most pages have none, so its code comes with the first such entry (`readyFor`). */
-  shownCheck: AuthorityCheck | null = null
-  readonly sources: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: (...said) => this.#checkSources().source(...said), seated: (...given) => this.#checkSources().seated(...given) }
+  shownCheck_: AuthorityCheck | null = null
+  readonly sources_: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: (...said) => this.#checkSources().source(...said), seated: (...given) => this.#checkSources().seated(...given) }
   #checkSources(): ShownCheck {
-    if (this.shownCheck === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_NOT_LOADED' })
-    return this.shownCheck
+    if (this.shownCheck_ === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_NOT_LOADED' })
+    return this.shownCheck_
   }
 
   /** What this device itself is about to write of another log. */
-  takeShown(shown: ShownWithKeys | undefined, says: LogEntry['says'] = []): Promise<void> {
+  takeShown_(shown: ShownWithKeys | undefined, says: LogEntry['says'] = []): Promise<void> {
     if (shown !== undefined) this.#parts.judging.passKeys(shown.keys)
-    return this.readyFor([{ shown: shown?.rows ?? [], says }])
+    return this.readyFor_([{ shown: shown?.rows ?? [], says }])
   }
 
   /** Lazily loaded Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`), null until an entry carries a `proof: ['zk', ...]` part. */
-  zkRuntime: ZkSeatRuntime | null = null
+  zkRuntime_: ZkSeatRuntime | null = null
   /** What each `law_show` (`by: 'proof'`) of the log came to, by `lawProofKey`. All stay: a fold of the rules that lacked one would wait for it, and it can't ask. */
   readonly #lawProofCache = new Map<string, Exclude<LawProofCheckResult, string>>()
 
   async #ensureLawProofCheck(): Promise<void> {
-    if (this.shownCheck === null) this.shownCheck = (await import('./shown-check.js')).shownCheck(this.#parts.keyOf)
-    if (this.shownCheck.lawProof === undefined) {
-      this.shownCheck = {
-        ...this.shownCheck,
+    if (this.shownCheck_ === null) this.shownCheck_ = (await import('./shown-check.js')).shownCheck(this.#parts.keyOf)
+    if (this.shownCheck_.lawProof === undefined) {
+      this.shownCheck_ = {
+        ...this.shownCheck_,
         // A session opened without `modules` (e.g. a host keyring) has no CAS and runs no topic programs;
         // treat proof checks as sealed there so authority folds don't stall on LAW_PROOF_PENDING.
         lawProof: input => this.#lawProofCache.get(lawProofKey(input)) ?? (this.#parts.modulePrograms === null ? 'sealed' : 'pending'),
@@ -257,12 +257,12 @@ export class SessionLaws {
   }
 
   /** Before these are folded, onto such registers: the code that judges them is here, which a fold can't wait for. */
-  async readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[], registers?: FoldsOnto): Promise<void> {
-    if (this.#parts.lanes.laneRuntime === null && (this.#parts.lanes.ordersCode !== null || entries.some(setsOrder) || (registers !== undefined && holdsOrder(registers)))) await this.#parts.lanes.readyOrders()
-    const decides = this.shownCheck?.decides === undefined && ((registers !== undefined && needsMore(registers)) || entries.some(setsMore))
+  async readyFor_(entries: readonly Pick<LogEntry, 'shown' | 'says'>[], registers?: FoldsOnto): Promise<void> {
+    if (this.#parts.lanes.laneRuntime_ === null && (this.#parts.lanes.ordersCode_ !== null || entries.some(setsOrder) || (registers !== undefined && holdsOrder(registers)))) await this.#parts.lanes.readyOrders_()
+    const decides = this.shownCheck_?.decides === undefined && ((registers !== undefined && needsMore(registers)) || entries.some(setsMore))
     const provingLaw = entries.some(needsLawProof)
-    if (this.shownCheck === null && (decides || provingLaw || entries.some(needsSources))) this.shownCheck = (await import('./shown-check.js')).shownCheck(this.#parts.keyOf)
-    if (decides) this.shownCheck = { ...this.shownCheck!, decides: await import('./authority-decides.js') }
+    if (this.shownCheck_ === null && (decides || provingLaw || entries.some(needsSources))) this.shownCheck_ = (await import('./shown-check.js')).shownCheck(this.#parts.keyOf)
+    if (decides) this.shownCheck_ = { ...this.shownCheck_!, decides: await import('./authority-decides.js') }
     if (provingLaw) {
       await this.#ensureLawProofCheck()
       const cas = this.#parts.modulePrograms?.options.cas
@@ -285,8 +285,8 @@ export class SessionLaws {
         }
       }
     }
-    if (this.zkRuntime === null && entries.some(e => e.shown.some(s => isZkShownProof(s.proof)))) {
-      this.zkRuntime = await (await import('@chronolog/zk-seat')).loadZkSeat()
+    if (this.zkRuntime_ === null && entries.some(e => e.shown.some(s => isZkShownProof(s.proof)))) {
+      this.zkRuntime_ = await (await import('@chronolog/zk-seat')).loadZkSeat()
     }
     if (entries.some(e => e.shown.length > 0)) {
       await preloadStateTree()

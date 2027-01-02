@@ -135,32 +135,32 @@ export function applicationParts(base: ApplicationBase): ApplicationParts {
 /** What the log session says, to the parts it concerns. Returns how to stop. */
 export function applicationEvents(parts: ApplicationParts): () => void {
   const { session, life, sync, views, operations, writes, drafts, delivery, status, entering, voting, removals } = parts
-  const emit = (): void => { if (!life.closed) status.emit() }
-  session.renewChanges = () => removals.renewChanges()
+  const emit = (): void => { if (!life.closed) status.emit_() }
+  session.renewChanges = () => removals.renewChanges_()
   const stops = [
     session.onChange((domains, source) => {
-      sync.stateMoved()
-      views.changed(domains, source)
-      drafts.moved()
-      operations.wakeFinal()
-      operations.wakeFolded()
-      writes.recheckSoon()
+      sync.stateMoved_()
+      views.changed_(domains, source)
+      drafts.moved_()
+      operations.wakeFinal_()
+      operations.wakeFolded_()
+      writes.recheckSoon_()
       // What became final of the authority may refuse a member this device already gave a key
-      if (domains.includes(AUTHORITY_DOMAIN)) delivery.lookAtKeys()
+      if (domains.includes(AUTHORITY_DOMAIN)) delivery.lookAtKeys_()
     }),
     // Authority a link brought, and keys a link handed over, take effect here at once: no sync.
     // Whichever way either came, this device may owe somebody a key now
     session.onPeerFacts(event => {
-      voting.entriesCame()
+      voting.entriesCame_()
       if (event.domain !== AUTHORITY_DOMAIN || life.closed) return
       // Also when something other than this session's own sync pulled it (`LogSession.syncWithHost`). A
       // join says it with its sync: said before, it opens the signal stream, whose catch-up the
       // join's sync would find under way and wait for before it starts its own
-      if (event.source === 'peer' || (sync.running === null && entering.joinsUnderWay === 0)) status.emit()
-      delivery.lookAtKeys(event.source === 'peer', event.source === 'author' || event.copies.some(copy => session.isOwnEntry(event.domain, copy)))
+      if (event.source === 'peer' || (sync.running_ === null && entering.joinsUnderWay_ === 0)) status.emit_()
+      delivery.lookAtKeys_(event.source === 'peer', event.source === 'author' || event.copies.some(copy => session.isOwnEntry(event.domain, copy)))
     }),
-    session.onPeerKeys(() => { status.emit(); delivery.lookAtKeys() }),
-    session.onGivenUp(entries => { void writes.followGivenUp(entries).catch(() => undefined) }),
+    session.onPeerKeys(() => { status.emit_(); delivery.lookAtKeys_() }),
+    session.onGivenUp(entries => { void writes.followGivenUp_(entries).catch(() => undefined) }),
     // A wrong root shows in the status at once, not at the next sync
     session.onWrongRoot(emit),
     session.onUnsavedFold(emit),

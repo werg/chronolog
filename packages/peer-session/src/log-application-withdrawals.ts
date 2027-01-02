@@ -13,9 +13,9 @@ export interface LogWithdrawalsParts {
   readonly app: LogApplicationSession
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
-  readonly authority: Pick<LogAuthorityWriter, 'say'>
-  readonly publishing: Pick<LogCheckpointPublishing, 'signsStates' | 'tryPublish'>
-  readonly settings: Pick<LogPageSettings, 'allReplay'>
+  readonly authority: Pick<LogAuthorityWriter, 'say_'>
+  readonly publishing: Pick<LogCheckpointPublishing, 'signsStates_' | 'tryPublish_'>
+  readonly settings: Pick<LogPageSettings, 'allReplay_'>
 }
 
 /** Taking back and hiding what was written. */
@@ -45,7 +45,7 @@ export class LogWithdrawals {
       const { domain, ids } = await this.#locateFact(id, options.topic)
       for (const each of ids) byDomain.set(domain, (byDomain.get(domain) ?? new Set()).add(each))
     }
-    for (const [domain, ids] of byDomain) await this.forget(domain, [...ids])
+    for (const [domain, ids] of byDomain) await this.forget_(domain, [...ids])
   }
 
   /**
@@ -71,18 +71,18 @@ export class LogWithdrawals {
       batches.set(key, batch)
     }
     for (const domain of new Set([...batches.values()].map(b => b.domain))) {
-      if (this.#parts.publishing.signsStates() && !this.#parts.settings.allReplay()) await this.#parts.publishing.tryPublish(domain)
+      if (this.#parts.publishing.signsStates_() && !this.#parts.settings.allReplay_()) await this.#parts.publishing.tryPublish_(domain)
     }
-    for (const { domain, height, ids } of batches.values()) await this.forget(domain, [...ids], height)
+    for (const { domain, height, ids } of batches.values()) await this.forget_(domain, [...ids], height)
   }
 
   /** One `withdraw` (`hide` with a height) for each `MAX_WITHDRAW_FACTS` of `ids`. */
-  async forget(domain: string, ids: readonly string[], height?: number): Promise<void> {
+  async forget_(domain: string, ids: readonly string[], height?: number): Promise<void> {
     const sorted = [...ids].sort()
     for (let i = 0; i < sorted.length; i += MAX_WITHDRAW_FACTS) {
       const some = sorted.slice(i, i + MAX_WITHDRAW_FACTS)
       const sealings = height === undefined ? this.#session.withdrawnSealings(domain, some) : [], requests = height === undefined ? await this.#session.withdrawnRequests(domain, some) : []
-      await this.#parts.authority.say([height === undefined ? { relation: 'withdraw', domain, factIds: some, ...(sealings.length > 0 ? { sealings } : {}), ...(requests.length > 0 ? { requests } : {}) } : { relation: 'hide', domain, height, factIds: some }])
+      await this.#parts.authority.say_([height === undefined ? { relation: 'withdraw', domain, factIds: some, ...(sealings.length > 0 ? { sealings } : {}), ...(requests.length > 0 ? { requests } : {}) } : { relation: 'hide', domain, height, factIds: some }])
     }
   }
 
