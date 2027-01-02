@@ -23,7 +23,7 @@ const NEEDS: Readonly<Record<string, Readonly<Record<string, string | null>>>> =
   'chronolog/vfs default': { assertReads: null, mkdir: null, writeFile: null, writeRange: null, append: null, truncate: null, writeTree: null, symlink: null, chmod: null, utimes: null, move: null, delete: null, resolveConflict: null, applyFrom: null },
   'chronolog/proc-tree default': { spawn: null, step: null, deliver: null, resize: null, signal: null, fork: null, setPermissions: null },
   'chronolog/source sourceRepo': { push: null, deleteRef: null, setDefaultBranch: 'bind', setMirror: null, applyFrom: null },
-  'chronolog/builders attestedBuilders': { configure: 'bind', addBuilder: 'bind', removeBuilder: 'bind', claim: null, challenge: null, vote: null, reopen: null, fault: 'bind', pardon: 'bind' },
+  'chronolog/builders attestedBuilders': { configure: 'bind', addBuilder: 'bind', removeBuilder: 'bind', claim: null, challenge: null, vote: null, reopen: null, fault: 'bind', pardon: 'bind', serve: null, request: null, refuse: null, open: null, missing: null, show: null },
   'chronolog/registry packageRegistry': { publish: null, attest: null, revoke: null, applyFrom: null },
   'chronolog/registry packageRegistryComponent': { publish: null, attest: null, revoke: null, applyFrom: null },
   'chronolog/release-channel releaseChannel': { configure: null, recordBuild: null, recordAudit: null, stage: 'bind', approve: 'bind', publishAdvisory: 'bind', yank: 'bind' },

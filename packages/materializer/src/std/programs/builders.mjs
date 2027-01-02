@@ -1,23 +1,29 @@
 import { canonicalJson, sha256 } from 'chronolog:crypto';
+import { decide, fewest, readDecidingRule } from '../../../../authority/src/deciding.ts';
+import { LEAST_VOICES, settles, voteRefusal } from '../../../../derivations/src/execution-rules.ts';
 import { KEY_ID, idList } from './shared/key-id.mjs';
 import { adminWord, withAdminWord } from './shared/holds.mjs';
+import { WINDOW_MS, claimRun, described, forgetDispute, isSaid, missing, open, refuse, request, requestAt, requestsAt, serve, show } from './shared/execution.mjs';
 
 /**
  * `chronolog/builders`: derivation governance for a log (`$builders`).
  *
  * - Policy: `builders`, `auditors`, `verifiers`, `threshold`, `requireAudit`,
- *   `requireVerifiable: { publications }`, `quorum` (>= 2),
+ *   `requireVerifiable: { publications }`, `verdict` (how many verifiers have to agree, as
+ *   `authority/src/deciding.ts` reads a rule, and under `kinds` another one for claims of a kind; never fewer than two),
  *   `sanctions: { onRefuted, onFalseChallenge }` (`'distrust' | 'revoke-role'`),
- *   `maxOpenChallenges` (per challenger). Whoever may `bind` changes it (`configure`; `addBuilder` / `removeBuilder` with an
+ *   `maxOpenChallenges` (per challenger), `executionWindowMs`. Whoever may `bind` changes it (`configure`; `addBuilder` / `removeBuilder` with an
  *   `id`). Everybody is named by the id of their key.
  * - Who claims, challenges, votes and reopens writes here as a member. The config can let guests do it too (`guests: true`).
  * - `claim` is its author's word that a derivation has an output. Nothing is signed besides the command. One that is wrong can be
  *   challenged for as long as it stands: its author can't take it back, and only their claims of over 30 days ago make room for new ones.
  * - Whoever re-derived a claim and got another output posts `challenge`. Eligible verifiers (builders, auditors,
  *   verifiers, whoever may `bind`; never the claim's author or the challenger; never a distrusted one) re-derive
- *   outside consensus, and each says with `vote` what they got. The first output `quorum` of them agree on
- *   resolves the challenge: every party whose output differs is sanctioned (the claim's author, a false
+ *   outside consensus, and each says with `vote` what they got. The first output that enough of them agree on
+ *   resolves the challenge (`basis: 'claimed'`: it is their word, and nobody has proved it): every party whose output differs is sanctioned (the claim's author, a false
  *   challenger, a dissenting verifier). No single key, whatever its rights, can resolve a challenge alone.
+ * - Somebody else's run: a member offers to run things (`serve`), another asks them (`request`), and they answer with a claim of kind `execution` or
+ *   with `refuse`. `open`, `missing` and `show` are about its sealed input and its output. All of it is in `shared/execution.mjs`.
  * - `distrusted` signers are ignored for every later claim on the log, by this module (builds,
  *   publications, challenges, votes) and by clients (snapshots, checkpoints, claims).
  *
@@ -26,6 +32,7 @@ import { adminWord, withAdminWord } from './shared/holds.mjs';
 
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const DERIVATION_KINDS = ['build', 'publication'];
+const CLAIM_KINDS = [...DERIVATION_KINDS, 'execution'];
 const SANCTIONS = ['distrust', 'revoke-role'];
 const MAX_RESOLVED = 256;
 const MAX_VOTES = 64;
@@ -41,23 +48,27 @@ const barred = (ctx, tx) => (tx.guest !== undefined && ctx.config?.guests !== tr
 
 const own = (of, key) => typeof key === 'string' && Object.prototype.hasOwnProperty.call(of, key);
 const isRuntime = v => typeof v === 'string' && v.length > 0 && v.length <= 256;
+/** What a derivation gave: a content, or of an execution the 40 bytes of its result and units. */
+const isOutput = (kind, v) => (kind === 'execution' ? isSaid(v) : typeof v === 'string' && CAS_REF.test(v));
+
+const isWindow = v => Number.isSafeInteger(v) && v >= WINDOW_MS.least && v <= WINDOW_MS.most;
 
 /** What `author` says, by a name of its own: the same words of two people are two claims. */
 const claimIdOf = ({ signer, kind, drvRef, outputRef, runtime }) => sha256('chronolog/claim/v2:' + canonicalJson([signer, kind, drvRef, outputRef, runtime]));
 
-function claim(cur, input, tx) {
+function claim(cur, input, tx, ctx) {
   if (isDistrusted(cur, tx.author)) return { ok: false, code: 'signer_distrusted' };
   const { kind, drvRef, outputRef, runtime } = input;
-  if (!DERIVATION_KINDS.includes(kind) || typeof drvRef !== 'string' || !CAS_REF.test(drvRef) || typeof outputRef !== 'string' || !CAS_REF.test(outputRef) || !isRuntime(runtime)) {
-    return { ok: false, code: 'invalid_claim' };
-  }
+  if (!isRuntime(runtime)) return { ok: false, code: 'invalid_claim' };
+  if (kind === 'execution') return claimRun(cur, input, tx, ctx, claimIdOf);
+  if (!DERIVATION_KINDS.includes(kind) || typeof drvRef !== 'string' || !CAS_REF.test(drvRef) || !isOutput(kind, outputRef)) return { ok: false, code: 'invalid_claim' };
   const said = { signer: tx.author, kind, drvRef, outputRef, runtime };
   const id = claimIdOf(said);
   if (own(cur.claims, id)) return { ok: true, state: cur };
   // Not before any other claim here: who dates one back can't have it make room the sooner
   const atMs = Object.values(cur.claims).reduce((at, c) => Math.max(at, c.atMs), tx.authorTimestampMs);
   const claims = { ...cur.claims, [id]: { ...said, atMs, opId: tx.opId } };
-  const mine = Object.keys(claims).filter(k => claims[k].signer === tx.author);
+  const mine = Object.keys(claims).filter(k => claims[k].signer === tx.author && claims[k].kind !== 'execution');
   if (mine.length > MAX_CLAIMS_EACH) {
     const oldest = mine.sort((a, b) => claims[a].atMs - claims[b].atMs || (a < b ? -1 : 1))[0];
     if (atMs - claims[oldest].atMs < CLAIM_STANDS_MS) return { ok: false, code: 'claim_limit' };
@@ -65,6 +76,28 @@ function claim(cur, input, tx) {
   }
   return { ok: true, state: { ...cur, claims }, events: [{ topic: '$builders.claimed', payload: { claim: id, ...said } }] };
 }
+
+/**
+ * How many verifiers settle a dispute, in the only form it has, or null: `{ need }`, and under `kinds` the same for claims of a kind. Each rule by itself
+ * asks for two or more. No `voteMs`: nothing here counts by itself once a time is over.
+ */
+function readVerdict(v) {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return null;
+  const { kinds, ...usual } = v, listed = kinds === undefined ? {} : kinds;
+  if (listed === null || typeof listed !== 'object' || Array.isArray(listed)) return null;
+  const rules = [usual, ...Object.values(listed)].map(readDecidingRule);
+  if (!Object.keys(listed).every(kind => CLAIM_KINDS.includes(kind))) return null;
+  if (!rules.every(rule => rule !== null && rule.voteMs === undefined && (typeof rule.need !== 'number' || (rule.need >= LEAST_VOICES && rule.need <= MAX_VOTES)))) return null;
+  const names = Object.keys(listed);
+  return { ...rules[0], ...(names.length === 0 ? {} : { kinds: Object.fromEntries(names.map((kind, i) => [kind, rules[i + 1]])) }) };
+}
+/** Who is named to verify, each once. Whoever may `bind` can vote too, and is in no list. */
+const listedIn = cfg => [...new Set([...cfg.builders, ...cfg.auditors, ...cfg.verifiers])];
+/** Whether each rule takes at least two of so many, and no more than can vote. */
+const enoughIn = (verdict, listed) => [verdict, ...Object.values(verdict.kinds ?? {})].every(rule => {
+  const few = fewest(rule, Math.max(listed, LEAST_VOICES));
+  return few >= LEAST_VOICES && few <= MAX_VOTES;
+});
 
 function normalize(state) {
   const s = state && typeof state === 'object' && !Array.isArray(state) ? state : {};
@@ -77,12 +110,15 @@ function normalize(state) {
     threshold: typeof s.threshold === 'number' && s.threshold >= 1 ? Math.floor(s.threshold) : 1,
     requireAudit: Boolean(s.requireAudit),
     requireVerifiable: { publications: rv.publications === true },
-    quorum: Number.isSafeInteger(s.quorum) && s.quorum >= 2 ? s.quorum : 2,
+    verdict: readVerdict(s.verdict) ?? { need: LEAST_VOICES },
     sanctions: {
       onRefuted: SANCTIONS.includes(sanctions.onRefuted) ? sanctions.onRefuted : 'distrust',
       onFalseChallenge: SANCTIONS.includes(sanctions.onFalseChallenge) ? sanctions.onFalseChallenge : 'distrust',
     },
     maxOpenChallenges: Number.isSafeInteger(s.maxOpenChallenges) && s.maxOpenChallenges >= 1 ? s.maxOpenChallenges : 8,
+    executionWindowMs: isWindow(s.executionWindowMs) ? s.executionWindowMs : WINDOW_MS.usual,
+    executors: s.executors && typeof s.executors === 'object' && !Array.isArray(s.executors) ? s.executors : {},
+    requests: s.requests && typeof s.requests === 'object' && !Array.isArray(s.requests) ? s.requests : {},
     claims: s.claims && typeof s.claims === 'object' && !Array.isArray(s.claims) ? s.claims : {},
     challenges: s.challenges && typeof s.challenges === 'object' && !Array.isArray(s.challenges) ? s.challenges : {},
     distrusted: s.distrusted && typeof s.distrusted === 'object' && !Array.isArray(s.distrusted) ? s.distrusted : {},
@@ -112,10 +148,15 @@ function configure(cur, input) {
     if (!rv || typeof rv !== 'object' || Array.isArray(rv)) return null;
     next.requireVerifiable = { publications: typeof rv.publications === 'boolean' ? rv.publications : cur.requireVerifiable.publications };
   }
-  if (input.quorum !== undefined) {
-    // Never fewer than two independent verifiers: no single key resolves a challenge.
-    if (!Number.isSafeInteger(input.quorum) || input.quorum < 2 || input.quorum > MAX_VOTES) return null;
-    next.quorum = input.quorum;
+  if (input.verdict !== undefined) {
+    // Never fewer than two independent verifiers: no single key resolves a challenge
+    const verdict = readVerdict(input.verdict);
+    if (verdict === null || !enoughIn(verdict, listedIn(next).length)) return null;
+    next.verdict = verdict;
+  }
+  if (input.executionWindowMs !== undefined) {
+    if (!isWindow(input.executionWindowMs)) return null;
+    next.executionWindowMs = input.executionWindowMs;
   }
   if (input.sanctions !== undefined) {
     const s = input.sanctions;
@@ -180,12 +221,16 @@ function liftVerdict(next, events, c, why, tx) {
   for (const s of (Array.isArray(c.sanctioned) ? c.sanctioned : [])) lift(next, events, s.signer, c.id, why, tx);
 }
 
-/** Resolve a challenge once one output reaches the quorum; sanction every party that disagrees. */
+/** Resolve a challenge once enough agree on one output; sanction every party that disagrees. */
 function tryResolve(next, events, id, tx) {
   const c = next.challenges[id];
-  const tally = {};
-  for (const out of Object.values(c.votes)) tally[out] = (tally[out] || 0) + 1;
-  const resolved = Object.keys(tally).sort().find(out => tally[out] >= next.quorum);
+  const rule = next.verdict.kinds?.[c.kind] ?? next.verdict;
+  const people = listedIn(next).filter(id => id !== c.signer && id !== c.challenger && !isDistrusted(next, id)).length;
+  const resolved = [...new Set(Object.values(c.votes))].sort().find(out => {
+    const voices = new Map();
+    for (const [voter, says] of Object.entries(c.votes)) if (says === out) voices.set(voter, 'yes');
+    return settles(decide(rule, { people, openedMs: c.openedAtMs, nowMs: tx.authorTimestampMs, voices }) === 'passed', voices.size);
+  });
   if (resolved === undefined) return;
   // A reopened verdict: lift what the previous round sanctioned before applying this round's.
   const previous = Array.isArray(c.rounds) && c.rounds.length > 0 ? c.rounds[c.rounds.length - 1] : null;
@@ -202,16 +247,20 @@ function tryResolve(next, events, id, tx) {
   }
   const done = {
     ...c, status: resolved === c.claimedOutput ? 'claim-upheld' : resolved === c.recomputedOutput ? 'claim-refuted' : 'both-refuted',
-    resolvedOutput: resolved, resolvedAtMs: tx.authorTimestampMs, sanctioned,
+    resolvedOutput: resolved, resolvedAtMs: tx.authorTimestampMs, basis: 'claimed', sanctioned,
   };
   next.challenges = { ...next.challenges, [id]: done };
   for (const s of sanctioned) sanction(next, events, s.signer, s.reason, done, tx);
-  events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved } });
+  events.push({ topic: '$builders.resolved', payload: { challenge: id, status: done.status, output: resolved, basis: done.basis } });
   // Bound retained history: drop the oldest resolved challenges.
   const evictableIds = Object.keys(next.challenges).filter(k => next.challenges[k].status !== 'open').sort((a, b) => next.challenges[a].resolvedAtMs - next.challenges[b].resolvedAtMs || (a < b ? -1 : 1));
   if (evictableIds.length > MAX_RESOLVED) {
     const keep = { ...next.challenges };
-    for (const k of evictableIds.slice(0, evictableIds.length - MAX_RESOLVED)) delete keep[k];
+    for (const k of evictableIds.slice(0, evictableIds.length - MAX_RESOLVED)) {
+      const { claims, requests } = forgetDispute(next, k);
+      Object.assign(next, { claims, requests });
+      delete keep[k];
+    }
     next.challenges = keep;
   }
 }
@@ -222,7 +271,7 @@ function challenge(cur, input, tx) {
   const id = input.claim;
   if (!own(cur.claims, id)) return { ok: false, code: 'claim_not_found' };
   const said = cur.claims[id];
-  if (typeof input.recomputedOutput !== 'string' || !CAS_REF.test(input.recomputedOutput) || input.recomputedOutput === said.outputRef) {
+  if (!isOutput(said.kind, input.recomputedOutput) || input.recomputedOutput === said.outputRef) {
     return { ok: false, code: 'invalid_recomputed_output' };
   }
   if (said.signer === tx.author) return { ok: false, code: 'self_challenge' };
@@ -243,9 +292,9 @@ function challenge(cur, input, tx) {
 
 /** Why `tx.author` can't say what the derivation of `c` gives, or null. */
 function cannotVote(cur, c, input, tx, ctx) {
-  if (typeof input.outputRef !== 'string' || !CAS_REF.test(input.outputRef) || !isRuntime(input.runtime)) return { ok: false, code: 'invalid_vote' };
-  if (tx.author === c.signer || tx.author === c.challenger) return { ok: false, code: 'party_cannot_verify' };
-  return eligibleVerifier(cur, ctx, tx.author) ? null : { ok: false, code: 'verifier_not_eligible' };
+  if (!isOutput(c.kind, input.outputRef) || !isRuntime(input.runtime)) return { ok: false, code: 'invalid_vote' };
+  const party = tx.author === c.signer || tx.author === c.challenger, code = voteRefusal(party, !party && eligibleVerifier(cur, ctx, tx.author));
+  return code === null ? null : { ok: false, code };
 }
 
 /** What a verifier got who derived it again. Each votes once in a round. */
@@ -269,7 +318,7 @@ function vote(cur, input, tx, ctx) {
 /**
  * Reopen a settled (or faulted) verdict with something new: the vote of a verifier who has not voted
  * on it before or with a runtime not used before, or evidence not cited before. An identical
- * re-challenge is rejected. The new round needs its own quorum; when it
+ * re-challenge is rejected. The new round needs enough voices of its own; when it
  * settles, the previous round's sanctions are lifted and the new ones applied.
  */
 function reopen(cur, input, tx, ctx) {
@@ -302,6 +351,7 @@ function reopen(cur, input, tx, ctx) {
     sanctioned: [], reopenedAtMs: tx.authorTimestampMs,
   };
   delete reopened.resolvedOutput;
+  delete reopened.basis;
   delete reopened.fault;
   const next = { ...cur, challenges: { ...cur.challenges, [id]: reopened } };
   const events = [{ topic: '$builders.reopened', payload: { challenge: id, round: rounds.length + 1, by: tx.author } }];
@@ -357,10 +407,16 @@ export const attestedBuilders = {
     if (adminWord(ctx.config) === null) return { ok: false, code: 'invalid_builders_policy' };
     // No action is the default one: the log asks for `bind` by the name that the write gives
     const action = input.action ?? tx.intent;
-    if (action === 'claim') return barred(ctx, tx) ?? claim(cur, input, tx);
+    if (action === 'claim') return barred(ctx, tx) ?? claim(cur, input, tx, ctx);
     if (action === 'challenge') return barred(ctx, tx) ?? challenge(cur, input, tx);
     if (action === 'vote') return barred(ctx, tx) ?? vote(cur, input, tx, ctx);
     if (action === 'reopen') return barred(ctx, tx) ?? reopen(cur, input, tx, ctx);
+    if (action === 'serve') return barred(ctx, tx) ?? serve(cur, input, tx);
+    if (action === 'request') return barred(ctx, tx) ?? request(cur, input, tx, ctx);
+    if (action === 'refuse') return barred(ctx, tx) ?? refuse(cur, input, tx, ctx);
+    if (action === 'open') return barred(ctx, tx) ?? open(cur, input, tx);
+    if (action === 'missing') return barred(ctx, tx) ?? missing(cur, input, tx, ctx);
+    if (action === 'show') return barred(ctx, tx) ?? show(cur, input, tx, ctx);
     if (action === 'fault') return fault(cur, input, tx);
     if (action === 'pardon') {
       if (typeof input.signer !== 'string' || !isDistrusted(cur, input.signer)) return { ok: false, code: 'not_distrusted' };
@@ -378,12 +434,12 @@ export const attestedBuilders = {
       const builders = action === 'addBuilder'
         ? idList(cur.builders.concat([input.id]))
         : cur.builders.filter(k => k !== input.id);
-      return { ok: true, state: { ...cur, builders }, events: [{ topic: '$builders.updated', payload: { threshold: cur.threshold, quorum: cur.quorum } }] };
+      return { ok: true, state: { ...cur, builders }, events: [{ topic: '$builders.updated', payload: { threshold: cur.threshold, verdict: cur.verdict } }] };
     }
     if (action !== 'configure') return { ok: false, code: 'unknown_builders_action' };
     const next = configure(cur, input);
     if (next === null) return { ok: false, code: 'invalid_builders_input' };
-    return { ok: true, state: next, events: [{ topic: '$builders.updated', payload: { threshold: next.threshold, quorum: next.quorum } }] };
+    return { ok: true, state: next, events: [{ topic: '$builders.updated', payload: { threshold: next.threshold, verdict: next.verdict } }] };
   },
   query(state, input) {
     const cur = normalize(state);
@@ -395,6 +451,9 @@ export const attestedBuilders = {
       if (input.kind === 'claim') return own(cur.claims, input.id) ? cur.claims[input.id] : null;
       if (input.kind === 'challenge') return own(cur.challenges, input.id) ? cur.challenges[input.id] : null;
       if (input.kind === 'faults') return cur.faults;
+      if (input.kind === 'executors') return Object.fromEntries(Object.entries(cur.executors).filter(([id]) => !isDistrusted(cur, id)));
+      if (input.kind === 'request') return requestAt(cur, input);
+      if (input.kind === 'requests') return requestsAt(cur, input);
       if (input.kind === 'openChallenges') {
         return Object.keys(cur.challenges).filter(k => cur.challenges[k].status === 'open').sort();
       }
@@ -405,20 +464,25 @@ export const attestedBuilders = {
     const text = { type: 'string' }, ids = { type: 'array', items: { type: 'string', pattern: '^[0-9a-f]{64}$' } };
     const ref = { type: 'string', pattern: '^cas:sha256-[0-9a-f]{64}$' };
     const object = (properties, required = []) => ({ type: 'object', properties, required });
-    const sanction = { type: 'string', enum: SANCTIONS };
+    const sanction = { type: 'string', enum: SANCTIONS }, id = { type: 'string', pattern: '^[0-9a-f]{64}$' };
+    const output = { anyOf: [ref, { type: 'string', pattern: '^[0-9a-f]{80}$' }] }, part = { type: 'integer', minimum: 1 };
+    const need = { anyOf: [{ type: 'integer', minimum: LEAST_VOICES, maximum: MAX_VOTES }, { type: 'array', items: part, minItems: 2, maxItems: 2 }] };
+    const rule = object({ need }, ['need']);
     return withAdminWord({
       commands: [
         { name: 'configure', needs: 'bind', description: 'Say who builds, audits and verifies, and what a verdict takes and brings.',
           input: object({ builders: ids, auditors: ids, verifiers: ids, threshold: { type: 'integer', minimum: 1 }, requireAudit: { type: 'boolean' },
-            requireVerifiable: object({ publications: { type: 'boolean' } }), quorum: { type: 'integer', minimum: 2, maximum: MAX_VOTES },
+            requireVerifiable: object({ publications: { type: 'boolean' } }), verdict: object({ need, kinds: object(Object.fromEntries(CLAIM_KINDS.map(kind => [kind, rule]))) }, ['need']),
+            executionWindowMs: { type: 'integer', minimum: WINDOW_MS.least, maximum: WINDOW_MS.most },
             sanctions: object({ onRefuted: sanction, onFalseChallenge: sanction }), maxOpenChallenges: { type: 'integer', minimum: 1, maximum: 256 } }) },
         { name: 'addBuilder', needs: 'bind', description: 'Name one more builder.', input: object({ id: text }, ['id']) },
         { name: 'removeBuilder', needs: 'bind', description: 'Take a builder off the list.', input: object({ id: text }, ['id']) },
-        { name: 'claim', description: 'Say that a derivation has an output.',
-          input: object({ kind: { type: 'string', enum: DERIVATION_KINDS }, drvRef: ref, outputRef: ref, runtime: text }, ['kind', 'drvRef', 'outputRef', 'runtime']) },
-        { name: 'challenge', description: 'Say that a claim is wrong: you derived it again and got something else.', input: object({ claim: text, recomputedOutput: ref }, ['claim', 'recomputedOutput']) },
-        { name: 'vote', description: 'As a verifier, say what the disputed derivation gave you.', input: object({ challenge: text, outputRef: ref, runtime: text }, ['challenge', 'outputRef', 'runtime']) },
-        { name: 'reopen', description: 'Open a settled verdict again with something new.', input: object({ challenge: text, outputRef: ref, runtime: text, evidence: ref }, ['challenge']) },
+        { name: 'claim', description: 'Say that a derivation has an output, or as its executor what a requested run gave (`mode` and the content `output` go with that).',
+          input: object({ kind: { type: 'string', enum: CLAIM_KINDS }, drvRef: { anyOf: [ref, id] }, outputRef: output, runtime: text, mode: text, output: ref }, ['kind', 'drvRef', 'outputRef', 'runtime']) },
+        ...described(object),
+        { name: 'challenge', description: 'Say that a claim is wrong: you derived it again and got something else.', input: object({ claim: text, recomputedOutput: output }, ['claim', 'recomputedOutput']) },
+        { name: 'vote', description: 'As a verifier, say what the disputed derivation gave you.', input: object({ challenge: text, outputRef: output, runtime: text }, ['challenge', 'outputRef', 'runtime']) },
+        { name: 'reopen', description: 'Open a settled verdict again with something new.', input: object({ challenge: text, outputRef: output, runtime: text, evidence: ref }, ['challenge']) },
         { name: 'fault', needs: 'bind', description: 'Say that verdicts came of a known bug, and pardon whom they hit.',
           input: object({ fn: ref, challenges: { type: 'array', items: text }, notes: text }, ['fn']) },
         { name: 'pardon', needs: 'bind', description: 'Trust somebody again.', input: object({ signer: text }, ['signer']) },

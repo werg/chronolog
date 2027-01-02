@@ -22,10 +22,10 @@ The system is to be opened for review as one whole (owner, 2027-01-01). This fil
 | Item | Where | State |
 |---|---|---|
 | Phase 1 A: run requests and sealing | Chronolog `derivations` | built, tests and ProVerif pass; not reviewed |
-| Phase 1 B: execution claims | `$builders` | written, 43 tests pass; property test and models wait for the rights rewrite to compile |
+| Phase 1 B: execution claims | `$builders` | written; tests and models pass; commits right after the rights rewrite, which it imports |
 | Phase 1 C: executor and sandbox | chronolog-os `3a0dec16` (local) | built; 17 tests and its model with 8 controls pass; not reviewed |
-| Phase 1 D: commands, `--on` | chronolog-os | after A |
-| Phase 1 E, F: one compute contract, kit | ledger | after ledger 0.17.0 |
+| Phase 1 D: commands, `--on` | chronolog-os (uncommitted) | written; its tests pass on local packages; waits for a release with B; `--peers` refused until F is wired in |
+| Phase 1 E, F: one compute contract, kit | ledger (uncommitted) | written; `check:all` passes on local packages; commits with the pin of 0.23.0; not reviewed |
 | Phase 1 G, H: agent subtasks, one paid run end to end | ledger | after E, F |
 | Relay, with other relays and Tor as settings | `packages/relay`, tendriller | built in both, tests pass; a replay fault its model found is fixed. Open: full tendriller suite, push, gateway keys and `RELAY_READY`; laws of `rules.ts` unproved |
 | Phases 2 to 4: standing tasks, split, drawn groups | `PRIVATE_COMPUTE_PHASE2-4.md` | cores built and proved: `rust/private/{runs,standing,shares,draw}`, `packages/{runs,standing}`, not in CI. Not built: program `tasks`, runner, contracts, MPC engine, group sessions and programs, executor app |

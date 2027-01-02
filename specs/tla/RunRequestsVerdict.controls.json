@@ -1,0 +1,8 @@
+{
+  "runs": ["packages/derivations/src/execution-rules.ts"],
+  "controls": {
+    "party": { "in": "packages/derivations/src/execution-rules.ts", "violates": "noPartyDecides", "find": "  if (party) return 'party_cannot_verify'\n", "put": "" },
+    "stranger": { "in": "packages/derivations/src/execution-rules.ts", "violates": "noPartyDecides", "find": "return eligible ? null : 'verifier_not_eligible'", "put": "return null" },
+    "alone": { "in": "packages/derivations/src/execution-rules.ts", "violates": "nobodyAlone", "find": "return passed && agree >= LEAST_VOICES", "put": "return passed" }
+  }
+}

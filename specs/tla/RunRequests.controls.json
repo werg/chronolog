@@ -1,0 +1,27 @@
+{
+  "runs": ["packages/derivations/src/execution-rules.ts"],
+  "controls": {
+    "after-refusal": { "in": "packages/derivations/src/execution-rules.ts", "violates": "endsOnce", "find": "return 'not_the_executor'\n  if (request.phase === 'refused') return 'request_refused'\n  if (request.phase === 'claimed') return 'claimed_already'\n  if (said.mode", "put": "return 'not_the_executor'\n  if (request.phase === 'claimed') return 'claimed_already'\n  if (said.mode" },
+    "clock": { "in": "specs/tla/RunRequests.tla.ts", "violates": "endsOnce", "find": "closed < DEADLINE[r], closed", "put": "now < DEADLINE[r], closed" },
+    "deadline": { "in": "packages/derivations/src/execution-rules.ts", "violates": "onlyAsAsked", "find": "  if (!inTime) return 'late'\n", "put": "" },
+    "decline-claimed": { "in": "packages/derivations/src/execution-rules.ts", "violates": "endsOnce", "find": "  if (request.phase === 'claimed') return 'claimed_already'\n  return inTime", "put": "  return inTime" },
+    "decline-executor": { "in": "packages/derivations/src/execution-rules.ts", "violates": "onlyAsAsked", "find": "  if (by !== request.executor) return 'not_the_executor'\n", "put": "" },
+    "decline-twice": { "in": "packages/derivations/src/execution-rules.ts", "violates": "endsOnce", "find": "  if (request.phase === 'refused') return 'request_refused'\n  if (request.phase === 'claimed') return 'claimed_already'\n  return inTime", "put": "  if (request.phase === 'claimed') return 'claimed_already'\n  return inTime" },
+    "disputed": { "in": "packages/derivations/src/execution-rules.ts", "violates": "acceptedInTime", "find": "  if (r.dispute === 'open') return 'disputed'\n", "put": "" },
+    "executor": { "in": "packages/derivations/src/execution-rules.ts", "violates": "onlyAsAsked", "find": "  if (said.by !== request.executor) return 'not_the_executor'\n", "put": "" },
+    "fuel": { "in": "packages/derivations/src/execution-rules.ts", "violates": "onlyAsAsked", "find": "return said.units > request.maxFuel ? 'units_over' : null", "put": "return null" },
+    "missing-asker": { "in": "packages/derivations/src/execution-rules.ts", "violates": "onlyAsAsked", "find": "  if (!byAsker) return 'not_a_party'\n", "put": "" },
+    "missing-late": { "in": "packages/derivations/src/execution-rules.ts", "violates": "heldTo", "find": "return 'asked_already'\n  return beforeEnd ? null : 'late'", "put": "return 'asked_already'\n  return null" },
+    "missing-twice": { "in": "packages/derivations/src/execution-rules.ts", "violates": "askedOnce", "find": "  if (asked !== 'no') return 'asked_already'\n", "put": "" },
+    "mode": { "in": "packages/derivations/src/execution-rules.ts", "violates": "onlyAsAsked", "find": "  if (said.mode !== request.mode) return 'other_mode'\n", "put": "" },
+    "refused-late": { "in": "packages/derivations/src/execution-rules.ts", "violates": "endsOnce", "find": "return inTime ? null : 'late'", "put": "return null" },
+    "refuted": { "in": "packages/derivations/src/execution-rules.ts", "violates": "acceptedInTime", "find": "  if (r.dispute === 'refuted') return 'refuted'\n", "put": "" },
+    "room-disputed": { "in": "packages/derivations/src/execution-rules.ts", "violates": "noneRobbed", "find": "return !beforeEnd && dispute !== 'open'", "put": "return !beforeEnd" },
+    "room-early": { "in": "packages/derivations/src/execution-rules.ts", "violates": "noneRobbed", "find": "return !beforeEnd && dispute !== 'open'", "put": "return dispute !== 'open'" },
+    "show-executor": { "in": "packages/derivations/src/execution-rules.ts", "violates": "onlyAsAsked", "find": "  if (!byExecutor) return 'not_the_executor'\n", "put": "" },
+    "show-late": { "in": "packages/derivations/src/execution-rules.ts", "violates": "heldTo", "find": "return 'not_asked'\n  return beforeEnd ? null : 'late'", "put": "return 'not_asked'\n  return null" },
+    "twice": { "in": "packages/derivations/src/execution-rules.ts", "violates": "endsOnce", "find": "  if (request.phase === 'claimed') return 'claimed_already'\n  if (said.mode", "put": "  if (said.mode" },
+    "window": { "in": "packages/derivations/src/execution-rules.ts", "violates": "acceptedInTime", "find": "Math.max(untilMs, dateMs + windowMs)", "put": "Math.max(untilMs, dateMs)" },
+    "withheld": { "in": "packages/derivations/src/execution-rules.ts", "violates": "acceptedInTime", "find": "  if (r.asked === 'open' && !beforeEnd) return 'withheld'\n", "put": "" }
+  }
+}

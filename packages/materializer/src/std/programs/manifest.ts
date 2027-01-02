@@ -49,7 +49,7 @@ export const STANDARD_PROGRAMS: readonly StandardProgramEntry[] = [
   { name: 'chronolog/vfs', release: 13, file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:crypto', 'chronolog:blob'] },
   { name: 'chronolog/proc-tree', release: 28, file: 'proc-tree.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
   { name: 'chronolog/source', release: 10, file: 'source.mjs', builtins: ['chronolog:sqlite', 'chronolog:prolly', 'chronolog:crypto'] },
-  { name: 'chronolog/builders', release: 8, file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
+  { name: 'chronolog/builders', release: 9, file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/registry', release: 6, file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:prolly', 'chronolog:crypto'] },
   { name: 'chronolog/release-channel', release: 9, file: 'release-channel.mjs', builtins: ['chronolog:crypto'] },
   { name: 'chronolog/upgrade-planner', release: 4, file: 'upgrade-planner.mjs', builtins: [] },

@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process'
-import { readdirSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { promisify } from 'node:util'
 import { expect, it } from 'vitest'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import type { TlaCheckVerdict } from './tla.js'
 
 /** Search budgets of the models larger than the default, plus expected invariant violations for mutant configs. */
@@ -138,8 +140,6 @@ const bounds: Readonly<Record<string, { maxStates?: number; maxDepth?: number; t
   'ProcessSchedule-stops': { maxStates: 250_000, timeout: 180_000 },
   'ProcessSchedule-writes': { maxStates: 350_000, timeout: 180_000 },
   ProgramNotice: { timeout: 120_000 },
-  'SideBySide-share': { timeout: 120_000 },
-  'SideBySide-steady': { maxDepth: 100 },
   RelayPath: { maxStates: 400_000, timeout: 180_000 },
   'RelayPath-early': { expectedViolation: 'DoneOnce' },
   'RelayPath-fallback': { expectedViolation: 'NoShorterPath' },
@@ -150,6 +150,8 @@ const bounds: Readonly<Record<string, { maxStates?: number; maxDepth?: number; t
   'RelayPath-resends': { expectedViolation: 'DoneOnce' },
   'RelayPath-soon': { expectedViolation: 'NoStaysNo' },
   'RelayPath-undated': { expectedViolation: 'DoneOnce' },
+  'SideBySide-share': { timeout: 120_000 },
+  'SideBySide-steady': { maxDepth: 100 },
   TerminalInput: { maxStates: 150_000 },
   VerifierFinality: { maxStates: 600_000, timeout: 180_000 },
 }
@@ -175,4 +177,36 @@ for (const name of files.filter(file => file.endsWith('.cfg')).map(file => file.
       expect(result.verdict, `${name} failed: ${result.reason ?? ''} (${result.violationName ?? ''})`).toBe('proved')
     }
   }, 2 * timeout)
+}
+
+/** What a model in TypeScript runs, and what has to go wrong with each of its rules left out. */
+interface Controls { readonly runs: readonly string[]; readonly controls: Readonly<Record<string, { readonly in: string; readonly find: string; readonly put: string; readonly violates: string }>> }
+
+// `Model.tla.ts` runs functions of the code itself. Each time on copies of its own, since TLA-ts writes beside the model
+const repository = resolve(root, '../..'), cli = join(dirname(createRequire(import.meta.url).resolve('tla-ts/package.json')), 'dist/cli.js')
+for (const file of files.filter(name => name.endsWith('.tla.ts')).sort()) {
+  const name = file.slice(0, -'.tla.ts'.length), path = `specs/tla/${file}`
+  const { runs, controls } = JSON.parse(readFileSync(join(root, `${name}.controls.json`), 'utf8')) as Controls
+  const check = async (signal: AbortSignal, change?: Controls['controls'][string]): Promise<string> => {
+    const dir = ownedTempDir('chronolog-tla-')
+    for (const source of [path, ...runs]) {
+      const text = readFileSync(join(repository, source), 'utf8'), to = join(dir, source)
+      if (change?.in === source) expect(text.split(change.find), `${change.find} stands once in ${source}`).toHaveLength(2)
+      mkdirSync(dirname(to), { recursive: true })
+      writeFileSync(to, change?.in === source ? text.replace(change.find, () => change.put) : text)
+    }
+    try { return (await run(process.execPath, [cli, '-workers', '1', join(dir, path)], { signal, maxBuffer: 1 << 26 })).stdout } catch (error) {
+      // A violated invariant ends it with a code other than 0. Anything else that does shows in what it wrote
+      const { stdout = '', stderr = '' } = error as { stdout?: string; stderr?: string }
+      return `${stdout}\n${stderr}`
+    }
+  }
+  it.concurrent(`verifies ${path} over the code itself`, async ({ signal }) => {
+    expect(await check(signal)).toContain('No error has been found')
+  }, 600_000)
+  for (const [left, change] of Object.entries(controls)) {
+    it.concurrent(`finds ${change.violates} violated in ${path} without the rule "${left}"`, async ({ signal }) => {
+      expect(await check(signal, change)).toContain(`Invariant ${change.violates} is violated`)
+    }, 600_000)
+  }
 }
