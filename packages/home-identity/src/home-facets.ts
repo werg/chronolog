@@ -742,9 +742,19 @@ export class HomeIdentity {
     readonly audience?: string
     readonly secrets: RollSecrets
     readonly validAtMs?: number
+    readonly secretBeforeMinute?: number
+    readonly memberSinceMaxMinute?: number
     readonly runtime?: ZkSeatRuntime
   } & SeatWitnessSource): Promise<ZkFacetCredential> {
     const nowMs = params.validAtMs ?? Date.now()
+    const secretBeforeMinute = params.secretBeforeMinute ?? NOT_ASKED
+    const memberSinceMaxMinute = params.memberSinceMaxMinute ?? NOT_ASKED
+    if (!Number.isInteger(secretBeforeMinute) || secretBeforeMinute < 0 || secretBeforeMinute > NOT_ASKED) {
+      throw new Error('HOME_PROVE: secretBeforeMinute must be a valid u32 minute')
+    }
+    if (!Number.isInteger(memberSinceMaxMinute) || memberSinceMaxMinute < 0 || memberSinceMaxMinute > NOT_ASKED) {
+      throw new Error('HOME_PROVE: memberSinceMaxMinute must be a valid u32 minute')
+    }
     const facet = this.getFacet(params.facetId)
     if (!facet || facet.kind !== 'zk_pseudonym') throw new Error(`HOME_FACET: ${params.facetId} is not a zk_pseudonym facet`)
     const grant = this.getActiveGrant(params.targetDevice.deviceId, params.facetId, nowMs)
@@ -776,8 +786,8 @@ export class HomeIdentity {
         scope,
         cohortsMask: audienceCohortMask(audience),
         validAtMinute,
-        secretBeforeMinute: NOT_ASKED,
-        memberSinceMaxMinute: NOT_ASKED,
+        secretBeforeMinute,
+        memberSinceMaxMinute,
         purpose,
       },
       params.runtime,
@@ -798,8 +808,8 @@ export class HomeIdentity {
       caps: grant.caps,
       capsHash,
       validAtMinute,
-      secretBeforeMinute: NOT_ASKED,
-      memberSinceMaxMinute: NOT_ASKED,
+      secretBeforeMinute,
+      memberSinceMaxMinute,
       proofHex: bytesToHex(bundle.proof),
     }
   }
@@ -818,6 +828,8 @@ export class HomeIdentity {
     readonly audience?: string
     readonly secrets: RollSecrets
     readonly validAtMs?: number
+    readonly secretBeforeMinute?: number
+    readonly memberSinceMaxMinute?: number
     readonly runtime?: ZkSeatRuntime
   } & SeatWitnessSource): Promise<{ readonly credential: ZkFacetCredential; readonly envelope: SealedEnvelope }> {
     const dev = this.#devices.find(d => d.deviceId === params.targetDeviceId && !d.revokedAtMs)

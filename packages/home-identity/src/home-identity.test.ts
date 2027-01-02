@@ -14,6 +14,8 @@ import {
   MembershipRoll,
   openZkSeatWitnessFromPublicSeats,
   READ_ONLY_FACET_CAPS,
+  rollHandleCommitment,
+  rollSubjectCommitment,
   rotateVaultChangingSecret,
   rotateVaultLastingSecret,
   signAgentFacetSignIn,
@@ -29,6 +31,9 @@ import {
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
+const RP = 'https://namlu.test'
+
+const salt = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 
 describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with Home', () => {
   it('supports Named Sign in with Home, membership fee expiry, and device removal', async () => {
@@ -47,11 +52,13 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       atMs: now,
     })
 
-    // Admit verified human with active 30-day membership (and Roll-attested handle)
+    const aliceSubjectSalt = salt(1)
+    const aliceHandleSalt = salt(2)
+
+    // Admit verified human with active 30-day membership (and Roll-attested handle commitment — zero PII on Roll!)
     roll.admitMember({
-      accountId: home.accountId,
-      handle: home.handle,
-      homeLogId: home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(home.accountId, aliceSubjectSalt),
+      handleCommitment: rollHandleCommitment(home.handle!, aliceHandleSalt),
       deviceKeyIdHex: laptop.homeSigning.keyIdHex,
       changingDigest,
       lastingDigest,
@@ -65,6 +72,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     roll.addDevice(0, phone.homeSigning.keyIdHex, now)
 
     const challenge = createSignInChallenge({
+      rp: RP,
       place: 'space:stays-main',
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
@@ -72,7 +80,8 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       nowMs: now,
     })
 
-    const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)
+    const binding = { accountId: home.accountId, subjectSalt: aliceSubjectSalt, handle: home.handle, handleSalt: aliceHandleSalt }
+    const opened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, binding)
     expect(opened).not.toBeNull()
 
     const assertion = signNamedSignIn({
@@ -85,9 +94,10 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       caps: FULL_FACET_CAPS,
     })
 
-    const verified = await verifySignInWithHome(challenge, assertion, { nowMs: now })
+    const verified = await verifySignInWithHome(challenge, assertion, { nowMs: now, expectedRp: RP })
     expect(verified.ok).toBe(true)
     if (verified.ok) {
+      expect(verified.identity.rp).toBe(RP)
       expect(verified.identity.authMode).toBe('chronolog_named')
       expect(verified.identity.subjectId).toBe(home.accountId)
       expect(verified.identity.handle).toBe('alice')
@@ -96,6 +106,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
 
     // After membership fee expires (31 days later), the exact same proof is rejected!
     const futureChallenge = createSignInChallenge({
+      rp: RP,
       place: 'space:stays-main',
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
@@ -111,12 +122,12 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       deviceKey: laptop.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const expired = await verifySignInWithHome(futureChallenge, expiredAssertion, { nowMs: now + 31 * DAY })
+    const expired = await verifySignInWithHome(futureChallenge, expiredAssertion, { nowMs: now + 31 * DAY, expectedRp: RP })
     expect(expired.ok).toBe(false)
 
     // Renewing membership fee extends current_member cohort and succeeds immediately!
     roll.renewMembership(0, now + 60 * DAY, now + 31 * DAY)
-    const renewedOpened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER)!
+    const renewedOpened = roll.openNamedRight(0, laptop.homeSigning.keyIdHex, AUDIENCE_CURRENT_MEMBER, binding)!
     const renewedAssertion = signNamedSignIn({
       challenge: futureChallenge,
       accountId: home.accountId,
@@ -126,7 +137,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       deviceKey: laptop.homeSigning,
       caps: FULL_FACET_CAPS,
     })
-    const renewedVerified = await verifySignInWithHome(futureChallenge, renewedAssertion, { nowMs: now + 31 * DAY })
+    const renewedVerified = await verifySignInWithHome(futureChallenge, renewedAssertion, { nowMs: now + 31 * DAY, expectedRp: RP })
     expect(renewedVerified.ok).toBe(true)
 
     roll.release()
@@ -165,8 +176,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     })
 
     roll.admitMember({
-      accountId: aliceInit.home.accountId,
-      homeLogId: aliceInit.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(aliceInit.home.accountId, salt(10)),
       deviceKeyIdHex: laptop.homeSigning.keyIdHex,
       changingDigest: aliceInit.changingDigest,
       lastingDigest: aliceInit.lastingDigest,
@@ -175,8 +185,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       atMs: now,
     })
     roll.admitMember({
-      accountId: bobInit.home.accountId,
-      homeLogId: bobInit.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(bobInit.home.accountId, salt(11)),
       deviceKeyIdHex: bobDevice.homeSigning.keyIdHex,
       changingDigest: bobInit.changingDigest,
       lastingDigest: bobInit.lastingDigest,
@@ -263,6 +272,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     }
 
     const challengeA = createSignInChallenge({
+      rp: RP,
       place: placeA,
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
@@ -467,8 +477,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     })
 
     roll.admitMember({
-      accountId: alice.home.accountId,
-      homeLogId: alice.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(alice.home.accountId, salt(20)),
       deviceKeyIdHex: vaultDev.homeSigning.keyIdHex,
       changingDigest: alice.changingDigest,
       lastingDigest: alice.lastingDigest,
@@ -477,8 +486,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       atMs: now,
     })
     roll.admitMember({
-      accountId: bob.home.accountId,
-      homeLogId: bob.home.homeLogId,
+      subjectCommitment: rollSubjectCommitment(bob.home.accountId, salt(21)),
       deviceKeyIdHex: bobDev.homeSigning.keyIdHex,
       changingDigest: bob.changingDigest,
       lastingDigest: bob.lastingDigest,
@@ -542,6 +550,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
     })
 
     const ch = createSignInChallenge({
+      rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,
@@ -589,6 +598,7 @@ describe('Chronolog Home Faceted Identity, Keyless ZK Pseudonyms & Sign in with 
       validAtMs: now + 10_000,
     })
     const ch3 = createSignInChallenge({
+      rp: RP,
       place,
       audience: AUDIENCE_CURRENT_MEMBER,
       rollLogId: roll.rollLogId,

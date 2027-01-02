@@ -22,42 +22,110 @@ import {
   type AudienceRow,
   type UnnamedSeat,
 } from '@chronolog/authority/seats'
-import { bytesToHex, concatBytes, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import {
+  blake3Key,
+  blake3Keyed,
+  blake3Sync,
+  bytesToHex,
+  concatBytes,
+  encodeCanonicalCbor,
+  hexToBytes,
+  sha256Sync,
+  utf8,
+} from '@chronolog/canonical'
 import { memberCommitment, vacantSeat } from '@chronolog/crypto'
-import { seatHandleDigest, seatRecords, seatSubjectDigest, showRight, Tree } from '@chronolog/state-tree'
+import { seatRecords, showRight, Tree } from '@chronolog/state-tree'
 import { extractSeatsListWitness, seatsMerkleSummary, type SeatsListWitness } from '@chronolog/state-tree/witnesses'
 import { checkRight, type HeldRight, type ShownRight } from '@chronolog/state-tree/rights'
 import { mldsaKeyPairFromSeed, signBytes, verifyBytes, type MlDsaKeyPair } from './device-keys.js'
 
-/** Well-known cohorts in Namlu's Membership Roll. */
+/** Well-known cohorts in the Membership Roll. */
 export const COHORT_VERIFIED_HUMAN = 0
 export const COHORT_CURRENT_MEMBER = 1
 export const COHORT_STANDING = 2
 export const COHORT_AGENT = 3
+/** Composite timed cohort active iff verified human, not an agent, not revoked, and currently paid. */
+export const COHORT_VOTING_MEMBER = 4
 
 /** Standard audiences declared on the Membership Roll. */
 export const AUDIENCE_ADMITTED = 'admitted'
 export const AUDIENCE_CURRENT_MEMBER = 'current_member'
 export const AUDIENCE_STANDING = 'standing'
+export const AUDIENCE_VOTING_MEMBER = 'voting_member'
+
+/** Grace window (14 days in minutes) before a paid-membership lapse resets continuous membership tenure. */
+export const GRACE_WINDOW_MIN = 14 * 24 * 60
+
 /** The cohort that an audience is made of. */
 const AUDIENCE_COHORTS = {
   [AUDIENCE_ADMITTED]: COHORT_VERIFIED_HUMAN,
   [AUDIENCE_CURRENT_MEMBER]: COHORT_CURRENT_MEMBER,
   [AUDIENCE_STANDING]: COHORT_STANDING,
+  [AUDIENCE_VOTING_MEMBER]: COHORT_VOTING_MEMBER,
 } as const
-const AUDIENCES = [AUDIENCE_ADMITTED, AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING] as const
+const AUDIENCES = [
+  AUDIENCE_ADMITTED,
+  AUDIENCE_CURRENT_MEMBER,
+  AUDIENCE_STANDING,
+  AUDIENCE_VOTING_MEMBER,
+] as const
 
 const POINT_SIGN_DOMAIN = 'chronolog/roll-point/v1:'
 const ROLL_LOG_ENTRY_DOMAIN = 'chronolog/roll-log-entry/v1:'
+const ROLL_SUBJECT_KEY = /* @__PURE__ */ blake3Key(blake3Sync(utf8('chronolog/roll-subject/v1')))
+const ROLL_HANDLE_KEY = /* @__PURE__ */ blake3Key(blake3Sync(utf8('chronolog/roll-handle/v1')))
 const ZERO_HASH_HEX = '0'.repeat(64)
+const HEX_32_RE = /^[0-9a-f]{64}$/u
+
+function requireHex32(hex: string, label: string): string {
+  if (typeof hex !== 'string' || !HEX_32_RE.test(hex)) {
+    throw new Error(`ROLL_SEAT: ${label} must be 64 lowercase hex characters`)
+  }
+  return hex
+}
+
+function requireBytes32(bytes: Uint8Array, label: string): Uint8Array {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== 32) {
+    throw new Error(`ROLL_SEAT: ${label} must be 32 bytes`)
+  }
+  return bytes
+}
+
+function validatePaidUntilMs(paidUntilMs: number | null): void {
+  if (paidUntilMs === null) return
+  if (!Number.isSafeInteger(paidUntilMs) || endMinute(paidUntilMs) <= 0) {
+    throw new Error('ROLL_SEAT: paidUntilMs must be null or a safe integer >= 1 minute')
+  }
+}
+
+/** Salted 32-byte commitment to an account id stored in a seat's `subject` slot (keeps account id off the Roll). */
+export function rollSubjectCommitment(accountId: string, salt: Uint8Array): Uint8Array {
+  if (typeof accountId !== 'string' || accountId.length === 0) {
+    throw new Error('ROLL_SUBJECT: accountId must be a non-empty string')
+  }
+  if (!(salt instanceof Uint8Array) || salt.length !== 32) {
+    throw new Error('ROLL_SUBJECT: salt must be 32 bytes')
+  }
+  return blake3Keyed(ROLL_SUBJECT_KEY, concatBytes(salt, utf8(accountId)))
+}
+
+/** Salted 32-byte commitment to a handle stored in a seat's optional `handle` slot (keeps handle off the Roll). */
+export function rollHandleCommitment(handle: string, salt: Uint8Array): Uint8Array {
+  if (typeof handle !== 'string' || handle.length === 0) {
+    throw new Error('ROLL_HANDLE: handle must be a non-empty string')
+  }
+  if (!(salt instanceof Uint8Array) || salt.length !== 32) {
+    throw new Error('ROLL_HANDLE: salt must be 32 bytes')
+  }
+  return blake3Keyed(ROLL_HANDLE_KEY, concatBytes(salt, utf8(handle)))
+}
 
 export type RollLogAction =
   | {
       readonly kind: 'admit'
       readonly seat: number
-      readonly accountId: string
-      readonly handle?: string | null
-      readonly homeLogId: string | null
+      readonly subjectCommitmentHex: string
+      readonly handleCommitmentHex: string | null
       readonly deviceKeyIdHex: string
       readonly changingDigestHex: string
       readonly lastingDigestHex: string
@@ -80,7 +148,19 @@ export type RollLogAction =
       readonly newLastingDigestHex: string
       readonly removeDeviceKeyIdHex: string | null
     }
+  | { readonly kind: 'set_standing'; readonly seat: number; readonly standing: boolean }
   | { readonly kind: 'revoke'; readonly seat: number }
+  | {
+      readonly kind: 'reinstate'
+      readonly seat: number
+      readonly newChangingDigestHex: string
+      readonly newLastingDigestHex: string | null
+      readonly deviceKeyIdHex: string | null
+      readonly handleCommitmentHex: string | null
+      readonly paidUntilMs: number | null
+      readonly standing: boolean
+      readonly preserveContinuousTenure: boolean
+    }
   | { readonly kind: 'weekly_snapshot'; readonly seasonId: string; readonly validUntilMs: number }
 
 /** Append-only, hash-chained, ML-DSA-65 signed Chronolog Membership Roll log entry. */
@@ -150,9 +230,8 @@ export interface RollSnapshot {
 
 export interface RollMemberRecord {
   readonly seat: number
-  readonly accountId: string
-  readonly handle?: string | null
-  readonly homeLogId: string | null
+  readonly subjectCommitmentHex: string
+  readonly handleCommitmentHex: string | null
   readonly devices: string[] // keyIdHex[]
   readonly changingDigestHex: string | null
   readonly lastingDigestHex: string | null
@@ -163,6 +242,8 @@ export interface RollMemberRecord {
   readonly isAgent: boolean
   readonly secretSinceMin: number
   readonly memberSinceMin: number
+  readonly continuousSinceMin: number
+  readonly lastPaidEndMin: number
   readonly lastFactHex: string
   readonly revoked: boolean
 }
@@ -181,6 +262,15 @@ export interface RollPersistedState {
 
 type RollRoots = Pick<RollPoint, 'authorityRootHex' | 'seatsRootHex' | 'seatsDepth' | 'seatsCount'>
 
+/** Private binding material revealed bilaterally by a member (or issuer) to open a Named proof against a Roll seat. */
+export interface NamedSeatBinding {
+  readonly accountId: string
+  readonly subjectSalt: Uint8Array
+  readonly handle?: string | null
+  readonly handleSalt?: Uint8Array | null
+  readonly includeHandle?: boolean
+}
+
 export interface NamedSeatProofPayload {
   readonly seat: number
   readonly cohort: number
@@ -188,7 +278,9 @@ export interface NamedSeatProofPayload {
   readonly slotsHex: string
   readonly proofHex: string
   readonly accountId: string
+  readonly subjectSaltHex: string
   readonly handle?: string | null
+  readonly handleSaltHex?: string | null
   readonly handleAttested?: boolean
 }
 
@@ -213,15 +305,14 @@ function canonicalActionCbor(action: RollLogAction): (string | bigint | boolean 
       return [
         action.kind,
         BigInt(action.seat),
-        action.accountId,
-        action.homeLogId,
+        action.subjectCommitmentHex,
+        action.handleCommitmentHex,
         action.deviceKeyIdHex,
         action.changingDigestHex,
         action.lastingDigestHex,
         action.paidUntilMs !== null ? BigInt(action.paidUntilMs) : null,
         action.standing,
         action.isAgent,
-        ...(action.handle ? [action.handle] : []),
       ]
     case 'renew':
       return [action.kind, BigInt(action.seat), action.paidUntilMs !== null ? BigInt(action.paidUntilMs) : null]
@@ -231,8 +322,22 @@ function canonicalActionCbor(action: RollLogAction): (string | bigint | boolean 
       return [action.kind, BigInt(action.seat), action.newChangingDigestHex, action.removeDeviceKeyIdHex]
     case 'rotate_lasting':
       return [action.kind, BigInt(action.seat), action.newChangingDigestHex, action.newLastingDigestHex, action.removeDeviceKeyIdHex]
+    case 'set_standing':
+      return [action.kind, BigInt(action.seat), action.standing]
     case 'revoke':
       return [action.kind, BigInt(action.seat)]
+    case 'reinstate':
+      return [
+        action.kind,
+        BigInt(action.seat),
+        action.newChangingDigestHex,
+        action.newLastingDigestHex,
+        action.deviceKeyIdHex,
+        action.handleCommitmentHex,
+        action.paidUntilMs !== null ? BigInt(action.paidUntilMs) : null,
+        action.standing,
+        action.preserveContinuousTenure,
+      ]
     case 'weekly_snapshot':
       return [action.kind, action.seasonId, BigInt(action.validUntilMs)]
   }
@@ -309,6 +414,10 @@ export function verifyRollPoint(point: RollPoint, trustedSignerPublicKeyHex: str
   }
 }
 
+function isVotingMember(member: RollMemberRecord): boolean {
+  return !member.revoked && member.verifiedHuman && !member.isAgent && member.paidUntilMs !== null
+}
+
 /** Build the `UnnamedSeat` struct for a member record (matching `encodeUnnamed` & Plonky3 circuit). */
 export function memberUnnamedSeat(member: RollMemberRecord): UnnamedSeat {
   if (member.revoked) {
@@ -329,6 +438,7 @@ export function memberUnnamedSeat(member: RollMemberRecord): UnnamedSeat {
   if (member.isAgent) cohorts |= 1n << BigInt(COHORT_AGENT)
   if (member.paidUntilMs !== null) {
     ending |= 1n << BigInt(COHORT_CURRENT_MEMBER)
+    if (isVotingMember(member)) ending |= 1n << BigInt(COHORT_VOTING_MEMBER)
     end = endMinute(member.paidUntilMs)
   }
   return {
@@ -337,7 +447,7 @@ export function memberUnnamedSeat(member: RollMemberRecord): UnnamedSeat {
     ending,
     end,
     secretSince: member.secretSinceMin,
-    memberSince: member.memberSinceMin,
+    memberSince: member.paidUntilMs !== null && member.continuousSinceMin > 0 ? member.continuousSinceMin : NO_END,
   }
 }
 
@@ -348,6 +458,7 @@ function memberCohortsList(member: RollMemberRecord): Array<readonly [number, nu
   if (member.paidUntilMs !== null) list.push([COHORT_CURRENT_MEMBER, endMinute(member.paidUntilMs)])
   if (member.standing) list.push([COHORT_STANDING, NO_END])
   if (member.isAgent) list.push([COHORT_AGENT, NO_END])
+  if (isVotingMember(member)) list.push([COHORT_VOTING_MEMBER, endMinute(member.paidUntilMs!)])
   return list
 }
 
@@ -391,11 +502,33 @@ export class MembershipRoll {
     this.#epoch = state?.epoch ?? 0
     this.#placeMs = state?.placeMs ?? 0
     this.#audienceLost = state
-      ? { ...state.audienceLost }
-      : { [AUDIENCE_ADMITTED]: 0, [AUDIENCE_CURRENT_MEMBER]: 0, [AUDIENCE_STANDING]: 0 }
+      ? {
+          [AUDIENCE_ADMITTED]: 0,
+          [AUDIENCE_CURRENT_MEMBER]: 0,
+          [AUDIENCE_STANDING]: 0,
+          [AUDIENCE_VOTING_MEMBER]: 0,
+          ...state.audienceLost,
+        }
+      : {
+          [AUDIENCE_ADMITTED]: 0,
+          [AUDIENCE_CURRENT_MEMBER]: 0,
+          [AUDIENCE_STANDING]: 0,
+          [AUDIENCE_VOTING_MEMBER]: 0,
+        }
     this.#audienceLeft = state
-      ? Object.fromEntries(Object.entries(state.audienceLeft).map(([k, v]) => [k, v.map(x => [x[0], x[1]] as [number, number])]))
-      : { [AUDIENCE_ADMITTED]: [], [AUDIENCE_CURRENT_MEMBER]: [], [AUDIENCE_STANDING]: [] }
+      ? {
+          [AUDIENCE_ADMITTED]: [],
+          [AUDIENCE_CURRENT_MEMBER]: [],
+          [AUDIENCE_STANDING]: [],
+          [AUDIENCE_VOTING_MEMBER]: [],
+          ...Object.fromEntries(Object.entries(state.audienceLeft).map(([k, v]) => [k, v.map(x => [x[0], x[1]] as [number, number])])),
+        }
+      : {
+          [AUDIENCE_ADMITTED]: [],
+          [AUDIENCE_CURRENT_MEMBER]: [],
+          [AUDIENCE_STANDING]: [],
+          [AUDIENCE_VOTING_MEMBER]: [],
+        }
     this.#members = state ? state.members.map(m => ({ ...m, devices: [...m.devices] })) : []
     this.#weeklySnapshots = state ? [...state.weeklySnapshots] : []
     this.#log = state ? [...state.log] : []
@@ -479,15 +612,14 @@ export class MembershipRoll {
     return this.#members[seat]
   }
 
-  findMemberByAccount(accountId: string): RollMemberRecord | undefined {
-    return this.#members.find(m => m.accountId === accountId)
+  findMemberBySubjectCommitment(subjectCommitmentHex: string): RollMemberRecord | undefined {
+    return this.#members.find(m => m.subjectCommitmentHex === subjectCommitmentHex)
   }
 
-  /** Admit a verified human (or agent) into the Membership Roll, assigning a permanent seat number. */
+  /** Admit a verified human (or agent) into the Membership Roll using only salted commitments (no account id, handle, or Home log id). */
   admitMember(params: {
-    readonly accountId: string
-    readonly handle?: string | null
-    readonly homeLogId?: string | null
+    readonly subjectCommitment: Uint8Array
+    readonly handleCommitment?: Uint8Array | null
     readonly deviceKeyIdHex: string
     readonly changingDigest: Uint8Array
     readonly lastingDigest: Uint8Array
@@ -496,31 +628,45 @@ export class MembershipRoll {
     readonly isAgent?: boolean
     readonly atMs?: number
   }): RollMemberRecord {
-    const existing = this.findMemberByAccount(params.accountId)
-    if (existing) throw new Error(`ROLL_MEMBER_EXISTS: account ${params.accountId} already holds seat ${existing.seat}`)
+    const subjectCommitmentHex = bytesToHex(requireBytes32(params.subjectCommitment, 'subjectCommitment'))
+    const existing = this.findMemberBySubjectCommitment(subjectCommitmentHex)
+    if (existing) throw new Error(`ROLL_MEMBER_EXISTS: subject commitment already holds seat ${existing.seat}`)
+    const handleCommitmentHex = params.handleCommitment != null
+      ? bytesToHex(requireBytes32(params.handleCommitment, 'handleCommitment'))
+      : null
+    requireHex32(params.deviceKeyIdHex, 'deviceKeyIdHex')
+    const changingDigestHex = bytesToHex(requireBytes32(params.changingDigest, 'changingDigest'))
+    const lastingDigestHex = bytesToHex(requireBytes32(params.lastingDigest, 'lastingDigest'))
+    validatePaidUntilMs(params.paidUntilMs)
     const nowMs = params.atMs ?? Date.now()
     return this.#commit({
       kind: 'admit',
       seat: this.#members.length,
-      accountId: params.accountId,
-      ...(params.handle ? { handle: params.handle } : {}),
-      homeLogId: params.homeLogId ?? null,
+      subjectCommitmentHex,
+      handleCommitmentHex,
       deviceKeyIdHex: params.deviceKeyIdHex,
-      changingDigestHex: bytesToHex(params.changingDigest),
-      lastingDigestHex: bytesToHex(params.lastingDigest),
+      changingDigestHex,
+      lastingDigestHex,
       paidUntilMs: params.paidUntilMs,
       standing: params.standing ?? false,
       isAgent: params.isAgent ?? false,
     }, nowMs)
   }
 
-  /** Extend or update a member's paid-through current-member timestamp (called on Stripe or Ku fee payment). */
+  /** Extend or update a member's paid-through current-member timestamp (tracks continuous membership tenure with grace window). */
   renewMembership(seat: number, paidUntilMs: number | null, atMs = Date.now()): RollMemberRecord {
+    validatePaidUntilMs(paidUntilMs)
     return this.#commit({ kind: 'renew', seat, paidUntilMs }, atMs)
+  }
+
+  /** Update a member's `COHORT_STANDING` flag without altering tenure, devices, secrets, or revocation state. */
+  setStanding(seat: number, standing: boolean, atMs = Date.now()): RollMemberRecord {
+    return this.#commit({ kind: 'set_standing', seat, standing }, atMs)
   }
 
   /** Add an authorized Home device keyId to a member's seat (for Named proofs). */
   addDevice(seat: number, deviceKeyIdHex: string, atMs = Date.now()): RollMemberRecord {
+    requireHex32(deviceKeyIdHex, 'deviceKeyIdHex')
     const m = this.#requireHeld(seat)
     if (m.devices.includes(deviceKeyIdHex)) return m
     return this.#commit({ kind: 'add_device', seat, deviceKeyIdHex }, atMs)
@@ -537,10 +683,12 @@ export class MembershipRoll {
     removeDeviceKeyIdHex?: string,
     atMs = Date.now(),
   ): RollMemberRecord {
+    const newChangingDigestHex = bytesToHex(requireBytes32(newChangingDigest, 'newChangingDigest'))
+    if (removeDeviceKeyIdHex !== undefined) requireHex32(removeDeviceKeyIdHex, 'removeDeviceKeyIdHex')
     return this.#commit({
       kind: 'rotate_changing',
       seat,
-      newChangingDigestHex: bytesToHex(newChangingDigest),
+      newChangingDigestHex,
       removeDeviceKeyIdHex: removeDeviceKeyIdHex ?? null,
     }, atMs)
   }
@@ -557,11 +705,14 @@ export class MembershipRoll {
     removeDeviceKeyIdHex?: string,
     atMs = Date.now(),
   ): RollMemberRecord {
+    const newChangingDigestHex = bytesToHex(requireBytes32(newChangingDigest, 'newChangingDigest'))
+    const newLastingDigestHex = bytesToHex(requireBytes32(newLastingDigest, 'newLastingDigest'))
+    if (removeDeviceKeyIdHex !== undefined) requireHex32(removeDeviceKeyIdHex, 'removeDeviceKeyIdHex')
     return this.#commit({
       kind: 'rotate_lasting',
       seat,
-      newChangingDigestHex: bytesToHex(newChangingDigest),
-      newLastingDigestHex: bytesToHex(newLastingDigest),
+      newChangingDigestHex,
+      newLastingDigestHex,
       removeDeviceKeyIdHex: removeDeviceKeyIdHex ?? null,
     }, atMs)
   }
@@ -570,6 +721,53 @@ export class MembershipRoll {
   revokeMember(seat: number, atMs = Date.now()): RollMemberRecord {
     const m = this.#requireSeat(seat)
     return m.revoked ? m : this.#commit({ kind: 'revoke', seat }, atMs)
+  }
+
+  /**
+   * Reinstate a previously revoked seat in place (preserving the exact same seat index and 1-person-1-seat invariant).
+   * Requires a fresh `newChangingDigest` so stolen prior secrets stay permanently dead; optionally rotates `s_lasting`,
+   * attaches an initial device, updates handle commitment, and restores or resets continuous tenure.
+   */
+  reinstateMember(
+    seat: number,
+    params: {
+      readonly newChangingDigest: Uint8Array
+      readonly newLastingDigest?: Uint8Array | null
+      readonly deviceKeyIdHex?: string | null
+      readonly handleCommitment?: Uint8Array | null
+      readonly paidUntilMs: number | null
+      readonly standing: boolean
+      readonly preserveContinuousTenure: boolean
+      readonly atMs?: number
+    },
+  ): RollMemberRecord {
+    const m = this.#requireSeat(seat)
+    if (!m.revoked) throw new Error(`ROLL_SEAT_NOT_REVOKED: seat ${seat} is not revoked`)
+    const newChangingDigestHex = bytesToHex(requireBytes32(params.newChangingDigest, 'newChangingDigest'))
+    const newLastingDigestHex = params.newLastingDigest != null
+      ? bytesToHex(requireBytes32(params.newLastingDigest, 'newLastingDigest'))
+      : null
+    const deviceKeyIdHex = params.deviceKeyIdHex != null
+      ? requireHex32(params.deviceKeyIdHex, 'deviceKeyIdHex')
+      : null
+    const handleCommitmentHex = params.handleCommitment === undefined
+      ? m.handleCommitmentHex
+      : params.handleCommitment === null
+        ? null
+        : bytesToHex(requireBytes32(params.handleCommitment, 'handleCommitment'))
+    validatePaidUntilMs(params.paidUntilMs)
+    const nowMs = params.atMs ?? Date.now()
+    return this.#commit({
+      kind: 'reinstate',
+      seat,
+      newChangingDigestHex,
+      newLastingDigestHex,
+      deviceKeyIdHex,
+      handleCommitmentHex,
+      paidUntilMs: params.paidUntilMs,
+      standing: params.standing,
+      preserveContinuousTenure: params.preserveContinuousTenure,
+    }, nowMs)
   }
 
   /** Publish a synchronized seasonal anonymity roll snapshot (e.g. weekly roll for ZK proofs). */
@@ -596,12 +794,12 @@ export class MembershipRoll {
     return point
   }
 
-  /** Produce a compact ~1.6 KB Named seat proof (`showRight`) committing `(seat, device, cohort, accountId[, handle])` under one authorityRoot. */
+  /** Produce a compact ~1.6 KB Named seat proof (`showRight`) committing `(seat, device, cohort, subjectCommitment[, handleCommitment])` under one authorityRoot. */
   openNamedRight(
     seat: number,
     deviceKeyIdHex: string,
     audience: string,
-    options?: { readonly includeHandle?: boolean },
+    binding: NamedSeatBinding,
   ): {
     readonly point: RollPoint
     readonly shown: NamedSeatProofPayload
@@ -614,9 +812,29 @@ export class MembershipRoll {
         ? COHORT_CURRENT_MEMBER
         : audience === AUDIENCE_STANDING
           ? COHORT_STANDING
-          : -1
+          : audience === AUDIENCE_VOTING_MEMBER
+            ? COHORT_VOTING_MEMBER
+            : -1
     if (cohort < 0) return null
-    const includeHandle = Boolean(m.handle) && (options?.includeHandle ?? true)
+    if (!HEX_32_RE.test(deviceKeyIdHex)) return null
+    let expectedSubjectHex: string
+    try {
+      expectedSubjectHex = bytesToHex(rollSubjectCommitment(binding.accountId, binding.subjectSalt))
+    } catch {
+      return null
+    }
+    if (expectedSubjectHex !== m.subjectCommitmentHex) return null
+    const wantHandle = binding.includeHandle ?? Boolean(m.handleCommitmentHex && binding.handle && binding.handleSalt)
+    if (wantHandle) {
+      if (!m.handleCommitmentHex || !binding.handle || !binding.handleSalt) return null
+      let expectedHandleHex: string
+      try {
+        expectedHandleHex = bytesToHex(rollHandleCommitment(binding.handle, binding.handleSalt))
+      } catch {
+        return null
+      }
+      if (expectedHandleHex !== m.handleCommitmentHex) return null
+    }
     const shown = showRight(
       this.#tree,
       audience,
@@ -625,12 +843,12 @@ export class MembershipRoll {
         seat: m.seat,
         devices: m.devices.map(hexToBytes),
         cohorts: memberCohortsList(m),
-        subject: seatSubjectDigest(m.accountId),
-        ...(m.handle ? { handle: seatHandleDigest(m.handle) } : {}),
+        subject: hexToBytes(m.subjectCommitmentHex),
+        ...(m.handleCommitmentHex ? { handle: hexToBytes(m.handleCommitmentHex) } : {}),
       },
       hexToBytes(deviceKeyIdHex),
       cohort,
-      { subject: true, handle: includeHandle },
+      { subject: true, handle: wantHandle },
     )
     if (!shown) return null
     return {
@@ -641,8 +859,9 @@ export class MembershipRoll {
         untilMinute: shown.until,
         slotsHex: bytesToHex(shown.slots),
         proofHex: bytesToHex(shown.proof),
-        accountId: m.accountId,
-        ...(includeHandle && m.handle ? { handle: m.handle, handleAttested: true } : {}),
+        accountId: binding.accountId,
+        subjectSaltHex: bytesToHex(binding.subjectSalt),
+        ...(wantHandle ? { handle: binding.handle!, handleSaltHex: bytesToHex(binding.handleSalt!), handleAttested: true } : {}),
       },
     }
   }
@@ -735,16 +954,25 @@ export class MembershipRoll {
         if (action.seat !== this.#members.length) {
           throw new Error(`ROLL_LOG_STATE_MISMATCH: admit seat ${action.seat} !== expected ${this.#members.length}`)
         }
+        requireHex32(action.subjectCommitmentHex, 'subjectCommitmentHex')
+        if (action.handleCommitmentHex !== null) requireHex32(action.handleCommitmentHex, 'handleCommitmentHex')
+        requireHex32(action.deviceKeyIdHex, 'deviceKeyIdHex')
+        requireHex32(action.changingDigestHex, 'changingDigestHex')
+        requireHex32(action.lastingDigestHex, 'lastingDigestHex')
+        validatePaidUntilMs(action.paidUntilMs)
+        if (this.#members.some(m => m.subjectCommitmentHex === action.subjectCommitmentHex)) {
+          throw new Error('ROLL_MEMBER_EXISTS: subject commitment already holds a seat')
+        }
         this.#epoch += 1
         this.#placeMs = Math.max(atMs, this.#placeMs + 1)
-        const fact = nextFactHash(this.rollLogId, this.#epoch, `admit:${action.seat}:${action.accountId}`)
+        const fact = nextFactHash(this.rollLogId, this.#epoch, `admit:${action.seat}:${action.subjectCommitmentHex}`)
         const commitment = memberCommitment(hexToBytes(action.changingDigestHex), hexToBytes(action.lastingDigestHex))
-        const nowMin = startMinute(atMs)
+        const atMin = Math.max(1, startMinute(atMs))
+        const activePaid = action.paidUntilMs !== null && action.paidUntilMs > atMs
         this.#members.push({
           seat: action.seat,
-          accountId: action.accountId,
-          ...(action.handle ? { handle: action.handle } : {}),
-          homeLogId: action.homeLogId,
+          subjectCommitmentHex: action.subjectCommitmentHex,
+          handleCommitmentHex: action.handleCommitmentHex,
           devices: [action.deviceKeyIdHex],
           changingDigestHex: action.changingDigestHex,
           lastingDigestHex: action.lastingDigestHex,
@@ -753,8 +981,10 @@ export class MembershipRoll {
           paidUntilMs: action.paidUntilMs,
           standing: action.standing,
           isAgent: action.isAgent,
-          secretSinceMin: Math.max(1, nowMin - 1),
-          memberSinceMin: Math.max(1, nowMin - 1),
+          secretSinceMin: Math.max(1, atMin - 1),
+          memberSinceMin: atMin,
+          continuousSinceMin: activePaid ? atMin : 0,
+          lastPaidEndMin: action.paidUntilMs !== null ? endMinute(action.paidUntilMs) : 0,
           lastFactHex: bytesToHex(fact),
           revoked: false,
         })
@@ -764,13 +994,21 @@ export class MembershipRoll {
       case 'renew':
         this.#applyRenew(action.seat, action.paidUntilMs, atMs)
         return
+      case 'set_standing':
+        this.#applySetStanding(action.seat, action.standing, atMs)
+        return
       case 'add_device':
         this.#applyAddDevice(action.seat, action.deviceKeyIdHex, atMs)
         return
       case 'rotate_changing':
+        requireHex32(action.newChangingDigestHex, 'newChangingDigestHex')
+        if (action.removeDeviceKeyIdHex !== null) requireHex32(action.removeDeviceKeyIdHex, 'removeDeviceKeyIdHex')
         this.#applyRotateChanging(action.seat, hexToBytes(action.newChangingDigestHex), action.removeDeviceKeyIdHex ?? undefined, atMs)
         return
       case 'rotate_lasting':
+        requireHex32(action.newChangingDigestHex, 'newChangingDigestHex')
+        requireHex32(action.newLastingDigestHex, 'newLastingDigestHex')
+        if (action.removeDeviceKeyIdHex !== null) requireHex32(action.removeDeviceKeyIdHex, 'removeDeviceKeyIdHex')
         this.#applyRotateLasting(
           action.seat,
           hexToBytes(action.newChangingDigestHex),
@@ -782,6 +1020,9 @@ export class MembershipRoll {
       case 'revoke':
         this.#applyRevoke(action.seat, atMs)
         return
+      case 'reinstate':
+        this.#applyReinstate(action, atMs)
+        return
       case 'weekly_snapshot':
         this.#applyWeeklySnapshot(action.seasonId, action.validUntilMs, atMs)
         return
@@ -790,18 +1031,73 @@ export class MembershipRoll {
 
   #applyRenew(seat: number, paidUntilMs: number | null, atMs: number): RollMemberRecord {
     const m = this.#requireHeld(seat)
+    validatePaidUntilMs(paidUntilMs)
     const prev = m.paidUntilMs ?? 0
     const next = paidUntilMs ?? 0
+    const atMin = Math.max(1, startMinute(atMs))
+    const nowFloorMin = endMinute(atMs)
+    let continuousSinceMin = m.continuousSinceMin
+    let lastPaidEndMin = m.lastPaidEndMin
+    if (paidUntilMs === null) {
+      if (m.paidUntilMs !== null) {
+        lastPaidEndMin = Math.min(endMinute(m.paidUntilMs), nowFloorMin)
+      }
+      if (continuousSinceMin > 0 && lastPaidEndMin > 0 && (nowFloorMin - lastPaidEndMin) > GRACE_WINDOW_MIN) {
+        continuousSinceMin = 0
+      }
+    } else {
+      const nextEndMin = endMinute(paidUntilMs)
+      if (paidUntilMs <= atMs) {
+        lastPaidEndMin = nextEndMin
+        if (continuousSinceMin > 0 && (nowFloorMin - nextEndMin) > GRACE_WINDOW_MIN) {
+          continuousSinceMin = 0
+        }
+      } else {
+        const prevEndMin = m.paidUntilMs !== null ? endMinute(m.paidUntilMs) : m.lastPaidEndMin
+        if (continuousSinceMin > 0 && prevEndMin > 0) {
+          const gapMin = Math.max(0, nowFloorMin - prevEndMin)
+          if (gapMin > GRACE_WINDOW_MIN) continuousSinceMin = atMin
+        } else {
+          continuousSinceMin = atMin
+        }
+        lastPaidEndMin = nextEndMin
+      }
+    }
     this.#epoch += 1
     this.#placeMs = Math.max(atMs, this.#placeMs + 1)
     const fact = nextFactHash(this.rollLogId, this.#epoch, `renew:${seat}:${next}`)
-    const updated: RollMemberRecord = { ...m, paidUntilMs, lastFactHex: bytesToHex(fact) }
+    const updated: RollMemberRecord = {
+      ...m,
+      paidUntilMs,
+      continuousSinceMin,
+      lastPaidEndMin,
+      lastFactHex: bytesToHex(fact),
+    }
     this.#members[seat] = updated
-    this.#writeSeat(seat, next < prev ? [AUDIENCE_CURRENT_MEMBER] : [], atMs)
+    const lost: (keyof typeof AUDIENCE_COHORTS)[] = next < prev
+      ? (m.verifiedHuman && !m.isAgent ? [AUDIENCE_CURRENT_MEMBER, AUDIENCE_VOTING_MEMBER] : [AUDIENCE_CURRENT_MEMBER])
+      : []
+    this.#writeSeat(seat, lost, atMs)
+    return updated
+  }
+
+  #applySetStanding(seat: number, standing: boolean, atMs: number): RollMemberRecord {
+    const m = this.#requireHeld(seat)
+    this.#epoch += 1
+    this.#placeMs = Math.max(atMs, this.#placeMs + 1)
+    const fact = nextFactHash(this.rollLogId, this.#epoch, `set-standing:${seat}:${standing ? 1 : 0}`)
+    const updated: RollMemberRecord = {
+      ...m,
+      standing,
+      lastFactHex: bytesToHex(fact),
+    }
+    this.#members[seat] = updated
+    this.#writeSeat(seat, m.standing && !standing ? [AUDIENCE_STANDING] : [], atMs)
     return updated
   }
 
   #applyAddDevice(seat: number, deviceKeyIdHex: string, atMs: number): RollMemberRecord {
+    requireHex32(deviceKeyIdHex, 'deviceKeyIdHex')
     const m = this.#requireHeld(seat)
     if (m.devices.includes(deviceKeyIdHex)) return m
     this.#epoch += 1
@@ -867,6 +1163,8 @@ export class MembershipRoll {
     this.#placeMs = Math.max(atMs, this.#placeMs + 1)
     const fact = nextFactHash(this.rollLogId, this.#epoch, `revoke:${seat}`)
     const vacant = vacantSeat(hexToBytes(m.seatCommitmentHex), fact)
+    const nowFloorMin = endMinute(atMs)
+    const lastPaidEndMin = m.paidUntilMs !== null ? Math.min(endMinute(m.paidUntilMs), nowFloorMin) : m.lastPaidEndMin
     const updated: RollMemberRecord = {
       ...m,
       devices: [],
@@ -876,12 +1174,67 @@ export class MembershipRoll {
       paidUntilMs: null,
       standing: false,
       secretSinceMin: 0,
-      memberSinceMin: 0,
+      lastPaidEndMin,
       lastFactHex: bytesToHex(fact),
       revoked: true,
     }
     this.#members[seat] = updated
     this.#writeSeat(seat, AUDIENCES, atMs)
+    return updated
+  }
+
+  #applyReinstate(
+    action: Extract<RollLogAction, { readonly kind: 'reinstate' }>,
+    atMs: number,
+  ): RollMemberRecord {
+    const m = this.#requireSeat(action.seat)
+    if (!m.revoked) throw new Error(`ROLL_SEAT_NOT_REVOKED: seat ${action.seat} is not revoked`)
+    requireHex32(action.newChangingDigestHex, 'newChangingDigestHex')
+    if (action.newLastingDigestHex !== null) requireHex32(action.newLastingDigestHex, 'newLastingDigestHex')
+    if (action.deviceKeyIdHex !== null) requireHex32(action.deviceKeyIdHex, 'deviceKeyIdHex')
+    if (action.handleCommitmentHex !== null) requireHex32(action.handleCommitmentHex, 'handleCommitmentHex')
+    validatePaidUntilMs(action.paidUntilMs)
+    const effectiveLastingHex = action.newLastingDigestHex ?? m.lastingDigestHex
+    if (!effectiveLastingHex) {
+      throw new Error(`ROLL_SEAT: seat ${action.seat} requires newLastingDigest on reinstate`)
+    }
+    this.#epoch += 1
+    this.#placeMs = Math.max(atMs, this.#placeMs + 1)
+    const fact = nextFactHash(this.rollLogId, this.#epoch, `reinstate:${action.seat}`)
+    const commitment = memberCommitment(hexToBytes(action.newChangingDigestHex), hexToBytes(effectiveLastingHex))
+    const atMin = Math.max(1, startMinute(atMs))
+    const nowFloorMin = endMinute(atMs)
+    const withinGrace = action.preserveContinuousTenure
+      && m.continuousSinceMin > 0
+      && m.lastPaidEndMin > 0
+      && Math.max(0, nowFloorMin - m.lastPaidEndMin) <= GRACE_WINDOW_MIN
+    let continuousSinceMin: number
+    let lastPaidEndMin: number
+    if (action.paidUntilMs !== null && action.paidUntilMs > atMs) {
+      continuousSinceMin = withinGrace ? m.continuousSinceMin : atMin
+      lastPaidEndMin = endMinute(action.paidUntilMs)
+    } else {
+      continuousSinceMin = withinGrace ? m.continuousSinceMin : 0
+      lastPaidEndMin = action.paidUntilMs !== null ? endMinute(action.paidUntilMs) : (withinGrace ? m.lastPaidEndMin : 0)
+    }
+    const updated: RollMemberRecord = {
+      ...m,
+      handleCommitmentHex: action.handleCommitmentHex,
+      devices: action.deviceKeyIdHex !== null ? [action.deviceKeyIdHex] : [],
+      changingDigestHex: action.newChangingDigestHex,
+      lastingDigestHex: effectiveLastingHex,
+      seatCommitmentHex: bytesToHex(commitment),
+      verifiedHuman: !m.isAgent,
+      paidUntilMs: action.paidUntilMs,
+      standing: action.standing,
+      secretSinceMin: Math.max(1, endMinute(atMs)),
+      continuousSinceMin,
+      lastPaidEndMin,
+      lastFactHex: bytesToHex(fact),
+      revoked: false,
+    }
+    this.#members[action.seat] = updated
+    this.#writeSeat(action.seat, [], atMs)
     return updated
   }
 
@@ -898,7 +1251,7 @@ export class MembershipRoll {
     return m
   }
 
-  /** A revoked seat stays empty: it can't be paid for, get a device or a new secret. */
+  /** A revoked seat stays empty until explicitly reinstated on the same seat via `reinstateMember`. */
   #requireHeld(seat: number): RollMemberRecord {
     const m = this.#requireSeat(seat)
     if (m.revoked) throw new Error(`ROLL_SEAT_REVOKED: seat ${seat} is revoked`)
@@ -927,8 +1280,8 @@ export class MembershipRoll {
         seat: m.seat,
         devices: m.devices.map(hexToBytes),
         cohorts: memberCohortsList(m),
-        ...(m.revoked ? {} : { subject: seatSubjectDigest(m.accountId) }),
-        ...(!m.revoked && m.handle ? { handle: seatHandleDigest(m.handle) } : {}),
+        ...(m.revoked ? {} : { subject: hexToBytes(m.subjectCommitmentHex) }),
+        ...(!m.revoked && m.handleCommitmentHex ? { handle: hexToBytes(m.handleCommitmentHex) } : {}),
         unnamed: encodeUnnamed(memberUnnamedSeat(m)),
       })),
     )
@@ -979,7 +1332,7 @@ export class MembershipRoll {
   }
 }
 
-/** Statelessly verify a Named seat proof against a verified `RollPoint`, proving `(seat, device, cohort, accountId[, handle])` under one authorityRoot. */
+/** Statelessly verify a Named seat proof against a verified `RollPoint`, proving `(seat, device, cohort, accountId[, handle])` via salted commitments under one authorityRoot. */
 export function verifyNamedRight(
   point: RollPoint,
   ask: {
@@ -997,13 +1350,29 @@ export function verifyNamedRight(
   if (typeof expectedAccountId !== 'string' || expectedAccountId.length === 0 || shown.accountId !== expectedAccountId) {
     return null
   }
+  if (typeof shown.subjectSaltHex !== 'string' || !HEX_32_RE.test(shown.subjectSaltHex)) {
+    return null
+  }
+  let subjectDigest: Uint8Array
+  try {
+    subjectDigest = rollSubjectCommitment(expectedAccountId, hexToBytes(shown.subjectSaltHex))
+  } catch {
+    return null
+  }
   let handleDigest: Uint8Array | undefined
   if (shown.handleAttested || (ask.handle !== undefined && ask.handle !== null)) {
     const expectedHandle = ask.handle !== undefined ? ask.handle : shown.handle
     if (typeof expectedHandle !== 'string' || expectedHandle.length === 0 || shown.handle !== expectedHandle) {
       return null
     }
-    handleDigest = seatHandleDigest(expectedHandle)
+    if (typeof shown.handleSaltHex !== 'string' || !HEX_32_RE.test(shown.handleSaltHex)) {
+      return null
+    }
+    try {
+      handleDigest = rollHandleCommitment(expectedHandle, hexToBytes(shown.handleSaltHex))
+    } catch {
+      return null
+    }
   }
   try {
     const decoded: ShownRight = {
@@ -1019,7 +1388,7 @@ export function verifyNamedRight(
         audience: ask.audience,
         device: hexToBytes(ask.deviceKeyIdHex),
         at: ask.atMs,
-        subject: seatSubjectDigest(expectedAccountId),
+        subject: subjectDigest,
         ...(handleDigest !== undefined ? { handle: handleDigest } : {}),
       },
       decoded,
@@ -1091,6 +1460,7 @@ export function audienceCohortMask(audience: string): bigint {
   if (audience === AUDIENCE_ADMITTED) return 1n << BigInt(COHORT_VERIFIED_HUMAN)
   if (audience === AUDIENCE_CURRENT_MEMBER) return 1n << BigInt(COHORT_CURRENT_MEMBER)
   if (audience === AUDIENCE_STANDING) return 1n << BigInt(COHORT_STANDING)
+  if (audience === AUDIENCE_VOTING_MEMBER) return 1n << BigInt(COHORT_VOTING_MEMBER)
   throw new Error(`ROLL_AUDIENCE_UNKNOWN: unrecognized audience ${JSON.stringify(audience)}`)
 }
 

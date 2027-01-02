@@ -15,14 +15,16 @@ External consumers import it directly via `@chronolog/peer-session/home-identity
 
 ### Signed Membership Roll (`membership-roll.ts`)
 
-- `MembershipRoll` — append-only, ML-DSA-65 signed roll of seats backed by `@chronolog/state-tree`:
+- `MembershipRoll` — append-only, ML-DSA-65 signed roll of seats backed by `@chronolog/state-tree`, containing zero personal identifiers (`accountId`, `handle`, and `homeLogId` never appear in Roll log entries or records):
   - Construction & persistence: `MembershipRoll.create`, `MembershipRoll.fromPersisted`, `MembershipRoll.fromLog`, `exportState`, `release`.
-  - Lifecycle: `admitMember`, `renewMembership`, `addDevice`, `rotateChangingSecret`, `rotateLastingSecret`, `revokeMember`, `publishWeeklySnapshot`, `signPoint`.
-  - A change writes its one seat into the tree and signs one log entry. `latestPoint` signs when somebody asks for it. A revoked account keeps its empty seat and can't be admitted again.
-  - Proofs & witnesses: `openNamedRight`, `exportPublicSeatsBundle`, `openZkSeatWitness`, `getMember`, `findMemberByAccount`.
+  - Salted commitments: `rollSubjectCommitment(accountId, salt)` and `rollHandleCommitment(handle, salt)` bind `accountId` and optional `handle` into the seat slot tree while revealing cleartext values only bilaterally inside Named proofs (`NamedSeatBinding` / `NamedSeatProofPayload`).
+  - Lifecycle: `admitMember`, `renewMembership`, `setStanding`, `addDevice`, `rotateChangingSecret`, `rotateLastingSecret`, `revokeMember`, `reinstateMember`, `publishWeeklySnapshot`, `signPoint`.
+  - A change writes its one seat into the tree and signs one log entry. `latestPoint` signs when somebody asks for it. A revoked seat stays empty until explicitly reactivated on the exact same seat index via `reinstateMember` (which requires a fresh `newChangingDigest` and preserves or resets `continuousSinceMin` per policy and `GRACE_WINDOW_MIN`).
+  - Continuous membership tenure: `renewMembership` tracks `continuousSinceMin` against `GRACE_WINDOW_MIN` (14 days in minutes) and writes active continuous paid tenure into `UnnamedSeat.memberSince` (`NO_END` when unpaid so tenure checks fail closed).
+  - Proofs & witnesses: `openNamedRight`, `exportPublicSeatsBundle`, `openZkSeatWitness`, `getMember`, `findMemberBySubjectCommitment`.
 - `exportPublicSeatsBundle` gives a `PublicSeatsBundle`: the signed point and every seat, without account or device ids. It is the same for everybody, and a device takes its witness from it (`openZkSeatWitnessFromPublicSeats`, or `publicSeatsBundle` of `mintZkFacetCredential`), so fetching it tells nobody which seat is asking.
 - Standalone verification & witness helpers: `verifyRollLogEntry`, `verifyRollLog`, `verifyRollPoint`, `verifyNamedRight`, `openZkSeatWitnessFromPublicSeats`, `memberUnnamedSeat`, `audienceCohortMask`.
-- Built-in cohorts and audiences: `COHORT_VERIFIED_HUMAN`, `COHORT_CURRENT_MEMBER`, `COHORT_STANDING`, `COHORT_AGENT`; `AUDIENCE_ADMITTED`, `AUDIENCE_CURRENT_MEMBER`, `AUDIENCE_STANDING`; `MINUTE`, `NO_END`.
+- Built-in cohorts and audiences: `COHORT_VERIFIED_HUMAN` (0), `COHORT_CURRENT_MEMBER` (1, timed), `COHORT_STANDING` (2), `COHORT_AGENT` (3), `COHORT_VOTING_MEMBER` (4, composite timed: verified human, not agent, not revoked, paid); `AUDIENCE_ADMITTED`, `AUDIENCE_CURRENT_MEMBER`, `AUDIENCE_STANDING`, `AUDIENCE_VOTING_MEMBER`; `GRACE_WINDOW_MIN`, `MINUTE`, `NO_END`.
 
 ### Faceted Home identity & device delegation (`home-facets.ts`)
 
@@ -64,13 +66,14 @@ The place keeps what it was handed: a revoked key stays revoked there, and an ag
 ### Sign in with Home (`signin-with-home.ts`)
 
 - `SIGNIN_PROTOCOL` (`'chronolog/home-signin/v1'`), `MAX_AGENT_DEPTH` (`8`), `DEFAULT_MAX_ROLL_AGE_MS`, `DEFAULT_MAX_SEASON_DURATION_MS`, `DEFAULT_MAX_AGENT_DELEGATION_MS`.
+- Relying-origin binding: every challenge, assertion (`named`, `zk_pseudonym`, `agent`), signed payload (`['rp', rp]`), and `VerifiedHomeIdentity` carries the normalized relying-party origin `rp` (`isValidRelyingOrigin`: `https://...` or loopback `http://...`). For `http:`/`https:` URL places, `placeMatchesRelyingOrigin` requires `new URL(place).origin === rp`. `VerifySignInOptions.expectedRp` lets verifiers pin their own origin explicitly.
 - Challenge & assertion builders: `createSignInChallenge`, `signNamedSignIn`, `signZkPseudonymSignIn`, `signAgentFacetSignIn`.
 - The parent assertion behind an agent is signed for that agent alone: pass `forAgentKeyIdHex` (the key id of the first link of its chain) to `signNamedSignIn` or `signZkPseudonymSignIn`. It signs nobody in by itself, so an agent that holds it can't present it as the person.
 - Verifiers: `verifySignInWithHome` (returns `VerifiedHomeIdentity` for named, ZK-pseudonym, or delegated agent sign-ins), `verifyZkFacetCredential`, `verifyZkDeviceRevocation`.
 
 ### Re-exported helpers
 
-Re-exports `bytesToHex`, `hexToBytes` (`@chronolog/canonical`), `memberChanging`, `memberLasting` (`@chronolog/crypto`), `UnnamedSeat` (`@chronolog/authority/seats`), and `facetPurposeHash`, `facetScopeHash`, `installZkSeatWasm`, `loadZkSeat`, `markToUuid`, `proveSeat`, `verifySeatProof`, `SeatsListWitness`, `ZkSeatRuntime` (`@chronolog/zk-seat`).
+Re-exports `bytesToHex`, `hexToBytes` (`@chronolog/canonical`), `memberChanging`, `memberLasting` (`@chronolog/crypto`), `UnnamedSeat` (`@chronolog/authority/seats`), and `facetPurposeHash`, `facetScopeHash`, `govPurposeHash`, `installZkSeatWasm`, `loadZkSeat`, `markToUuid`, `proveSeat`, `verifySeatProof`, `GovPurposeAction`, `GovPurposeFields`, `SeatsListWitness`, `ZkSeatRuntime` (`@chronolog/zk-seat`).
 
 ## Further reading
 

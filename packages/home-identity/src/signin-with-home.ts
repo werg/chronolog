@@ -20,6 +20,7 @@ import {
   loadZkSeat,
   markToUuid,
   MINUTE,
+  NOT_ASKED,
   verifySeatProof,
   type ZkSeatRuntime,
 } from '@chronolog/zk-seat'
@@ -52,6 +53,50 @@ export const DEFAULT_MAX_SEASON_DURATION_MS = 31 * 86_400_000
 /** How long a delegation to an agent may last from the time it was issued, where the challenge doesn't say. */
 export const DEFAULT_MAX_AGENT_DELEGATION_MS = 31 * 86_400_000
 
+const LOOPBACK_IPV4_RE = /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/u
+
+/**
+ * Whether `rp` is a canonical normalized relying-party origin (`https://...`, or `http://` loopback only).
+ * Rejects trailing slashes, paths, queries, fragments, userinfo, uppercase hosts, default ports, and non-loopback HTTP.
+ */
+export function isValidRelyingOrigin(rp: string): boolean {
+  if (typeof rp !== 'string' || rp.length === 0 || rp !== rp.trim()) return false
+  let url: URL
+  try {
+    url = new URL(rp)
+  } catch {
+    return false
+  }
+  if (url.origin === 'null' || url.origin !== rp) return false
+  if (url.protocol === 'https:') return true
+  if (url.protocol === 'http:') {
+    return url.hostname === 'localhost'
+      || url.hostname.endsWith('.localhost')
+      || LOOPBACK_IPV4_RE.test(url.hostname)
+      || url.hostname === '[::1]'
+  }
+  return false
+}
+
+/**
+ * Whether `place` is consistent with relying origin `rp`.
+ * Non-URL places (such as `space:<uuid>`) are permitted for any valid `rp`.
+ * Any `http:`/`https:` URL place MUST parse cleanly and satisfy `new URL(place).origin === rp`.
+ */
+export function placeMatchesRelyingOrigin(place: string, rp: string): boolean {
+  if (typeof place !== 'string' || place.length === 0) return false
+  const trimmed = place.trim()
+  if (!/^https?:/iu.test(trimmed)) return true
+  if (place !== trimmed) return false
+  try {
+    const url = new URL(trimmed)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+    return url.origin !== 'null' && url.origin === rp
+  } catch {
+    return false
+  }
+}
+
 function tryHexToBytes(hex: string): Uint8Array | null {
   if (typeof hex !== 'string') return null
   try {
@@ -61,8 +106,14 @@ function tryHexToBytes(hex: string): Uint8Array | null {
   }
 }
 
+function isU32Minute(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= NOT_ASKED
+}
+
 export interface HomeSignInChallenge {
   readonly protocol: typeof SIGNIN_PROTOCOL
+  /** Normalized relying-party origin that will verify and consume the assertion. */
+  readonly rp: string
   readonly place: string
   readonly audience: string
   readonly nonce: string
@@ -77,11 +128,14 @@ export interface HomeSignInChallenge {
   readonly maxRollAgeMs?: number
   readonly maxSeasonDurationMs?: number
   readonly maxAgentDelegationMs?: number
+  readonly secretBeforeMinute?: number
+  readonly memberSinceMaxMinute?: number
 }
 
 export interface NamedSignInAssertion {
   readonly kind: 'named'
   readonly protocol: typeof SIGNIN_PROTOCOL
+  readonly rp: string
   readonly challengeNonce: string
   readonly place: string
   readonly audience: string
@@ -98,6 +152,7 @@ export interface NamedSignInAssertion {
 export interface ZkPseudonymSignInAssertion {
   readonly kind: 'zk_pseudonym'
   readonly protocol: typeof SIGNIN_PROTOCOL
+  readonly rp: string
   readonly challengeNonce: string
   readonly displayLabel?: string
   readonly credential: ZkFacetCredential
@@ -107,6 +162,7 @@ export interface ZkPseudonymSignInAssertion {
 export interface AgentFacetSignInAssertion {
   readonly kind: 'agent'
   readonly protocol: typeof SIGNIN_PROTOCOL
+  readonly rp: string
   readonly challengeNonce: string
   readonly parent: NamedSignInAssertion | ZkPseudonymSignInAssertion
   readonly chain: readonly SignedFacetAgentDelegation[]
@@ -121,6 +177,7 @@ export type HomeSignInAssertion =
   | AgentFacetSignInAssertion
 
 export interface VerifiedHomeIdentity {
+  readonly rp: string
   readonly authMode: 'chronolog_named' | 'chronolog_zk_pseudonym' | 'chronolog_agent'
   readonly actorKind: 'human' | 'agent'
   /** For named: human accountId; for zk_pseudonym: unlinkable UUIDv8 derived from `markHex`; for agent: agent UUIDv8 from keyId. */
@@ -158,6 +215,8 @@ export interface SignInKey {
 
 export interface VerifySignInOptions {
   readonly nowMs?: number
+  /** When supplied, verifies `challenge.rp === expectedRp` in addition to validating `challenge.rp` and signed assertion bytes. */
+  readonly expectedRp?: string
   /** Asked for each key that the sign-in rests on, the device first. One that is revoked ends all below it. */
   readonly isKeyRevoked?: (key: SignInKey) => boolean | Promise<boolean>
   readonly isMarkBarred?: (place: string, markHex: string) => boolean | Promise<boolean>
@@ -165,6 +224,7 @@ export interface VerifySignInOptions {
 }
 
 export function createSignInChallenge(params: {
+  readonly rp: string
   readonly place: string
   readonly audience?: string
   readonly rollLogId: string
@@ -176,13 +236,22 @@ export function createSignInChallenge(params: {
   readonly maxRollAgeMs?: number
   readonly maxSeasonDurationMs?: number
   readonly maxAgentDelegationMs?: number
+  readonly secretBeforeMinute?: number
+  readonly memberSinceMaxMinute?: number
   readonly ttlMs?: number
   readonly nowMs?: number
 }): HomeSignInChallenge {
+  if (!isValidRelyingOrigin(params.rp)) {
+    throw new Error(`HOME_RP_INVALID: invalid relying origin ${JSON.stringify(params.rp)}`)
+  }
+  if (!placeMatchesRelyingOrigin(params.place, params.rp)) {
+    throw new Error(`HOME_PLACE_RP_MISMATCH: URL place ${JSON.stringify(params.place)} does not match rp ${JSON.stringify(params.rp)}`)
+  }
   const nowMs = params.nowMs ?? Date.now()
   const nonce = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(24)))
   return {
     protocol: SIGNIN_PROTOCOL,
+    rp: params.rp,
     place: params.place,
     audience: params.audience ?? AUDIENCE_CURRENT_MEMBER,
     nonce,
@@ -197,10 +266,13 @@ export function createSignInChallenge(params: {
     ...(params.maxRollAgeMs !== undefined ? { maxRollAgeMs: params.maxRollAgeMs } : {}),
     ...(params.maxSeasonDurationMs !== undefined ? { maxSeasonDurationMs: params.maxSeasonDurationMs } : {}),
     ...(params.maxAgentDelegationMs !== undefined ? { maxAgentDelegationMs: params.maxAgentDelegationMs } : {}),
+    ...(params.secretBeforeMinute !== undefined ? { secretBeforeMinute: params.secretBeforeMinute } : {}),
+    ...(params.memberSinceMaxMinute !== undefined ? { memberSinceMaxMinute: params.memberSinceMaxMinute } : {}),
   }
 }
 
 function namedChallengeBytes(
+  rp: string,
   place: string,
   audience: string,
   nonce: string,
@@ -210,11 +282,20 @@ function namedChallengeBytes(
   capsHash: string,
   forAgentKeyIdHex: string | null,
 ): Uint8Array {
-  return encodeCanonicalCbor(['named', place, audience, nonce, accountId, handle, deviceKeyIdHex, capsHash, ...forAgent(forAgentKeyIdHex)])
+  return encodeCanonicalCbor(['named', ['rp', rp], place, audience, nonce, accountId, handle, deviceKeyIdHex, capsHash, ...forAgent(forAgentKeyIdHex)])
 }
 
-function zkChallengeBytes(place: string, audience: string, nonce: string, markHex: string, deviceKeyIdHex: string, capsHash: string, forAgentKeyIdHex: string | null): Uint8Array {
-  return encodeCanonicalCbor(['zk_pseudonym', place, audience, nonce, markHex, deviceKeyIdHex, capsHash, ...forAgent(forAgentKeyIdHex)])
+function zkChallengeBytes(
+  rp: string,
+  place: string,
+  audience: string,
+  nonce: string,
+  markHex: string,
+  deviceKeyIdHex: string,
+  capsHash: string,
+  forAgentKeyIdHex: string | null,
+): Uint8Array {
+  return encodeCanonicalCbor(['zk_pseudonym', ['rp', rp], place, audience, nonce, markHex, deviceKeyIdHex, capsHash, ...forAgent(forAgentKeyIdHex)])
 }
 
 /**
@@ -225,8 +306,8 @@ function forAgent(agentKeyIdHex: string | null): readonly (readonly [string, str
   return agentKeyIdHex === null ? [] : [['for_agent', agentKeyIdHex]]
 }
 
-function agentChallengeBytes(place: string, audience: string, nonce: string, agentKeyIdHex: string, lastSigHex: string): Uint8Array {
-  return encodeCanonicalCbor(['agent', place, audience, nonce, agentKeyIdHex, lastSigHex])
+function agentChallengeBytes(rp: string, place: string, audience: string, nonce: string, agentKeyIdHex: string, lastSigHex: string): Uint8Array {
+  return encodeCanonicalCbor(['agent', ['rp', rp], place, audience, nonce, agentKeyIdHex, lastSigHex])
 }
 
 /** Sign a Named "Sign in with Home" assertion using a Home device key + compact ~1.5 KB seat proof. */
@@ -241,8 +322,15 @@ export function signNamedSignIn(params: {
   /** Key id of the agent this only stands behind (the first link of its chain). Such an assertion signs nobody in alone. */
   readonly forAgentKeyIdHex?: string
 }): NamedSignInAssertion {
+  if (!isValidRelyingOrigin(params.challenge.rp)) {
+    throw new Error(`HOME_RP_INVALID: invalid challenge relying origin ${JSON.stringify(params.challenge.rp)}`)
+  }
+  if (!placeMatchesRelyingOrigin(params.challenge.place, params.challenge.rp)) {
+    throw new Error(`HOME_PLACE_RP_MISMATCH: URL place ${JSON.stringify(params.challenge.place)} does not match rp ${JSON.stringify(params.challenge.rp)}`)
+  }
   const capsHash = hashFacetCaps(params.caps)
   const payload = namedChallengeBytes(
+    params.challenge.rp,
     params.challenge.place,
     params.challenge.audience,
     params.challenge.nonce,
@@ -256,6 +344,7 @@ export function signNamedSignIn(params: {
   return {
     kind: 'named',
     protocol: SIGNIN_PROTOCOL,
+    rp: params.challenge.rp,
     challengeNonce: params.challenge.nonce,
     place: params.challenge.place,
     audience: params.challenge.audience,
@@ -279,10 +368,17 @@ export function signZkPseudonymSignIn(params: {
   /** Key id of the agent this only stands behind (the first link of its chain). Such an assertion signs nobody in alone. */
   readonly forAgentKeyIdHex?: string
 }): ZkPseudonymSignInAssertion {
+  if (!isValidRelyingOrigin(params.challenge.rp)) {
+    throw new Error(`HOME_RP_INVALID: invalid challenge relying origin ${JSON.stringify(params.challenge.rp)}`)
+  }
+  if (!placeMatchesRelyingOrigin(params.challenge.place, params.challenge.rp)) {
+    throw new Error(`HOME_PLACE_RP_MISMATCH: URL place ${JSON.stringify(params.challenge.place)} does not match rp ${JSON.stringify(params.challenge.rp)}`)
+  }
   if (params.deviceFacetKey.keyIdHex !== params.credential.deviceFacetKeyIdHex) {
     throw new Error('HOME_SIGNIN: deviceFacetKey does not match credential binding')
   }
   const payload = zkChallengeBytes(
+    params.challenge.rp,
     params.challenge.place,
     params.challenge.audience,
     params.challenge.nonce,
@@ -295,6 +391,7 @@ export function signZkPseudonymSignIn(params: {
   return {
     kind: 'zk_pseudonym',
     protocol: SIGNIN_PROTOCOL,
+    rp: params.challenge.rp,
     challengeNonce: params.challenge.nonce,
     ...(params.displayLabel !== undefined ? { displayLabel: params.displayLabel } : {}),
     credential: params.credential,
@@ -312,6 +409,12 @@ export function signAgentFacetSignIn(params: {
   readonly chain: readonly SignedFacetAgentDelegation[]
   readonly agentKey: MlDsaKeyPair
 }): AgentFacetSignInAssertion {
+  if (!isValidRelyingOrigin(params.challenge.rp)) {
+    throw new Error(`HOME_RP_INVALID: invalid challenge relying origin ${JSON.stringify(params.challenge.rp)}`)
+  }
+  if (!placeMatchesRelyingOrigin(params.challenge.place, params.challenge.rp)) {
+    throw new Error(`HOME_PLACE_RP_MISMATCH: URL place ${JSON.stringify(params.challenge.place)} does not match rp ${JSON.stringify(params.challenge.rp)}`)
+  }
   if (params.chain.length === 0 || params.chain.length > MAX_AGENT_DEPTH) {
     throw new Error(`HOME_SIGNIN: agent delegation chain must have 1..${MAX_AGENT_DEPTH} links`)
   }
@@ -320,6 +423,7 @@ export function signAgentFacetSignIn(params: {
     throw new Error('HOME_SIGNIN: agentKey does not match terminal delegation link')
   }
   const payload = agentChallengeBytes(
+    params.challenge.rp,
     params.challenge.place,
     params.challenge.audience,
     params.challenge.nonce,
@@ -330,6 +434,7 @@ export function signAgentFacetSignIn(params: {
   return {
     kind: 'agent',
     protocol: SIGNIN_PROTOCOL,
+    rp: params.challenge.rp,
     challengeNonce: params.challenge.nonce,
     parent: params.parent,
     chain: params.chain,
@@ -362,11 +467,16 @@ export async function verifyZkFacetCredential(
     readonly minRollEpoch?: number
     readonly maxRollAgeMs?: number
     readonly maxSeasonDurationMs?: number
+    readonly secretBeforeMinute?: number
+    readonly memberSinceMaxMinute?: number
     readonly runtime?: ZkSeatRuntime
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
   await preloadStateTree()
   if (!isRecord(credential) || !isRecord(credential.rollPoint) || !isFacetCaps(credential.caps)) return { ok: false, reason: 'malformed_credential' }
+  if (!isU32Minute(credential.secretBeforeMinute) || !isU32Minute(credential.memberSinceMaxMinute)) {
+    return { ok: false, reason: 'malformed_credential' }
+  }
   const nowMs = expected.nowMs ?? Date.now()
   if (credential.version !== 1) return { ok: false, reason: 'unsupported_version' }
   if (credential.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
@@ -380,6 +490,16 @@ export async function verifyZkFacetCredential(
   if (credential.rollPoint.rollLogId !== expected.rollLogId) return { ok: false, reason: 'roll_mismatch' }
   if (expected.minRollEpoch !== undefined && credential.rollPoint.epoch < expected.minRollEpoch) {
     return { ok: false, reason: 'roll_epoch_too_old' }
+  }
+  if (expected.secretBeforeMinute !== undefined) {
+    if (!isU32Minute(expected.secretBeforeMinute) || credential.secretBeforeMinute > expected.secretBeforeMinute) {
+      return { ok: false, reason: 'secret_age_requirement_not_met' }
+    }
+  }
+  if (expected.memberSinceMaxMinute !== undefined) {
+    if (!isU32Minute(expected.memberSinceMaxMinute) || credential.memberSinceMaxMinute > expected.memberSinceMaxMinute) {
+      return { ok: false, reason: 'tenure_requirement_not_met' }
+    }
   }
   if (!Number.isInteger(credential.facetSlot) || credential.facetSlot < 0 || credential.facetSlot >= expected.maxPseudonymsPerHuman) {
     return { ok: false, reason: 'facet_slot_out_of_bounds' }
@@ -554,7 +674,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 
 /** Whether what came over the wire has the parts that the checks read. A parent is never an agent itself. */
 function isWellFormed(assertion: unknown, asParent = false): boolean {
-  if (!isRecord(assertion)) return false
+  if (!isRecord(assertion) || typeof assertion['rp'] !== 'string') return false
   switch (assertion['kind']) {
     case 'named': return isRecord(assertion['rollPoint']) && isRecord(assertion['seatProof']) && isFacetCaps(assertion['caps'])
       && (assertion['handle'] === null || typeof assertion['handle'] === 'string')
@@ -585,9 +705,19 @@ async function verifyAssertion(
   forAgentKeyIdHex: string | null,
 ): Promise<SignInVerdict> {
   const nowMs = options.nowMs ?? Date.now()
+  if (!isRecord(challenge) || typeof challenge.rp !== 'string' || !isValidRelyingOrigin(challenge.rp)) {
+    return { ok: false, reason: 'invalid_rp' }
+  }
+  if (options.expectedRp !== undefined && (!isValidRelyingOrigin(options.expectedRp) || challenge.rp !== options.expectedRp)) {
+    return { ok: false, reason: 'rp_mismatch' }
+  }
+  if (!placeMatchesRelyingOrigin(challenge.place, challenge.rp)) {
+    return { ok: false, reason: 'place_rp_mismatch' }
+  }
   if (!Number.isFinite(challenge.expiresAtMs) || challenge.expiresAtMs <= nowMs) return { ok: false, reason: 'challenge_expired' }
   if (assertion.protocol !== SIGNIN_PROTOCOL) return { ok: false, reason: 'unsupported_protocol' }
   if (assertion.challengeNonce !== challenge.nonce) return { ok: false, reason: 'nonce_mismatch' }
+  if (assertion.rp !== challenge.rp) return { ok: false, reason: 'rp_mismatch' }
   const isRevoked = async (kind: SignInKey['kind'], keyIdHex: string, responsibleId: string, markHex: string | null, above: readonly string[]): Promise<boolean> =>
     await options.isKeyRevoked?.({ kind, place: challenge.place, keyIdHex, responsibleId, markHex, endedBy: [...above, keyIdHex] }) === true
 
@@ -632,6 +762,7 @@ async function verifyAssertion(
     )
     if (!held) return { ok: false, reason: 'named_seat_proof_invalid' }
     const payload = namedChallengeBytes(
+      challenge.rp,
       challenge.place,
       challenge.audience,
       challenge.nonce,
@@ -648,6 +779,7 @@ async function verifyAssertion(
     return {
       ok: true,
       identity: {
+        rp: challenge.rp,
         authMode: 'chronolog_named',
         actorKind: 'human',
         subjectId: assertion.accountId,
@@ -683,6 +815,8 @@ async function verifyAssertion(
       ...(challenge.minRollEpoch !== undefined ? { minRollEpoch: challenge.minRollEpoch } : {}),
       ...(challenge.maxRollAgeMs !== undefined ? { maxRollAgeMs: challenge.maxRollAgeMs } : {}),
       ...(challenge.maxSeasonDurationMs !== undefined ? { maxSeasonDurationMs: challenge.maxSeasonDurationMs } : {}),
+      ...(challenge.secretBeforeMinute !== undefined ? { secretBeforeMinute: challenge.secretBeforeMinute } : {}),
+      ...(challenge.memberSinceMaxMinute !== undefined ? { memberSinceMaxMinute: challenge.memberSinceMaxMinute } : {}),
       ...(options.runtime !== undefined ? { runtime: options.runtime } : {}),
     })
     if (!check.ok) return check
@@ -692,6 +826,7 @@ async function verifyAssertion(
     }
 
     const payload = zkChallengeBytes(
+      challenge.rp,
       challenge.place,
       challenge.audience,
       challenge.nonce,
@@ -711,6 +846,7 @@ async function verifyAssertion(
     return {
       ok: true,
       identity: {
+        rp: challenge.rp,
         authMode: 'chronolog_zk_pseudonym',
         actorKind: 'human',
         subjectId: cred.pseudonymUuid,
@@ -777,6 +913,7 @@ async function verifyAssertion(
     return { ok: false, reason: 'agent_key_mismatch' }
   }
   const agentPayload = agentChallengeBytes(
+    challenge.rp,
     challenge.place,
     challenge.audience,
     challenge.nonce,
@@ -790,6 +927,7 @@ async function verifyAssertion(
   return {
     ok: true,
     identity: {
+      rp: challenge.rp,
       authMode: 'chronolog_agent',
       actorKind: 'agent',
       subjectId: markToUuid(agentKeyIdBytes),
