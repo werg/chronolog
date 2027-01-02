@@ -734,6 +734,8 @@ export class EntryLogs {
         const came = await holdHere(row, { ...row, ...unsent, ...contents }, outer, opened, stored, waited)
         if (came && standing !== null && !tagged) stood.push(...this.#stand(domain, copy))
       }
+      // A trial folds them at once, so the code that judges what they show has to be here before
+      if (tries.length > 0) await this.#host.ready(tries.map(t => t.entry))
       const good = tries.length === 0 ? null : await this.#host.tried(domain, tries.map(t => t.entry), options.from)
       for (const { entry, take, refuse } of tries) { if (good!.has(entry.copy)) await take(); else refuse() }
     } finally {
