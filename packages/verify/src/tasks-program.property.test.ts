@@ -14,7 +14,7 @@ import { preloadStateTree, Tree } from '../../state-tree/src/index.js'
  * The program `tasks` as it is built (rust/private/tasks-program, docs/PRIVATE_COMPUTE_PHASE2-4.md §4.7; `node tools/build-tasks-program.ts`). First against a second writing of what its `lib.rs` says, on random entries: that one keeps
  * every beat and every entry for ever, and decides from those. Then on a log of two devices. Its rules one by one are tested in rust/private/tasks-program/tests.
  */
-const WASM = new Uint8Array(readFileSync(new URL('../../../rust/private/tasks-program/program.wasm', import.meta.url)))
+const WASM = new Uint8Array(readFileSync(new URL('../../derivations/wasm/tasks.wasm', import.meta.url)))
 const MINUTE = 60_000, HOUR = 60 * MINUTE, START = 500_000 * HOUR, ANSWER = 5 * HOUR, KEPT = 256, GRACE = 10 * MINUTE
 const LIMITS = { maxBytes: 1 << 20, maxDepth: 16, maxArrayItems: 10_000, maxMapItems: 1_000, maxTextBytes: 1 << 16, maxBlobBytes: 1 << 20 }
 const encode = encodeCanonicalCbor, decode = (bytes: Uint8Array) => decodeCanonicalCbor(bytes, LIMITS)

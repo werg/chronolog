@@ -127,7 +127,7 @@ export const LEAN_CHECKER_MANIFESTS = ['program', 'second'].map(name => `specs/l
 export const HE_CARGO_MANIFEST = 'rust/he/Cargo.toml'
 /** The program of the `he` domain, which no package carries yet. */
 export const HE_PROGRAM_CARGO_MANIFEST = 'rust/he/program/Cargo.toml'
-/** `runs.wasm`, `engine.wasm` and `groups.wasm` in `@chronolog/derivations`, and the program `tasks`, which no package carries yet. */
+/** `runs.wasm`, `engine.wasm`, `groups.wasm` and `tasks.wasm` in `@chronolog/derivations`. */
 export const PRIVATE_CARGO_MANIFEST = 'rust/private/Cargo.toml'
 /** What `secret-compiler.wasm` and `secret-programs.wasm` in `@chronolog/derivations` are built of. */
 export const SECRET_CARGO_MANIFEST = 'rust/secret/Cargo.toml'

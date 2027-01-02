@@ -12,6 +12,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   `processes`, `packageInodes` and `pathInodes` are gone. Runs that use `chronolog_proc.spawn` are proved, under the
   runtime's own bounds on nesting, and so are runs that list `/` or look at `/proc` itself. Proofs and run names have
   to be made anew. Each start of a program costs fuel, as it did for a run with processes.
+- `@chronolog/derivations` has the program `tasks` for standing tasks that nobody is paid for (`./tasks.wasm`), the same
+  bytes from any folder.
 - Fixed in `@chronolog/ui`: in Chromium a longer command, such as a payment, could not be sent (“Maximum call stack size exceeded”): the Guard's second computation counted bytes one stack frame at a time.
 - Runs on split data: `@chronolog/derivations/split` deals hidden inputs to three named seats, runs them and reads
   what they give back, from any two of them. The package has the modules for it: the program `groups` (`./groups.wasm`)

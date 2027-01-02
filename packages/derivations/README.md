@@ -76,7 +76,9 @@ What §4 leaves open is settled so:
 - **An act's hash** is over task, slot and `what`. Its `opening` has that hash in it, so it can't be part of it.
 - **A row that isn't there** is read as `null`, and is in `fresh` too.
 
-The sealing is our own composition and awaits a review from outside. What is checked by machine is in `specs/crypto/standing_task.pv`. `due`, `changed`, `turn`, `mayAct` and the leaf's text are in Rust too (`rust/private/standing`), and there their laws are proved about that source. `src/standing/*.vectors.*` hold both to what `ref/vectors.py` makes from the document alone; after a change of a format write them anew with `python3 packages/derivations/ref/vectors.py --write`.
+The sealing is our own composition and awaits a review from outside. What is checked by machine is in `specs/crypto/standing_task.pv`. **The program `tasks`** ([§4.7](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE_PHASE2-4.md#47-unpaid-the-program-tasks-in-chronolog)) is the log's side of tasks that nobody is paid for. `./tasks.wasm` is its module, to bind in a domain; its config is `[beatMs, answerMs, owners]`, and an empty list of `owners` lets anybody whose entries get there begin a task. It is built by `tools/build-tasks-program.ts`, and `--check` says whether that was done.
+
+`due`, `changed`, `turn`, `mayAct` and the leaf's text are in Rust too (`rust/private/standing`), and there their laws are proved about that source. `src/standing/*.vectors.*` hold both to what `ref/vectors.py` makes from the document alone; after a change of a format write them anew with `python3 packages/derivations/ref/vectors.py --write`.
 
 ## Computing on split data (`@chronolog/derivations/split`)
 

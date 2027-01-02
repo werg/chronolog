@@ -203,7 +203,7 @@ A contract of its own in the ledger, with the bases `compute_sla` and `dispute` 
 
 ### 4.7 Unpaid: the program `tasks` in Chronolog
 
-A batch program in Rust like the `he` program, for one's own server and friends: `begin`, `beat`, `question`, `answer`, `act` (by a power only), `end`. It calls the same crate `standing` as the ledger's contract. Limits: 64 tasks for an owner, 1,024 in all, 256 beats kept for an executor.
+A batch program in Rust like the `he` program, whose module is `@chronolog/derivations/tasks.wasm`, for one's own server and friends: `begin`, `beat`, `question`, `answer`, `act` (by a power only), `end`. It calls the same crate `standing` as the ledger's contract. Limits: 64 tasks for an owner, 1,024 in all, 256 beats kept for an executor.
 
 ### 4.8 Model calls and outside services
 
