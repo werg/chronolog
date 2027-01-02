@@ -1,5 +1,5 @@
 /** What is asked of the registers: who is a member, who signs, votes or confirms, and who reads a key group. Nothing here changes them. */
-import { accountSubject, agreesOf, ALL_JOINED, type ANYONE, isUnboundedSubject, PAGE, PAGE_WORDS, RUNTIME_CAPABILITIES, sealed, STANDARD_WORDS, type May, type Place } from '@chronolog/authority'
+import { accountSubject, agreesOf, ANYONE, PAGE, PAGE_WORDS, RUNTIME_CAPABILITIES, sealed, STANDARD_WORDS, type May, type Place } from '@chronolog/authority'
 import { bytesToHex, principalOf, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import type { GuestLimits } from '@chronolog/kernel'
 import { nearest, rulesAt } from './authority-acts.js'
@@ -7,6 +7,7 @@ import { workerOf, type MemberRegisters } from './authority-members.js'
 import {
   domainPrivacyAt, givesWord, isOwnKeyring, memberIndex, seatSide, withheldFrom, type AuthorityRegisters, type AuthorityRegistersRecord, type FinalitySegment,
 } from './authority-registers.js'
+import { AGENT_ACCOUNT } from './asked-right.js'
 import { actsAs, authorityStateOf, can, capsOf, rulesAsked, type AuthorityState } from './authority-rights.js'
 import { liveDevices } from './authority-seats.js'
 import { DEFAULT_HISTORY_RETENTION, type AuthorityGenesis, type HistoryRetention } from './authority-statements.js'
@@ -41,8 +42,6 @@ export function guestLimitsOf(regs: Pick<AuthorityRegisters, 'domains'>, domain:
 // Who has what, by the registers (docs/POWERS.md §2)
 // ---------------------------------------------------------------------------
 
-/** What an agent's account looks like: its issuer names it `agent:` or `mcp:` (a hosted connection). */
-export const AGENT_ACCOUNT = /^(?:agent|mcp):/u
 /** Whether an account is that of an agent which a host runs, as its name says. */
 export const isHostedAccount = (account: string): boolean => AGENT_ACCOUNT.test(account)
 
@@ -186,12 +185,15 @@ export function votersFrom({ validators }: Pick<AuthorityRegisters, 'validators'
 }
 
 /**
- * Whether a key that has not joined may write anywhere on the page: `write` was given to `@anyone`, `@signed-in` or an organization. Then a device without `write` of its own
- * writes as a guest (`guestStanding` decides each fact). What was given on the page itself opens nothing where joins wait for approval.
+ * Whether a key that has not joined may write anywhere on the page: `write` was given to `@anyone`, or to a group that a sign-in fills. Then a device without `write` of its own
+ * writes as a guest (`guestStanding` decides each fact). What was given on the page itself opens nothing where joins wait for approval. `only`: by what `@anyone` has.
  */
 export function opensWrites(regs: AuthorityRegisters, only?: typeof ANYONE): boolean {
-  return [...memberIndex(regs).leading.keys()].some(set => (only === undefined ? isUnboundedSubject(set) && set !== ALL_JOINED : set === only) &&
-    regs.powersOf(set).some(p => p.from === undefined && (p.at !== '/' || !waitsToEnter(regs, false)) && givesWord(regs.words, p, 'write')))
+  const open = new Set<string>([ANYONE])
+  if (only === undefined) for (const [group, { filled }] of regs.fills) if ('signIn' in filled) open.add(group)
+  const { memberOf } = memberIndex(regs)
+  for (const who of open) for (const [into] of memberOf.get(who) ?? []) open.add(into)
+  return [...open].some(who => regs.powersOf(who).some(p => p.from === undefined && (p.at !== '/' || !waitsToEnter(regs, false)) && givesWord(regs.words, p, 'write')))
 }
 
 /** Every device key the page knows (admitted, joined or recovered) and has not removed. */

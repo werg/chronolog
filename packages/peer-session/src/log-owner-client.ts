@@ -4,7 +4,7 @@ import type { LogDraft, LogDraftOptions, LogDraftsApi } from './log-drafts.js'
 import { errorDetails, operationError, SessionError, unknownTopic } from './operation-error.js'
 import { otherBuild } from './port-protocol.js'
 import { assertKnownOptions, bytesToHex, domainLookup, optionKeys, ROOT_TOPIC, type PrincipalId, type StepName } from '@chronolog/canonical'
-import { askedRight, type AskingRight, isInWith, mayByWire, mayWithout } from './asked-right.js'
+import { askedRight, type AskingRight, isInWith, mayByWire, mayWithout, onPage } from './asked-right.js'
 import type { BlobReference } from './content.js'
 import type {
   LogApplicationSession,
@@ -141,10 +141,11 @@ export interface RemoteLogApplication extends Omit<PlainCalls, 'results' | 'crea
   }
   /**
    * `LogApplicationSession.can`, at once, from what the owner told this client: of its own device everywhere, of others on the whole page. Of others at one
-   * topic, and of a place where nothing is, it knows nothing and throws `RIGHTS_NOT_HERE`: `rights` asks the owner.
+   * topic, of a place where nothing is, and of an account that the log hasn't met, it knows nothing and throws `RIGHTS_NOT_HERE`: `rights` asks the owner. It hears of a right that ran
+   * out with the next change of the log's authority or topics.
    */
   can(word: string, asking?: AskingRight): boolean
-  isMember(principalHex?: string): boolean
+  isMember(who?: string): boolean
   /** The log's signed facts with the statements that settled them, for `verifyLogHistory` (`LogApplicationSession.exportHistory`). */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport>
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
@@ -157,7 +158,7 @@ export interface RemoteLogApplication extends Omit<PlainCalls, 'results' | 'crea
   /** `LogApplicationSession.changeSigners` with the session's device, `approved`, or both: the device first. */
   changeSigners(changes: readonly SignerChange[], how?: SignersBy & { readonly insteadOf?: StepName }): Promise<SignersAnswer>
   answerSigners(ask: string, how?: SignersBy & { readonly no?: boolean }): Promise<SignersAnswer>
-  createInvite(params: Omit<Parameters<LogApplicationSession['createInvite']>[0], 'signal'>): Promise<LogInvitation>
+  createInvite(params?: Omit<Parameters<LogApplicationSession['createInvite']>[0] & object, 'signal'>): Promise<LogInvitation>
   /** Take a device off the page, or a person with all they have there. No key goes through the port: `approved` brings one that asks. */
   removeDevice(principalHex: string, options?: Omit<RemovalOptions, 'proofs'>): Promise<Removed>
   removePerson(person: Parameters<LogApplicationSession['removePerson']>[0], options?: Omit<RemovalOptions, 'proofs'>): Promise<Removed>
@@ -842,9 +843,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       }),
     },
     can: (word, asking) => mayIn(rights, false, word, asking),
-    isMember: principalHex => {
-      const { who } = askedRight(principalHex === undefined ? {} : { who: principalHex }, first.publicKeyHex)
-      return rights !== null && Object.hasOwn(rights.page, who) && isInWith(rights.page[who]!)
+    isMember: whoever => {
+      const { who } = askedRight(whoever === undefined ? {} : { who: whoever }, first.publicKeyHex)
+      return rights !== null && isInWith(onPage(rights, who) ?? [])
     },
     exportHistory: request => call('exportHistory', request),
     simulate: submission => abortableCall<LogTrial>('simulate', submission),

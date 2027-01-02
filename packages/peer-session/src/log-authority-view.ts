@@ -12,7 +12,7 @@ import { bytesToHex, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog
 import { COMMAND_WORD, isLogWord, isWord, PROGRAM_WORD } from '@chronolog/protocol'
 import { isInWith } from './asked-right.js'
 import { shownId } from './laws.js'
-import { agreesOf, isSomebody, NOT_HELD, PAGE, placeOfName, targetKind, topicTarget, wayTo, type Place, type RowId } from '@chronolog/authority'
+import { agreesOf, isReceiver, isSomebody, NOT_HELD, PAGE, placeOfName, setOf, targetKind, topicTarget, wayTo, type Place, type RowId, type Who } from '@chronolog/authority'
 import { can as canOn, capsOf, goingBy, holdsWithin, isBindSealed, narrowedIn, onlyOf, rulesAsked, viaOf, withinUntil, wordsKnown, type AuthorityState, authorityStateOf } from './authority-rights.js'
 import { goesBy } from './authority-relations.js'
 import { nameOf } from './authority-rows.js'
@@ -59,17 +59,17 @@ type Asked = Pick<WhoMay, 'can' | 'words' | 'via' | 'only'>
  * What those whom `knows` takes in may do by `state` at `timeMs`, by their ids. A command's word goes with `write`; a program's word is one only where the log has
  * heard of it (`wordsKnown`). What is asked and what is listed rest on the same rights, so whoever goes by a list comes to the same answer.
  */
-const rightsIn = (regs: AuthorityRegisters, state: AuthorityState, timeMs: number, knows: (who: string) => boolean): Asked => ({
+const rightsIn = (regs: AuthorityRegisters, state: AuthorityState, timeMs: number, knows: (who: string) => boolean, subject: (who: string) => Who = deviceSubjectOf): Asked => ({
   can: (who, word, at, reads) => {
     if (!isAsked(regs, word)) return null
-    return knows(who) && canOn(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs, reads)
+    return knows(who) && canOn(state, subject(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs, reads)
   },
-  words: (who, at) => knows(who) ? capsOf(state, deviceSubjectOf(who), at, timeMs).filter(word => isLogWord(word) || PROGRAM_WORD.test(word)) : [],
+  words: (who, at) => knows(who) ? capsOf(state, subject(who), at, timeMs).filter(word => isLogWord(word) || PROGRAM_WORD.test(word)) : [],
   via: (who, word, at, reads) => {
-    const line = isAsked(regs, word) && knows(who) ? viaOf(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs, reads)[0] : undefined
+    const line = isAsked(regs, word) && knows(who) ? viaOf(state, subject(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs, reads)[0] : undefined
     return line === undefined ? null : { power: line.id, head: line.head === null ? null : nameOf(line.head) }
   },
-  only: (who, word, at, reads) => isAsked(regs, word) && knows(who) ? onlyOf(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs, reads) : [],
+  only: (who, word, at, reads) => isAsked(regs, word) && knows(who) ? onlyOf(state, subject(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs, reads) : [],
 })
 
 /** What an account says of whoever acts as it: whether it is an agent's, and who answers for that. */
@@ -126,6 +126,8 @@ export function rightsChanged(before: AuthorityRegisters, next: AuthorityRegiste
   const until = (a: { readonly until?: number }, b: { readonly until?: number }): boolean => a.until === b.until
   // (by what they say: the rows of the genesis are other objects wherever they were made anew)
   return moved(before.powers, next.powers, sameValue, power => isNew(power.who)) || moved(before.groupMembers, next.groupMembers, until, m => isNew(m.member)) ||
+    // (a group that nothing was given yet gives nobody anything by whoever fills it)
+    moved(before.fills, next.fills, (a, b) => setOf(a.filled) === setOf(b.filled), (_, group) => !before.powerOf.has(group) && !index.memberOf.has(group)) ||
     moved(before.rules, next.rules, sameValue) || moved(before.words, next.words, (a, b) => sameValue(a.may, b.may), () => true) ||
     moved(before.bindings, next.bindings, (a, b) => a.owner === b.owner && sameValue(a.words, b.words), b => b.words === undefined) ||
     moved(before.admissions, next.admissions, (a, b) => a.tie === b.tie, (_, key) => isNew(admissionOf(key).who)) ||
@@ -795,6 +797,14 @@ export class LogAuthorityView {
       // Asked of the registers each time: who is in a circle can change while they stay the same object
       inCircle: (who, circle) => regs.circles.get(circle)?.has(who as PrincipalId) === true && rights.can(who, 'read', PAGE) === true,
     }
+  }
+
+  /**
+   * What anybody may whom a power can name, by the authority as it was `at` and what hasn't run out at `nowMs`: a key (`pid:<id>`, which has to be in), an account, a group. It is how
+   * `app.why` judges, and how screens ask. Programs ask `whoMay`, which knows keys alone.
+   */
+  named({ registers: regs, state }: AuthorityAt, nowMs: number): Pick<WhoMay, 'can' | 'words' | 'only'> {
+    return rightsIn(regs, state, nowMs, who => isReceiver(who) && (!who.startsWith('pid:') || isJoined(regs, who.slice('pid:'.length))), who => who)
   }
 
   /** Who is in: who holds any word on the page besides `device` (`isInWith`) at `cutTimeMs`, sorted. */

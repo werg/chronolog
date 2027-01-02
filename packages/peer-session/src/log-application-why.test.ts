@@ -18,7 +18,7 @@ afterEach(async () => { for (const app of open.splice(0)) await app.close() })
 /** Ann, who owns the log, and Ben and Cem, who read it. */
 async function world() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), key = createLogIdentity()
-  const genesis = await createLog(host, { creator: key, creatorAccountId: 'ann', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 200, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex] })
+  const genesis = await createLog(host, { creator: key, creatorAccountId: 'ann', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 200, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex], powers: [] })
   const device = async (identity = createLogIdentity()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     open.push(app)
@@ -64,7 +64,7 @@ describe('why somebody can\'t', () => {
 
   it('an agent: its person lends it, and only what they have', async () => {
     const { genesis, ben, ann, sync } = await world(), key = createLogIdentity(), who = `acct:${HELPER}`
-    await ben.agent({ id: HELPER, key: agentKeyOf(key, genesis.logId, HELPER, 'ben') })
+    await ben.agent({ id: HELPER, key: agentKeyOf(key, genesis.logId, HELPER, 'ben'), lends: [] })
     // A word that signed-in strangers don't have
     await ann.give({ who: 'acct:ben', may: ['moderate'], at: '/' })
     await sync()
@@ -98,7 +98,8 @@ describe('why somebody can\'t', () => {
     const { ann, ben, cem, sync } = await world()
     await ann.begin('games/7', { readers: 'public' })
     for (const who of ['acct:ben', 'acct:cem']) await ann.give({ who, may: ['*'], at: 'games/7' })
-    const { id } = await ann.rule({ at: 'games/7', may: ['govern'], ways: [agree({ of: ['acct:ben', 'acct:cem'], need: 2 })] })
+    for (const who of ['acct:ben', 'acct:cem']) await ann.addGroupMember('grp:judges', who, { at: 'games/7' })
+    const { id } = await ann.rule({ at: 'games/7', may: ['govern'], ways: [agree({ of: 'grp:judges', need: 2 })] })
     await sync()
     expect(await ben.why('govern', { at: 'games/7' })).toMatchObject({ can: false, missing: { kind: 'rule', rules: [{ id, ways: [{ people: ['acct:ben', 'acct:cem'], need: 2 }] }] } })
     const refused = await ben.session.submitAuthority([{ relation: 'settings', topic: 'games/7', limits: { fuel: 5 } }]), why = await ben.why(refused)
@@ -212,3 +213,32 @@ it('whoCan lists people and sets with their powers', async () => {
   expect(all.find(({ who }) => who === '@anyone')).toMatchObject({ until: null, line: [id], asks: [] })
   for (const { who } of all) expect((await ann.why('write', { at: 'hall', who })).can, who).toBe(true)
 }, 60_000)
+
+describe('a rule about a word of a program', () => {
+  it('asks the others when somebody is given it, by `*` too, and says that nobody is asked when it is used', async () => {
+    const { ann, ben, cem, sync } = await world(), two = 'grp:two', at = 'os/dev'
+    await ann.addGroupMember(two, 'acct:ann')
+    await ann.addGroupMember(two, 'acct:ben')
+    await ann.give({ who: 'acct:ben', may: ['os.sudo'], at })
+    expect(ann.can('os.sudo', { at })).toBe(true)
+    const { warnings } = await ann.rule({ at, may: ['os.sudo'], ways: [agree({ of: two, need: 2 })] })
+    expect(warnings).toEqual([expect.stringContaining('os.sudo')])
+    for (const may of [['os.sudo'], ['*']]) await expect(ann.give({ who: 'acct:cem', may, at })).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
+    // From further up it would come down to there
+    await expect(ann.give({ who: 'acct:cem', may: ['os.sudo'], at: 'os' })).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
+    await sync()
+    // The rule is about giving it: whoever has it, from there or from further up, goes on using it
+    expect([ben, cem, ann].map(app => [app.can('os.sudo', { at }), app.can('os.sudo', { at: 'os' })])).toEqual([[true, false], [false, false], [true, true]])
+    for (const [who, can] of [['acct:ann', true], ['acct:ben', true], ['acct:cem', false]] as const) {
+      expect([(await ann.why('os.sudo', { at, who })).can, ann.can('os.sudo', { at, who }), ann.rights({ at, who }).includes('os.sudo')], who).toEqual([can, can, can])
+    }
+  }, 60_000)
+
+  it('at `/` holds giving it back everywhere', async () => {
+    const { ann } = await world()
+    await ann.addGroupMember('grp:two', 'acct:ann')
+    await ann.addGroupMember('grp:two', 'acct:ben')
+    await ann.rule({ at: '/', may: ['os.sudo'], ways: [agree({ of: 'grp:two', need: 2 })] })
+    for (const at of ['/', 'os/dev']) await expect(ann.give({ who: 'acct:cem', may: ['os.sudo'], at })).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
+  }, 60_000)
+})

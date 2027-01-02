@@ -240,7 +240,8 @@ it('where several decide about the programs, they decide whom these go by, and n
   await shop.final(1)
   await here.app.admit({ key: second.id, gives: [{ may: ['role:admin'] }], as: { account: 'ben' } })
   await here.app.setSource('shop', is, { for: '/' })
-  expect(await here.app.rule({ at: '/', may: ['bind', 'govern'], ways: [agree({ of: ['has:bind'], need: 2 })] })).toMatchObject({ proposal: null })
+  for (const who of [here.owner.id, 'acct:ben']) await here.app.addGroupMember('grp:board', who)
+  expect(await here.app.rule({ at: '/', may: ['bind', 'govern'], ways: [agree({ of: 'grp:board', need: 2 })] })).toMatchObject({ proposal: null })
   const ben = await here.device(second), shown = await shows(shop, [PRICE], 'shop')
   const pays = async (key: string) => { const { outcome, rejectionCode } = await (await here.app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key } }], shown })).materialized(); return rejectionCode ?? outcome }
   expect(await pays('a')).toBe('accepted')

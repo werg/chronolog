@@ -5,7 +5,7 @@
 import { blake3Sync, bytesToHex, hexToBytes, takeOldest, utf8 } from '@chronolog/canonical'
 import { accountSubject, NOT_HELD, PAGE, RUNTIME_CAPABILITIES } from './model.js'
 import { askRights, latin, type RightsEdits, type RightsRows } from './rights-module.js'
-import { wayTo, type Place } from './place.js'
+import type { Place } from './place.js'
 import { conditionOrder, COUNTED, isUses, type CountedUses, type Narrowing, type Uses } from './power.js'
 import type { RowId } from './rule.js'
 
@@ -17,12 +17,14 @@ export const GONE = 1, BANNED = 2, ACTS = 8, AGENT = 16, UNCONFIRMED = 32, KEPT 
 /** What kind of key or account it is: a passkey, a code of the owner's, and an account that its issuer calls an agent's, whether the log has a row about that or not. */
 export const PASSKEY = 4, CODE = 8192, HOSTED = 16384
 /**
- * Sets that every log has: everybody, whoever is signed in, whoever was given nothing by name where it is asked or above, every organization, whoever takes an invitation, who
- * signs for the log, whoever was let in where it is asked or above, and whose the topic is.
+ * Sets that every log has (`rows.rs`): everybody, whoever is signed in, every organization, whoever takes an invitation, who signs for the log, whoever was let in where it is asked or above,
+ * and whose the topic is. The second to the fourth have no name that a statement can say: they fill groups (`setOf` in `model.ts`), which are then in their rows as groups in groups are.
  */
-export const EVERYBODY = 1, SIGNED = 2, VISITORS = 3, ORGS = 4, INVITEES = 5, SIGNING = 6, MEMBERS = 7, OWNERS = 8
+export const EVERYBODY = 1, SIGNED = 2, ORGS = 3, INVITEES = 4, SIGNING = 5, LET_IN = 6, OWNERS = 7
 /** The first number of a set, and of a word, that a log has a name for itself. */
 export const FIRST_SET = 16, FIRST_WORD = 32
+/** From here on a number is the name of an act (`FIRST_ACT` of `rows.rs`): a rule about one is asked when it is done, and one about a word of an app when that is given. */
+export const FIRST_ACT = 1 << 24
 /** No word but what `*` has of apps: every word of theirs, also those that nobody has named yet. Powers with `*` are found under it. */
 export const EVERY = 31
 
@@ -166,13 +168,11 @@ export interface TopicRow {
   readonly owner?: Party
   readonly words: readonly (readonly [word: number, lend: number])[]
 }
-/** Whoever is in a set (0), or was given a word (1). */
-export type RowWhom = readonly [kind: 0 | 1, of: number]
 /**
- * `here` (0), `above` (1), `named` (4), or so many who agree (2): `need` of `counted`, each once, or with `parts` more than `need` in so many of them all.
+ * `here` (0), `above` (1), `named` (4), or so many who agree (2): `need` of those in the sets `counted`, each once, or with `parts` more than `need` in so many of them all.
  * `guarded`: whoever may stop it, or takes the place of voters that are gone. They don't count, and who is one of them is for the rule to decide, too.
  */
-export type RowWay = readonly [kind: 0 | 1 | 4] | readonly [kind: 2, need: number, parts: number, counted: readonly RowWhom[], guarded: readonly RowWhom[], more: RowMore]
+export type RowWay = readonly [kind: 0 | 1 | 4] | readonly [kind: 2, need: number, parts: number, counted: readonly number[], guarded: readonly number[], more: RowMore]
 /** What else an `agree` says, as `read_rules` has it: how many have to say something (of so many parts of them all), by which kinds of keys (`BY_KIND`, 0: any), and bits of `SAYS`. */
 export interface RowMore { readonly least: number; readonly leastParts: number; readonly keys: number; readonly says: number }
 export const BY_KIND = Object.freeze({ code: 1, device: 2, passkey: 4 })
@@ -270,24 +270,15 @@ export function packRules(rules: readonly RowRule[]): string {
       for (const some of [w[3], w[4]]) {
         if (some.length > 255) throw new RangeError(`rule ${r.id} names more than a row holds`)
         out.u8(some.length)
-        for (const [kind, of] of some) out.u8(kind).u32(of)
+        for (const set of some) out.u32(set)
       }
     }
   }
   return out.text()
 }
-/** Where it is found who counts or is guarded at a place with these rules, each once, without the place itself (`heard_at` in `index.rs`). */
-export function countedAt(place: string, rules: readonly RowRule[]): ReadonlySet<string> {
-  const governs = rules.some(r => r.to === 0 && (r.words >>> WORDS.get('govern')! & 1) === 1), from = governs ? [place] : wayTo(place), groups = new Set<string>()
-  for (const r of rules) for (const w of r.ways) {
-    if (w[0] !== 2) continue
-    for (const [kind, of] of [...w[3], ...w[4]]) {
-      if (kind === 0) groups.add(`\x03\x04${number32(of)}`)
-      // (whoever is given `*` has those of apps, too)
-      else for (const word of of >= FIRST_WORD ? [of, EVERY] : [of]) for (const at of from) groups.add(`\x03\x05${number32(word)}${at}\0`)
-    }
-  }
-  return groups
+/** Where the place of these rules is found by who counts or is guarded there, each once, without the place itself (`heard_at` in `index.rs`). */
+export function countedAt(rules: readonly RowRule[]): ReadonlySet<string> {
+  return new Set(rules.flatMap(r => r.ways).flatMap(w => (w[0] === 2 ? [...w[3], ...w[4]] : [])).map(set => `\x03${number32(set)}`))
 }
 export const partyKey = (party: Party): string => `\x01${party}`
 export const rulesKey = (place: string): string => `\x02${place}`
@@ -324,8 +315,6 @@ export interface RightsChange {
   readonly met: readonly RowId[]
   /** The place whose people are to be asked first. */
   readonly from?: Place
-  /** It is only to be proposed: a rule that its author meets by using a word is asked like any other, so that there is a ballot in which they say yes. */
-  readonly proposed?: boolean
 }
 const WHY = ['ok', 'door', 'gives', 'takes', 'rule', 'voice', 'theirs', 'enter', 'nobody', 'few', 'above', 'lent', 'tied', 'laws', 'only'] as const
 /**
@@ -346,7 +335,7 @@ function packChange(change: RightsChange, make: boolean): Uint8Array {
   }
   out.u32(change.edits.length)
   for (const [key, row] of change.edits) { out.name(key).u8(row === undefined ? 0 : 1); if (row !== undefined) out.u32(row.length).raw(row) }
-  return out.ids(change.met).from(change.from).u8(change.proposed === true ? 1 : 0).bytes()
+  return out.ids(change.met).from(change.from).bytes()
 }
 function judged(said: Uint8Array): Judged {
   const r = new Unpack(said), why = WHY[r.u8()]!
@@ -450,13 +439,13 @@ export class Rights {
   /**
    * Until when somebody may do this there by the rules that are met, and which others that takes (by place from `/` down, and then by id). With any `until` is
    * `NOT_HELD`; with none it is the end, which may be over, or `NOT_HELD` where nobody's agreement helps. `from`: whose people are to be asked first. `acts`:
-   * names that it is done under at once: whoever has the word may, or whom a rule about one of them lets, and the rules about each are asked. `proposed`: as in `RightsChange`.
+   * names that it is done under at once: whoever has the word may, or whom a rule about one of them lets, and the rules about each are asked.
    * `line`: by this line of theirs alone (`Via.links`).
    */
-  may(who: Subject, word: number, place: string, at: number, met: readonly RowId[], from?: Place, acts: readonly number[] = [], proposed = false, by: readonly RowId[] = [], line?: readonly RowId[]): { readonly until: number; readonly asks: readonly RowId[] } {
+  may(who: Subject, word: number, place: string, at: number, met: readonly RowId[], from?: Place, acts: readonly number[] = [], by: readonly RowId[] = [], line?: readonly RowId[]): { readonly until: number; readonly asks: readonly RowId[] } {
     const question = packSubject(new Pack().u8(10), who, by).u32(word).u8(acts.length)
     for (const act of acts) question.u32(act)
-    question.name(place).u64(at).ids(met).from(from).u8(proposed ? 1 : 0)
+    question.name(place).u64(at).ids(met).from(from)
     return this.#ask(line === undefined ? question : question.ids(line), said => ({ until: said.i64(), asks: said.ids() }))
   }
   /**

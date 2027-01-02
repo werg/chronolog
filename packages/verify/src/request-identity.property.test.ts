@@ -28,7 +28,7 @@ type Role = 'owner' | 'admin' | 'courier' | 'writer' | 'reader'
 const WORDS = ['read', 'write', 'introduce', 'admit', 'courier', 'bind', 'govern', 'seal', 'anchor', 'decide', 'moderate'] as const
 const HOLDS: Readonly<Record<Role | 'stranger', readonly string[]>> = {
   owner: WORDS,
-  admin: ['read', 'write', 'introduce', 'admit', 'courier', 'bind', 'anchor', 'decide'],
+  admin: ['read', 'write', 'introduce', 'admit', 'courier', 'bind', 'anchor', 'decide', 'moderate'],
   // It carries keys and reads, and doesn't write
   courier: ['read', 'courier'],
   writer: ['read', 'write', 'introduce', 'decide'],

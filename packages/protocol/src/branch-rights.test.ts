@@ -5,8 +5,8 @@ import { branchReadsOf, mayReadBranch, mayWriteBranch, resolveBranch, type Branc
 const ANN = 'a'.repeat(64), BOB = 'b'.repeat(64)
 const state = { defaultBranch: 'main', branches: { main: {}, next: {}, ann: {} }, routes: { 'acct:ann': 'ann', [`pid:${BOB}`]: 'next', 'link:l1': 'next', 'invite:i1': 'ann' } }
 /** `main` is everybody's, `next` is for a link and a key, `ann` for an account. */
-const given: Readonly<Record<string, readonly string[]>> = { main: ['@anyone'], next: ['link:l1', `pid:${BOB}`], ann: ['acct:ann'] }
-const reads: BranchReads = (who, branch) => given[branch]?.includes(who) === true
+const given: Readonly<Record<string, readonly string[]>> = { main: ['@anyone'], next: [`pid:${BOB}`], ann: ['acct:ann'] }
+const reads: BranchReads = (who, branch) => typeof who === 'string' ? given[branch]?.includes(who) === true : who.link === 'l1' && branch === 'next'
 
 describe('reading a branch', () => {
   it('takes `read` at the branch, by any of what its reader is', () => {
@@ -20,7 +20,7 @@ describe('reading a branch', () => {
 
   it('a program answers for keys alone', () => {
     const asked: unknown[] = [], its = branchReadsOf({ can: (word, asking) => { asked.push([word, asking]); return true } })
-    expect([its(`pid:${ANN}`, 'next'), its('acct:ann', 'next'), its('link:l1', 'next'), its('@anyone', 'next')]).toEqual([true, false, false, false])
+    expect([its(`pid:${ANN}`, 'next'), its('acct:ann', 'next'), its({ link: 'l1' }, 'next'), its('@anyone', 'next')]).toEqual([true, false, false, false])
     expect(asked).toEqual([['read', { who: ANN, at: 'branch:next' }]])
   })
 })

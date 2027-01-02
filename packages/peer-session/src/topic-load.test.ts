@@ -162,7 +162,7 @@ describe('a topic that is loaded when a program first reads it', () => {
     // Enroll owner as checker (L = 0) and show a program under a law
     const prog = '11'.repeat(32), proof = '22'.repeat(32), marks = '33'.repeat(32)
     const law = lawId({ checker: '44'.repeat(32), asks: ['a(', ')'], shell: null, of: 'answer' })
-    expect((await desk.session.setLawPolicy({ liars: 0, checkers: [owner.publicKeyHex] })).ok).toBe(true)
+    expect((await desk.session.setLawPolicy({ liars: 0, checkers: `pid:${owner.id}` })).ok).toBe(true)
     expect((await desk.session.commitLawCheck({ program: prog, law, proof, marks })).ok).toBe(true)
     const claim = signLawClaim(desk.logId, owner, { law, program: prog, proof, marks })
     await desk.session.showLaw({ program: prog, law, by: 'claims', from: proof, marks, claims: [claim] })

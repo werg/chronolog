@@ -1,5 +1,5 @@
 // What may happen only once: asked for on two devices of one person, away from each other, it happens once, and every device says the same of it.
-import { SIGNED_IN } from '@chronolog/authority'
+import { ACCOUNTS } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { effectId } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -25,7 +25,7 @@ async function page(onTestFinished: (done: () => unknown) => void, isPrivate = f
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.ms, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [service.publicKeyHex],
-    powers: [{ who: SIGNED_IN, may: ['role:writer'], at: '/' }], settings: { '/': { ...(isPrivate ? { readers: { group } } : {}) } },
+    powers: [{ who: ACCOUNTS, may: ['role:writer'], at: '/' }], settings: { '/': { ...(isPrivate ? { readers: { group } } : {}) } },
     ...(isPrivate ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
   /** Whose entries don't get out: what they write stays with them. */

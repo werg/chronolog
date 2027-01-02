@@ -1,5 +1,5 @@
 /** How a log is governed, changed by whoever governs it, step by step, on one log and one genesis (docs/POWERS.md §5). */
-import { decidingOf, type Enough } from '@chronolog/authority'
+import { ACCOUNTS, decidingOf, type Enough } from '@chronolog/authority'
 import { utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer/std-modules'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -50,8 +50,7 @@ async function world(...names: string[]) {
   }
   for (const [i, name] of names.entries()) {
     all.push(await device(i))
-    if (i === 0) await all[0]!.give({ who: '@signed-in', may: ['role:writer'], at: '/' })
-    else await all[i]!.join({ accountId: name, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: identities[i]!.publicKeyHex, accountId: name, issuedAtMs: time }) })
+    if (i > 0) await all[i]!.join({ accountId: name, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: identities[i]!.publicKeyHex, accountId: name, issuedAtMs: time }) })
     await pass()
   }
   return { genesis, host, all, pass, device, now }
@@ -65,7 +64,7 @@ it('goes from named governors to the votes of all members, and from there to a r
   await ann.bindTopic({ topic: 'ledger', module: `cas:sha256-${ledger}`, initialState: null, config: { fee: 0 } })
   const standard = { module: (await seedStandardModules(ann.cas))['chronolog/votes']! }
   // How the members will decide, with voices that stand in a domain of their own, and who stands by
-  const members: Enough = { of: ['@signed-in'], need: { part: [1, 2], of: 'voices' }, least: 3, voteMs: 2 * HOUR, waitMs: HOUR, votes: 'council', fallback: ['acct:ann', 'acct:ben', 'acct:cem'] }
+  const members: Enough = { of: ACCOUNTS, need: { part: [1, 2], of: 'voices' }, least: 3, voteMs: 2 * HOUR, waitMs: HOUR, votes: 'council', fallback: 'grp:governors' }
   await ann.bindTopic({ ...standard, ...votesBinding('council', decidingOf(members, 1)) })
   await pass()
   const fees = async () => { await Promise.all(all.map(a => a.sync())); return all.map(a => (a.session.authority!.latest().registers.bindingOf('ledger')!.config as { fee: number }).fee) }
@@ -74,7 +73,8 @@ it('goes from named governors to the votes of all members, and from there to a r
   const governs = (enough: Enough): RuleParams => ({ at: '/', may: ['govern', 'bind'], ways: [agree(enough)] })
 
   // Named governors, more than two thirds, with a notice
-  const named = await ann.rule(governs({ of: ['acct:ann', 'acct:ben', 'acct:cem'], need: { part: [2, 3], of: 'all' }, waitMs: HOUR }))
+  for (const who of ['acct:ann', 'acct:ben', 'acct:cem']) await ann.addGroupMember('grp:governors', who)
+  const named = await ann.rule(governs({ of: 'grp:governors', need: { part: [2, 3], of: 'all' }, waitMs: HOUR }))
   expect(named.proposal).toBeNull()
   await pass()
 
@@ -92,7 +92,7 @@ it('goes from named governors to the votes of all members, and from there to a r
   await pass(HOUR)
   expect(await dan.carryOut(first!.proposalId)).toMatchObject({ applied: true })
   await pass()
-  expect(eve.rules()).toMatchObject([{ id: byMembers, ways: [{ agree: { of: ['@signed-in'], votes: 'council' } }] }])
+  expect(eve.rules()).toMatchObject([{ id: byMembers, ways: [{ agree: { of: ACCOUNTS, votes: 'council' } }] }])
 
   // The members decide by the standard program, with voices that stand outside the authority: a fee, and one that is refused
   const size = () => ann.session.authority!.latest().registers.proposals.size, before = eve.session.authority!.latest().timeMs

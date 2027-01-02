@@ -18,11 +18,13 @@ export interface BranchReader {
   readonly inviteIds?: readonly string[]
 }
 
+/** Somebody who came by a link: they are in each group that it fills (`{ link }`, docs/POWERS.md §2.5). */
+export interface ByLink { readonly link: string }
 /**
- * Whether `who` has `read` at `branch:<branch>`. `who` is a subject as powers name one: `pid:<key id>`, `acct:<account>`, `link:<link>`, or `@anyone` for somebody
- * of whom nothing is known. A host answers from the rights of the log it serves. Only it can tell who has a link.
+ * Whether `who` has `read` at `branch:<branch>`. `who` is somebody as powers name them, `pid:<key id>` or `acct:<account>`, `@anyone` for somebody of whom nothing is known, or whoever
+ * came by a link. A host answers from the rights of the log it serves (for a link, those of the set that `setOf({ link })` of `@chronolog/authority` gives). Only it can tell who has one.
  */
-export type BranchReads = (who: string, branch: string) => boolean
+export type BranchReads = (who: string | ByLink, branch: string) => boolean
 
 export interface BranchStateLike {
   readonly defaultBranch?: string
@@ -37,7 +39,7 @@ export interface BranchContext {
 
 /** What a program knows of who reads: it can ask about keys, and about nobody else. So it says no to somebody who reads a branch by a link or without having joined, where a host says yes. */
 export const branchReadsOf = (ctx: BranchContext): BranchReads => (who, branch) =>
-  who.startsWith('pid:') && ctx.can('read', { who: who.slice('pid:'.length), at: `branch:${branch}` })
+  typeof who === 'string' && who.startsWith('pid:') && ctx.can('read', { who: who.slice('pid:'.length), at: `branch:${branch}` })
 
 const own = <T>(obj: unknown, key: string): T | undefined =>
   obj !== null && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key) ? (obj as Record<string, T>)[key] : undefined
@@ -45,10 +47,10 @@ const strings = (value: unknown): string[] => Array.isArray(value) ? value.filte
 const nonEmpty = (value: unknown): string | null => typeof value === 'string' && value.length > 0 ? value : null
 const objectOr = <T>(value: unknown, fallback: T): T => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as T : fallback
 
-/** Everything that the powers can name `reader` by. What is given to everybody is theirs too. */
-function subjectsOf({ accountId, keys, linkId }: BranchReader): readonly string[] {
+/** Everything that `reader` can have something by. What is given to everybody is theirs too. */
+function subjectsOf({ accountId, keys, linkId }: BranchReader): readonly (string | ByLink)[] {
   const account = nonEmpty(accountId), link = nonEmpty(linkId)
-  return [...strings(keys).map(id => `pid:${id}`), ...(account === null ? [] : [`acct:${account}`]), ...(link === null ? [] : [`link:${link}`]), '@anyone']
+  return [...strings(keys).map(id => `pid:${id}`), ...(account === null ? [] : [`acct:${account}`]), ...(link === null ? [] : [{ link }]), '@anyone']
 }
 
 /** May `reader` read `branch`? No says the same of a branch that isn't there and of one that is kept from them: nobody is told which. */

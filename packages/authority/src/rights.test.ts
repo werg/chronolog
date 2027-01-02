@@ -1,7 +1,7 @@
 /** What is said to the module of rights and what it answers, byte for byte, and that what is worked out beside it here is what it works out itself. */
 import { describe, expect, it } from 'vitest'
 import {
-  ACTS, BY_KIND, countedAt, EVERY, keyParty, JOINED, LEND, maskOf, NO_ROW, NOT_HELD, packPower, packRow, packRules, packTopic, partyKey, placeKey, powerKey, Rights, rulesKey, runtimeWord, SAYS, setParty, takeUse,
+  ACTS, BY_KIND, countedAt, keyParty, JOINED, LEND, maskOf, NO_ROW, NOT_HELD, packPower, packRow, packRules, packTopic, partyKey, placeKey, powerKey, Rights, rulesKey, runtimeWord, SAYS, setParty, takeUse,
   type Counter, type Party, type RightsRows, type RowMore, type RowPower, type RowRule,
 } from './rights.js'
 import { NEVER } from './model.js'
@@ -27,12 +27,12 @@ const power = (place: string, caps: readonly string[], until = NEVER, more: Part
   ({ who: key, all: false, role: false, words: maskOf(caps), apps: [], except: { words: 0, apps: [] }, until, place: placeKey(place), lends: 8, ends: false, tied: false, laws: [], only: [], ...more })
 /** An `agree` that says no more than whom it counts, and how many of them it takes. */
 const plain: RowMore = { least: 0, leastParts: 0, keys: 0, says: 0 }
-const two = [2, 2, 0, [[0, 18]], [], plain] as const
+const two = [2, 2, 0, [18], [], plain] as const
 
 describe('a row of rules', () => {
   // The bytes of `a_rule_has_one_form` (rust/core/rights/src/tests.rs)
-  const one = rule({ id: id(7), words: 1 << GOVERN, apps: [40], to: 5, fixed: true, ways: [[0], [2, 2, 3, [[0, 18], [1, GOVERN]], [[1, WRITE]], { least: 1, leastParts: 4, keys: BY_KIND.code | BY_KIND.passkey, says: SAYS.notAuthor | SAYS.ofVoices }], [1], [4]] }), all = rule({ id: id(8), words: 1 << ENTER, apps: 'all', ways: [] })
-  const text = [2, ...Array<number>(32).fill(7), 1, 128, 0, 0, 0, 5, 0, 0, 0, 1, 40, 0, 0, 0, 4, 0, 2, 2, 0, 3, 0, 1, 0, 4, 0, 5, 34, 2, 0, 18, 0, 0, 0, 1, 7, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 4, ...Array<number>(32).fill(8), 2, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0]
+  const one = rule({ id: id(7), words: 1 << GOVERN, apps: [40], to: 5, fixed: true, ways: [[0], [2, 2, 3, [18, 19], [20], { least: 1, leastParts: 4, keys: BY_KIND.code | BY_KIND.passkey, says: SAYS.notAuthor | SAYS.ofVoices }], [1], [4]] }), all = rule({ id: id(8), words: 1 << ENTER, apps: 'all', ways: [] })
+  const text = [2, ...Array<number>(32).fill(7), 1, 128, 0, 0, 0, 5, 0, 0, 0, 1, 40, 0, 0, 0, 4, 0, 2, 2, 0, 3, 0, 1, 0, 4, 0, 5, 34, 2, 18, 0, 0, 0, 19, 0, 0, 0, 1, 20, 0, 0, 0, 1, 4, ...Array<number>(32).fill(8), 2, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0]
   it('has one form, in whatever order they come', () => {
     expect(bytes(packRules([one, all]))).toEqual(text)
     expect(bytes(packRules([all, one]))).toEqual(text)
@@ -40,7 +40,7 @@ describe('a row of rules', () => {
   it('says the highest number for one that is too large for it, and refuses more ways than it holds', () => {
     expect(bytes(packRules([rule({ id: id(1), ways: [[2, 1_000_000, 0, [], [], { ...plain, least: 70_000 }]] })])).slice(-12)).toEqual([255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0])
     expect(() => packRules([rule({ id: id(1), ways: Array.from({ length: 256 }, () => [0] as const) })])).toThrow(RangeError)
-    expect(() => packRules([rule({ id: id(1), ways: [[2, 1, 0, [], Array.from({ length: 256 }, (_, n) => [0, n] as const), plain]] })])).toThrow(RangeError)
+    expect(() => packRules([rule({ id: id(1), ways: [[2, 1, 0, [], Array.from({ length: 256 }, (_, n) => n), plain]] })])).toThrow(RangeError)
   })
 })
 
@@ -77,23 +77,17 @@ describe('the other rows', () => {
 describe('places', () => {
   it('of who counts are those that the module writes', () => {
     for (const ways of [
-      [[1], [2, 1, 0, [[0, 18]], [], plain]], [[1], [2, 1, 0, [[1, WRITE]], [], plain]], [[1], [2, 1, 0, [[0, 18], [1, WRITE]], [[0, 20]], plain], [2, 1, 2, [[0, 19]], [[1, GOVERN], [0, 18]], plain]],
-      [[1], [2, 1, 0, [[1, 40]], [], plain]],
+      [[1], [2, 1, 0, [18], [], plain]], [[1], [2, 1, 0, [18, 21], [20], plain], [2, 1, 2, [19], [18], plain]],
     ] as const) for (const at of ['games/a', 'gämes', 'games/*']) {
       const place = placeKey(at), rules = [rule({ id: id(9), ways })]
       const made = rights([power('/', ['read', 'write', 'admit', 'govern'])]).change({ author, by: [], along: [], at: 5, facts: [], edits: [[rulesKey(place), packRules(rules)]], met: [] })
       expect([made.refused, made.asks]).toEqual([null, []])
-      expect(made.wrote.map(([k]) => k).filter(k => k.startsWith('\x03')).sort()).toEqual([...countedAt(place, rules)].map(group => group + place).sort())
+      expect(made.wrote.map(([k]) => k).filter(k => k.startsWith('\x03')).sort()).toEqual([...countedAt(rules)].map(group => group + place).sort())
     }
   })
-  it('that govern themselves count nobody by what was given above', () => {
-    const counts = rule({ id: id(1), ways: [[2, 1, 0, [[1, WRITE]], [], plain]] }), governs = rule({ id: id(2), words: 1 << GOVERN, ways: [[0]] })
-    expect(countedAt('a', [counts]).size).toBe(3)
-    expect([...countedAt('a', [counts, governs])]).toEqual([`\x03\x05${String.fromCharCode(WRITE, 0, 0, 0)}a\0`])
-    // A word of an app counts whoever has `*`, too
-    expect([...countedAt('a', [rule({ id: id(1), ways: [[2, 1, 0, [[1, 40]], [], plain]] }), governs])]).toEqual([40, EVERY].map(w => `\x03\x05${String.fromCharCode(w, 0, 0, 0)}a\0`))
-    // A rule about whom `govern` is given to is none about governing
-    expect(countedAt('a', [counts, { ...governs, to: 18 }]).size).toBe(3)
+  it('of who counts are one for each set, however often the rules name it', () => {
+    const counts = rule({ id: id(1), ways: [[2, 1, 0, [18], [19], plain], [2, 2, 0, [18], [], plain]] })
+    expect([...countedAt([counts, rule({ id: id(2), ways: [[0], two] })])]).toEqual([18, 19].map(set => `\x03${String.fromCharCode(set, 0, 0, 0)}`))
   })
 })
 

@@ -63,11 +63,6 @@ fn what_holds_fast_is_ended_from_above_alone() {
     assert!(!may_end(G, G, true) && !may_end(ROOT, ROOT, true));
 }
 
-#[test]
-fn a_voice_by_a_word_is_given_in_the_same_place() {
-    assert!(has_voice(G, G) && has_voice(G, X) && !has_voice(G, ROOT));
-}
-
 /// (RootKeeps, NoLockVeto)
 #[test]
 fn only_who_governs_all_may_not_become_too_few() {
@@ -148,14 +143,14 @@ fn a_line_has_eight_loans_at_most() {
     assert!(lent(given(ROOT, link(9, 0, true, false)), open).is_none());
 }
 
-/// (LentStaysLent, LendsStay, DecidesAsks, TiedNoDevice)
+/// (TiedGivesNothing, LendsStay, DecidesAsks, TiedNoDevice)
 #[test]
 fn what_a_line_lets_do_besides_its_word() {
     let (open, shut, tied) = (link(9, ANY, true, false), link(9, 0, true, false), link(9, ANY, true, true));
     let mine = given(G, open);
     let (loan, by_tied) = (lent(mine, open).unwrap(), lent(mine, tied).unwrap());
     assert!(may_give(mine) && may_lend(mine) && may_decide(mine) && may_make_device(mine));
-    assert!(!may_give(loan) && may_lend(loan) && may_decide(loan) && may_make_device(loan));
+    assert!(may_give(loan) && may_lend(loan) && may_decide(loan) && may_make_device(loan));
     assert!(!may_give(by_tied) && may_lend(by_tied) && !may_decide(by_tied) && !may_make_device(by_tied));
     let kept = given(G, shut);
     assert!(!may_give(kept) && !may_lend(kept) && may_decide(kept) && !may_make_device(kept));

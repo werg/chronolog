@@ -576,7 +576,7 @@ log that doesn't want that names its admins, or its admins and the notary.
 
 ### Guest limits
 
-Where a log takes guest writes (a power of `write` at topics for `@anyone` or `@signed-in`), each **domain** counts its own guests and has its own
+Where a log takes guest writes (a power of `write` at topics for `@anyone` or a group of whoever signs in), each **domain** counts its own guests and has its own
 limits (`limits.guests` of its topic, `setGuestLimits(limits, name)`; at most what the topic above it gives): in a window of `windowMs`, so many entries of a key (`perKey`), of a signed-in
 account over all its keys (`perAccount`) and of all guests together (`perDomain`), and how large an entry may be (`maxEntryBytes`, over its parts).
 Nothing is counted over several domains, so none waits for another. A log with two open domains takes as much as both allow.

@@ -1,7 +1,7 @@
 /** One entry of the authority while it is judged: what the judges (`judge-*.ts`) and the fold (`authority-fold.ts`) share. */
 import {
-  accountSubject, agreesOf, ALL_JOINED, ANYONE, fromOf, fromSubject, isUnboundedSubject, kindOf, lowestAbove, MAX_MADE, MORE_ROWS, nameAt, nearestName, NEVER, orgSubject, OWNER, PAGE, placeOfNamed, roleMay,
-  roleOf, rowIdOf, sealed, SIGNED_IN, subjectKind, UNNAMED, type Condition, type Made, type Place, type Power, type PowerRow, type RowId, type RuleRow, type Who,
+  accountSubject, agreesOf, ANY_ORG, ANYONE, kindOf, lowestAbove, MAX_MADE, MEMBERS, MORE_ROWS, nearestName, NEVER, orgSet, OWNER, PAGE, roleMay,
+  roleOf, rowIdOf, sealed, SIGNED_IN, subjectKind, type Condition, type Filled, type Made, type Place, type Power, type PowerRow, type RowId, type RuleRow, type Who,
 } from '@chronolog/authority'
 import { NOT_HELD, type Via } from '@chronolog/authority/rights'
 import { bytesToHex, hexToBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
@@ -11,7 +11,7 @@ import { rulesOnTheWay, takenBy, type Taken } from './authority-acts.js'
 import { approvedAccount, approverKey, entersNamed, ordersDomain, ownerOfKey } from './authority-asked.js'
 import { personOf } from './authority-members.js'
 import {
-  admissionKey, admissionOf, displayNameKey, domainPrivacyAt, givesWord, groupMemberKey, memberIndex, reject, withheldFrom, type AuthorityRegisters, type AuthorityRejected,
+  admissionKey, admissionOf, displayNameKey, domainPrivacyAt, givesWord, groupMemberKey, memberIndex, reject, whoAt, withheldFrom, type AuthorityRegisters, type AuthorityRejected,
   type JoinRequest, type ProposalBallot, type ProposalRegister,
 } from './authority-registers.js'
 import type { Said } from './authority-relations.js'
@@ -50,8 +50,6 @@ export interface Decided {
   readonly met: readonly RowId[]
   /** Whose people are to be asked first, where several could be. */
   readonly from?: Place
-  /** It is being opened: a rule that whoever makes it meets by using a word gets its ballot too, in which their voice counts. So an app that proposes does it whatever a rule asks for. */
-  readonly opens?: true
   /** The keyring of the person whom it lets in again, where that one agreed. */
   readonly keyring?: PrincipalId
 }
@@ -92,7 +90,7 @@ export interface Joining {
 /** An audience as it is declared: a question and where its name stands. */
 export type Declared = Pick<AudienceRegister, 'may' | 'at'>
 /** Sets that somebody can be in without the log having a row that puts them there. */
-const OPEN_SETS: readonly Who[] = [ANYONE, SIGNED_IN, UNNAMED, ALL_JOINED, OWNER]
+const OPEN_SETS: readonly string[] = [ANYONE, SIGNED_IN, MEMBERS, OWNER]
 
 /** What one entry does as it is judged: what its statements have made of the registers so far, and what its author may do. Each judge goes by it, and the fold (`authority-fold.ts`) settles what is left in it. */
 export class Acting {
@@ -214,14 +212,21 @@ export class Acting {
 
   // Names
 
-  /** Whether anything says something of a group by its full name. */
-  #isGroup(full: string): boolean { return this.next.powerOf.has(full) || (memberIndex(this.next).members.get(full)?.size ?? 0) > 0 }
-  /** The full name of whom a statement means at a place. A group that isn't there yet begins there. */
-  whoAt(who: Who, at: Place): Who {
-    const from = fromOf(who)
-    if (from !== null) return fromSubject(nearestName(name => this.next.sources.has(name), from.source, at) ?? from.source, from.audience)
-    if (subjectKind(who) !== 'group' || at === '/' || placeOfNamed(who).at !== '/') return who
-    return nearestName(name => this.#isGroup(name), who, at) ?? nameAt(who, at)
+  /** The full name of whom a statement means at a place (`whoAt`). */
+  whoAt(who: Who, at: Place): Who { return whoAt(this.next, who, at) }
+  /** What fills a group at a place, with the full name of the log that it means. */
+  filledAt(filled: Filled, at: Place): Filled {
+    return typeof filled !== 'object' || !('log' in filled) ? filled : { ...filled, log: nearestName(name => this.next.sources.has(name), filled.log, at) ?? filled.log }
+  }
+  /** Whether people come into a group, or into one that is in it, by a sign-in or a link alone, so that nobody here has a say over who they are. */
+  #isOpen(group: Who): boolean {
+    const open = new Set([group])
+    for (const one of open) {
+      const filled = this.next.fills.get(one)?.filled
+      if (filled !== undefined && !('log' in filled)) return true
+      for (const inner of memberIndex(this.next).members.get(one)?.keys() ?? []) if (subjectKind(inner) === 'group') open.add(inner)
+    }
+    return false
   }
   /** A power with all its names in full, or why it can't be: a role that isn't there. */
   inFull(power: Power): Power | AuthorityRejected {
@@ -241,10 +246,16 @@ export class Acting {
     const account = this.next.accounts.get(this.author)
     return account === undefined || this.withheld !== null || this.regs.deputies.has(this.author) || this.regs.keyringScopes.has(this.author) ? this.me : accountSubject(account)
   }
+  /** Why this can't go to whom it names, by how people come into that group. */
+  unfit(power: Power): AuthorityRejected | null {
+    const { who } = power
+    if (givesWord(this.next.words, power, 'anchor') && (who === ANYONE || who === MEMBERS || this.#isOpen(who))) return reject('AUTHORITY_ANCHOR_UNBOUNDED', `anchor goes only to keys, accounts, @owner and groups that somebody here or in another log fills, not ${who}`)
+    return null
+  }
   /** Why nobody can have this, whoever gives it, or null. */
   #wrong(power: Power): AuthorityRejected | null {
-    const { who, at, may } = power, gives = (word: string): boolean => givesWord(this.next.words, power, word)
-    if (gives('anchor') && isUnboundedSubject(who)) return reject('AUTHORITY_ANCHOR_UNBOUNDED', `anchor goes only to keys, accounts and named groups, not ${who}`)
+    const { who, at, may } = power, unfit = this.unfit(power)
+    if (unfit !== null) return unfit
     if (power.endsWithPerson === true && !this.next.agents.has(who.slice('acct:'.length))) return reject('AUTHORITY_MALFORMED', `${who} is no agent, so nobody answers for it with whom this could end`)
     // Only a power that gives nothing but `read` is a read limit: one with more is what a rule without those above is for (in a public domain its read comes from above anyway)
     const reads = may.every(one => { const role = roleOf(one); return one === 'read' || (role !== null && this.next.words.get(role)!.may.join() === 'read') })
@@ -297,8 +308,8 @@ export class Acting {
     const { regs } = this, seen = new Set<RowId>()
     const waiting: PowerRow[] = [], above = ({ from }: Pick<Power, 'from'>, lender: Who | undefined): void => {
       if (from !== 'me') { const of = regs.powerNamed(from!); if (of !== undefined) waiting.push(of); return }
-      // (a group can be in another)
-      const sets = new Set<Who>([lender!, ...OPEN_SETS])
+      // (a proof can fill a group, and a group can be in another)
+      const orgs = regs.joinGroups.get(lender!.slice('acct:'.length)) ?? [], sets = new Set<string>([lender!, ...OPEN_SETS, ...orgs.map(orgSet), ...(orgs.length > 0 ? [ANY_ORG] : [])])
       for (const set of sets) for (const [into] of memberIndex(regs).memberOf.get(set) ?? []) sets.add(into)
       for (const who of sets) waiting.push(...regs.powersOf(who))
     }
@@ -358,6 +369,8 @@ export class Acting {
       // Of the two the one that lasts longer stands, in a source's group with how it was seen
       if (own === undefined || (had.until ?? NEVER) > (own.until ?? NEVER)) this.next.groupMembers.set(groupMemberKey(set, person), { ...had, member: person })
     }
+    // (and the invitations that it took)
+    for (const [id, invite] of [...this.next.invites]) if (invite.redeemers.includes(key)) this.next.invites.set(id, { ...invite, redeemers: [...new Set(invite.redeemers.map(who => (who === key ? person : who)))] })
     for (const at of this.admittedAt(key)) {
       const { tie } = this.next.admissions.get(admissionKey(key, at))!
       this.next.admissions.delete(admissionKey(key, at))
@@ -415,7 +428,7 @@ export class Acting {
     if (groups.length > 0) this.next.joinGroups.set(account, groups)
     else this.next.joinGroups.delete(account)
   }
-  signedInWith(account: string, groups: readonly string[]): void { for (const g of new Set([...groups, ...this.regs.joinGroups.get(account) ?? []])) this.evidence.push({ kind: 'in', subject: accountSubject(account), set: orgSubject(g) }) }
+  signedInWith(account: string, groups: readonly string[]): void { for (const g of new Set([...groups, ...this.regs.joinGroups.get(account) ?? []])) this.evidence.push({ kind: 'in', subject: accountSubject(account), set: orgSet(g) }) }
   /** Why the author can't do what a statement takes: `AUTHORITY_UNCONFIRMED` where only a host's word says whose key it is, and that person may. */
   refusal(key: PrincipalId, cap: string, target: string): 'AUTHORITY_UNCONFIRMED' | 'AUTHORITY_UNAUTHORIZED' {
     const subject = deviceSubjectOf(key), person = actsAs(this.before, subject)
@@ -425,7 +438,7 @@ export class Acting {
   allowed(taken: Taken): { readonly until: number; readonly asks: readonly RowId[] } {
     const { word, target } = taken, group = target.startsWith('keys:') ? target.slice('keys:'.length) : null
     if (group !== null && isCircle(group) && !can(this.before, this.me, word, target, this.at)) return { until: NOT_HELD, asks: [] }
-    return group !== null && isCircle(group) ? { until: NEVER, asks: [] } : mayTake(this.before, this.me, taken, this.at, this.agreed, this.decided?.from, this.decided?.opens)
+    return group !== null && isCircle(group) ? { until: NEVER, asks: [] } : mayTake(this.before, this.me, taken, this.at, this.agreed, this.decided?.from)
   }
   /**
    * The line by which the author does what a statement takes, where only some of theirs are good for it: the first of these that passes what is asked there, and else the one that takes
@@ -435,7 +448,7 @@ export class Acting {
     if (this.regs.rules.size === 0) return lines[0] ?? null
     let best: { readonly line: Via; readonly asks: readonly RowId[] } | undefined
     for (const line of lines) {
-      const { until, asks } = mayTake(this.before, this.me, taken, this.at, this.agreed, this.decided?.from, this.decided?.opens, line.links)
+      const { until, asks } = mayTake(this.before, this.me, taken, this.at, this.agreed, this.decided?.from, line.links)
       if (asks.length === 0 && until !== NOT_HELD && this.at <= until) return line
       if (asks.length > 0 && (best === undefined || asks.length < best.asks.length)) best = { line, asks }
     }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { ALL_JOINED, COUNTED, GUEST, isMeant, PAGE, type Condition, type Narrowing, type Place, type Power, type RowId } from '@chronolog/authority'
+import { COUNTED, GUEST, isMeant, MEMBERS, PAGE, type Condition, type Narrowing, type Place, type Power, type RowId } from '@chronolog/authority'
 import { signInviteRedeem } from './authority-credentials.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { admitAs, agent, agentOf, expectReplay, given, HOUR, inviteOf, loan, LOG, member, NO_ROW, only, openTo, page, pid, powerId, quorumRule, rekey } from './authority-page.fixture.js'
@@ -26,7 +26,7 @@ const LETS = ['admit', 'moderate', 'write'] as const, NOBODY = [[], '/'] as cons
 describe('an invitation and a removal', () => {
   it('somebody who used an invitation has no word for anything else by it', () => {
     const { p } = people({ ann: NOBODY }), link = createLogIdentity(), [bob, eve] = [createLogIdentity(), createLogIdentity()]
-    p.ok(p.owner, [member('grp:council', 'acct:owner'), ruleStatement({ ...quorumRule(1, { of: ['grp:council'], may: ['bind'] }), at: 'notes' })])
+    p.ok(p.owner, [member('grp:council', 'acct:owner'), ruleStatement({ ...quorumRule(1, { of: 'grp:council', may: ['bind'] }), at: 'notes' })])
     p.ok(p.owner, [{ relation: 'invite', publicKeyHex: link.publicKeyHex, people: 5, until: p.now() + 99 * HOUR, gives: [openTo('@guest', 'writer')] }])
     const inviteId = inviteOf(p.regs(), link.publicKeyHex)
     const redeem = (key: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'redeem', inviteId, signatureHex: signInviteRedeem(link.signingSeed, { logId: LOG, inviteId, deviceHex: key.publicKeyHex }) })
@@ -99,9 +99,9 @@ describe('ending a power', () => {
   })
 
   it('that names everybody who is in is for none of them', () => {
-    const { p, by } = people({ ann: NOBODY }), all = gives(ALL_JOINED, ['write'], 'notes')
+    const { p, by } = people({ ann: NOBODY }), all = gives(MEMBERS, ['write'], 'notes')
     p.ok(p.owner, [all])
-    const id = p.regs().powersOf(ALL_JOINED)[0]!.id
+    const id = p.regs().powersOf(MEMBERS)[0]!.id
     expect(p.submit(by('ann'), [end(id)])).toMatchObject({ ok: false })
     p.ok(p.owner, [end(id)])
     expect(p.submit(p.owner, [end(id)])).toMatchObject(refused('AUTHORITY_ROW_UNKNOWN'))
@@ -216,19 +216,21 @@ describe('whoever gives', () => {
     expect([has('ben', 'moderate', 'topic:games'), p.regs().powersOf('acct:ben')[0]!.made.by]).toEqual([true, [games]])
   })
 
-  it('has it by no loan, and by no power that isn\'t passed on', () => {
+  it('has it by a loan too, and by no power that isn\'t passed on', () => {
     const { p, by } = people({ ann: [LETS, '/', { lends: 0 }], ben: NOBODY, cem: NOBODY }), [key, link] = [createLogIdentity(), createLogIdentity()]
     const ways = (): AuthorityAssertion[] => [
       gives('acct:cem', ['write']), gives('acct:cem', ['write'], '/', { from: 'me' }),
       { relation: 'invite', publicKeyHex: link.publicKeyHex, people: 1, until: p.now() + HOUR, gives: [{ who: '@guest', may: ['write'], at: '/' }] },
     ]
     for (const says of ways()) expect(p.submit(by('ann'), [says])).toMatchObject(refused('AUTHORITY_LENT'))
-    // A loan gives to nobody. It goes on as far as it says
-    p.ok(p.owner, [gives('acct:ben', ['admit', 'write'], '/', { from: 'me', lends: 1 })])
-    const [gift, goesOn, invites] = ways() as [AuthorityAssertion, AuthorityAssertion, AuthorityAssertion]
-    for (const says of [gift, invites]) expect(p.submit(by('ben'), [says])).toMatchObject(refused('AUTHORITY_LENT'))
+    // A tied loan gives to nobody, and any other what it has. On it goes as far as it says
+    const [gift, goesOn, invites] = ways() as [AuthorityAssertion, AuthorityAssertion, AuthorityAssertion], tied = gives('acct:ben', ['admit', 'write'], '/', { from: 'me', lends: 1, tied: true })
+    p.ok(p.owner, [tied])
+    for (const says of [gift, invites]) expect(p.submit(by('ben'), [says])).toMatchObject(refused('AUTHORITY_TIED'))
     p.ok(by('ben'), [goesOn])
     expect(p.submit(by('cem'), [gives('acct:dan', ['write'], '/', { from: 'me' })])).toMatchObject({ ok: false })
+    p.ok(p.owner, [gives('acct:ben', ['admit', 'write'], '/', { from: 'me' })])
+    for (const says of [gift, invites]) p.ok(by('ben'), [says])
     // Nor does it make a device where it goes no further
     const id = agentOf(key)
     p.ok(p.owner, [agent(id, 'owner'), rekey(id, 'owner', key), loan(`acct:${id}`, ['device', 'write'], PAGE, { lends: 0 })])

@@ -4,7 +4,7 @@
  * removed, what it may do, and what it needs for a step it has begun. Never another member, nor how many there are.
  */
 import { approvalByProposal } from './approval-by-proposal.js'
-import { accountSubject, ANYONE, PAGE, SIGNED_IN, type PowerRow, type Signers, type SignersAsk, UNNAMED } from '@chronolog/authority'
+import { accountSubject, ANYONE, PAGE, setOf, SIGNED_IN, type PowerRow, type Signers, type SignersAsk } from '@chronolog/authority'
 import type { PrincipalId } from '@chronolog/canonical'
 import { subjectsOf, authorityStateOf } from './authority-rights.js'
 import { takenOver, type TakenOver } from './device-confirm.js'
@@ -98,8 +98,8 @@ export function recoveryOf(regs: AuthorityRegisters, who: PrincipalId): Standing
 export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, who: PrincipalId, nowMs: number): LogStanding {
   const state = authorityStateOf(genesis, regs), device = deviceSubjectOf(who), mine = new Set(subjectsOf(state, device, nowMs)), waits = regs.joinRequests.get(who)
   mine.delete(ANYONE)
-  mine.delete(SIGNED_IN)
-  mine.delete(UNNAMED)
+  // What whoever signs in has is nothing of theirs
+  for (const group of [...mine]) { const filled = regs.fills.get(group)?.filled; if (filled !== undefined && setOf(filled) === SIGNED_IN) mine.delete(group) }
   const approval = approvalByProposal(state, who), g = regs.guardians, guard = g?.guardians.find(x => x.principalHex === who)
   const accountId = regs.accountOf(who) ?? waits?.accountId ?? null, worker = workerOf(regs, who)
   return {

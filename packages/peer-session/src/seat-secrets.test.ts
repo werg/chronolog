@@ -1,3 +1,4 @@
+import { ACCOUNTS } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting, memberTag } from '@chronolog/crypto'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -20,8 +21,8 @@ async function page(root: Pick<TopicSettings, 'readers'> = {}) {
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'owner', trustedIssuers: [host.identity.publicKeyHex],
     settings: { '/': root },
-    // (for whoever was given nothing by name: a reader here only reads)
-    initialAuthority: [{ relation: 'power', who: '@unnamed', may: ['role:writer'], at: '/' }],
+    // (whoever signs in gets nothing by it where the log is private)
+    initialAuthority: root.readers === undefined ? [] : [{ relation: 'power', who: ACCOUNTS, may: ['role:writer'], at: '/' }],
   })
   const boxes = { sent: 0, asked: 0 }
   const counted = new Proxy(host, { get: (of, key) => {
@@ -249,7 +250,8 @@ describe('taking somebody off the page', () => {
     await expect(p.join(createLogIdentity(), 'ann')).rejects.toThrow('AUTHORITY_SELF_ADMISSION_REJECTED')
     await p.owner.give({ who: 'acct:ann', may: ['role:reader'], at: '/' })
     const back = await p.join(createLogIdentity(), 'ann')
-    expect([back.can('read'), back.can('write')]).toEqual([true, false])
+    // (with it she has again what every account has here)
+    expect([back.can('read'), back.can('write')]).toEqual([true, true])
     for (const app of [a, b, other, back, p.owner]) await app.close()
   })
 })

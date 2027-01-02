@@ -1,5 +1,4 @@
 /** Two logs on a service, or on two: somebody's Home, and a page that goes by it (docs/SHOWN.md §1), for the tests of what the one hears of the other. */
-import { fromSubject } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { sourceValue } from '@chronolog/state-tree/shown'
 import { expect } from 'vitest'
@@ -46,12 +45,14 @@ export const takes = (app: LogApplicationSession, subject: string): Promise<void
   says(app, ...(app.session.authority!.latest().registers.powerOf.get(subject) ?? []).map((id): AuthorityAssertion => ({ relation: 'end', id })))
 export const until = (what: () => unknown, is: unknown, timeout = 20_000) => expect.poll(what, { timeout, interval: 50 }).toEqual(is)
 
+/** The group of the page that whoever is a writer in the Home fills. */
+export const AT_HOME = 'grp:at-home'
 /** Somebody's Home with Ann and Ben as members, and a page that lets in whoever is a writer there. */
 export async function both(there = service(), here = there, { owner = createLogIdentity(), pageOwner = owner, begins }: { readonly owner?: LogPrincipalIdentity; readonly pageOwner?: LogPrincipalIdentity; readonly begins?: Begins } = {}) {
   const [ann, ben] = [createLogIdentity(), createLogIdentity()]
   const home = await log(there, owner, undefined, begins), page = await log(here, pageOwner)
   for (const who of [ann, ben]) await says(home.owner, { relation: 'admit', key: who.id, at: '/' }, grant(`pid:${who.id}`, 'writer'))
-  await says(page.owner, goesBy(home.genesis.logId), grant(fromSubject('home', 'writer'), 'writer'))
+  await says(page.owner, goesBy(home.genesis.logId), { relation: 'group', at: '/', group: AT_HOME, filled: { log: 'home', audience: 'writer' } }, grant(AT_HOME, 'writer'))
   /** `signer`: who signs for the Home meanwhile. */
   const joins = async (who: LogPrincipalIdentity, signer = home.owner) => {
     const own = await home.device(who)

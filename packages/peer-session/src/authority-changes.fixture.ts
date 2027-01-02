@@ -4,7 +4,7 @@
  * having been met got around whoever decides.
  */
 import {
-  agreesOf, fromOf, governsItself, isWithinName, PAGE_WORDS, placeOfName, roleOf, SIGNED_IN, SIGNERS, wayTo, type Place, type Power, type PowerRow, type RuleRow, type SignerList,
+  agreesOf, fromOf, governsItself, isWithinName, MEMBERS, PAGE_WORDS, placeOfName, roleOf, setOf, SIGNED_IN, SIGNERS, wayTo, type Place, type Power, type PowerRow, type RuleRow, type SignerList,
 } from '@chronolog/authority'
 import { inPlaces, nearest, placeOfDomain, rulesAt } from './authority-acts.js'
 import { lawPolicyAt, type AuthorityRegisters, type BindRegister } from './authority-registers.js'
@@ -16,7 +16,7 @@ import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 
 /** The words with which somebody can change the rules, sign for what is final, or say whose a key is. */
 const SAY = ['anchor', 'bind', 'govern', 'seal', 'vouch'] as const
-/** Somebody with a say over the rules: a device, an account, or whoever another service names (`org:`, `@anyone`). */
+/** Somebody with a say over the rules: a device, an account, or whoever fills a group by a proof (`setOf`). */
 interface Governor {
   readonly subject: string
   /** The words of `SAY` that they have there; none for whom a rule counts (`voter`). */
@@ -26,8 +26,6 @@ interface Governor {
   readonly until?: number
   /** What goes along with it: the laws that it is bound to, whether it governs nothing that stays, whether it can be handed on, and whose it is where it is lent. */
   readonly with?: Pick<Power, 'laws' | 'tied' | 'lends' | 'endsWithPerson'> & { readonly from?: string; readonly lender?: string }
-  /** For `@signed-in` on the page: the accounts it is not for, as the page names them (docs/AUTHORITY_MODEL.md §2.5). */
-  readonly except?: readonly string[]
 }
 
 /** All of the authority that can reach the outcome of an entry of `domain`. A ledger is judged by this and by nothing else of it. */
@@ -72,9 +70,10 @@ function sayOf(regs: AuthorityRegisters, { may, except = [], only }: PowerRow): 
 function governorsOf(regs: AuthorityRegisters, places: ReadonlySet<Place>, rules: readonly RuleRow[]): Governor[] {
   const out = new Map<string, Governor>()
   const take = (g: Governor, seen: ReadonlySet<string> = new Set()): void => {
-    if (!g.subject.startsWith('grp:')) { out.set(JSON.stringify([g.subject, g.words, g.voter ?? false, g.at, g.until ?? null, g.with ?? null]), g); return }
-    if (seen.has(g.subject)) return
-    for (const m of regs.groupMembers.values()) if (m.group === g.subject) {
+    const filled = regs.fills.get(g.subject)?.filled, set = filled === undefined ? null : setOf(filled)
+    if (set !== null) take({ ...g, subject: set }, seen)
+    else if (!g.subject.startsWith('grp:') || g.subject === MEMBERS) { out.set(JSON.stringify([g.subject, g.words, g.voter ?? false, g.at, g.until ?? null, g.with ?? null]), g) }
+    else if (!seen.has(g.subject)) for (const m of regs.groupMembers.values()) if (m.group === g.subject) {
       const until = least(g.until, m.until)
       take({ ...g, subject: m.member, ...(until !== undefined ? { until } : {}) }, new Set([...seen, g.subject]))
     }
@@ -84,24 +83,19 @@ function governorsOf(regs: AuthorityRegisters, places: ReadonlySet<Place>, rules
     const along = Object.fromEntries(Object.entries({ laws, tied, lends, endsWithPerson, from, lender }).filter(([, v]) => v !== undefined)) as NonNullable<Governor['with']>
     if (words.length > 0) take({ subject: p.who, words, at: p.at, ...(p.until !== undefined ? { until: p.until } : {}), ...(Object.keys(along).length > 0 ? { with: along } : {}) })
   }
-  // Whom a rule counts has a say through that alone. Whoever it means by a word of theirs has that from a power
+  // Whom a rule counts has a say through that alone
   for (const rule of rules) if (governsItself(rule) || SAY.some(word => rule.may.includes(word))) {
-    for (const who of agreesOf(rule).flatMap(({ of, fallback = [] }) => [...of, ...fallback])) {
+    for (const who of agreesOf(rule).flatMap(({ of, fallback }) => [of, ...(fallback === undefined ? [] : [fallback])])) {
       if (who === SIGNERS) for (const id of Object.keys(regs.signers.devices)) take({ subject: `pid:${id}`, words: [], voter: true, at: rule.at })
-      else if (!who.startsWith('has:')) take({ subject: who, words: [], voter: true, at: rule.at })
+      else take({ subject: who, words: [], voter: true, at: rule.at })
     }
   }
-  const governors = [...out].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, g]) => g)
-  if (!governors.some(everybodys)) return governors
-  const except = [...new Set([...regs.powers.values()].filter(({ who, at }) => at === '/' && who.startsWith('acct:')).map(({ who }) => who))].sort()
-  return governors.map(g => (everybodys(g) ? { ...g, except } : g))
+  return [...out].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, g]) => g)
 }
 
-/** A say that everybody signed in has through the page, but for those whom the page names. */
-const everybodys = (g: Governor): boolean => g.subject === SIGNED_IN && g.at === '/'
 /** Whether `account` has a say: its own, or everybody's. */
 const hasSay = (governors: readonly Governor[], account: string): boolean =>
-  governors.some(g => g.subject === `acct:${account}` || (g.subject === SIGNED_IN && g.except?.includes(`acct:${account}`) !== true))
+  governors.some(g => g.subject === `acct:${account}` || g.subject === SIGNED_IN)
 
 export function domainRules(regs: AuthorityRegisters, domain: string): DomainRules {
   const programs = [...regs.bindings.values()].filter(b => b.domain === domain).sort((a, b) => (a.topics[0]! < b.topics[0]! ? -1 : 1))

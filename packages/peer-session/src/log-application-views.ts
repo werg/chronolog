@@ -166,7 +166,9 @@ export class LogViews {
     readonly atMs?: number | undefined
   }, open = { released: false }): LogPlaceView {
     let topics: readonly string[] | null = null
-    const self = this.#parts.identity.id, { whoMay } = snapshot
+    const self = this.#parts.identity.id, authority = this.#session.authority, at = authority?.atTime(atMs)
+    /** What anybody may: now in the newest state, and else at its moment. Undefined: nobody had read the log's authority here. */
+    const may = snapshot.whoMay === undefined || at === undefined ? undefined : authority!.named(at, atMs === Number.MAX_SAFE_INTEGER ? this.#session.nowMs() : at.timeMs)
     /** What the domain of a topic was, where the topic was there. */
     const domainAt = (topic: string) => domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true)
     const capturedAt = (topic: string) => snapshot.domains.get(domainAt(topic) ?? '')
@@ -242,7 +244,7 @@ export class LogViews {
       can: (word: string, asking?: AskingRight): boolean => {
         if (open.released) throw new Error('READ_VIEW_RELEASED')
         const asked = askedRight(asking, self)
-        return whoMay === undefined ? mayWithout(true, word) : mayBy(whoMay, word, asked)
+        return may === undefined ? mayWithout(true, word) : mayBy(may, word, asked)
       },
       needOf: async (topic: string, command: string): Promise<string | null> => {
         if (open.released) throw new Error('READ_VIEW_RELEASED')
@@ -251,8 +253,7 @@ export class LogViews {
       },
       release: () => { open.released = true },
     }
-    const at = this.#session.authority?.atTime(atMs)
-    if (whoMay !== undefined && at !== undefined) rightsBehind.set(view, { whoMay, at })
+    if (may !== undefined) rightsBehind.set(view, { may, at: at! })
     return view
   }
 

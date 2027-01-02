@@ -10,7 +10,7 @@ import { signLogSignalFrame } from './log-signal-frame.js'
 import { notaryPolicy } from './log-anchors.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import { admitAs, grant, openTo } from './authority-page.fixture.js'
-import { ANYONE, PAGE, SIGNED_IN } from '@chronolog/authority'
+import { ACCOUNTS, ANYONE, PAGE } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import { contentInStore } from './content-host.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, createPseudonym, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
@@ -951,7 +951,7 @@ describe('hosted log service', () => {
     const topic = privateDefault ? 'topic:feed' : 'topic:app'
     const { logId } = await createLog(host, {
       creator: owner, creatorAccountId: 'owner',
-      powers: who === null ? [] : [openTo(who === 'anyone' ? ANYONE : SIGNED_IN, 'writer', topic)],
+      powers: who === null ? [] : [openTo(who === 'anyone' ? ANYONE : ACCOUNTS, 'writer', topic)],
       ...(privateDefault ? { settings: { '/': { readers: { group: 'ee'.repeat(32) } }, feed: { readers: 'public' } } } : {}),
     })
     const poll = () => signHostRequest({ to: HERE, action: 'signal_poll', logId, signer, issuedAtMs: Date.now(), body: {} })
@@ -1052,7 +1052,7 @@ describe('hosted log service', () => {
     const identity = createLogIdentity(), host = openLogServiceHost({ origins: [HERE], identity, store: new MemoryBytesStore(), suspendedAccount: (_logId, accountId) => suspended.has(accountId) })
     const { logId } = await createLog(host, {
       creator: owner, creatorAccountId: 'acct:owner', createdAtMs: at - 1_000, trustedIssuers: [identity.publicKeyHex],
-      settings: { '/': { readers: { group: 'e'.repeat(64) } } }, initialGroups: [groupEpoch('e'.repeat(64), generateEpochKey())],
+      powers: [{ who: 'grp:accounts', may: ['role:writer'], at: '/' }], settings: { '/': { readers: { group: 'e'.repeat(64) } } }, initialGroups: [groupEpoch('e'.repeat(64), generateEpochKey())],
       initialAuthority: admitAs(phone.publicKeyHex, 'admin', 'agent:a1'),
     })
     const service: LogServiceApi = way === 'in process' ? host.service : overHttp(host).client

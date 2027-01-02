@@ -22,7 +22,7 @@ async function log(first: Place = '/', ...more: readonly Place[]) {
     return app
   })) as [LogApplicationSession, LogApplicationSession]
   const sync = async () => { await mine.sync(); await theirs.sync(); await mine.sync() }
-  for (const at of [first, ...more]) await mine.session.setLawPolicy({ liars: 0, checkers: [checker.publicKeyHex] }, { at })
+  for (const at of [first, ...more]) await mine.session.setLawPolicy({ liars: 0, checkers: `pid:${checker.id}` }, { at })
   await sync()
   const put = async (code: string) => { const hash = await mine.cas.put(utf8(code), [], 'public'); await mine.session.publishContent([hash]); return hash }
   let n = 0

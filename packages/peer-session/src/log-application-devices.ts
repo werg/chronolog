@@ -101,7 +101,7 @@ export interface LogDevicesParts {
   readonly hosts: Pick<LogHostDesk, 'atSome_'>
   readonly publishing: Pick<LogCheckpointPublishing, 'expectReader_' | 'signRights_'>
   readonly removals: Pick<LogRemovals, 'goneBy_' | 'keyedWithout_' | 'remove_' | 'takesBack_'>
-  readonly rights: Pick<LogRights, 'authorityGenesis_'>
+  readonly rights: Pick<LogRights, 'authorityGenesis_' | 'isNew' | 'usualGift'>
   readonly status: Pick<LogStatusFeed, 'emit_'>
   readonly sync: Pick<LogSync, 'kick_'>
 }
@@ -124,7 +124,7 @@ export class LogDevices {
 
   /**
    * Let a waiting device in, as the account it signed in as, or refuse it (`yes: false`; needs `admit`). It gets what its invitation gives, or `gives` in its place: for good, on all devices of its person.
-   * Without either it has what its account has, and what everybody has here. Who is let in reads the whole history (`admit`). Of a person who lost their devices and has nothing but a
+   * Without either, somebody who is new here gets `role:admin`, or as much of it as this device has (`gives: []`: nothing), and a device of somebody who is here what they have. Who is let in reads the whole history (`admit`). Of a person who lost their devices and has nothing but a
    * sign-in elsewhere (`signIn`), a new device takes the place of the lost ones, which are out by the same act. Ask them before you say yes. `members()` names it with the one it `replaces`.
    */
   async answerJoin(principalHex: string, yes: boolean, options: { readonly gives?: readonly Gift[] } = {}): Promise<void> {
@@ -149,7 +149,7 @@ export class LogDevices {
 
   get desk_(): DeviceActsDesk {
     return {
-      app: this.#parts.app, genesis: this.#parts.rights.authorityGenesis_, store: this.#parts.store, comparing: this.#comparing, notOnSigners,
+      app: this.#parts.app, rights: this.#parts.rights, genesis: this.#parts.rights.authorityGenesis_, store: this.#parts.store, comparing: this.#comparing, notOnSigners,
       regs: () => this.#signersDesk.regs(),
       keyTime: at => this.#parts.groups.keyTime_(at),
       clock: () => this.#parts.clock(),
@@ -328,7 +328,7 @@ export class LogDevices {
    * holds only now. A keyring is a backup holder, not one of an account's devices: it is admitted
    * as its own key under the `scope` it is kept for (`recovery`, say; `keyrings({ scope })` lists
    * them, `removeDevice` removes one), signed in as no account (so it holds nothing an account or
-   * `@signed-in` has), with `may` (`role:reader` by default: it only holds keys; any other the
+   * a group of whoever signs in has), with `may` (`role:reader` by default: it only holds keys; any other the
    * enroller must be able to give), with its wrap key in the same fact, and sealed every epoch's
    * key; later rotations seal to it like to any member. A device that can derive the same keys later
    * takes them with `unlockWith`. `hostHeld: false` says that the service never has these keys: only such a keyring
@@ -354,12 +354,13 @@ export class LogDevices {
   }
 
   /**
-   * Invite people, each of whom gets what `gives` says for good, and comes in where that is (needs what giving it needs); returns the token to share. `people`: how many may come, 1 if nothing is said;
+   * Invite people, each of whom gets what `gives` says for good, and comes in where that is (needs what giving it needs). If it says nothing, that is `role:admin` at `/`, or as much of it
+   * as this device has: for less, name it (`[{ may: ['role:reader'], at: '/' }]`). Returns the token to share. `people`: how many may come, 1 if nothing is said;
    * `until`: through which time, a week. `end(inviteId)` takes it back. Who joins reads the whole history (`admit`). With `accountId` (the invitee's email
    * account, say), the invite admits only a device signed in as that account: a forwarded link is no
    * use to anyone else. The log keeps a digest of the account, never the account itself.
    */
-  async createInvite(params: { readonly gives: readonly Gift[]; readonly people?: number; readonly until?: number; readonly accountId?: string; readonly signal?: AbortSignal }): Promise<LogInvitation> {
+  async createInvite(params: { readonly gives?: readonly Gift[]; readonly people?: number; readonly until?: number; readonly accountId?: string; readonly signal?: AbortSignal } = {}): Promise<LogInvitation> {
     return (await devices()).createInvite(this.desk_, params)
   }
 

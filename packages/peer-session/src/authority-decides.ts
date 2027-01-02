@@ -5,21 +5,21 @@
  * settings of topics (`authority-settings.ts`). Few pages have any of it, so it loads with the first such rule or setting (`AuthorityCheck.decides`).
  * How a ballot stands says `authority-counts.ts`.
  */
-import { accountSubject, agreesOf, closesMs, decide, decidingOf, fromOf, isAtOrBelow, MAX_VOICES, placeOfNamed, readDecidingRule, startMinute, type Enough, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
+import { accountSubject, agreesOf, closesMs, decide, decidingOf, fromOf, isAtOrBelow, MAX_VOICES, nameAt, placeOfNamed, readDecidingRule, setOf, startMinute, type Enough, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, principalOf, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry, type ShownRows } from '@chronolog/kernel'
 import { fallbackOf, inPlaces } from './authority-acts.js'
 import { agreesFor, isFor, isOpen, openedAt, signersNeed, standOf } from './authority-counts.js'
 import { registerRowChanges, registerRowPath } from './authority-index.js'
 import { writeStatement } from './authority-relations.js'
-import type { AuthorityState } from './authority-rights.js'
+import { subjectsOf, type AuthorityState } from './authority-rights.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import { bodyOf, speaksFor, votersOf } from './authority-voters.js'
 import { equal } from './domain-records.js'
 import { decisionTopic, outcomePath, voteOf, votesTopics } from './votes-binding.js'
 import { assertionOf } from './authority-fold.js'
 import { isJoined, mayAgree } from './authority-asked.js'
-import { MAX_BALLOTS, MAX_PROPOSAL_TTL_MS, memberIndex, type AuthorityRegisters, type AuthorityRejected, type ProposalBallot, type ProposalRegister } from './authority-registers.js'
+import { MAX_BALLOTS, MAX_PROPOSAL_TTL_MS, memberIndex, ruleInFull, type AuthorityRegisters, type AuthorityRejected, type ProposalBallot, type ProposalRegister } from './authority-registers.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { madeSince } from './judge-powers.js'
 
@@ -33,8 +33,8 @@ const refuse = (code: AuthorityRejected['code'], reason: string): Refusal => ({ 
 
 /**
  * Of these rules, which are met by who signed this one entry (`together`): who wrote it and who signs along, none of them on a sign-in service's word alone.
- * People count once whichever of their keys signs, and a key that the rule names itself (`pid:`) counts as that key: so a rule can ask for two keys of one owner,
- * and no other key of theirs stands in for it. Which page asked (`from`) says whoever wrote the entry, so that has to be one of those who count: anybody else could write any page there.
+ * People count once whichever of their keys signs. No other key of theirs stands in for one that the rule names itself (`pid:`); in a group a device stands for its person. So two
+ * keys of one owner take two rules. Which page asked (`from`) says whoever wrote the entry, so that has to be one of those who count: anybody else could write any page there.
  */
 export function metByEntry(state: AuthorityState, asks: readonly RowId[], entry: Pick<LogEntry, 'by' | 'says' | 'along'> & Partial<Pick<LogEntry, 'id' | 'shown' | 'approved' | 'askedFrom'>>): readonly RowId[] {
   const { regs } = state, by = principalOf(entry.by)
@@ -48,7 +48,7 @@ export function metByEntry(state: AuthorityState, asks: readonly RowId[], entry:
       if (enough.from !== undefined && !(keys.includes(by) && as(by) !== null)) return false
       for (const key of keys) {
         const who = as(key)
-        if (who !== null && people.includes(who)) agreed.set(enough.of.includes(`pid:${key}`) ? `pid:${key}` : who, 'yes')
+        if (who !== null && people.includes(who)) agreed.set(who, 'yes')
       }
       return decide(decidingOf(enough, signersNeed(regs)), { people: people.length, openedMs: 0, nowMs: 0, voices: agreed }) === 'passed'
     })
@@ -232,10 +232,14 @@ function takesOut(state: AuthorityState, assertions: ProposalRegister['assertion
       }
       // Another power in the place of theirs that isn't for them
       case 'power': return a.instead !== undefined && loses(a.instead) && !named(a.who)
+      case 'group': {
+        const group = nameAt(a.group, a.at), was = regs.fills.get(group)
+        return was !== undefined && counts(a.at) && setOf(was.filled) !== setOf(a.filled) && subjectsOf(state, who, nowMs).includes(group)
+      }
       case 'group_member': return a.remove === true && counts(a.at) && named(a.member)
       case 'rule': {
         const old = a.instead === undefined ? undefined : regs.rules.get(a.instead), votes = (rule: Rule & { readonly id?: RowId }) => agreesOf(rule).some(enough => votersOf(state, rule, enough, nowMs).includes(who))
-        return old !== undefined && agreesOf(a).length > 0 && votes(old) && !votes(a)
+        return old !== undefined && agreesOf(a).length > 0 && votes(old) && !votes(ruleInFull(regs, a))
       }
       default: return false
     }
@@ -295,7 +299,7 @@ export function doersOf(state: AuthorityState, p: ProposalRegister | Pick<Propos
 
 /** The registers that say how the log is set up, and what its programs are. Where one of them is another than when something passed, that waits anew. */
 const SET_UP: ReadonlySet<string> = new Set([
-  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'historyRetention', 'rules', 'signersRule', 'lawPolicy', 'powers', 'words', 'groupMembers', 'guardians',
+  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'historyRetention', 'rules', 'signersRule', 'lawPolicy', 'powers', 'words', 'groupMembers', 'fills', 'guardians',
   'sources', 'domainSources', 'banned', 'invites', 'hosts', 'routes', 'releases',
 ])
 /** What stands in `before` where `after`, with the proposal carried out, is different, in one digest with the rules that decided it (`ProposalRegister.passed`). */

@@ -2,7 +2,7 @@ import type { Held } from '@chronolog/authority'
 import { hexToBytes } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { admitAs, quorumRule } from './authority-page.fixture.js'
+import { admitAs, GOVERNORS, member, quorumRule } from './authority-page.fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { generateEpochKey } from './log-session-identity.js'
@@ -36,7 +36,7 @@ async function page(options: { readonly role?: string } = {}) {
   const code = (n: number) => deriveLogPrincipal(new Uint8Array(32).fill(n), 'tendriller/keyring/v1', { salt: hexToBytes(genesis.logId) })
   const a = await open(ada)
   a.session.setGroupKey(GROUP, groupKey)
-  const made = await a.session.submitAuthority([...admitAs(ben.publicKeyHex, null, BEN), { relation: 'power', who: `acct:${BEN}`, may: ['role:owner'], at: '/' }])
+  const made = await a.session.submitAuthority([...admitAs(ben.publicKeyHex, null, BEN), { relation: 'power', who: `acct:${BEN}`, may: ['role:owner'], at: '/' }, member(GOVERNORS, `acct:${ADA}`), member(GOVERNORS, `acct:${BEN}`)])
   if (!made.ok) throw new Error(JSON.stringify(made))
   const [adaKey, benKey] = [code(1), code(2)]
   await a.enrollKeyring(adaKey, { scope: 'home', may: [`role:${options.role ?? 'owner'}`], hostHeld: false })

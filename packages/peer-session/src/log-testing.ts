@@ -69,7 +69,7 @@ export interface CreateLogSessionTestOptions {
   readonly bindings: readonly LogSessionTestBinding[]
   /** What only the test's key group reads: each of these names, and what is below it, is a domain with ML-KEM-768 lockboxes. */
   readonly privateTopics?: readonly string[]
-  /** The powers that the genesis gives beside the creator's (absent: the standard ones, `@signed-in` writes the page). */
+  /** The powers that the genesis gives beside the creator's (absent: the standard ones, whoever signs in writes the page). */
   readonly powers?: CreateDomainLogOptions['powers']
   readonly createdAtMs?: number
 }

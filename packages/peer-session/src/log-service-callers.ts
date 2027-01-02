@@ -217,7 +217,7 @@ export class ServiceCallers {
       readonly accountId: string
       readonly issuedAtMs: number
       readonly ttlMs?: number
-      /** Organization groups the host verified the account belongs to (grants to `org:<kind>:<id>` read them). */
+      /** Organization groups the host verified the account belongs to (a group that one of them fills reads them: `{ signIn: true, org }`). */
       readonly groups?: readonly string[]
       /** The invitation that lets the account in, where nothing else does: the attestation is then good for its redemption only. */
       readonly inviteId?: string

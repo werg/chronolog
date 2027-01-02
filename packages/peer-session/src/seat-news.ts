@@ -18,10 +18,10 @@ export interface SeatNews { readonly says: readonly SeatedAssertion[]; readonly 
 /** One entry has room for more, and a page's first word on who signs may be long. */
 const MAX_ROWS = MAX_SHOWN_ROWS * MAX_SHOWN / 2
 
-/** The audiences of a source that are given something here, both by their full names. */
+/** The audiences of a source that fill a group here, or that somebody is seen in, both by their full names. */
 export function audiencesOf(here: AuthorityRegisters, source: string): string[] {
-  const named = [...here.powerOf.keys(), ...[...here.groupMembers.values()].flatMap(m => [m.member, m.group])]
-  return [...new Set(named.map(fromOf).flatMap(of => (of?.source === source ? [of.audience] : [])))].sort()
+  const filling = [...here.fills.values()].flatMap(({ filled }) => ('log' in filled && filled.log === source ? [filled.audience] : []))
+  return [...new Set([...filling, ...[...here.groupMembers.values()].map(m => fromOf(m.group)).flatMap(of => (of?.source === source ? [of.audience] : []))])].sort()
 }
 
 class Rows {

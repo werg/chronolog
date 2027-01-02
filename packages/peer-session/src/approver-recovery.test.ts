@@ -2,7 +2,7 @@ import { GUEST } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { admitAs, quorumRule, speaksAs, ending, grant, powerId } from './authority-page.fixture.js'
+import { admitAs, GOVERNORS, member, quorumRule, speaksAs, ending, grant, powerId } from './authority-page.fixture.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { proposalIdOf } from './authority-registers.js'
@@ -17,7 +17,7 @@ import { handIn } from './entries.fixture.js'
 
 const [ADA, BEN, CEM] = ['acct:ada', 'acct:ben', 'acct:cem']
 const GROUP = 'grp:approvers'
-type Approvers = 'none' | 'has:govern' | typeof GROUP
+type Approvers = 'none' | typeof GROUP
 
 /**
  * A page that holds every join for approval (not `ordinary`: a sign-in lets a device in;
@@ -56,8 +56,7 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
   await a.sync()
   if (options.ordinary !== true && options.keysOnly !== true) await must([ruleStatement(approvedFirst('every'))])
   const people = [ADA, ...(options.ben === true ? [BEN] : []), ...(options.cem === true ? [CEM] : [])]
-  if (options.approvers === GROUP) await must(people.map(p => ({ relation: 'group_member', at: '/', group: GROUP, member: `acct:${p}` })))
-  if (options.approvers !== 'none') await must([ruleStatement(quorumRule(people.length, { of: [options.approvers] }))])
+  if (options.approvers === GROUP) await must([...people.map(p => member(GROUP, `acct:${p}`)), ruleStatement(quorumRule(people.length, { of: GROUP }))])
   await b.sync(); await c.sync()
   const attest = (d: LogPrincipalIdentity, accountId: string) => host.issueJoinAttestation(genesis.logId, { deviceHex: d.publicKeyHex, accountId, issuedAtMs: Date.now() })
   /** A new device that signed in as `accountId` and waits. */
@@ -206,6 +205,7 @@ describe('a recovery code belongs to one person', () => {
     expect(n.isMember()).toBe(false)
     // Ada makes it hers from a device the page approved
     await a.enrollKeyring(code, { scope: 'recovery', may: ['role:owner'], hostHeld: false })
+    expect(await a.session.submitAuthority([member(GOVERNORS, `acct:${ADA}`)])).toMatchObject({ ok: true })
     await a.rule(quorumRule(1))
     expect(a.keyrings().map(k => k.keyringOwner?.accountId)).toEqual([ADA])
     expect(await n.approveJoinWith(code)).toEqual({ applied: true })
@@ -215,6 +215,7 @@ describe('a recovery code belongs to one person', () => {
 
   it('a rule that takes two is refused to one person and their code', async () => {
     const p = await page({ approvers: 'none' })
+    await p.must([member(GOVERNORS, `acct:${ADA}`)])
     const refused = await p.a.rule(quorumRule(2)).catch((e: Error) => e)
     expect(refused).toMatchObject({ code: 'AUTHORITY_TOO_FEW_DECIDE', message: expect.stringContaining('a person counts once') })
     await p.close()
@@ -263,7 +264,7 @@ describe('taking a recovery code back', () => {
   }, 180_000)
 
   it('its person does at once, also while two have to agree on governing; the other owner alone does not', async () => {
-    const p = await page({ approvers: 'has:govern', ben: true })
+    const p = await page({ approvers: GROUP, ben: true })
     await p.a.sync()
     const ofAda: AuthorityAssertion = { relation: 'revoke_keyring', principalHex: p.adaCode.id, keeps: [] }
     expect(await p.b.session.submitAuthority([ofAda])).toMatchObject({ ok: false, code: 'AUTHORITY_RULE_ASKS' })
@@ -280,7 +281,7 @@ describe('taking a recovery code back', () => {
   }, 180_000)
 
   it('goes by its own word while two have to agree; a new one that owns takes both', async () => {
-    const p = await page({ approvers: 'has:govern', ben: true, ordinary: true })
+    const p = await page({ approvers: GROUP, ben: true, ordinary: true })
     const code = await p.open(p.adaCode), next = createLogIdentity()
     await p.a.sync()
     // Neither the code nor Ada's device gives a new key what governs without the other owner
@@ -544,7 +545,7 @@ describe('a keyring that manages the page for its person, whose secret no host h
     await p.b.sync()
     await p.b.enrollKeyring(code, { scope: 'recovery', may: ['role:admin'], hostHeld: false })
     await p.b.enrollKeyring(late, { scope: 'paper' })
-    const d = await p.open(admin), subject = deviceSubjectOf(code.publicKeyHex)
+    const d = await p.open(admin), subject = deviceSubjectOf(code.publicKeyHex), paper = deviceSubjectOf(late.publicKeyHex)
     const tries = async (assertions: readonly AuthorityAssertion[]) => {
       const r = await d.session.submitAuthority(assertions)
       return r.ok ? 'done' : r.code
@@ -562,16 +563,16 @@ describe('a keyring that manages the page for its person, whose secret no host h
     ] satisfies AuthorityAssertion[][]) expect(await tries(assertions), JSON.stringify(assertions)).toBe('AUTHORITY_UNAUTHORIZED')
     // To give something, which takes nothing away, is still an administrator's
     expect(await tries([grant(subject, 'reader')])).toBe('done')
-    // A code that lets nobody in is no way back; one its scope gives `admit` later is, however it got it
-    expect(await tries([{ relation: 'power', who: 'keyring:paper', may: ['role:admin'], at: '/' }])).toBe('done')
-    expect(await tries(ends('keyring:paper'))).toBe('AUTHORITY_UNAUTHORIZED')
+    // A code that lets nobody in is no way back; one that is given `admit` later is, however it got it
+    expect(await tries([{ relation: 'power', who: paper, may: ['role:admin'], at: '/' }])).toBe('done')
+    expect(await tries(ends(paper))).toBe('AUTHORITY_UNAUTHORIZED')
     expect(await tries([{ relation: 'revoke_device', principalHex: late.id }])).toBe('AUTHORITY_UNAUTHORIZED')
-    // Nor through a group the code's scope is in
-    expect(await tries([{ relation: 'group_member', at: '/', group: 'grp:codes', member: 'keyring:paper' }])).toBe('done')
+    // Nor through a group the code is in
+    expect(await tries([{ relation: 'group_member', at: '/', group: 'grp:codes', member: paper }])).toBe('done')
     expect(await tries([{ relation: 'power', who: 'grp:codes', may: ['role:admin'], at: '/' }])).toBe('done')
-    await d.sync(); await p.must(ends('keyring:paper'))
+    await d.sync(); await p.must(ends(paper))
     await d.sync()
-    for (const assertion of [{ relation: 'group_member', at: '/', group: 'grp:codes', member: 'keyring:paper', remove: true }, { relation: 'group_member', at: '/', group: 'grp:codes', member: 'keyring:paper', until: Date.now() + 3_600_000 },
+    for (const assertion of [{ relation: 'group_member', at: '/', group: 'grp:codes', member: paper, remove: true }, { relation: 'group_member', at: '/', group: 'grp:codes', member: paper, until: Date.now() + 3_600_000 },
       ...ends('grp:codes')] satisfies AuthorityAssertion[]) expect(await tries([assertion]), JSON.stringify(assertion)).toBe('AUTHORITY_UNAUTHORIZED')
     // Its person may, whichever way
     await p.b.sync()

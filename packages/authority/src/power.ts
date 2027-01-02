@@ -4,9 +4,9 @@
  */
 import { isWord } from '@chronolog/protocol'
 import { utf8, type PrincipalId } from '@chronolog/canonical'
-import { fromOf, GUEST, isFullName, isSomebody, PAGE_WORDS, ROLE_NAME, subjectKind } from './model.js'
+import { GUEST, isFullName, isSomebody, PAGE_WORDS, ROLE_NAME, subjectKind } from './model.js'
 import { isAtOrBelow, isPlace, wayTo, type Place } from './place.js'
-import type { RowId, Who } from './rule.js'
+import { isReceiver, type RowId, type Who } from './rule.js'
 
 /** Loans that a line can have after the power that was given, and how much one row names. `MAX_MADE`: the powers that something was made by. */
 export const MAX_LOANS = 8, MAX_POWER_WORDS = 64, MAX_POWER_LAWS = 8, MAX_MADE = 64
@@ -79,8 +79,8 @@ const usesOrder = (a: Uses, b: Uses): number => (a.per ?? 0) - (b.per ?? 0) || t
 /** What somebody gives or lends. Without `from` it is given and lives by itself, with it it is lent. Lists are ascending and name each once. */
 export interface Power {
   /**
-   * Whom it is for: any subject (`subjectKind`). What is lent is for somebody or a group. In a statement the name of a group, a role or a source may be short, and then
-   * means the nearest one at or above `at` (`nearestName`). A row has it in full.
+   * Whom it is for: somebody, a group, `@anyone` or `@owner`. What is lent is for somebody or a group. In a statement the name of a group or a role may be short, and
+   * then means the nearest one at or above `at` (`nearestName`). A row has it in full.
    */
   readonly who: Who
   readonly may: readonly May[]
@@ -174,7 +174,7 @@ export function powerProblem(v: unknown, as: PowerIn = 'row'): string | null {
   const { who, may, at, until, except, lends, laws, only, endsWithPerson, from, tied } = p
   if (!isPlace(at)) return '`at` is `/`, a topic, `<topic>/*`, `keys <group>` or `branch <name>`'
   const kind = subjectKind(who)
-  if (as === 'row' ? kind === null : who !== GUEST) return as === 'row' ? `\`who\` is somebody or a set. \`${GUEST}\` is for invitations, answers and sign-ins` : `\`who\` is \`${GUEST}\` here`
+  if (as === 'row' ? !isReceiver(who) : who !== GUEST) return as === 'row' ? `\`who\` is somebody (\`pid:\`, \`acct:\`), a group (\`grp:<name>\`, and \`grp:members\` without a place), \`@anyone\` or \`@owner\`. \`${GUEST}\` is for invitations, answers and sign-ins` : `\`who\` is \`${GUEST}\` here`
   if (!isSet(may, isMay, 1, MAX_POWER_WORDS)) return `\`may\` names 1 to ${MAX_POWER_WORDS} words or roles, in ascending order`
   if (until !== undefined && !(Number.isSafeInteger(until) && (until as number) >= 0)) return '`until` is a time in ms'
   if (except !== undefined && !(may.includes('*') && isSet(except, x => typeof x === 'string' && isWord(x), 1, MAX_POWER_WORDS))) return '`except` names words, in ascending order, and goes with `*`'
@@ -193,7 +193,7 @@ export function powerProblem(v: unknown, as: PowerIn = 'row'): string | null {
     if (as === 'row' && !isSomebody(who as string) && kind !== 'group') return 'something is lent to somebody or to a group'
   }
   // A short name says nothing of its place yet
-  const low = [...(kind === 'group' ? [whereNamed(who as string)] : []), ...may.map(w => placeOfNamed(roleOf(w) ?? '').at)].find(place => place !== '/' && !isAtOrBelow(at, place))
+  const low = [...(kind === 'group' ? [placeOfNamed(who as string).at] : []), ...may.map(w => placeOfNamed(roleOf(w) ?? '').at)].find(place => place !== '/' && !isAtOrBelow(at, place))
   return low === undefined ? null : `a name of \`${low}\` means nothing at \`${at}\``
 }
 /** The same of one in a chain of powers outside of a log (`chain-rights.ts`, sign-ins with a home). Uses are counted in the history of a log, and a chain has none. */
@@ -213,7 +213,7 @@ export function wordsProblem({ at, name, may }: { readonly at: Place; readonly n
 // ---- names at places ----
 //
 // Groups (`grp:staff`), roles, sources and audiences are names that stand at a place. In full such a name is one string, `<name>` at `/` and `<name>@<place>` elsewhere. None has
-// an `@`, so the first one parts them. An account isn't such a name, and may have one. Nor is a group of another log (`from:…`): in it only its source stands at a place (`fromOf`).
+// an `@`, so the first one parts them. An account isn't such a name, and may have one.
 
 /** The full name of what stands at a place: `staff`, `staff@games`. */
 export const nameAt = (name: string, place: Place): string => (place === '/' ? name : `${name}@${place}`)
@@ -222,7 +222,6 @@ export function placeOfNamed(name: string): { readonly name: string; readonly at
   const at = name.indexOf('@')
   return at < 0 ? { name, at: '/' } : { name: name.slice(0, at), at: name.slice(at + 1) }
 }
-const whereNamed = (group: Who): Place => placeOfNamed(fromOf(group)?.source ?? group).at
 /**
  * The full name of what `name` means at `place`, or null where there is nothing. A short name is the nearest at or above the place. One with its place is that one, if it stands
  * there. So one at `/` can't be named where a nearer one has its name. `has`: whether something stands under a full name.

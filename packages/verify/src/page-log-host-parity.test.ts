@@ -17,6 +17,7 @@
  * 4. Closed imports: a worker-hosted fold and an in-process fold of the same facts agree on every
  *    outcome, refusal and state, including an import outside the closed set and nested `ctx.query`.
  */
+import { isDeepStrictEqual } from 'node:util'
 import { afterAll, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { HostFaultError, perfCounters, utf8, type PrincipalId } from '@chronolog/canonical'
@@ -510,8 +511,8 @@ const readerArb: fc.Arbitrary<BranchReader> = fc.record({
   inviteIds: fc.subarray(invites),
 })
 
-/** All that a power can name a reader by. */
-const subjects = [...accounts.map(a => `acct:${a}`), ...pks.map(k => `pid:${k}`), ...links.map(l => `link:${l}`), '@anyone']
+/** All that a reader is given something by: a link by what it is, since no name says one. */
+const subjects: readonly Given['who'][] = [...accounts.map(a => `acct:${a}`), ...pks.map(k => `pid:${k}`), ...links.map(link => ({ link })), '@anyone']
 const routeTargets = [...accounts.map(a => `acct:${a}`), ...pks.map(k => `pid:${k}`), ...invites.map(i => `invite:${i}`), ...links.map(l => `link:${l}`)]
 
 const caseArb = fc.record({
@@ -524,9 +525,9 @@ const caseArb = fc.record({
   queryBranch: fc.constantFrom(...branchNames, 'missing-branch', 'toString'),
   availableBranches: fc.option(fc.subarray(branchNames), { nil: undefined }),
 })
-interface Given { readonly who: string; readonly branch: string }
+interface Given { readonly who: Parameters<BranchReads>[0]; readonly branch: string }
 /** As a host answers, which knows all that the log has given. */
-const readsOf = (given: readonly Given[]): BranchReads => (who, branch) => given.some(g => g.who === who && g.branch === branch)
+const readsOf = (given: readonly Given[]): BranchReads => (who, branch) => given.some(g => isDeepStrictEqual(g.who, who) && g.branch === branch)
 /** As a program hears it: only about keys, and only about one that it asks for. */
 const rightsOf = (given: readonly Given[]): WhoMay => {
   const may = mayAll({})
@@ -582,7 +583,7 @@ describe('who reads a branch: TypeScript and chronolog/publications in QuickJS a
     let [yes, hostAlone] = [0, 0]
     await fc.assert(fc.asyncProperty(caseArb, async scenario => {
       const { state, ts } = publicationsState(scenario.defaultBranch, scenario.branches, scenario.routes)
-      const reads = readsOf(scenario.given), byKey: BranchReads = (who, branch) => who.startsWith('pid:') && reads(who, branch), whoMay = rightsOf(scenario.given)
+      const reads = readsOf(scenario.given), byKey: BranchReads = (who, branch) => typeof who === 'string' && who.startsWith('pid:') && reads(who, branch), whoMay = rightsOf(scenario.given)
       const principal = scenario.reader as unknown as JsonValue, allowed = mayReadBranch(ts, scenario.queryBranch, scenario.reader, byKey)
       expect(await query(state, { kind: 'canRead', branch: scenario.queryBranch, principal }, whoMay)).toEqual({ allowed })
       expect(await query(state, {

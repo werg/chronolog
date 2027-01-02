@@ -1,17 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import {
-  accountSubject, AGENT_COHORT, ANYONE, GUEST, NEVER, NOT_HELD, PAGE, PAGE_WORDS, parseAudience, passStands, placeOfNamed, placeOfTarget, RUNTIME_CAPABILITIES, secretCounts,
-  SIGNED_IN, STANDARD_WORDS_REF, topicTarget, UNNAMED, type Place, type Power,
+  accountSubject, ACCOUNTS, AGENT_COHORT, ANYONE, GUEST, MEMBERS, NEVER, NOT_HELD, PAGE, PAGE_WORDS, parseAudience, passStands, placeOfNamed, placeOfTarget, RUNTIME_CAPABILITIES, secretCounts,
+  SIGNED_IN, STANDARD_WORDS_REF, topicTarget, type Filled, type Place, type Power,
 } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
-import { actsAs, can, cohortsOf, authorityStateOf } from './authority-rights.js'
+import { targetOf } from './authority-acts.js'
+import { actsAs, can, cohortsOf, authorityStateOf, rightUntil } from './authority-rights.js'
+import { capOf } from './authority-rows.js'
 import { bytesToHex, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import { memberLasting, signMLDSA65Sync } from '@chronolog/crypto'
 import { checkRight } from '@chronolog/state-tree/rights'
 import { AuthorityRegisters, memberIndex, withheldFrom, inviteAccountDigest } from './authority-registers.js'
 import { isMember, seatDevices } from './authority-asked.js'
 import { applyAuthorityEntry, createAuthorityEntry } from './authority-fold.js'
-import { deviceSubjectOf } from './authority-values.js'
+import { deviceSubjectOf, SIGN_INS } from './authority-values.js'
 import { acceptMessage, signInviteRedeem } from './authority-credentials.js'
 import type { AuthorityAssertion, AuthorityGenesis } from './authority-statements.js'
 import { HOUR, MIN, START, LOG, admitAs, grant, inviteOf, member, STAYS, secretOf, nextOf, commitmentTo, pid, only, page, type Page, expectReplay } from './authority-page.fixture.js'
@@ -112,10 +114,15 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
 
 /** The ends for whoever closes a domain are exactly those at which somebody can do something for the last time. */
 function expectEnds(p: Page, everybody: readonly string[]): void {
-  const regs = p.regs(), state = p.state(), caps = [...new Set([...regs.words.values()].flatMap(w => w.may.flatMap(word => (word === '*' ? RUNTIME_CAPABILITIES.filter(c => !PAGE_WORDS.has(c)) : [word]))))].filter(c => c !== 'read')
+  const regs = p.regs(), state = p.state(), caps = [...new Set([...regs.words.values()].flatMap(w => w.may.flatMap(word => (word === '*' ? RUNTIME_CAPABILITIES.filter(c => !PAGE_WORDS.has(c)) : [word]))))].filter(c => c !== 'read').concat('*')
+  // (with `*` ends also what it gives of apps, whose words nobody has to have named)
   for (const [domain, targets] of Object.entries({ '/': ['topic:/', 'topic:notes'], team: ['topic:team', 'topic:team/plans'], authority: [PAGE, 'topic:/', 'topic:team', 'topic:notes', 'topic:team/plans', G] })) {
     const ends = [...memberIndex(regs).ends.keys()].filter(end => everybody.some(who => targets.some(t => caps.some(cap => can(state, who, cap, t, end) && !can(state, who, cap, t, end + 1)))))
-    expect([domain, endsIn(p.genesis, regs, domain)]).toEqual([domain, ends.sort((a, b) => a - b)])
+    const said = endsIn(p.genesis, regs, domain), more = said.filter(end => !ends.includes(end))
+    // Whose it is that this says and `can` doesn't
+    const whose = more.length === 0 ? [] : [...new Set([...everybody, pid(p.owner), ...[...regs.powers.values()].map(({ who }) => who)])].flatMap(who => [...state.rows.words].map(capOf).flatMap(cap =>
+      [...new Set([...targets, 'topic:authority', ...[...regs.powers.values(), ...regs.rules.values()].flatMap(({ at }) => targetOf(at) ?? [])])].filter(t => more.includes(rightUntil(state, who, cap, t))).map(t => `${who} ${cap} ${t}`)))
+    expect([domain, said], whose.slice(0, 20).join(', ')).toEqual([domain, ends.sort((a, b) => a - b)])
   }
 }
 
@@ -130,12 +137,13 @@ describe('seats and audiences', () => {
       const next = (n: number): number => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x % n }
       const pick = <T>(list: readonly T[]): T => list[next(list.length)]!
       const p = page({
-        powers: seed % 3 === 0 ? [] : [gives(seed % 2 === 0 ? SIGNED_IN : UNNAMED, 'writer'), ...(seed % 4 === 0 ? [gives(ANYONE, 'reader')] : [])],
+        groups: [...SIGN_INS, { group: 'grp:acme', filled: { signIn: true, org: 'github-org:x' } }],
+        powers: seed % 3 === 0 ? [] : [gives(seed % 2 === 0 ? ACCOUNTS : MEMBERS, 'writer'), ...(seed % 4 === 0 ? [gives(ANYONE, 'reader')] : [])],
         settings: { authority: { order: NO_ORDER }, '/': { order: NO_ORDER }, team: { readers: { group: 'a'.repeat(64) } } },
       })
       const accounts = ['ann', 'ben', 'cleo'], agents = ['agent:1', 'agent:2'], groups = ['grp:a', 'grp:b', 'grp:c'], targets = [PAGE, PAGE, 'topic:team', 'topic:team/plans', 'topic:notes', G]
       const roles = ['reader', 'writer', 'admin', 'odd', 'chair']
-      const someone = (): string => next(4) === 0 ? pick([...groups, SIGNED_IN, 'org:github-org:x']) : next(2) === 0 ? pid(pick(ids)) : next(5) === 0 ? pick([`acct:${pick(agents)}`, pid(pick(workers))]) : `acct:${pick(accounts)}`
+      const someone = (): string => next(4) === 0 ? pick([...groups, ACCOUNTS, 'grp:acme']) : next(2) === 0 ? pid(pick(ids)) : next(5) === 0 ? pick([`acct:${pick(agents)}`, pid(pick(workers))]) : `acct:${pick(accounts)}`
       const end = (): number | undefined => (next(3) === 0 ? p.now() + (1 + next(40)) * MIN + next(MIN) : undefined)
       p.ok(p.owner, [role('odd', ['write']), role('chair', ['govern']), ask('writes', '/', 'write'), ask('plans', 'team/plans', 'write'), ask('reads', 'team', 'read')])
       let tree = AuthorityTree.of(p.regs())
@@ -144,7 +152,8 @@ describe('seats and audiences', () => {
         const device = pick(ids)
         const [kind, res] = ((): readonly [string, ReturnType<Page['submit']>] => {
           const own = (kind: string, ...list: AuthorityAssertion[]) => [kind, p.submit(p.owner, list, p.now() + (1 + next(6)) * MIN)] as const
-          switch (next(25)) {
+          switch (next(26)) {
+            case 25: return own('fill', { relation: 'group', at: '/', group: pick([...groups, 'grp:acme']), filled: pick<Filled>(['by hand', { signIn: true }, { signIn: true, org: 'github-org:x' }]) })
             case 19: case 20: return ['lend', p.submit(pick([p.owner, device]), only(loan(next(4) === 0 ? pick(groups) : pick([`acct:${pick([...accounts, ...agents])}`, pid(pick(workers))]), pick(['/', 'team', 'notes']), pick([['*'], ['write']]), end())))]
             case 21: return own('agent', { relation: 'agent', id: pick(agents), person: next(5) === 0 ? null : pick(accounts), at: '/' })
             case 22: case 23: {
@@ -165,7 +174,11 @@ describe('seats and audiences', () => {
             case 7: case 8: return own('member', member(pick(groups), someone(), end()))
             case 9: { const m = pick([...before.groupMembers.values(), { group: 'grp:a', member: 'acct:none' }]); return own('leave', leave(m.group, m.member)) }
             case 10: return own('role', role(pick(['odd', 'chair']), ['read', 'write', 'govern', 'admit', 'moderate'].filter(() => next(2) === 0).concat(next(2) === 0 ? [] : ['bind'])))
-            case 11: { const at = pick(['topic:team', 'topic:team/plans', 'topic:notes', G]), ended = next(2) === 0 ? uncut(before, at) : []; return ended.length > 0 ? own('uncut', ...ended) : own('cut', cut(at)) }
+            case 11: {
+              // (what is cut is taken back half the time, or an uncut is left to luck)
+              const places = ['topic:team', 'topic:team/plans', 'topic:notes', G], shut = places.filter(at => uncut(before, at).length > 0)
+              return shut.length > 0 && next(2) === 0 ? own('uncut', ...uncut(before, pick(shut))) : own('cut', cut(pick(places)))
+            }
             case 12: return own('ban', { relation: 'ban', subject: next(2) === 0 ? `acct:${pick([...accounts, ...agents])}` : `pid:${device.id}`, banned: next(3) > 0 })
             case 13: return own('remove a device', { relation: 'revoke_device', principalHex: device.id })
             case 14: return own('remove a person', { relation: 'remove_person', at: '/', who: { account: pick([...accounts, ...agents]) } })
@@ -203,9 +216,17 @@ describe('seats and audiences', () => {
       tree.release()
     }
     // The random facts reach every kind, or this test shows less than it says
-    expect([...kinds.keys()].sort()).toEqual(['admit', 'agent', 'ask', 'ban', 'cut', 'end', 'grant', 'join', 'leave', 'lend', 'member', 'new seat', 'refresh', 'rekey', 'remove a device', 'remove a person', 'role', 'secret', 'take back', 'uncut'])
+    expect([...kinds.keys()].sort()).toEqual(['admit', 'agent', 'ask', 'ban', 'cut', 'end', 'fill', 'grant', 'join', 'leave', 'lend', 'member', 'new seat', 'refresh', 'rekey', 'remove a device', 'remove a person', 'role', 'secret', 'take back', 'uncut'])
     expect(applied).toBeGreaterThan(200)
   }, 240_000)
+
+  it('a group that is first named at a key group or a branch begins where a name can stand, and who is put into it has what it was given there', () => {
+    const p = page(), ann = createLogIdentity()
+    p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'reader', 'ann'), grant('grp:a', 'writer', G)])
+    expect(p.regs().powersOf('grp:a').map(({ at }) => at)).toEqual([placeOfTarget(G)])
+    p.ok(p.owner, only(member('grp:a', 'acct:ann')))
+    expect([can(p.state(), 'acct:ann', 'write', G, p.now()), can(p.state(), 'acct:ann', 'write', PAGE, p.now())]).toEqual([true, false])
+  })
 
   it('a role for a group, a cut or a changed role writes audience rows and no seat', () => {
     const p = page()
@@ -236,23 +257,25 @@ describe('seats and audiences', () => {
   })
 
   it('whoever keeps a right through another cohort lost nothing', () => {
-    const p = page({ powers: [gives(UNNAMED, 'writer')] })
-    const ann = createLogIdentity()
+    const p = page({ powers: [gives(ACCOUNTS, 'writer')] }), ann = createLogIdentity()
     expect(p.join(ann, 'ann')).toMatchObject({ ok: true })
-    const at = p.now(), lost = () => p.regs().audiences.get('writer')!.lost
+    const lost = () => p.regs().audiences.get('writer')!.lost, writes = () => byRows(p.regs(), 'writer', 'acct:ann', p.now()) !== NOT_HELD
     const start = lost()
-    // Named as a writer she leaves the cohort of those the page does not name, and still writes
-    p.ok(p.owner, only(grant('acct:ann', 'writer')))
-    expect([lost(), byRows(p.regs(), 'writer', 'acct:ann', at) > 0]).toEqual([start, true])
-    // Named as a reader only, she does not
-    p.ok(p.owner, only(grant('acct:ann', 'reader')))
-    expect(lost()).toBe(start)
-    const now = p.ok(p.owner, only(revoke(p.regs(), 'acct:ann', 'writer')))
-    expect([lost(), byRows(p.regs(), 'writer', 'acct:ann', now)]).toEqual([now, NOT_HELD])
-    // With her last role on the page gone, she is one of the unnamed again
-    p.ok(p.owner, only(revoke(p.regs(), 'acct:ann', 'reader')))
-    expect(byRows(p.regs(), 'writer', 'acct:ann', p.now()) > 0).toBe(true)
-    expect(cohortsOf(p.state(), pid(ann)).map(([c]) => c)).toContain(UNNAMED)
+    // In a group that writes too, and out of it again: she writes as everybody does who signs in
+    p.ok(p.owner, [grant('grp:a', 'writer'), member('grp:a', 'acct:ann')])
+    expect([lost(), writes()]).toEqual([start, true])
+    p.ok(p.owner, only(leave('grp:a', 'acct:ann')))
+    expect([lost(), writes()]).toEqual([start, true])
+    // Those who sign in write no more, and she does by her group. Who of them does isn't looked up
+    p.ok(p.owner, only(member('grp:a', 'acct:ann')))
+    const fewer = p.ok(p.owner, only(revoke(p.regs(), ACCOUNTS, 'writer')))
+    expect([lost(), writes()]).toEqual([fewer, true])
+    const none = p.ok(p.owner, only(leave('grp:a', 'acct:ann')))
+    expect([lost(), writes()]).toEqual([none, false])
+    p.ok(p.owner, only(grant(ACCOUNTS, 'writer')))
+    expect(writes()).toBe(true)
+    expect(cohortsOf(p.state(), pid(ann)).map(([c]) => c)).toContain(MEMBERS)
+    expectReplay(p)
   })
 
   it('a grant twice with different ends holds until the later one, and falls back when that is taken', () => {
@@ -401,7 +424,7 @@ describe('who is in one cohort', () => {
 
 describe('the secret of a seat', () => {
   it('comes with the first device\'s join, stays when a second one joins, and changes only by a device of the person', () => {
-    const p = page({ powers: [gives(SIGNED_IN, 'writer')] })
+    const p = page({ powers: [gives(ACCOUNTS, 'writer')] })
     const [phone, laptop, eve] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const has = commitmentTo
     const who = () => bytesToHex(p.seat('acct:ann')!.who)
@@ -431,7 +454,7 @@ describe('the secret of a seat', () => {
   })
 
   it('waits with a join that waits', () => {
-    const p = page({ powers: [gives(SIGNED_IN, 'writer')] })
+    const p = page({ powers: [gives(ACCOUNTS, 'writer')] })
     const ann = createLogIdentity()
     p.ok(p.owner, only(ruleStatement(approvedFirst('unnamed'))))
     expect(p.join(ann, 'ann', [secretOf(1), { relation: 'display_name', displayName: 'Ann' }])).toMatchObject({ ok: true })
@@ -442,7 +465,7 @@ describe('the secret of a seat', () => {
   })
 
   it('stands as the first one only where the person never had another here', () => {
-    const p = page({ powers: [gives(SIGNED_IN, 'writer')] }), [phone, laptop] = [createLogIdentity(), createLogIdentity()]
+    const p = page({ powers: [gives(ACCOUNTS, 'writer')] }), [phone, laptop] = [createLogIdentity(), createLogIdentity()]
     const minutes = () => { const { since, secretSince } = p.seat('acct:ann')!; return secretSince - since }
     p.join(phone, 'ann', [secretOf(1)])
     expect(minutes()).toBe(0)
@@ -459,7 +482,7 @@ describe('the secret of a seat', () => {
   })
 
   it('has one lasting part, that nobody changes', () => {
-    const p = page({ powers: [gives(SIGNED_IN, 'writer')] }), [phone, laptop] = [createLogIdentity(), createLogIdentity()], other = new Uint8Array(32).fill(98)
+    const p = page({ powers: [gives(ACCOUNTS, 'writer')] }), [phone, laptop] = [createLogIdentity(), createLogIdentity()], other = new Uint8Array(32).fill(98)
     const lasting = () => bytesToHex(p.seat('acct:ann')!.lasting!), refused = { ok: false, code: 'AUTHORITY_SEAT_SECRET' }
     p.ok(p.owner, [admit(phone, 'ann'), grant('acct:ann', 'owner')])
     // The first brings both
@@ -482,7 +505,7 @@ describe('the secret of a seat', () => {
   })
 
   it('is a new one only from somebody else who lets people in, and the old one is empty then', () => {
-    const p = page({ powers: [gives(SIGNED_IN, 'writer')] }), [phone, boss, eve] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const p = page({ powers: [gives(ACCOUNTS, 'writer')] }), [phone, boss, eve] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     p.ok(p.owner, [...admitAs(boss.publicKeyHex, 'admin', 'boss'), ask('writers', '/', 'write')])
     p.join(phone, 'ann', [secretOf(1)])
     p.join(eve, 'eve', [secretOf(5)])
@@ -518,7 +541,7 @@ describe('the secret of a seat', () => {
 
 describe('removing a person', () => {
   it('takes all they had, and only a new grant or a newer invitation brings them back', () => {
-    const p = page({ powers: [gives(SIGNED_IN, 'writer')] })
+    const p = page({ powers: [gives(ACCOUNTS, 'writer')] })
     const [phone, laptop, tablet, admin, writer] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const invite = createLogIdentity(), newer = createLogIdentity()
     p.ok(p.owner, [...admitAs(admin.publicKeyHex, 'admin', 'admin'), ...admitAs(writer.publicKeyHex, 'writer', 'writer')])
@@ -566,7 +589,7 @@ describe('what a key is given', () => {
     const [phone, laptop] = [createLogIdentity(), createLogIdentity()]
     const rights = [grant(pid(phone), 'writer', PAGE, START + 100 * HOUR), member('grp:a', pid(phone))]
     const pages = [0, 1].map(order => {
-      const p = page({ powers: [gives(SIGNED_IN, 'reader')] })
+      const p = page({ powers: [gives(ACCOUNTS, 'reader')] })
       if (order === 0) p.ok(p.owner, rights, START + HOUR)
       expect(p.join(phone, 'ann')).toMatchObject({ ok: true })
       expect(p.join(laptop, 'ann')).toMatchObject({ ok: true })

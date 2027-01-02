@@ -1,10 +1,10 @@
 /** Who counts where enough have to agree: what the rights module answers, by the names of a log, and which rules it lets nobody write since nobody could meet them. */
 import { describe, expect, it } from 'vitest'
-import { agreesOf, type Enough, type RuleRow } from '@chronolog/authority'
+import { ACCOUNTS, agreesOf, MEMBERS, type Enough, type RuleRow } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { acceptMessage } from './authority-credentials.js'
-import { admitAs, grant, HOUR, LOG, page, quorumRule, revoke } from './authority-page.fixture.js'
+import { admitAs, GOVERNORS, grant, HOUR, LOG, member, page, quorumRule } from './authority-page.fixture.js'
 import { genesisSigners } from './authority-signers.js'
 import { speaksFor, votersOf } from './authority-voters.js'
 import type { AuthorityAssertion } from './authority-statements.js'
@@ -12,13 +12,11 @@ import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { agree, ruleStatement } from './log-session-rules.js'
 
 const keys = (n: number): LogPrincipalIdentity[] => Array.from({ length: n }, createLogIdentity)
-const role = (name: string, ...caps: string[]): AuthorityAssertion => ({ relation: 'words', at: '/', name, may: caps.sort() })
 
-describe('who counts by a word', () => {
-  it('has it by the same power by which they pass what is asked there', () => {
-    const p = page(), [dan] = keys(1) as [LogPrincipalIdentity]
-    p.ok(p.owner, [role('governs', 'govern', 'read'), role('leads', 'govern', 'read', 'write'), ...admitAs(dan.publicKeyHex, 'writer', 'dan')])
-    p.ok(p.owner, [ruleStatement({ at: 'games', may: ['write'], ways: ['above'] }), ruleStatement({ at: 'games', may: ['bind'], ways: ['above', agree({ of: ['has:write'], need: 2 })] })])
+describe('who counts by a group', () => {
+  it('is whoever was put into it, whatever anybody may', () => {
+    const p = page(), [dan] = keys(1) as [LogPrincipalIdentity], REFEREES = 'grp:referees', leaves = (who: string): AuthorityAssertion => ({ relation: 'group_member', at: '/', group: REFEREES, member: who, remove: true })
+    p.ok(p.owner, [...admitAs(dan.publicKeyHex, 'writer', 'dan'), member(REFEREES, 'acct:owner'), ruleStatement({ at: 'games', may: ['bind'], ways: ['above', agree({ of: REFEREES, need: 2 })] })])
     const voters = (): readonly string[] => {
       const rule = [...p.regs().rules.values()].find(({ may }) => may.includes('bind'))!, [enough] = agreesOf(rule), { id: _, ...same } = rule
       const all = votersOf(p.state(), rule, enough!, p.now())
@@ -28,32 +26,38 @@ describe('who counts by a word', () => {
       return all
     }
     expect(voters()).toEqual(['acct:owner'])
-    // `write` and `govern`, each from above, but by two roles
-    p.ok(p.owner, [grant('acct:dan', 'governs')])
+    // All rights there are make nobody one of them, and being one of them takes none
+    p.ok(p.owner, [grant('acct:dan', 'owner')])
     expect(voters()).toEqual(['acct:owner'])
-    p.ok(p.owner, [revoke('acct:dan', 'governs'), grant('acct:dan', 'leads')])
+    p.ok(p.owner, [member('grp:linesmen', 'acct:dan'), member(REFEREES, 'grp:linesmen')])
     expect(voters()).toEqual(['acct:dan', 'acct:owner'])
+    p.ok(p.owner, [leaves('grp:linesmen')])
+    expect(voters()).toEqual(['acct:owner'])
+    p.ok(p.owner, [member(REFEREES, 'acct:dan')])
+    expect(voters()).toEqual(['acct:dan', 'acct:owner'])
+    p.ok(p.owner, [leaves('acct:dan')])
+    expect(voters()).toEqual(['acct:owner'])
   })
 
-  it('is no agent, whoever runs it: only what names it counts it', () => {
+  it('is no agent, whoever runs it: only a rule that names it, or a group it was put into, counts it', () => {
     const p = page(), [bot, ann] = keys(2) as [LogPrincipalIdentity, LogPrincipalIdentity], who = 'acct:agent:bot'
-    p.ok(p.owner, [...admitAs(bot.publicKeyHex, 'writer', 'agent:bot'), ...admitAs(ann.publicKeyHex, 'writer', 'ann')])
-    const asks = (...of: Enough['of']) => {
+    p.ok(p.owner, [...admitAs(bot.publicKeyHex, 'writer', 'agent:bot'), ...admitAs(ann.publicKeyHex, 'writer', 'ann'), member('grp:bots', who)])
+    const asks = (of: Enough['of']) => {
       const rule: Pick<RuleRow, 'at' | 'may'> = { at: '/', may: ['bind'] }, enough: Enough = { of, need: 1 }
       return [votersOf(p.state(), rule, enough, p.now()), speaksFor(p.state(), rule, enough, bot.id, [], p.now())]
     }
-    expect(asks('has:write')).toEqual([['acct:ann', 'acct:owner'], null])
-    expect(asks('@signed-in')).toEqual([['acct:ann', 'acct:owner'], null])
-    expect(asks(who)).toEqual([[who], who])
+    expect(asks(MEMBERS)).toEqual([['acct:ann', 'acct:owner'], null])
+    expect(asks(ACCOUNTS)).toEqual([['acct:ann', 'acct:owner'], null])
+    for (const named of [who, 'grp:bots']) expect(asks(named)).toEqual([[who], who])
   })
 })
 
-describe('a rule that whoever has a word meets by using it', () => {
+describe('a rule that one of a group meets', () => {
   it('asks nobody else, and passes at once what they propose all the same', () => {
     const p = page(), route = (branch: string): AuthorityAssertion => ({ relation: 'route', key: 'default', branch })
     const proposes = (n: number, branch: string) => p.submit(p.owner, [{ relation: 'propose', nonce: String(n).padStart(32, '0'), expiresAtMs: p.now() + HOUR, assertions: [route(branch)] }])
     expect(proposes(1, 'a')).toMatchObject({ ok: false, code: 'AUTHORITY_NOTHING_ASKED' })
-    p.ok(p.owner, [ruleStatement(quorumRule(1))])
+    p.ok(p.owner, [member(GOVERNORS, 'acct:owner'), ruleStatement(quorumRule(1))])
     p.ok(p.owner, [route('b')])
     expect([proposes(2, 'c').ok, p.regs().routes.get('default'), p.regs().proposals.size]).toEqual([true, 'c', 0])
   })
@@ -63,6 +67,7 @@ describe('a rule about governing the page that nobody could meet', () => {
   const setUp = () => {
     const [owner, passkey] = keys(2) as [LogPrincipalIdentity, LogPrincipalIdentity]
     const p = page({ creator: owner.id, signers: genesisSigners(owner.publicKeyHex, undefined, { proofs: { [passkey.id]: 'passkey' } }) })
+    p.ok(owner, [member(GOVERNORS, 'acct:owner')])
     return { p, owner, passkey }
   }
   const LOCKS = { ok: false, code: 'AUTHORITY_TOO_FEW_DECIDE' }
@@ -84,7 +89,7 @@ describe('a rule about governing the page that nobody could meet', () => {
     expect(p.submit(owner, [ruleStatement(quorumRule(1, { acts: ['bind'] }))])).toMatchObject(LOCKS)
     expect(p.submit(owner, [ruleStatement(quorumRule(1, { notAuthor: true }))])).toMatchObject(LOCKS)
     // Beside one that isn't, it shuts nobody out
-    p.ok(owner, [ruleStatement({ at: '/', may: ['govern'], ways: [agree({ of: ['has:govern'], need: 1, acts: ['bind'] }), agree({ of: ['has:govern'], need: 1 })] })])
+    p.ok(owner, [ruleStatement({ at: '/', may: ['govern'], ways: [agree({ of: GOVERNORS, need: 1, acts: ['bind'] }), agree({ of: GOVERNORS, need: 1 })] })])
   })
 
   it('is taken where agents count by the head, and there are enough with them', () => {

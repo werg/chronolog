@@ -53,7 +53,7 @@ export class SessionGuests {
   }
 
   /**
-   * Write as a guest under this sign-in (a power with `write` for `@signed-in`): entries this device writes
+   * Write as a guest under this sign-in (a power with `write` for a group of whoever signs in): entries this device writes
    * while it holds no write carry the credential (`credentialNote`), and the name the guest writes
    * under when it keeps one (`guestNameNote`). `null` writes as anyone.
    */

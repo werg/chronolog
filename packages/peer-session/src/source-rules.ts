@@ -2,7 +2,7 @@
  * What an entry of the authority says of the logs that this one goes by, judged (docs/SHOWN.md §1, `authority-sources.ts`): whose rows they are, who is in by
  * them, who is out, and how far one key's early word goes. Most pages never have such an entry, so this loads with the first one (`AuthorityCheck`).
  */
-import { endMs, fromOf, fromSubject, NEVER, onSignIn, readLeft, subjectKind, type LeftSeats, type Made } from '@chronolog/authority'
+import { endMs, fromOf, fromSet, NEVER, onSignIn, readLeft, subjectKind, type LeftSeats, type Made } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, bytesToHex, equalBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { Given, ShownCheck, ShownRows, SignInClaim } from '@chronolog/kernel'
 import { ageOf, heardOf, logOf, type SeatedAssertion, type SeatShown, type SeenSeat, type ShownValues, type SourceRegister } from './authority-sources.js'
@@ -280,7 +280,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
   const now = new Set<string>(), waiting = new Map<string, GroupMemberRegister[]>()
   let place: readonly [string, string] | undefined
   for (const { deviceHex: device, source: name, audience, seen, untilMs, confirmed } of shows) {
-    const subject = deviceSubjectOf(device), group = fromSubject(name, audience)
+    const subject = deviceSubjectOf(device), group = fromSet(name, audience)
     if (next.revoked.has(device) || next.keyringScopes.has(device)) return reject('AUTHORITY_SELF_ADMISSION_REJECTED', 'this device was removed, or is a keyring')
     if (!next.devices.has(device)) {
       if (device !== author) return reject('AUTHORITY_MALFORMED', 'only a device that is here is shown by another')

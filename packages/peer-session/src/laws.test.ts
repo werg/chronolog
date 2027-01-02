@@ -2,17 +2,17 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
-import { committeePolicy, createLog, createLogIdentity, isLaw, isLawChecker, lawId, lawProofKey, lemmaProgramId, LogService, LogSession, parseLawPolicy, signLawClaim, signLawRefutation, type Law } from './index.js'
+import { committeePolicy, createLog, createLogIdentity, isLaw, isLawChecker, lawId, lawProofKey, lemmaProgramId, LogService, LogSession, signLawClaim, signLawRefutation, type Law } from './index.js'
 import { putHashChecker } from './law-checker.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
-import { admitAs } from './authority-page.fixture.js'
+import { admitAs, member, pid } from './authority-page.fixture.js'
 
 const digest = (label: string): string => bytesToHex(sha256Sync(utf8(label)))
 const sandbox = createInProcessSandbox()
 afterAll(() => { sandbox.dispose() })
 
 describe('laws of programs', () => {
-  it('computes canonical Law ids, validates Law / LawPolicy / LawChecker shapes, and binds lawProofKey to program and law', () => {
+  it('computes canonical Law ids, validates Law / LawChecker shapes, and binds lawProofKey to program and law', () => {
     const law: Law = {
       checker: digest('rattle-checker'),
       asks: ['forall q a, run ', ' q = a -> valid q a'],
@@ -38,13 +38,6 @@ describe('laws of programs', () => {
     expect(lawProofKey({ program: pA, law: l1, proof: pr })).not.toBe(lawProofKey({ program: pB, law: l1, proof: pr }))
     expect(lawProofKey({ program: pA, law: l1, proof: pr })).not.toBe(lawProofKey({ program: pA, law: l2, proof: pr }))
     expect(lawProofKey({ program: pA, law: l1, proof: pr })).not.toBe(lawProofKey({ program: pA, law: l1, proof: digest('proof-2') }))
-
-    const c1 = createLogIdentity(), c2 = createLogIdentity()
-    const policy = parseLawPolicy({ liars: 1, checkers: [c2.publicKeyHex, c1.publicKeyHex] })
-    expect(policy).not.toBeNull()
-    expect(policy!.checkers).toEqual([c1.publicKeyHex, c2.publicKeyHex].sort())
-    expect(parseLawPolicy({ liars: 2, checkers: [c1.publicKeyHex, c2.publicKeyHex] })).toBeNull()
-    expect(parseLawPolicy({ liars: 0, checkers: [c1.publicKeyHex, c1.publicKeyHex] })).toBeNull()
   })
 
   it('rejects proof-less or unverified showLaw({ by: "proof" }), binds proofs to program with real WASI checker, and enforces shown on bindTopic/rebindTopic + commit-reveal + lemmas + conviction', async () => {
@@ -173,7 +166,8 @@ describe('laws of programs', () => {
 
     // ---- Enrolled checker claims (every ability of deleted `crates/ledger/src/admission.rs`) ----
     // Configure L = 1 over 3 enrolled checkers -> need L + 1 = 2 distinct checkers to claim or convict
-    const checkers = [c1.publicKeyHex, c2.publicKeyHex, c3.publicKeyHex].sort()
+    const checkers = 'grp:checkers'
+    expect(await sOwner.submitAuthority([c1, c2, c3].map(c => member(checkers, pid(c))))).toMatchObject({ ok: true })
     const policyRes = await sOwner.setLawPolicy({ liars: 1, checkers })
     expect(policyRes).toMatchObject({ ok: true })
     await syncAll()
@@ -244,7 +238,7 @@ describe('laws of programs', () => {
     const badSig = `${claim2.signatureHex.slice(0, -2)}${claim2.signatureHex.endsWith('00') ? 'ff' : '00'}`
     await expect(sWriter.showLaw({
       program: contractP, law: lawA, by: 'claims', from: proofP, marks: marksP,
-      claims: [claim1, { checker: c2.id, signatureHex: badSig }],
+      claims: [claim1, { ...claim2, signatureHex: badSig }],
     })).rejects.toThrow('AUTHORITY_LAW_INVALID_CLAIM')
 
     // Phase 2: valid L + 1 reveal lets contractP in under lawA!

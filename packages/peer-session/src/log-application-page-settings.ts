@@ -96,7 +96,7 @@ export class LogPageSettings {
 
   /**
    * How much guests may write in the domain of `name` (`TopicLimits.guests`), defaults filled in. Each domain counts its own guests, and every device counts alike
-   * (`spendGuest`). Who writes as a guest says a power: `write` for `@signed-in` or `@anyone`, on the page
+   * (`spendGuest`). Who writes as a guest says a power: `write` for `@anyone` or a group of whoever signs in, on the page
    * or at a topic (`give`); a device that holds no write of its own then writes as a guest.
    */
   guestLimits(name = ROOT_TOPIC): GuestLimits {

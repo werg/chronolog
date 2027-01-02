@@ -5,7 +5,7 @@
 import { bytesToHex, concatBytes, isTopicName, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { isLogWord, PROGRAM_WORD } from '@chronolog/protocol'
 import { MAX_VOTE_MS, type DecidingRule, type Part } from './deciding.js'
-import { subjectKind, type SubjectKind } from './model.js'
+import { MEMBERS, SIGNERS, subjectKind } from './model.js'
 import { isPlace, type Place } from './place.js'
 import type { Made } from './power.js'
 
@@ -46,28 +46,29 @@ const NAMED_ACT = /^(?:registry|words):[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/u
 export const isHeld = (v: unknown): v is Held => typeof v === 'string' && (v === '*' || isLogWord(v) || PROGRAM_WORD.test(v) || (ACTS as readonly string[]).includes(v) || NAMED_ACT.test(v))
 
 /**
- * Whoever is counted or meant. In a power any subject (`subjectKind`). A rule counts those that `isWho` takes: `@signers` and whoever was given a word there
- * (`has:<word>`) too, and none of `@joined`, `@unnamed`, `@owner` and `link:<id>`.
+ * Whoever is meant, and the same everywhere: somebody (`pid:`, `acct:`, `pn:`), a group (`grp:<name>`), `@anyone`, or `@owner`. Several people are a group, which has a name, so nothing takes a list
+ * of them (docs/POWERS.md §2.5). `grp:signers` is for rules alone, and `@owner` counts in none: who began a topic would else decide about what they began.
  */
 export type Who = string
-export const SIGNERS = '@signers'
-/** Sets of a power that no rule counts. It may hold back giving to them (`Rule.to`). */
-const UNCOUNTED: ReadonlySet<SubjectKind | null> = new Set([null, 'joined', 'unnamed', 'owner', 'link'])
-/** Nobody is given `enter` as a right, so nobody counts by it. */
-const isCountedWord = (word: string): boolean => word !== ENTERS && (isLogWord(word) || PROGRAM_WORD.test(word))
-export const isWho = (v: unknown): v is Who => typeof v === 'string' && (v === SIGNERS || !UNCOUNTED.has(subjectKind(v)) || (v.startsWith('has:') && isCountedWord(v.slice(4))))
+/** Whether a rule can count or guard them. */
+export const isWho = (v: unknown): v is Who => { const kind = subjectKind(v); return kind !== null && kind !== 'owner' && isOfHere(v as Who) }
+/** The members of a place are named without it: a rule or power means those of its own. */
+const isOfHere = (who: Who): boolean => !who.startsWith(`${MEMBERS}@`)
+/** Whether something can be given to them. */
+export const isReceiver = (v: unknown): v is Who => { const kind = subjectKind(v); return kind !== null && kind !== 'signers' && isOfHere(v as Who) }
 
 /** More than this part, of all who count or of those who said yes or no. */
 export interface Share { readonly part: readonly [n: number, d: number]; readonly of: 'all' | 'voices' }
 export const VOICE_KINDS = Object.freeze(['code', 'device', 'passkey'] as const)
 /** Enough of them (docs/POWERS.md §5). */
 export interface Enough {
-  readonly of: readonly Who[]
-  /** So many at least, or more than a part. `signers`: as many as it takes of the log's signers to make a step, and only with `of: ['@signers']`. */
+  /** Whoever counts: a group, or one person. */
+  readonly of: Who
+  /** So many at least, or more than a part. `signers`: as many as it takes of the log's signers to make a step, and only with `of: 'grp:signers'`. */
   readonly need: number | Share | 'signers'
   /** So many, or this part of all, have to say something at least, if only that they abstain. */
   readonly least?: Part
-  /** Agents count by the head. Without it somebody and their agents are one voice, but for an agent that `of` names. */
+  /** Agents count by the head. Without it somebody and their agents are one voice, but for an agent that is in `of` itself. */
   readonly each?: 'agent'
   /** For these statements and acts alone. Without it for all. */
   readonly acts?: readonly string[]
@@ -81,21 +82,21 @@ export interface Enough {
   readonly voteMs?: number
   readonly waitMs?: number
   /** Who may stop it while it waits. */
-  readonly stop?: readonly Who[]
+  readonly stop?: Who
   /** The topic where the voices stand, if not in the authority. */
   readonly votes?: string
   /** Who takes the place of `of` if too few are left: in a rule about `govern` at `/`. */
-  readonly fallback?: readonly Who[]
+  readonly fallback?: Who
 }
 /**
- * One of them has to be met. `here`: a power given at the rule's place or below. `above`: `govern` given strictly above it. `named`: whoever comes in was
- * given `read` by name.
+ * One of them has to be met. `here`: a power given at the rule's place or below. About coming in (`enter`) that is the `admit` of whoever lets them in. `above`: `govern` given strictly
+ * above it. `named`: whoever comes in was given `read` by name.
  */
 export type Way = 'here' | 'above' | 'named' | { readonly agree: Enough }
 export interface Rule {
   readonly at: Place
   readonly may: readonly Held[]
-  /** It holds back giving these words to them, and not having them. Any subject that a power can name, any organization (`org:*`), or whoever takes an invitation (`@invite`). */
+  /** It holds back giving these words to them, and not having them: whoever a power can name. */
   readonly to?: Who
   /** None: sealed. */
   readonly ways: readonly Way[]
@@ -119,7 +120,7 @@ export const decidingOf = ({ need, least, voteMs }: Enough, signers: number): De
   ...(least === undefined ? {} : { least }), ...(voteMs === undefined ? {} : { voteMs }),
 })
 
-export const MAX_HELD = 64, MAX_WAYS = 8, MAX_OF = 64, MAX_WAIT_MS = 90 * 86_400_000
+export const MAX_HELD = 64, MAX_WAYS = 64, MAX_WAIT_MS = 90 * 86_400_000
 /** So many rules can stand at one place. */
 export const MAX_RULES_AT = 16
 
@@ -144,10 +145,10 @@ const ENOUGH = ['of', 'need', 'least', 'each', 'acts', 'keys', 'notAuthor', 'tog
 export function enoughProblem(v: unknown): string | null {
   if (!isFields(v) || !only(v, ENOUGH)) return `it has \`of\`, \`need\` and nothing but ${ENOUGH.slice(2).join(', ')}`
   const { of, need, least, each, acts, keys, notAuthor, together, from, voteMs, waitMs, stop, votes, fallback } = v
-  if (!isSet(of, isWho, MAX_OF)) return `\`of\` names 1 to ${MAX_OF}, in ascending order`
+  if (!isWho(of)) return '`of` is somebody or a group (`grp:<name>`, and `grp:members` without a place): several people are a group'
   const share = isFields(need) ? need : null
-  if (share !== null ? !(only(share, ['part', 'of']) && isPart(share['part']) && (share['of'] === 'all' || share['of'] === 'voices')) : need === 'signers' ? of.join() !== SIGNERS : !isCount(need)) {
-    return '`need` is a number, `{ part: [n, d], of: \'all\' | \'voices\' }`, or `signers` of `@signers`'
+  if (share !== null ? !(only(share, ['part', 'of']) && isPart(share['part']) && (share['of'] === 'all' || share['of'] === 'voices')) : need === 'signers' ? of !== SIGNERS : !isCount(need)) {
+    return '`need` is a number, `{ part: [n, d], of: \'all\' | \'voices\' }`, or `signers` of `grp:signers`'
   }
   if (least !== undefined && !isCount(least) && !isPart(least)) return '`least` is a number or a part'
   if (each !== undefined && each !== 'agent') return '`each` is `agent`'
@@ -159,9 +160,9 @@ export function enoughProblem(v: unknown): string | null {
   if (waitMs !== undefined && !isMinutes(waitMs, MAX_WAIT_MS)) return '`waitMs` is in whole minutes, 90 days at most'
   if (together === true && [voteMs, waitMs, votes, stop, fallback, least].some(x => x !== undefined)) return 'what is met by one entry has no vote and no wait'
   if ((share?.['of'] === 'voices' || least !== undefined) && voteMs === undefined) return 'without `voteMs` the first to speak would decide'
-  if (stop !== undefined && !(isSet(stop, isWho, MAX_OF) && waitMs !== undefined)) return '`stop` names who may stop it while it waits (`waitMs`)'
+  if (stop !== undefined && !(isWho(stop) && waitMs !== undefined)) return '`stop` is whoever may stop it while it waits (`waitMs`): somebody or a group'
   if (votes !== undefined && !(typeof votes === 'string' && isTopicName(votes) && !votes.includes('*') && waitMs !== undefined)) return '`votes` is a topic, and goes with `waitMs`: whoever follows the log has to see the outcome before it holds'
-  if (fallback !== undefined && !isSet(fallback, isWho, MAX_OF)) return `\`fallback\` names 1 to ${MAX_OF}, in ascending order`
+  if (fallback !== undefined && !isWho(fallback)) return '`fallback` is somebody or a group'
   return null
 }
 
@@ -171,7 +172,7 @@ export function ruleProblem(v: unknown): string | null {
   const { at, may, to, ways, fixed } = v
   if (!isPlace(at)) return '`at` is `/`, a topic, `<topic>/*`, `keys <group>` or `branch <name>`'
   if (!isSet(may, isHeld, MAX_HELD)) return `\`may\` names 1 to ${MAX_HELD} words and acts, in ascending order`
-  if (to !== undefined && to !== 'org:*' && to !== '@invite' && subjectKind(to) === null) return '`to` is somebody, a group, `org:*` or `@invite`'
+  if (to !== undefined && !isReceiver(to)) return '`to` is somebody or a group'
   if (fixed !== undefined && fixed !== true) return '`fixed` is true or left out'
   if (!Array.isArray(ways) || ways.length > MAX_WAYS) return `\`ways\` are ${MAX_WAYS} at most`
   const plain = new Set<string>()

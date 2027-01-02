@@ -18,7 +18,7 @@ interface Commit { readonly sha: string; readonly raw: string; readonly parents:
 async function page(sealed = false) {
   const group = 'a1'.repeat(32), key = generateEpochKey()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, settings: { '/': { ...(sealed ? { readers: { group } } : {}) } },
+  const genesis = await createLog(host, { creator: owner, powers: [{ who: 'grp:accounts', may: ['role:writer'], at: '/' }], settings: { '/': { ...(sealed ? { readers: { group } } : {}) } },
     ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}) })
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

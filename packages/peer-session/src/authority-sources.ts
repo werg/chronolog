@@ -2,10 +2,11 @@
  * How a log's rights follow another log's (docs/SHOWN.md §1): people are in here because they are in an audience there.
  *
  *     source  home  { of: [<Home>, "authority"], … }        the authority says that it goes by Home, under this name
- *     power   { who: 'from:home/admins', may, at }          and what whoever is in Home's audience `admins` may do here
+ *     group   grp:staff  { log: 'home', audience: 'admins' }   and that whoever is in Home's audience `admins` fills a group
+ *     power   { who: 'grp:staff', may, at }                 what they may do here, as for any other group
  *     seated  home/admins  { device, seat, cohort, … }      somebody shows their seat there: they are in
  *
- * `from:<source>/<audience>` is a group like any other, only that nobody is put into it by name. A member keeps the seat's record as it was
+ * The group is one like any other, only that nobody is put into it by name. A member keeps the seat's record as it was
  * shown last. When the audience's `lost` moves, everybody's seat is shown again, or the entry is refused: so nobody is left out by whoever
  * brings the news. A seat that is written anew puts its person out until they show it, which their own device does by itself.
  *

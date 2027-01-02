@@ -85,7 +85,7 @@ export function heldAs(held: Held, at: Place): Pick<Taken, 'word' | 'acts'> {
   if (!(ACTS as readonly string[]).includes(act)) return { word: held, acts: [] }
   // (renewing one's own keyring takes no word)
   if (act === 'renew') return { word: 'act:renew', acts: [] }
-  return { word: act === 'rebind' || act === 'release' || (act === 'sources' && at !== ROOT) ? 'bind' : act === 'withdraw' ? 'moderate' : 'govern', acts: [held] }
+  return { word: act === 'rebind' || act === 'release' || (act === 'sources' && at !== ROOT) ? 'bind' : act === 'withdraw' ? 'moderate' : act === 'groups' ? 'admit' : 'govern', acts: [held] }
 }
 type Of<R extends AuthorityAssertion['relation']> = Extract<AuthorityAssertion, { readonly relation: R }>
 /** A statement whose word doesn't follow from it alone has a sentence in place of a line: who judges it instead. */
@@ -126,6 +126,8 @@ export const TAKES: { readonly [R in AuthorityAssertion['relation']]: Line<R> } 
   signers_ask: () => [take('govern', PAGE, 'signers')],
   signers_rule: () => [take('govern', PAGE, 'signers')],
   answer_join: () => [take('admit', PAGE)],
+  // (and the rights module judges what whoever comes into it has by that)
+  group: a => atPlace('admit', a.at, 'groups'),
 
   power: GIVING,
   rule: 'the rights module judges who may write it (`gained`)',

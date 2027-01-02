@@ -141,7 +141,7 @@ describe('a service that lies', () => {
     p.ok(p.owner, [...admitKeyringAs(home.publicKeyHex, 'owner', 'home')]); p.ok(p.owner, [...admitKeyringAs(central.publicKeyHex, 'courier', 'central')])
     const readers = link(p, p.owner, 'reader'), theirs = [key(), key(), key(), key()], own = [home, central, ...theirs], people = [p.owner, ann, ben]
     const said = (): Told => {
-      const who = pick([...own, ...people]), subject = pick([pid(who), ...accounts.map(a => `acct:${a}`), 'grp:team', 'keyring:home', 'keyring:recovery'])
+      const who = pick([...own, ...people]), subject = pick([pid(who), ...accounts.map(a => `acct:${a}`), 'grp:team', 'grp:members', 'grp:accounts'])
       return pick<() => Told>([
         () => admit(who, pick([undefined, ...accounts])), () => admitKeyringAs(who.publicKeyHex, null, pick(['home', 'recovery', 'passkey']), pick([false, undefined] as const))[0]!,
         () => grant(subject, pick(roles)), () => revoke(subject, pick(roles)), () => member('grp:team', pick([pid(who), 'acct:owner', 'acct:ann'])),
@@ -246,9 +246,11 @@ describe('an owner whose last device is gone, with neither passkey nor code', ()
     expect([caps(p, p.owner), p.regs().revoked.has(p.owner.id), [...p.regs().takeovers.values()][0]!.out]).toEqual([[], true, [p.owner.id]])
     for (const what of [admit(next, 'owner'), admit(key()), grant('acct:ann', 'reader'), { relation: 'revoke_device', principalHex: next.id }] as AuthorityAssertion[]) expect([what, code(p.submit(p.owner, [what]))]).not.toEqual([what, 'ok'])
     // What the phone would get back stays, also while it is out
-    p.ok(next, [grant('acct:thief', 'owner')])
+    p.ok(next, [grant('acct:thief', 'owner'), { relation: 'group', at: '/', group: 'grp:team', filled: { signIn: true } }])
     expect(code(p.submit(next, [revoke('acct:owner', 'owner')]))).toBe('AUTHORITY_OLDER_KEY')
     expect(code(ask(p, p.owner, [{ by: [service.id], waitMs: DAYS }], start))).toBe('ok')
+    // Who fills a group is as it was before, too
+    expect(p.regs().fills.has('grp:team')).toBe(false)
     expect([caps(p, p.owner), caps(p, next), p.regs().revoked.has(p.owner.id), p.regs().revoked.has(next.id), p.regs().takeovers.size]).toEqual([had, [], false, true, 0])
     expect(given(p.regs(), 'acct:thief')).toEqual([])
     expectReplay(p)

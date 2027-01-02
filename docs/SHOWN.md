@@ -34,7 +34,8 @@ await home.admit({ key: ann.id, gives: [{ may: ['role:writer'] }] })
 // A page. Whoever may write in the Home may write here
 const pageGenesis = await newLog(olga), page = await openLog(pageGenesis, olga)
 await page.setSource('home', { logId: home.logId })
-await page.give({ who: 'from:home/writer', may: ['role:writer'], at: '/' })
+await page.fillGroup('grp:team', { log: 'home', audience: 'writer' })
+await page.give({ who: 'grp:team', may: ['role:writer'], at: '/' })
 
 // Ann comes in by herself: her Home is open on her device, and the page is told nothing about her
 const annsHome = await openLog(home.genesis, ann), entrance = new LogEntrance({ host: service, logId: page.logId, identity: ann })
@@ -54,7 +55,7 @@ While somebody has both logs open, let the page hear from the other one: `const 
 
 ### How it works
 
-`from:<source>/<audience>` is a group like any other, but nobody is put into it by name. **Whoever has a seat in that audience shows it and is in,** with nobody
+The row of a group can say that an audience of another log fills it: `{ log: '<source>', audience }` ([groups](POWERS.md#25-groups)). It is named like any other, and people can be put into it by name besides. **Whoever has a seat in that audience shows it and is in,** with nobody
 else there: their join holds `seated` and the rows of their seat and of the cohort that leads to the audience ([AUTHORITY_MODEL](AUTHORITY_MODEL.md) §2.10). The page keeps
 the seat's record and until when it leads there. It learns the seat's number, that one cohort and the device, and never the list of people.
 

@@ -47,6 +47,7 @@ function takeBack(act: Acting, step: string): void {
   for (const key of taken.admissions.made) act.next.admissions.delete(key)
   for (const [key, row] of taken.admissions.ended) act.next.admissions.set(key, row)
   for (const key of taken.members) act.next.groupMembers.delete(key)
+  for (const [group, was] of taken.fills) if (was === null) act.next.fills.delete(group); else act.next.fills.set(group, was)
   for (const id of taken.invites) act.next.invites.delete(id)
   for (const id of taken.rules.made) act.endRule(id)
   for (const row of taken.rules.ended) act.next.setRule(row)
@@ -179,9 +180,9 @@ export function judgeKeys(act: Acting, a: Said): AuthorityRejected | null | unde
       if (made === null || made.record === null) return reject('AUTHORITY_MALFORMED', 'this is no rule for a source')
       const old = next.sources.get(full), same = old !== undefined && logOf(old.record) === logOf(made.record)
       if (!same) {
-        // Whoever the other log has in its audiences gets what is given to them here already, by themselves or as part of a group
-        for (const who of new Set([...next.powerOf.keys(), ...[...next.groupMembers.values()].map(({ member }) => member)])) if (fromOf(who)?.source === full) {
-          if (!act.equals(who, true)) return reject('AUTHORITY_UNAUTHORIZED', `pointing ${full} at another log needs all that ${who} has here, for as long as it is given`)
+        // Whoever the other log has in its audiences gets what the groups have here already that it fills
+        for (const [group, { filled }] of next.fills) if ('log' in filled && filled.log === full && !act.equals(group, true)) {
+          return reject('AUTHORITY_UNAUTHORIZED', `pointing ${full} at another log needs all that ${group} has here, for as long as it is given`)
         }
         leaveSource(act, full)
       }
@@ -228,7 +229,7 @@ export function judgeKeys(act: Acting, a: Said): AuthorityRejected | null | unde
       if (vouched !== null && standsAlone(next.signers, out.step.number)) {
         const device = principalOf(asks!)
         next.takeovers.set(String(out.step.number), {
-          device, atMs: nowMs, older: [...vouched.stops].map(principalOf).sort(), out: [], came: [], powers: { ended: [], made: [] }, admissions: { ended: [], made: [] }, members: [], invites: [], rules: { ended: [], made: [] }, signersRule: next.signersRule,
+          device, atMs: nowMs, older: [...vouched.stops].map(principalOf).sort(), out: [], came: [], powers: { ended: [], made: [] }, admissions: { ended: [], made: [] }, members: [], fills: [], invites: [], rules: { ended: [], made: [] }, signersRule: next.signersRule,
         })
         for (const change of changes) if ('remove' in change) for (const key of change.remove) { act.putOut(String(out.step.number), principalOf(key)); act.narrowed = true }
       }

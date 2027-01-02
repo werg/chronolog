@@ -21,6 +21,7 @@ const ID = '1'.repeat(64), REF = `cas:sha256-${ID}`, PROGRAM = { module: REF, ex
 const WAS = { programHash: ID, revision: 0 }
 /** What each statement takes, written down a second time. One without a line does not compile. Null: somebody else judges it than this table. */
 const ASKS: { readonly [R in Relation]: readonly (readonly [Said<R>, readonly Taken[]])[] | null } = {
+  group: [[{ at: '/', group: 'grp:crew', filled: 'by hand' }, [taking('admit', PAGE, 'groups')]]],
   words: [[{ at: '/', name: 'mod', may: null }, [taking('govern', PAGE, 'words', 'words:mod')]], [{ at: 'games', name: 'seller', may: ['crm.sales'] }, [taking('govern', 'topic:games', 'words', 'words:seller')]]],
   settings: [
     [{ topic: 'games', limits: { fuel: null } }, [taking('govern', 'topic:games', 'settings.limits')]],
@@ -97,8 +98,8 @@ describe('rules on the way to a place', () => {
   })
 
   it('that somebody stands by for becomes the same rule with more than two thirds of them in it', () => {
-    const rule = { id: 'a'.repeat(64), made: { key: principalOf(ID), atMs: 0, by: [] }, at: '/', may: ['govern'], ways: [{ agree: { of: ['grp:a'], need: 3, waitMs: 60_000, fallback: ['grp:b'] } }] } as const
-    expect(fallbackOf(rule)).toEqual({ relation: 'rule', at: '/', may: ['govern'], instead: rule.id, ways: [{ agree: { of: ['grp:b'], need: { part: [2, 3], of: 'all' }, waitMs: 60_000 } }] })
+    const rule = { id: 'a'.repeat(64), made: { key: principalOf(ID), atMs: 0, by: [] }, at: '/', may: ['govern'], ways: [{ agree: { of: 'grp:a', need: 3, waitMs: 60_000, fallback: 'grp:b' } }] } as const
+    expect(fallbackOf(rule)).toEqual({ relation: 'rule', at: '/', may: ['govern'], instead: rule.id, ways: [{ agree: { of: 'grp:b', need: { part: [2, 3], of: 'all' }, waitMs: 60_000 } }] })
     expect(fallbackOf({ ...rule, ways: ['here'] })).toBeNull()
   })
 })

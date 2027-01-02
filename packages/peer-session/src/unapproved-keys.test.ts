@@ -1,5 +1,5 @@
 import { give, written, sealed } from './entries.fixture.js'
-import { SIGNED_IN, type Power } from '@chronolog/authority'
+import { ACCOUNTS, type Power } from '@chronolog/authority'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { guestContentStanding, credentialNote } from './authority-credentials.js'
@@ -117,7 +117,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
 
   it('writes as a guest where a topic is open to every sign-in, and a role on the page waits for approval', async () => {
     const p = await page()
-    await p.a.give({ who: SIGNED_IN, may: ['role:writer'], at: '/' })
+    await p.a.give({ who: ACCOUNTS, may: ['role:writer'], at: '/' })
     const fresh = createLogIdentity()
     await p.b.sync()
     for (const app of [p.a, p.b]) {
@@ -125,7 +125,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
       expect((await p.book(app)).last).toBe('member')
       expect((await p.book(app)).n).toBe(1)
     }
-    await p.a.give({ who: SIGNED_IN, may: ['role:writer'], at: 'book' })
+    await p.a.give({ who: ACCOUNTS, may: ['role:writer'], at: 'book' })
     await p.b.sync()
     const open = p.write(fresh)
     for (const app of [p.a, p.b]) {

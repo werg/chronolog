@@ -511,7 +511,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           // The entry's commands and this one's place among them
           updates: ctx.updates.map(u => ({ topic: u.topic, input: u.input instanceof Uint8Array ? bytesToHex(u.input) : (u.input ?? null) as JsonValue })),
           updateIndex: ctx.updateIndex,
-          // A guest writes by a power for `@signed-in`, `@anyone` or its key, and is no member: programs tell them apart
+          // A guest writes by a power for `@anyone`, for a group of whoever signs in, or for its key, and is no member: programs tell them apart
           ...(ctx.guest !== undefined ? { guest: { account: ctx.guest.account, ...(ctx.guest.displayName !== undefined ? { displayName: ctx.guest.displayName } : {}) } } : {}),
           // The account the author signed in as, member or guest: one person's devices share it
           ...(ctx.account !== undefined ? { account: ctx.account } : {}),

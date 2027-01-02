@@ -1,7 +1,7 @@
 /** What stands at a place: programs, releases, settings, registries and laws. One of the four judges of what an entry of the authority says (`authority-fold.ts`). */
 import { isAtOrBelow, lowestAbove, MAX_MADE, nearestName, PAGE, placeOfName, type Made, type Place } from '@chronolog/authority'
 import type { Via } from '@chronolog/authority/rights'
-import { isTemplate, templateOf } from '@chronolog/canonical'
+import { isTemplate, principalOf, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import type { Acting } from './authority-acting.js'
 import { ownOf, placeOfDomain, takenBy, targetOf } from './authority-acts.js'
@@ -12,11 +12,12 @@ import {
   type BindRegister, type LawSaid,
 } from './authority-registers.js'
 import type { Said } from './authority-relations.js'
-import { isBindSealed } from './authority-rights.js'
+import { actsAs, isBindSealed, subjectsOf } from './authority-rights.js'
 import { nameOf } from './authority-rows.js'
 import type { AuthorityAssertion } from './authority-statements.js'
+import { deviceSubjectOf } from './authority-values.js'
 import { withSegment } from './domain-records.js'
-import { isLaw, lawCheckersMap, lawCommit, lawId, lemmaProgramId, MAX_BIND_LAWS, shownId, verifyLawClaim, verifyLawRefutation } from './laws.js'
+import { isLaw, lawCommit, lawId, lemmaProgramId, MAX_BIND_LAWS, shownId, verifyLawClaim, verifyLawRefutation, type LawPolicy } from './laws.js'
 import { bindingProgramHash, releaseDigest } from './named-bytes.js'
 import { PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
@@ -119,6 +120,12 @@ export function installRelease(act: Acting, taken: TakenSources | undefined, a: 
   const { earlier: _before, ...rest } = bound, made = { ...rest, module, exportName, imports, programHash, follows, takes: { compatibleSchemaVersions, migrationProgram }, revision: bound.revision + 1, sinceMs: act.nowMs }
   act.next.setBinding({ ...made, ...earlierBindings(bound, made, settlesSingly(act.next, bound.domain)) })
   return null
+}
+
+/** As whom a key checks laws: the person whose it is, or itself. Null: it is none of the checkers. */
+function checkerOf({ before, at }: Acting, { checkers }: LawPolicy, key: PrincipalId): string | null {
+  const own = deviceSubjectOf(key), who = actsAs(before, own)
+  return who !== null && (checkers === own || subjectsOf(before, own, at).includes(checkers)) ? who : null
 }
 
 /** The statements that are judged here. */
@@ -304,13 +311,13 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
     case 'law_policy': {
       const refused = act.takes(a, 'setting who checks laws')
       if (refused !== null) return refused
-      if (a.policy === null) next.lawPolicy.delete(a.at); else next.lawPolicy.set(a.at, a.policy)
+      if (a.policy === null) next.lawPolicy.delete(a.at); else next.lawPolicy.set(a.at, { ...a.policy, checkers: act.whoAt(a.policy.checkers, a.at) })
       break
     }
     case 'law_commit': {
       const policy = lawPolicyAt(next, a.at)
       if (policy === null) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled for this place')
-      if (!lawCheckersMap(policy).has(author)) return reject('AUTHORITY_LAW_NOT_CHECKER', 'only an enrolled checker commits to a law check')
+      if (checkerOf(act, policy, author) === null) return reject('AUTHORITY_LAW_NOT_CHECKER', 'only an enrolled checker commits to a law check')
       const settled = settledLaw(act, a)
       if (settled !== null) return settled
       const commitKey = lawCommitKey(a, author)
@@ -368,25 +375,27 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
       // by === 'claims': L + 1 distinct enrolled checkers, each committed first with matching marks for this place
       const policy = lawPolicyAt(next, a.at)
       if (policy === null) return reject('AUTHORITY_LAW_DISABLED', 'no law checkers are enrolled for this place')
-      const claims = a.claims ?? [], need = policy.liars + 1
+      const claims = a.claims ?? [], need = policy.liars + 1, who = new Set<string>()
       if (claims.length < need) return reject('AUTHORITY_LAW_TOO_FEW_CLAIMS', `need at least ${need} distinct enrolled checkers`)
       if (a.from === undefined || a.marks === undefined) return reject('AUTHORITY_MALFORMED', 'claims require proof and marks')
-      const checkers = lawCheckersMap(policy), output = a.output ?? null
+      const output = a.output ?? null
       for (let i = 0; i < claims.length; i++) {
         const c = claims[i]!
-        if (i > 0 && claims[i - 1]!.checker >= c.checker) return reject('AUTHORITY_MALFORMED', 'checker claims must be strictly sorted by id')
-        const pubKey = checkers.get(c.checker)
-        if (pubKey === undefined) return reject('AUTHORITY_LAW_NOT_CHECKER', `${c.checker} is not an enrolled checker`)
-        const committed = next.lawCommits.get(lawCommitKey(a, c.checker))
-        if (committed === undefined) return reject('AUTHORITY_LAW_UNCOMMITTED', `${c.checker} did not commit first`)
-        if (committed !== lawCommit(a.law, a.program, a.from, c.checker, a.marks)) return reject('AUTHORITY_LAW_INVALID_CLAIM', 'revealed marks or proof do not match commitment')
-        if (!verifyLawClaim(pubKey, genesis.logId, { law: a.law, program: a.program, proof: a.from, marks: a.marks, output }, c.signatureHex)) {
+        if (i > 0 && claims[i - 1]!.checker >= c.checker) return reject('AUTHORITY_MALFORMED', 'checker claims must be strictly sorted by key')
+        const id = principalOf(c.checker), checker = checkerOf(act, policy, id)
+        if (checker === null) return reject('AUTHORITY_LAW_NOT_CHECKER', `${id} is not an enrolled checker`)
+        who.add(checker)
+        const committed = next.lawCommits.get(lawCommitKey(a, id))
+        if (committed === undefined) return reject('AUTHORITY_LAW_UNCOMMITTED', `${id} did not commit first`)
+        if (committed !== lawCommit(a.law, a.program, a.from, id, a.marks)) return reject('AUTHORITY_LAW_INVALID_CLAIM', 'revealed marks or proof do not match commitment')
+        if (!verifyLawClaim(c.checker, genesis.logId, { law: a.law, program: a.program, proof: a.from, marks: a.marks, output }, c.signatureHex)) {
           return reject('AUTHORITY_LAW_INVALID_CLAIM', 'checker claim signature is invalid')
         }
       }
+      if (who.size < need) return reject('AUTHORITY_LAW_TOO_FEW_CLAIMS', `need at least ${need} different people among the checkers`)
       next.shown.set(key, {
         program: a.program, law: a.law, by: 'claims', from: a.from, atMs: nowMs,
-        output, marks: a.marks, claims: claims.map(c => c.checker), convicted: null,
+        output, marks: a.marks, claims: claims.map(c => principalOf(c.checker)).sort(), convicted: null,
       })
       break
     }
@@ -401,15 +410,17 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
       const open = said.filter(([, record]) => record.convicted === null), wrong = open.filter(([, record]) => record.by !== 'lemma' && record.from === a.proof)
       if (open.length === 0) return reject('AUTHORITY_LAW_CONVICTED', 'this program is already convicted under this law')
       if (wrong.length === 0) return reject('AUTHORITY_LAW_INVALID_CLAIM', 'refutation proof does not match the shown record')
-      const checkers = lawCheckersMap(policy)
+      const who = new Set<string>()
       for (let i = 0; i < a.refuters.length; i++) {
-        const refuter = a.refuters[i]!, pubKey = checkers.get(refuter)
-        if (pubKey === undefined) return reject('AUTHORITY_LAW_NOT_CHECKER', `${refuter} is not an enrolled checker`)
-        if (!verifyLawRefutation(pubKey, genesis.logId, { law: a.law, program: a.program, proof: a.proof, reason: a.reason }, a.signatures[i]!)) {
+        const refuter = a.refuters[i]!, checker = checkerOf(act, policy, principalOf(refuter))
+        if (checker === null) return reject('AUTHORITY_LAW_NOT_CHECKER', `${principalOf(refuter)} is not an enrolled checker`)
+        who.add(checker)
+        if (!verifyLawRefutation(refuter, genesis.logId, { law: a.law, program: a.program, proof: a.proof, reason: a.reason }, a.signatures[i]!)) {
           return reject('AUTHORITY_LAW_INVALID_CLAIM', 'refuter signature is invalid')
         }
       }
-      for (const [key, record] of wrong) next.shown.set(key, { ...record, convicted: { atMs: nowMs, guilty: record.claims, refuters: a.refuters, reason: a.reason } })
+      if (who.size < need) return reject('AUTHORITY_LAW_TOO_FEW_CLAIMS', `need at least ${need} different people among the checkers to convict`)
+      for (const [key, record] of wrong) next.shown.set(key, { ...record, convicted: { atMs: nowMs, guilty: record.claims, refuters: a.refuters.map(principalOf).sort(), reason: a.reason } })
       break
     }
     default: return void (a.relation satisfies Exclude<Said['relation'], PlacesSaid>)

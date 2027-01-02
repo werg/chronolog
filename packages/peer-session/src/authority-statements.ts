@@ -1,5 +1,5 @@
 /** What entries of a log's authority can say, and what a log begins with. How each is written is in `authority-relations.ts`. */
-import type { EndRow, May, Place, Power, RowId, Rule, Says, Signers, Who } from '@chronolog/authority'
+import type { EndRow, Filled, May, Place, Power, RowId, Rule, Says, Signers, Who } from '@chronolog/authority'
 import type { KeyHex, PrincipalId } from '@chronolog/canonical'
 import type { EntrySealing, GuestLimits } from '@chronolog/kernel'
 import type { DeclaredWords } from '@chronolog/protocol'
@@ -12,6 +12,9 @@ import type { DomainPrivacy, LogSettings, VerifierBinding } from './log-session-
 import type { Presence } from './member-draw.js'
 import type { RegistryKind } from './program-registry.js'
 import type { FollowedLine, SaidRelease } from './release-lines.js'
+
+/** A group that a log starts with, by its full name: what fills it, or the people who are in it from the start. */
+export interface GenesisGroup { readonly group: string; readonly filled?: Filled; readonly members?: readonly Who[] }
 
 /** The parts of a log's genesis that its authority rules read. */
 export interface AuthorityGenesis {
@@ -28,10 +31,12 @@ export interface AuthorityGenesis {
   readonly builtins?: Readonly<Record<string, string>>
   /**
    * The powers it starts with. The first is the creator's, `{ who, may: ['*'], at: '/' }` (`who`: their account where they have one, else their key), and nobody else
-   * ends it. The others say who may come in (`@signed-in`, `@anyone`) and which services say whose a key is (`vouch`). Their ids are
+   * ends it. The others say who may come in (`@anyone`, or a group of whoever signs in) and which services say whose a key is (`vouch`). Their ids are
    * `rowIdOf(logId, MORE_ROWS + index)`. It is read by the form of each (`powerProblem`) and by no right, and names are full: nothing is looked up.
    */
   readonly powers: readonly Power[]
+  /** The groups it starts with (docs/POWERS.md §2.5). */
+  readonly groups?: readonly GenesisGroup[]
   /** The rules it starts with (docs/POWERS.md §2.3): so there is no moment without them. Their ids are `rowIdOf(logId, index)`. */
   readonly rules?: readonly Rule[]
   /** Whose keys change who signs for the log. */
@@ -54,7 +59,7 @@ export interface JoinAttestationBody {
   readonly expiresAtMs: number
   /**
    * Organization groups the issuer verified the account belongs to (`github-org:…`, a Google
-   * Workspace domain, …): sorted, distinct. What `org:<group>` was given reaches the account's devices.
+   * Workspace domain, …): sorted, distinct. The account is in each group that is filled with one of these (`Filled`).
    */
   readonly groups?: readonly string[]
   /**
@@ -191,11 +196,15 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'revoke_keyring'; readonly principalHex: string; readonly keeps: readonly string[] }
   /**
-   * Add `member` (a device, account, group or organization group) to the group `group` (`grp:<name>`) that stands at `at`, or take it out (`remove`). Needs `admit`
+   * Add `member` (a device, account or group) to the group `group` (`grp:<name>`) that stands at `at`, whatever else fills it, or take it out (`remove`). Needs `admit`
    * there and the right to give all that the group has. Groups nest at most `MAX_GROUP_DEPTH` deep and never in a cycle. A member that is a group may have a short name, which
    * then means the nearest at or above `at`.
    */
   | { readonly relation: 'group_member'; readonly at: Place; readonly group: string; readonly member: Who; readonly until?: number; readonly remove?: true }
+  /**
+   * What fills the group `group` that stands at `at` (docs/POWERS.md §2.5), besides those who were put into it by name, who stay. `by hand`: nothing any more. Needs `admit` there and the right to give all that the group has.
+   */
+  | { readonly relation: 'group'; readonly at: Place; readonly group: string; readonly filled: Filled }
   /**
    * How something must be done at a place and below it (docs/POWERS.md §2.3). Its id is `rowIdOf` of this entry, or of the proposal that it stands in, and
    * its index there. `instead`: it takes the place of that rule.
@@ -231,8 +240,8 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'audience'; readonly at: Place; readonly name: string; readonly may: readonly May[] | null }
   /**
-   * Go by another log under this name, which stands at `at`, or no longer (needs `govern` there): whoever is in one of its audiences is in the group
-   * `from:<name>/<audience>` here (`fromSubject`, docs/SHOWN.md §1). A name that is pointed at another log starts with nobody in it.
+   * Go by another log under this name, which stands at `at`, or no longer (needs `govern` there): whoever is in one of its audiences is in each
+   * group here that is filled with it (`Filled`, docs/SHOWN.md §1). A name that is pointed at another log starts with nobody in it.
    */
   | SourceAssertion
   /** Somebody shows that they are in an audience of a source, both by their full names. An unknown device comes in by its own; for one that is here, any reader or the host may show it. */
@@ -526,7 +535,8 @@ export type AuthorityAssertion =
       readonly law: string
       readonly proof: string
       readonly reason: string
-      readonly refuters: readonly PrincipalId[]
+      /** By their whole keys, as in a claim. */
+      readonly refuters: readonly KeyHex[]
       readonly signatures: readonly string[]
     }
 

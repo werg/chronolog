@@ -2,12 +2,12 @@
  * Layer 3: what a log keeps about rights from one entry to the next answers as what is made from its registers alone, after every random admission, removal, change of a role and
  * sign-in. And one more member costs what they change: nobody else's rows are read for it.
  */
-import { ANYONE, SIGNED_IN } from '@chronolog/authority'
+import { ACCOUNTS, ANYONE } from '@chronolog/authority'
 import { RIGHTS_REF, rightsWork } from '@chronolog/authority/rights'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { genesisSigners, QUICKJS_INTERPRETER_REF, STANDARD_WORDS_REF, AuthorityRegisters, applyAuthorityEntry, authorityStateOf, capsOf, createAuthorityEntry, createLogIdentity, deviceSubjectOf, type AuthorityAssertion, type AuthorityGenesis, type LogPrincipalIdentity, signJoinAttestation } from '@chronolog/peer-session'
+import { SIGN_INS, genesisSigners, QUICKJS_INTERPRETER_REF, STANDARD_WORDS_REF, AuthorityRegisters, applyAuthorityEntry, authorityStateOf, capsOf, createAuthorityEntry, createLogIdentity, deviceSubjectOf, type AuthorityAssertion, type AuthorityGenesis, type LogPrincipalIdentity, signJoinAttestation } from '@chronolog/peer-session'
 import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /** A device key as long as an ML-DSA-65 one (1952 bytes, 3904 hex). */
@@ -29,7 +29,8 @@ function authorityLog(name: string) {
     creatorAccountId: 'acct:owner',
     rights: RIGHTS_REF,
     words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
-    powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, { who: '@signed-in', may: ['role:writer'], at: '/' }],
+    groups: SIGN_INS,
+    powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, { who: ACCOUNTS, may: ['role:writer'], at: '/' }],
     maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
@@ -115,7 +116,7 @@ describe('page-log authority: from one entry to the next', () => {
             log.accountRole(`acct:${step.account}`, step.role)
           }
           const kept = authorityStateOf(log.genesis, log.regs()), made = authorityStateOf(log.genesis, AuthorityRegisters.fromRecord(log.regs().toRecord()))
-          for (const who of [...DEVICES.map(deviceSubjectOf), ...JOINERS.map(j => deviceSubjectOf(j.publicKeyHex)), 'acct:acct:0', 'acct:acct:1', 'acct:acct:2', 'acct:acct:3', SIGNED_IN, ANYONE]) for (const target of ['page', 'topic:notes', 'keys:default']) {
+          for (const who of [...DEVICES.map(deviceSubjectOf), ...JOINERS.map(j => deviceSubjectOf(j.publicKeyHex)), 'acct:acct:0', 'acct:acct:1', 'acct:acct:2', 'acct:acct:3', ACCOUNTS, ANYONE]) for (const target of ['page', 'topic:notes', 'keys:default']) {
             expect(capsOf(kept, who, target, log.now()), `${who.slice(0, 20)} on ${target}`).toEqual(capsOf(made, who, target, log.now()))
           }
         }

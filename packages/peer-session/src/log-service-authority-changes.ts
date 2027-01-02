@@ -166,7 +166,7 @@ export class ServiceAuthorityChanges {
   /**
    * Take a change that somebody makes from outside the log, here and now: a new device's `join`, or what one says while
    * it waits. The rules judge it like any other. What the device then holds comes from the page's grants (to its account,
-   * `@signed-in`, its org groups), never from the device. Dated by a clock that is behind, it is refused (`FACT_STALE`) and made again.
+   * the groups that a sign-in fills), never from the device. Dated by a clock that is behind, it is refused (`FACT_STALE`) and made again.
    * The answer has what it opens the log with: `genesis`. While it does not read the log that is null, and `standing` says how it stands.
    */
   async selfAdmit(logId: string, given: SubmittedEntry, boot?: BootRequest): Promise<SelfAdmitted | SubmitRefusal> {

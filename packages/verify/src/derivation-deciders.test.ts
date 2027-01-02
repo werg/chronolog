@@ -220,7 +220,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const bot = createLogIdentity()
     const accountId = 'acct:repeatable-bot'
     // Signed-in guests write the process topic; only the bot's account decides on the page
-    await app.give({ who: '@signed-in', may: ['role:writer'], at: 'process' })
+    await app.give({ who: 'grp:accounts', may: ['role:writer'], at: 'process' })
     await app.give({ who: `acct:${accountId}`, may: ['role:writer'], at: '/' })
     const botApp = await LogApplicationSession.open({ genesis, host, identity: bot, store: new MemoryBytesStore(),
       syncIntervalMs: 0, derive: { policy: { mode: 'execute' } },
@@ -262,7 +262,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const { app, genesis, host } = fixture
 
     // A signed-in guest whose account is granted writer on the page decides; other signed-in guests only write.
-    await app.give({ who: '@signed-in', may: ['role:writer'], at: 'process' })
+    await app.give({ who: 'grp:accounts', may: ['role:writer'], at: 'process' })
     await app.give({ who: 'acct:acct:ci-bot', may: ['role:writer'], at: '/' })
     await app.sync()
 

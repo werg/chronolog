@@ -88,12 +88,12 @@ function wayFacts(way: Said<'rule'>['ways'][number]): string {
   const { of, need, least, each, acts, keys, notAuthor, together, from, voteMs, waitMs, stop, votes, fallback, ...rest } = way.agree
   if (Object.keys(rest).length > 0) throw new NotShown('This rule says something that this window doesn\'t know.')
   const part = typeof need === 'object' ? `more than ${need.part[0]}/${need.part[1]} ${need.of === 'all' ? 'of all of them' : 'of those who say yes or no'}` : need === 'signers' ? 'as many as it takes to change who signs' : `at least ${need}`
-  return [`${part}, of:\n${list(of)}`,
+  return [`${part}, of:\n${of}`,
     ...(together === true ? [`with their keys on the change itself${from === undefined ? '' : `, asked for by ${from}`}`] : []), ...(from !== undefined && together !== true ? [`asked for by ${from}`] : []),
     ...(keys === undefined ? [] : [`only with: ${keys.join(', ')}`]), ...(acts === undefined ? [] : [`only for: ${acts.join(', ')}`]),
     ...(least === undefined ? [] : [`if at least ${typeof least === 'number' ? least : least.join('/')} of them say something`]), ...(each === undefined ? [] : ['each agent counts for itself']), ...(notAuthor === undefined ? [] : ['whoever asks for it doesn\'t count']),
-    ...(voteMs === undefined ? [] : [`they have ${days(voteMs)} to vote`]), ...(waitMs === undefined ? [] : [`it happens ${days(waitMs)} later`]), ...(stop === undefined ? [] : [`these can stop it until then: ${stop.join(', ')}`]),
-    ...(votes === undefined ? [] : [`the votes are in ${votes}`]), ...(fallback === undefined ? [] : [`if too few are left: ${fallback.join(', ')}`]),
+    ...(voteMs === undefined ? [] : [`they have ${days(voteMs)} to vote`]), ...(waitMs === undefined ? [] : [`it happens ${days(waitMs)} later`]), ...(stop === undefined ? [] : [`these can stop it until then: ${stop}`]),
+    ...(votes === undefined ? [] : [`the votes are in ${votes}`]), ...(fallback === undefined ? [] : [`if too few are left: ${fallback}`]),
   ].join('\n')
 }
 

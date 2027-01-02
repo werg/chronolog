@@ -23,9 +23,9 @@ it('public guest signal writes, but not watches, follow policy changes made over
   const guest = createLogIdentity()
   const { logId } = await createLog(client, { creator: owner, powers: [] })
   let seq = 0
-  // Who writes without joining has `write` by a power of `@anyone` or `@signed-in`; each goes as the next one comes
+  // Who writes without joining has `write` by a power of `@anyone` or `grp:accounts`; each goes as the next one comes
   let held: string | null = null
-  for (const [who, allowed] of [['@anyone', true], ['@signed-in', false], ['@anyone', true], [null, false]] as const) {
+  for (const [who, allowed] of [['@anyone', true], ['grp:accounts', false], ['@anyone', true], [null, false]] as const) {
     const entry = createAuthorityEntry({
       logId, author: owner, authorTimeMs: Date.now(),
       assertions: [
@@ -80,7 +80,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   }
   const owned = await open(owner)
   // Guest writes: `write` on the topic for keys that have not joined (the page itself stays closed)
-  await owned.give({ who: '@signed-in', may: ['role:writer'], at: 'book' })
+  await owned.give({ who: 'grp:accounts', may: ['role:writer'], at: 'book' })
   const guest = await open(visitor)
   let seq = 0
   const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {
@@ -120,7 +120,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   await guest.write('book', 'sign', { hi: 2 })
   await guest.sync()
   await expect(relay(visitor)).resolves.toHaveProperty('seq')
-  await endGiven(owned, { who: '@signed-in', may: ['role:writer'], at: 'book' })
+  await endGiven(owned, { who: 'grp:accounts', may: ['role:writer'], at: 'book' })
   await guest.sync()
   expect(guest.signals.canSend).toBe(false)
   await expect(relay(visitor)).rejects.toThrow('SIGNAL_UNAUTHORIZED')

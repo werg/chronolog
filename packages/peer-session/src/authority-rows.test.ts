@@ -1,7 +1,7 @@
 /** The rows of rules: who counts where, and that writing or ending one is no change of the people in it. */
 import { describe, expect, it } from 'vitest'
-import { NEVER, NOT_HELD, PAGE, SIGNERS, type Made, type PowerRow, type RowId, type RuleRow } from '@chronolog/authority'
-import { AGENT, CODE, countedAt, HOSTED, LEND, maskOf, packRules, PASSKEY, placeKey, RENEW, runtimeWord, SAYS, type RowMore } from '@chronolog/authority/rights'
+import { MEMBERS, NEVER, NOT_HELD, PAGE, SIGNERS, type Made, type PowerRow, type RowId, type RuleRow, type Who } from '@chronolog/authority'
+import { AGENT, CODE, countedAt, HOSTED, LEND, maskOf, packRules, PASSKEY, placeKey, RENEW, SAYS, type RowMore } from '@chronolog/authority/rights'
 import { authorityStateOf, can, cohortUntil, guestState, holdersOf, judgeChange, mayTake, rightUntil, viaOf, waitingState } from './authority-rights.js'
 import { countedSet, guardedSet, partyOf, rowsOf, SETS, targetAt, wordOf } from './authority-rows.js'
 import { expectSameRows, grant, page, pid, START, type Page } from './authority-page.fixture.js'
@@ -12,7 +12,7 @@ const id = (n: number): RowId => n.toString(16).padStart(2, '0').repeat(32)
 const made: Made = { key: id(0xaa) as Made['key'], atMs: START, by: [] }
 const rule = (n: number, more: Partial<RuleRow> = {}): RuleRow => ({ id: id(n), at: 'team', may: ['write'], ways: ['here', 'above'], made, ...more })
 const power = (n: number, more: Partial<PowerRow> = {}): PowerRow => ({ id: id(n), who: 'acct:ann', may: ['write'], at: 'team', made, ...more })
-const agree = (of: readonly string[], need: number | 'signers' = 1): RuleRow['ways'][number] => ({ agree: { of, need } })
+const agree = (of: Who, need: number | 'signers' = 1): RuleRow['ways'][number] => ({ agree: { of, need } })
 const plain: RowMore = { least: 0, leastParts: 0, keys: 0, says: 0 }
 const open = (): Page => page({ settings: { authority: { order: { verifier: 'none', policy: 'none' } }, '/': { order: { verifier: 'none', policy: 'none' } }, team: { readers: 'public' } } })
 /** The registers after something more: the rows that are kept from step to step are checked against rows made anew. */
@@ -34,15 +34,14 @@ it('a word that nothing has named yet is had by whoever has all there is, whatev
 })
 
 describe('a rule in rows', () => {
-  it('has one way for all whom an `agree` names, and its people are in a set of its own', () => {
-    const p = open(), r = rule(1, { may: ['registry', 'registry:votes', 'renew', 'write'], ways: ['here', agree(['has:moderate']), agree(['acct:ann', 'grp:b', 'has:os.login'], 2)], fixed: true })
-    const regs = then(p, p.regs(), next => next.setRule(r)), rows = rowsOf(p.genesis, regs), set = SETS.of(countedSet(r.id, 1))
-    const row = { id: r.id, words: (maskOf(['write']) | 1 << RENEW) >>> 0, apps: [wordOf('act:registry'), wordOf('act:registry:votes')], to: 0, fixed: true, ways: [[0], [2, 1, 0, [[1, runtimeWord('moderate')!]], [], plain], [2, 2, 0, [[0, set], [1, wordOf('os.login')]], [], plain]] as const }
+  it('has one way for each `agree`, and whoever that counts is in a set of its own', () => {
+    const p = open(), r = rule(1, { may: ['registry', 'registry:votes', 'renew', 'write'], ways: ['here', agree('grp:b'), agree('acct:ann', 2)], fixed: true })
+    const regs = then(p, p.regs(), next => next.setRule(r)), rows = rowsOf(p.genesis, regs), [b, ann] = [0, 1].map(n => SETS.of(countedSet(r.id, n))) as [number, number]
+    const row = { id: r.id, words: (maskOf(['write']) | 1 << RENEW) >>> 0, apps: [wordOf('act:registry'), wordOf('act:registry:votes')], to: 0, fixed: true, ways: [[0], [2, 1, 0, [b], [], plain], [2, 2, 0, [ann], [], plain]] as const }
     expect(rows.rules.get('team')?.text).toBe(packRules([row]))
-    expect([setsOf(p, regs, 'acct:ann'), setsOf(p, regs, 'grp:b')]).toEqual([[[set, NEVER]], [[set, NEVER]]])
-    const groups = [...countedAt('team', [row])]
-    // (a word of an app is looked for under `*`, too)
-    expect(groups).toHaveLength(1 + 3 * 3)
+    expect([setsOf(p, regs, 'acct:ann'), setsOf(p, regs, 'grp:b')]).toEqual([[[ann, NEVER]], [[b, NEVER]]])
+    const groups = [...countedAt([row])]
+    expect(groups).toHaveLength(2)
     for (const group of groups) expect([rows.list(group), rows.get(`${group}team`) !== undefined, rows.get(`${group}tea`)]).toEqual([['team'], true, undefined])
 
     const ended = then(p, regs, next => next.endRule(r.id))
@@ -50,22 +49,27 @@ describe('a rule in rows', () => {
   })
 
   it('guards whoever may stop it or stands in for its voters, and counts none of them', () => {
-    const p = open(), r = rule(1, { at: '/', may: ['govern'], ways: [{ agree: { of: ['acct:ann', 'has:govern'], need: 2, waitMs: 60_000, stop: ['grp:b', 'has:moderate'], fallback: [SIGNERS, 'grp:b', 'grp:c'] } }] })
-    const regs = then(p, p.regs(), next => next.setRule(r)), held = SETS.of(guardedSet(r.id, 0))
-    expect(rowsOf(p.genesis, regs).rules.get('/')?.from[0]?.ways).toEqual([[2, 2, 0, [[0, SETS.of(countedSet(r.id, 0))], [1, runtimeWord('govern')!]], [[0, held], [1, runtimeWord('moderate')!]], { ...plain, says: SAYS.more }]])
-    expect(['acct:ann', 'grp:b', 'grp:c', SIGNERS].map(who => setsOf(p, regs, who))).toEqual([[counts(r)], ...[1, 2, 3].map(() => [[held, NEVER]])])
+    const p = open(), r = rule(1, { at: '/', may: ['govern'], ways: [{ agree: { of: 'grp:a', need: 2, waitMs: 60_000, stop: 'grp:b', fallback: 'grp:c' } }] })
+    const regs = then(p, p.regs(), next => next.setRule(r)), held = SETS.of(guardedSet(r.id, 0)), all = ['grp:a', 'grp:b', 'grp:c']
+    expect(rowsOf(p.genesis, regs).rules.get('/')?.from[0]?.ways).toEqual([[2, 2, 0, [SETS.of(countedSet(r.id, 0))], [held], { ...plain, says: SAYS.more }]])
+    expect(all.map(who => setsOf(p, regs, who))).toEqual([[counts(r)], [[held, NEVER]], [[held, NEVER]]])
     const ended = then(p, regs, next => next.endRule(r.id))
-    expect(['acct:ann', 'grp:b', 'grp:c', SIGNERS].map(who => setsOf(p, ended, who))).toEqual([[], [], [], []])
+    expect(all.map(who => setsOf(p, ended, who))).toEqual([[], [], []])
+  })
+
+  it('names the two groups that every log has as they are', () => {
+    const p = open(), r = rule(1, { ways: [{ agree: { of: MEMBERS, need: 1, waitMs: 60_000, stop: SIGNERS } }] }), regs = then(p, p.regs(), next => next.setRule(r))
+    expect(rowsOf(p.genesis, regs).rules.get('team')?.from[0]?.ways).toEqual([[2, 1, 0, [SETS.of(MEMBERS)], [SETS.of(SIGNERS)], { ...plain, says: SAYS.more }]])
   })
 
   it('stands at places whose names have more bytes than characters, and at those that no target is', () => {
-    const p = open(), regs = then(p, p.regs(), next => { for (const [i, at] of ['gämes', 'team keys default', '*'].entries()) next.setRule(rule(i + 1, { at, ways: [agree(['has:write'])] })) })
+    const p = open(), regs = then(p, p.regs(), next => { for (const [i, at] of ['gämes', 'team keys default', '*'].entries()) next.setRule(rule(i + 1, { at, ways: [agree('grp:b')] })) })
     expect([...rowsOf(p.genesis, regs).rules.keys()].sort()).toEqual(['*', placeKey('gämes'), 'team keys default'].sort())
     expect(['/', '*', placeKey('gämes'), 'keys default', 'team keys default'].map(targetAt)).toEqual([PAGE, 'topic:/*', 'topic:gämes', 'keys:default', 'team keys default'])
   })
 
   it('names a key, and not whose it is', () => {
-    const p = open(), [a, b] = [createLogIdentity(), createLogIdentity()], r = rule(1, { ways: [agree([pid(a), pid(b)].sort())] }), named = [[counts(r)], [counts(r)], []]
+    const p = open(), [a, b] = [createLogIdentity(), createLogIdentity()], r = rule(1, { ways: [agree(pid(a)), agree(pid(b))] }), named = [[counts(r)], [counts(r, 1)], []]
     const sets = (regs: AuthorityRegisters) => [pid(a), pid(b), 'acct:ann'].map(who => setsOf(p, regs, who))
     let regs = then(p, p.regs(), next => next.setRule(r))
     expect(sets(regs)).toEqual(named)
@@ -88,7 +92,7 @@ describe('a rule in rows', () => {
 
   it('knows who signs for the log for as long as one of them counts them', () => {
     const p = open(), key = createLogIdentity(), all = (need: number) => then(p, regs, next => { next.signers = { ...next.signers, need, devices: { ...next.signers.devices, [key.id]: 1 } } })
-    const signs = [SETS.of(SIGNERS), NEVER] as const, [first, second] = [rule(1, { ways: [agree([SIGNERS], 'signers')] }), rule(2, { at: '/', ways: [agree([SIGNERS])] })]
+    const signs = [SETS.of(SIGNERS), NEVER] as const, [first, second] = [rule(1, { ways: [agree(SIGNERS, 'signers')] }), rule(2, { at: '/', ways: [agree(SIGNERS)] })]
     let regs = p.regs()
     expect(setsOf(p, regs, pid(p.owner))).toEqual([])
     regs = then(p, regs, next => { next.setRule(first); next.setRule(second) })
@@ -98,7 +102,7 @@ describe('a rule in rows', () => {
     expect(setsOf(p, regs, pid(key))).toEqual([signs])
     // So many as a step takes
     expect(rowsOf(p.genesis, regs).rules.get('team')?.text).not.toBe(before)
-    expect(rowsOf(p.genesis, regs).rules.get('team')?.from[0]?.ways).toEqual([[2, 7, 0, [[0, SETS.of(SIGNERS)]], [], plain]])
+    expect(rowsOf(p.genesis, regs).rules.get('team')?.from[0]?.ways).toEqual([[2, 7, 0, [SETS.of(SIGNERS)], [], plain]])
     regs = then(p, regs, next => next.endRule(first.id))
     expect(setsOf(p, regs, pid(key))).toEqual([signs])
     regs = then(p, regs, next => next.endRule(second.id))
@@ -185,15 +189,15 @@ describe('a change of rules', () => {
     return { p, ann, judge }
   }
   it('is for whoever governs its place, and puts nobody into a set for which that isn\'t enough', () => {
-    const { p, judge } = setUp(), r = rule(1, { ways: ['here', 'above', agree(['acct:ben'])] }), was = p.regs()
+    const { p, judge } = setUp(), r = rule(1, { ways: ['here', 'above', agree('acct:ben')] }), was = p.regs()
     const written = then(p, was, next => next.setRule(r)), ended = then(p, written, next => next.endRule(r.id)), nothing = was.clone()
     expect(setsOf(p, written, 'acct:ben')).toEqual([counts(r)])
     expect([judge(was, written), judge(written, ended), judge(was, nothing)]).toEqual([{ refused: null, asks: [] }, { refused: null, asks: [] }, 'same'])
-    expect(judge(was, then(p, was, next => next.setRule({ ...r, at: '/', ways: ['here', agree(['acct:ben'])] })))).toMatchObject({ refused: { why: 'door', cap: 'govern', target: PAGE }, asks: [] })
+    expect(judge(was, then(p, was, next => next.setRule({ ...r, at: '/', ways: ['here', agree('acct:ben')] })))).toMatchObject({ refused: { why: 'door', cap: 'govern', target: PAGE }, asks: [] })
   })
   it('and every other takes those that are asked for it, until they are met', () => {
-    const { p, judge } = setUp(), board = rule(1, { at: '/', may: ['govern'], ways: [agree(['has:govern'], 2)] }), acts = rule(2, { at: '/', may: ['registry'], ways: [agree(['acct:ben'])] })
-    const was = then(p, p.regs(), next => next.setRule(board)), next = then(p, was, regs => regs.setRule(rule(3)))
+    const { p, judge } = setUp(), board = rule(1, { at: '/', may: ['govern'], ways: [agree('grp:b', 2)] }), acts = rule(2, { at: '/', may: ['registry'], ways: [agree('acct:ben')] })
+    const was = then(p, p.regs(), next => { next.setRule(board); next.groupMembers.set(groupMemberKey('grp:b', 'acct:owner'), { group: 'grp:b', member: 'acct:owner', made }) }), next = then(p, was, regs => regs.setRule(rule(3)))
     expect([judge(was, next, p.owner.id), judge(was, next, p.owner.id, [board.id])]).toEqual([{ refused: null, asks: [board.id] }, { refused: null, asks: [] }])
 
     const may = (regs: AuthorityRegisters, names: readonly string[], met: readonly RowId[] = []) => mayTake(authorityStateOf(p.genesis, regs), pid(p.owner), { word: 'govern', target: PAGE, acts: names }, p.now(), met)
@@ -203,7 +207,7 @@ describe('a change of rules', () => {
     expect([may(held, ['registry:votes']), may(held, ['words:lead']), may(held, ['registry:votes'], [acts.id])]).toEqual([{ until: NOT_HELD, asks: [acts.id] }, { until: NEVER, asks: [] }, { until: NEVER, asks: [] }])
   })
   it('takes the rule itself to fill a group that may stop it, and nobody else\'s word to fill another', () => {
-    const { p, judge } = setUp(), r = rule(1, { at: '/', may: ['moderate'], ways: [{ agree: { of: ['has:govern'], need: 1, waitMs: 60_000, stop: ['grp:b'] } }] })
+    const { p, judge } = setUp(), r = rule(1, { at: '/', may: ['moderate'], ways: [{ agree: { of: 'acct:owner', need: 1, waitMs: 60_000, stop: 'grp:b' } }] })
     const was = then(p, p.regs(), next => next.setRule(r))
     const joins = (group: string) => then(p, was, next => { next.groupMembers.set(groupMemberKey(group, 'acct:ben'), { member: 'acct:ben', group, made }) })
     expect([judge(was, joins('grp:b'), p.owner.id), judge(was, joins('grp:b'), p.owner.id, [r.id]), judge(was, joins('grp:c'), p.owner.id)]).toEqual([{ refused: null, asks: [r.id] }, { refused: null, asks: [] }, { refused: null, asks: [] }])

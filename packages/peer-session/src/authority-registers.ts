@@ -1,7 +1,7 @@
 /** The registers that the entries of a log's authority are folded into: the base relations of the admission rules. The fold is in `authority-fold.ts`. */
 import {
-  accountSubject, agreesOf, CONFIRMED_CAPABILITIES, governsItself, KEPT_CAPABILITIES, MAX_RULES_AT, MORE_ROWS, PAGE_WORDS, powerProblem, roleOf, rowIdOf, ruleProblem,
-  STANDARD_WORDS, STANDARD_WORDS_REF, wayTo, type Made, type May, type Place, type Power, type PowerRow, type RowId, type Rule, type RuleRow, type Says, type SignerList,
+  accountSubject, agreesOf, CONFIRMED_CAPABILITIES, governsItself, isFilled, isPlaceOfNames, isSomebody, KEPT_CAPABILITIES, MAX_GROUP_DEPTH, MAX_RULES_AT, MORE_ROWS, nameAt, nearestName, PAGE_WORDS, placeOfNamed, powerProblem, roleOf, rowIdOf, ruleProblem,
+  STANDARD_WORDS, STANDARD_WORDS_REF, subjectKind, wayTo, type Filled, type Made, type May, type Place, type Power, type PowerRow, type RowId, type Rule, type RuleRow, type Says, type SignerList,
   type Signers, type SignersAsk, type SignersBefore, type SignersRefusal, type StepRecord, type Who,
 } from '@chronolog/authority'
 import {
@@ -421,6 +421,8 @@ export interface GroupMemberRegister {
   /** The device in whose place it came, by a word of the owner's passkey or recovery code (`BarredDevice.place`). */
   readonly replaces?: string
 }
+/** What fills a group besides those who were put into it by hand (`group`), by its full name. */
+export interface FillRegister { readonly filled: Exclude<Filled, 'by hand'>; readonly made: Made }
 /** What a role stands for (`words`): words, or `*`. */
 export interface WordsRegister { readonly may: readonly May[]; readonly made: Made }
 /** A key that the log knows, and how it got to. */
@@ -445,6 +447,32 @@ export interface AgentRegister {
 
 /** The key of a membership in `AuthorityRegisters.groupMembers`, both by their full names. */
 export const groupMemberKey = (group: string, member: string): string => `${group}\u0000${member}`
+/** Whether adding `member` to `group` would close a cycle or nest groups deeper than `MAX_GROUP_DEPTH`. */
+export function groupNestingProblem(members: ReadonlyMap<string, GroupMemberRegister>, group: string, member: string): string | null {
+  if (subjectKind(member) !== 'group') return null
+  const inner = new Map<string, string[]>()
+  for (const m of members.values()) if (subjectKind(m.member) === 'group') inner.set(m.group, [...(inner.get(m.group) ?? []), m.member])
+  inner.set(group, [...(inner.get(group) ?? []), member])
+  // Depth below `group` and above it: a path longer than the bound, or one back to itself, is refused
+  const down = (g: string, seen: ReadonlySet<string>): number => {
+    if (seen.has(g)) return Infinity
+    let d = 0
+    for (const m of inner.get(g) ?? []) d = Math.max(d, 1 + down(m, new Set([...seen, g])))
+    return d
+  }
+  const outer = new Map<string, string[]>()
+  for (const [g, ms] of inner) for (const m of ms) outer.set(m, [...(outer.get(m) ?? []), g])
+  const up = (g: string, seen: ReadonlySet<string>): number => {
+    if (seen.has(g)) return Infinity
+    let d = 0
+    for (const o of outer.get(g) ?? []) d = Math.max(d, 1 + up(o, new Set([...seen, g])))
+    return d
+  }
+  const depth = down(group, new Set()) + up(group, new Set())
+  if (!Number.isFinite(depth)) return `${member} in ${group} closes a cycle of groups`
+  return depth > MAX_GROUP_DEPTH ? `groups nest at most ${MAX_GROUP_DEPTH} deep` : null
+}
+
 /** The key of somebody's admission at a place, in `AuthorityRegisters.admissions`: an account's subject, or that of a key of nobody. */
 export const admissionKey = (who: Who, at: Place): string => `${who}\u0000${at}`
 /** Whose admission such a key names, and where. */
@@ -547,6 +575,8 @@ export interface Takeover {
   readonly powers: { readonly ended: readonly PowerRow[]; readonly made: readonly RowId[] }
   readonly admissions: { readonly ended: readonly (readonly [key: string, AdmissionRegister])[]; readonly made: readonly string[] }
   readonly members: readonly string[]
+  /** What filled each group before that it, or what came by it, filled in another way (null: it was done by hand). */
+  readonly fills: readonly (readonly [group: string, was: FillRegister | null])[]
   readonly invites: readonly string[]
   /** How things had to be done before it, as they have to again afterwards: the rules that ended since, and those that were made. What ended comes back under its old id, here as with powers. */
   readonly rules: { readonly ended: readonly RuleRow[]; readonly made: readonly RowId[] }
@@ -593,6 +623,8 @@ export interface AuthorityRegistersRecord {
   readonly agents: ReadonlyMap<string, AgentRegister>
   /** Group memberships by `groupMemberKey`. */
   readonly groupMembers: ReadonlyMap<string, GroupMemberRegister>
+  /** What fills groups besides those who were put into them by hand, by their full names. */
+  readonly fills: ReadonlyMap<string, FillRegister>
   /** How things must be done (`rule`), by id, and the ids of each place, sorted. */
   readonly rules: ReadonlyMap<RowId, RuleRow>
   readonly ruleAt: ReadonlyMap<Place, readonly RowId[]>
@@ -709,7 +741,7 @@ function claimsOf(b: BindRegister): string[] {
 
 const MEMBERS = new WeakMap<MemberRegisters, { readonly of: readonly unknown[]; readonly members: ReturnType<typeof nextMembers> }>()
 const memberSources = (r: MemberRegisters): readonly (ReadonlyMap<string, unknown> | ReadonlySet<string>)[] =>
-  [r.devices, r.accounts, r.keyringScopes, r.revoked, r.powers, r.words, r.groupMembers, r.admissions, r.agents, r.deputies, r.banned, r.removedPeople, r.joinGroups, r.domainFinality]
+  [r.devices, r.accounts, r.keyringScopes, r.revoked, r.powers, r.words, r.groupMembers, r.fills, r.admissions, r.agents, r.deputies, r.banned, r.removedPeople, r.joinGroups, r.domainFinality]
 
 /** Who is where under `regs` (`Members`), made from those it was cloned from where it was. */
 export function memberIndex(regs: MemberRegisters): ReturnType<typeof nextMembers> {
@@ -816,6 +848,45 @@ export function genesisPowersProblem({ creator, creatorAccountId, powers }: Pick
   return null
 }
 
+/**
+ * The full name of whom a statement means at a place: of a group the nearest at or above it that anything is said of, by `grp:<name>` alone. One that isn't there yet begins there,
+ * or where a name can stand above it: at a key group or a branch none can, and nobody could ever be put into it.
+ * A rule goes by this as a power does, so the same word means the same group in both.
+ */
+export function whoAt(regs: AuthorityRegisters, who: Who, at: Place): Who {
+  if (subjectKind(who) !== 'group' || at === '/' || placeOfNamed(who).at !== '/') return who
+  const { members } = memberIndex(regs), isGroup = (full: string): boolean => regs.powerOf.has(full) || regs.fills.has(full) || (members.get(full)?.size ?? 0) > 0
+  return nearestName(isGroup, who, at) ?? nameAt(who, [...wayTo(at)].reverse().find(isPlaceOfNames) ?? '/')
+}
+/** A rule with the full names of whom it counts, guards and holds something back from. */
+export function ruleInFull<R extends Rule>(regs: AuthorityRegisters, rule: R): R {
+  const full = (who: Who): Who => whoAt(regs, who, rule.at)
+  return {
+    ...rule, ...(rule.to === undefined ? {} : { to: full(rule.to) }),
+    ways: rule.ways.map(way => (typeof way !== 'object' ? way : {
+      agree: { ...way.agree, of: full(way.agree.of), ...(way.agree.stop === undefined ? {} : { stop: full(way.agree.stop) }), ...(way.agree.fallback === undefined ? {} : { fallback: full(way.agree.fallback) }) },
+    })),
+  }
+}
+
+/** Why a log can't begin with these groups, or null. */
+export function genesisGroupsProblem({ groups = [] }: Pick<AuthorityGenesis, 'groups'>): string | null {
+  const given: unknown = groups
+  if (!Array.isArray(given)) return '`groups` is a list'
+  const members = new Map<string, GroupMemberRegister>(), names = new Set<string>()
+  for (const { group, filled = 'by hand', members: some = [], ...more } of groups) {
+    if (subjectKind(group) !== 'group' || names.has(group) || Object.keys(more).length > 0) return `${group}: a group has one full name (\`grp:<name>\`), \`filled\` and \`members\``
+    names.add(group)
+    if (!isFilled(filled)) return `${group}: besides its \`members\` a sign-in, a log or a link can fill it`
+    for (const member of some) {
+      const problem = isSomebody(member) || subjectKind(member) === 'group' ? groupNestingProblem(members, group, member) : `${member} is no member: a key, an account or a group is`
+      if (problem !== null) return `${group}: ${problem}`
+      members.set(groupMemberKey(group, member), { group, member, made: { key: '' as PrincipalId, atMs: 0, by: [] } })
+    }
+  }
+  return null
+}
+
 export class AuthorityRegisters {
   /** Every key that the log knows, and how it got to. */
   readonly devices: Map<PrincipalId, KeyRegister>
@@ -841,6 +912,8 @@ export class AuthorityRegisters {
   readonly agents: Map<string, AgentRegister>
   /** Group memberships by `groupMemberKey`. */
   readonly groupMembers: Map<string, GroupMemberRegister>
+  /** What fills groups besides those who were put into them by hand, by their full names. */
+  readonly fills: Map<string, FillRegister>
   /** How things must be done, by id, and the ids of each place, sorted. `setRule` and `endRule` write both. */
   readonly rules: Map<RowId, RuleRow>
   readonly ruleAt: Map<Place, readonly RowId[]>
@@ -963,6 +1036,7 @@ export class AuthorityRegisters {
       this.deputies = new LayeredMap()
       this.agents = new LayeredMap()
       this.groupMembers = new LayeredMap()
+      this.fills = new LayeredMap()
       this.rules = new LayeredMap()
       this.ruleAt = new LayeredMap()
       this.groups = new LayeredMap()
@@ -1029,6 +1103,7 @@ export class AuthorityRegisters {
     this.deputies = cloneMap(src.deputies)
     this.agents = cloneMap(src.agents)
     this.groupMembers = cloneMap(src.groupMembers)
+    this.fills = cloneMap(src.fills)
     this.rules = cloneMap(src.rules)
     this.ruleAt = cloneMap(src.ruleAt)
     this.settings = cloneMap(src.settings)
@@ -1227,6 +1302,12 @@ export class AuthorityRegisters {
     for (const { name, may } of genesisWords(genesis)) r.words.set(name, { may, made })
     const wrong = genesisPowersProblem(genesis)
     if (wrong !== null) throw new Error(`GENESIS_POWERS_INVALID: ${wrong}`)
+    const odd = genesisGroupsProblem(genesis)
+    if (odd !== null) throw new Error(`GENESIS_GROUPS_INVALID: ${odd}`)
+    for (const { group, filled = 'by hand', members = [] } of genesis.groups ?? []) {
+      if (filled !== 'by hand') r.fills.set(group, { filled, made })
+      for (const member of members) r.groupMembers.set(groupMemberKey(group, member), { group, member, made })
+    }
     for (const [i, power] of genesis.powers.entries()) r.setPower({ ...power, id: rowIdOf(genesis.logId, MORE_ROWS + i), made })
     const problem = genesisRulesProblem(genesis.rules ?? [])
     if (problem !== null) throw new Error(`GENESIS_RULES_INVALID: ${problem}`)
@@ -1281,6 +1362,7 @@ export class AuthorityRegisters {
       deputies: this.deputies,
       agents: this.agents,
       groupMembers: this.groupMembers,
+      fills: this.fills,
       rules: this.rules,
       ruleAt: this.ruleAt,
       settings: this.settings,
@@ -1353,6 +1435,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.deputies) r.deputies.set(k, v)
     for (const [k, v] of record.agents) r.agents.set(k, v)
     for (const [k, v] of record.groupMembers) r.groupMembers.set(k, v)
+    for (const [k, v] of record.fills) r.fills.set(k, v)
     for (const [k, v] of record.rules) r.rules.set(k, v)
     for (const [k, v] of record.ruleAt) r.ruleAt.set(k, v)
     for (const [k, v] of record.settings) r.setSettings(k, v)
@@ -1450,7 +1533,7 @@ export type AuthorityRejection =
   | 'AUTHORITY_READ_NOT_PRIVATE'
   /** A power that gives `anchor` to a set that nobody can list. */
   | 'AUTHORITY_ANCHOR_UNBOUNDED'
-  /** Something is given, or a device made, by what its author only has as a loan, or a loan goes on that may not (`Power.lends`, `lend` of a word). */
+  /** Something is given, lent on or made a device by what may not go on (`Power.lends`, `lend` of a word). */
   | 'AUTHORITY_LENT'
   /** By a tied loan somebody would stay, or be named who decides. */
   | 'AUTHORITY_TIED'

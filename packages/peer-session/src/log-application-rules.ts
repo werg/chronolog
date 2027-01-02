@@ -1,9 +1,10 @@
 import { fallbackOf, rulesOnTheWay } from './authority-acts.js'
 import { standOf } from './authority-counts.js'
 import { rulesAsked, type AuthorityState } from './authority-rights.js'
-import { MAX_PROPOSAL_TTL_MS, PROPOSAL_TTL_MS, oldestFirst, proposalIdOf, type ProposalRegister } from './authority-registers.js'
+import { MAX_PROPOSAL_TTL_MS, PROPOSAL_TTL_MS, oldestFirst, proposalIdOf, ruleInFull, type ProposalRegister } from './authority-registers.js'
 import { approverKey, voterName } from './authority-asked.js'
 import type { AuthorityAssertion } from './authority-statements.js'
+import { InlineGroups, type SaidRule } from './inline-groups.js'
 import { beginning, type LogAuthorityWriter } from './log-application-authority.js'
 import type { LogGroupKeys } from './log-application-group-keys.js'
 import type { LogKeyDelivery } from './log-application-key-delivery.js'
@@ -13,11 +14,11 @@ import type { LogWrites } from './log-application-writes.js'
 import type { LogApplicationSession } from './log-application.js'
 import type { AskingWhy, WhoCan, Why, WhyDesk } from './log-application-why.js'
 import type { Approver } from './log-approver.js'
-import { ruleStatement, ruleWarnings, type RuleParams, type WhoDecides } from './log-session-rules.js'
+import { ruleStatement, ruleStatements, ruleWarnings, type WhoDecides } from './log-session-rules.js'
 import type { ShownWithKeys, TopicOptions } from './log-session-types.js'
 import { withApproval, type DomainLogGenesis, type LogPrincipalIdentity, type LogSession } from './log-session.js'
 import { decisionTopic, outcomePath } from './votes-binding.js'
-import { agreesOf, decidingOf, fewest, rowIdOf, voiceShard, wayTo, type Held, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
+import { agreesOf, decidingOf, fewest, rowIdOf, voiceShard, wayTo, type Held, type Place, type RowId, type RuleRow, type Says, type Who } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 
@@ -43,6 +44,8 @@ export interface LogRuled {
   readonly id: RowId
   /** Null: it is in force. Else whoever decides there is asked, and then it is. */
   readonly proposal: LogProposalResult | null
+  /** The groups by which it names those whom `of`, `stop`, `fallback` or `to` listed: `addGroupMember`, `removeGroupMember` and `fillGroup` change who is in them. */
+  readonly groups: readonly string[]
   /** What can't be taken back any more, and where too few are there to agree (`ruleWarnings`, which tells it beforehand). */
   readonly warnings: readonly string[]
 }
@@ -96,6 +99,9 @@ export function shortestWaitMs(state: AuthorityState, at: Place): number | null 
   return least === Number.POSITIVE_INFINITY ? null : least
 }
 
+/** For as many as will show a proof, whom nobody has counted. */
+const MANY = 1_000
+
 /** What `LogRules` works with. */
 export interface LogRulesParts {
   readonly session: LogSession
@@ -123,15 +129,22 @@ export class LogRules {
    * Say how something is done at a place and below it: `may` names words and acts, and one of `ways` has to be met by whoever does them. `instead` puts it in the place of another.
    * Needs `govern` there. Where the rules in force ask others, it is proposed.
    *
-   *     await app.rule({ at: 'games/7', may: ['govern'], ways: [agree({ of: ['acct:ann', 'acct:ben', 'acct:eve'], need: 2, waitMs: 86_400_000 }), 'above'] })
+   *     const { groups: [judges] } = await app.rule({ at: 'games/7', may: ['govern'], ways: [agree({ of: ['acct:ann', 'acct:ben', 'acct:eve'], need: 2, waitMs: 86_400_000 }), 'above'] })
+   *     await app.decided(() => app.addGroupMember(judges, 'acct:dan'))
+   *
+   * Several people are a group, which this makes in the same entry (that takes `admit` there), and the same people are the same group each time. Who is in it decides, so a change of that
+   * takes what the rule itself asks. `of: 'grp:judges'` names a group of your own.
    *
    * Something that nobody can lift (no `ways`, or `fixed`) is written like any other: `ruleWarnings` tells it beforehand. So is one for which too few are there, and `warnings` says so.
    */
-  async rule(rule: RuleParams, options: DecidedOptions = {}): Promise<LogRuled> {
-    const says = ruleStatement(rule), { done, proposal } = await this.#sayAs([says], options)
-    const { state, timeMs } = this.#session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
-    const warnings = ruleWarnings(says, { voters: enough => votersOf(state, says, enough, timeMs).length, signers: state.regs.signers.need ?? 1 })
-    return { id: rowIdOf(proposal?.proposalId ?? done!, 0), proposal, warnings }
+  async rule(rule: SaidRule, options: DecidedOptions = {}): Promise<LogRuled> {
+    const groups = new InlineGroups(this.#session.authority?.latest().registers), all = ruleStatements(rule, groups), { done, proposal } = await this.#sayAs(all, options)
+    const says = all.at(-1) as ReturnType<typeof ruleStatement>, { state, timeMs } = this.#session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
+    const full = ruleInFull(state.regs, says)
+    // While it is only proposed its groups aren't there yet
+    const coming = (who: Who): number => (proposal === null ? 0 : groups.sizeOf(who) ?? MANY)
+    const warnings = ruleWarnings(full, { voters: enough => Math.max(votersOf(state, full, enough, timeMs).length, coming(enough.of)), signers: state.regs.signers.need ?? 1 })
+    return { id: rowIdOf(proposal?.proposalId ?? done!, all.length - 1), proposal, groups: groups.names, warnings: [...groups.warnings, ...warnings] }
   }
 
   /** End a rule: it takes what the rule itself asks for, too. */
@@ -182,9 +195,10 @@ export class LogRules {
    * its own people: whoever was given something above has it there only if they govern there (`onlyHere`, in the same entry, so there is no moment without it). Leave that out with
    * `settings` by hand. `rules` go in the same entry, such as one about `govern`, by which the place governs itself from its first moment.
    */
-  async begin(topic: string, { rules = [], ...settings }: TopicOptions & { readonly rules?: readonly Omit<Rule, 'at'>[] } = {}, options: DecidedOptions = {}): Promise<LogProposalResult | null> {
+  async begin(topic: string, { rules = [], ...settings }: TopicOptions & { readonly rules?: readonly Omit<SaidRule, 'at'>[] } = {}, options: DecidedOptions = {}): Promise<LogProposalResult | null> {
     if (this.#session.domainOf(topic) === topic) throw Object.assign(new Error(`DOMAIN_NAME_TAKEN: ${topic} is a domain already`), { code: 'DOMAIN_NAME_TAKEN' })
-    return this.say_([...beginning(topic, settings), ...rules.map(rule => ruleStatement({ ...rule, at: topic }))], options)
+    const groups = new InlineGroups(this.#session.authority?.latest().registers), says = rules.map(rule => ruleStatement(groups.rule({ ...rule, at: topic })))
+    return this.say_([...beginning(topic, settings), ...groups.says, ...says], options)
   }
 
   /**

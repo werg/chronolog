@@ -1,5 +1,5 @@
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { ANYONE, PAGE, SIGNED_IN, placeOfTarget } from '@chronolog/authority'
+import { ACCOUNTS, ANYONE, PAGE, placeOfTarget } from '@chronolog/authority'
 import type { EntryStatement } from '@chronolog/kernel'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { createLogIdentity } from './log-session.js'
@@ -85,7 +85,7 @@ describe('a right at a place', () => {
 describe('who writes', () => {
   it('is told beside the rights: an agent, a key that more than a sign-in vouches for, and who is in a circle', async () => {
     const { owner, say, signIn, credential, told } = await page({ topics: ['crm', 'book'] }), [ann, bot, phone, guest] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()], circle = circleOf(ann)
-    say(owner, [...admitAs(ann.publicKeyHex, 'writer', 'ben'), ...admitAs(bot.publicKeyHex, 'writer', 'agent:helper'), grant(SIGNED_IN, 'writer', 'topic:book')])
+    say(owner, [...admitAs(ann.publicKeyHex, 'writer', 'ben'), ...admitAs(bot.publicKeyHex, 'writer', 'agent:helper'), grant(ACCOUNTS, 'writer', 'topic:book')])
     // Another device of Ben's, of which a sign-in service alone says so
     signIn(phone, 'ben')
     say(ann, [{ relation: 'circle', circle, keepers: [ann.id], members: [bot.id], gone: [] }])

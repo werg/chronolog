@@ -1,5 +1,5 @@
 /** Who is in here because another log has them in an audience (docs/SHOWN.md §1): both authorities as folds, and between them only signed roots and rows. */
-import { fromSubject, PAGE } from '@chronolog/authority'
+import { fromSet, PAGE } from '@chronolog/authority'
 import { can } from './authority-rights.js'
 import { bytesToHex, compareBytes, hexToBytes, principalOf, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { ShownRow } from '@chronolog/kernel'
@@ -20,7 +20,9 @@ import { audiencesOf, earlyGrounds, earlyNews, ownSeat, seatNews, type EarlyGrou
 import { shownCheck } from './shown-check.js'
 import * as Decides from './authority-decides.js'
 
-const check = { ...shownCheck(keyOf), decides: Decides }, FROM = fromSubject('home', 'writer'), HOME = inDomain(src, AUTHORITY_DOMAIN)
+const check = { ...shownCheck(keyOf), decides: Decides }, WRITERS = 'grp:home-writers', HOME = inDomain(src, AUTHORITY_DOMAIN)
+/** A group that whoever is in this audience of the Home fills, and what it is given. */
+const fills = (group: string, audience: string): AuthorityAssertion => ({ relation: 'group', at: '/', group, filled: { log: 'home', audience } })
 const goesBy = (rule: Partial<SourceRule> = {}): AuthorityAssertion => {
   const { name, ...said } = sourceValue('home', { ...RULE, of: [src.from.log, AUTHORITY_DOMAIN], at: [['seats'], ['audience'], ['registers']], old: null, ...rule })
   return { relation: 'source', at: '/', name: name as string, rule: said }
@@ -44,7 +46,7 @@ type Home = ReturnType<typeof home>
 
 function here(from: Home, rule: Partial<SourceRule> = {}) {
   const p = page({}, check)
-  p.ok(p.owner, [goesBy(rule), grant(FROM, 'writer')])
+  p.ok(p.owner, [goesBy(rule), fills(WRITERS, 'writer'), grant(WRITERS, 'writer')])
   const say = (who: LogPrincipalIdentity, { says, rows }: SeatNews, rest: AuthorityAssertion[] = []) => p.submit(who, [...says, ...rest], Math.max(p.now() + MIN, from.now()), from.root(rows))
   const enter = (who: LogPrincipalIdentity) => {
     const seat = ownSeat('home', audiencesOf(p.regs(), 'home'), from.there(), who.id, from.now())
@@ -64,8 +66,11 @@ describe('somebody comes in by the seat they have in another log', () => {
     expect([outcome(p.enter(stranger)), p.writes(ben)]).toEqual(['no seat', false])
     // Nothing new: nobody fills the log by it
     expect(outcome(p.enter(ann))).toBe('AUTHORITY_MALFORMED')
-    // Nobody is put in by name, and nobody comes with another's seat or slots
-    expect(outcome(p.submit(p.owner, [member(FROM, pid(ben))]))).toBe('AUTHORITY_MALFORMED')
+    // Somebody is put in by name besides, and taken out again
+    const byHand = member(WRITERS, pid(ben))
+    expect([outcome(p.submit(p.owner, [byHand])), p.writes(ben)]).toEqual(['ok', true])
+    expect([outcome(p.submit(p.owner, [{ ...byHand, remove: true } as AuthorityAssertion])), p.writes(ben)]).toEqual(['ok', false])
+    // Nobody comes with another's seat or slots
     const rows = ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), ben.id, h.now())!.rows, theirs = seatOf(h, ben)
     const tries: [string, Partial<SeatShown>][] = [['as a stranger', { deviceHex: stranger.id }], ['with a cohort more', { cohort: theirs.cohort + 1 }], ['for longer', { until: theirs.until - 1 }], ['with other slots', { slots: seatOf(h, ann).slots }]]
     for (const [how, wrong] of tries) {
@@ -92,7 +97,7 @@ describe('somebody comes in by the seat they have in another log', () => {
   it('by all the audiences they are in at once, with the key and the name a join brings', () => {
     const h = home(), p = here(h), [ann, ben] = h.people
     h.ok(h.owner, [grant(pid(ann), 'admin')])
-    p.ok(p.owner, [grant(fromSubject('home', 'admin'), 'admin')])
+    p.ok(p.owner, [fills('grp:home-admins', 'admin'), grant('grp:home-admins', 'admin')])
     const seat = ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), ann.id, h.now())!
     expect(seat.says.map(s => s.relation === 'seated' && s.audience).sort()).toEqual(['admin', 'writer'])
     const brings = (who: LogPrincipalIdentity): AuthorityAssertion[] => [{ relation: 'wrap_key', wrapKeyHex: bytesToHex(who.wrapPublicKey) }, { relation: 'display_name', displayName: 'Ann' }]
@@ -108,7 +113,7 @@ describe('somebody comes in by the seat they have in another log', () => {
   it('admits a person who holds multiple audiences on the source log in one self-admission entry', () => {
     const h = home(), p = here(h), [ann] = h.people
     h.ok(h.owner, [grant(pid(ann), 'admin')])
-    p.ok(p.owner, [grant(fromSubject('home', 'admin'), 'admin')])
+    p.ok(p.owner, [fills('grp:home-admins', 'admin'), grant('grp:home-admins', 'admin')])
     const seat = ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), ann.id, h.now())!
     expect(seat.says.length).toBe(2)
     expect(outcome(p.say(ann, seat, [{ relation: 'display_name', displayName: 'Ann' }]))).toBe('ok')
@@ -415,7 +420,7 @@ describe('one key\'s word, before enough signers signed', () => {
   it('of a proof gives the place of a device that it bars to one other of the same person, once, and nothing more', () => {
     const { h, p, ann, tells, in: who } = olgas(), [anew, more] = [createLogIdentity(), createLogIdentity()]
     // The phone is in as a writer alone, though as an owner there it could be more
-    p.ok(p.owner, [grant(fromSubject('home', 'owner'), 'owner')])
+    p.ok(p.owner, [fills('grp:home-owners', 'owner'), grant('grp:home-owners', 'owner')])
     h.ok(h.owner, [...[anew, more].map((d): AuthorityAssertion => ({ relation: 'admit', key: d.id, at: '/', as: { account: 'olga' } })), { relation: 'revoke_device', principalHex: phone.id }])
     const seat = () => placeOf(h, anew, [phone], ['owner', 'writer'])
     // Not by a key that is no proof, nor brought by somebody else, nor for somebody in another seat
@@ -425,7 +430,7 @@ describe('one key\'s word, before enough signers signed', () => {
     expect(tells(passkey, { news: [seat()], who: anew })).toEqual(['ok'])
     expect([p.writes(anew), who()]).toEqual([true, [true, true, false, true, true, true]])
     const mine = [...p.regs().groupMembers.values()].filter(m => m.member === pid(anew))
-    expect(mine).toMatchObject([{ group: FROM, replaces: phone.id }])
+    expect(mine).toMatchObject([{ group: fromSet('home', 'writer'), replaces: phone.id }])
     expect(p.regs().sources.get('home')!.barred[phone.id]).toMatchObject({ place: anew.id })
     // The word is used up, for the same one and for another
     const again = [[anew, seat()], [more, placeOf(h, more, [phone])]] as const

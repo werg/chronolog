@@ -61,7 +61,7 @@ export interface Ballot {
   readonly voter: string | null
 }
 
-/** Somebody who has not joined and may write here all the same: a power for `@anyone`, `@signed-in` or their key gives `write` on the topic. */
+/** Somebody who has not joined and may write here all the same: a power for `@anyone`, a group of whoever signs in or their key gives `write` on the topic. */
 export interface GuestStanding {
   /** The account that its credential names, or null: anyone's write. */
   readonly account: string | null

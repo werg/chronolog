@@ -53,7 +53,7 @@ export class LogEntering {
   #openJoin: Promise<void> | undefined
 
   /**
-   * On a page open to this device (a power for `@anyone`, or for `@signed-in` with the sign-in it
+   * On a page open to this device (a power for `@anyone`, or for a group that the sign-in fills that it
    * writes under, gives it `write` on the page), its first write joins the page: the write is a
    * member's at once (replicas judge it so from the powers), and the join goes out beside it, never
    * ahead of it, so the device is listed with its keys from then on. No approval, no wait.

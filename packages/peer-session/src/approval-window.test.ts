@@ -167,7 +167,7 @@ it('a page on a log gets a release, a program, a route and a change of who signs
     // Where a rule asks two and one of them by their passkey, a window shows what was proposed, by its hash
     const second = await LogApplicationSession.open({ genesis, identity: laptop, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await second.sync()
-    const { id } = await app.rule({ at: 'other', may: ['bind'], ways: [agree({ of: [`pid:${passkey.id}`], need: 1, keys: ['passkey'] })] }), asked = await app.endRule(id)
+    const { id } = await app.rule({ at: 'other', may: ['bind'], ways: [agree({ of: `pid:${passkey.id}`, need: 1, keys: ['passkey'] })] }), asked = await app.endRule(id)
     expect(asked).toMatchObject({ applied: false })
     await second.sync()
     await expect(second.voice(asked!.proposalId, 'yes')).rejects.toMatchObject({ code: 'AUTHORITY_UNAUTHORIZED' })

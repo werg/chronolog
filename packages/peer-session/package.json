@@ -28,6 +28,7 @@
     "./proofs": "./src/proofs.ts",
     "./canonical": "./src/canonical.ts",
     "./shown": "./src/shown.ts",
+    "./semantic": "./src/semantic.ts",
     "./home-identity": "./src/home-identity.ts",
     "./zk-seat": "./src/zk-seat.ts",
     "./log-service": "./src/log-service.ts",

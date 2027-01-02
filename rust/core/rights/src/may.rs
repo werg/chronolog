@@ -1,10 +1,9 @@
 //! What somebody may do: by the lines of powers that they have (`lines.rs`), under the rules on the way to a place.
-use crate::index::theirs;
+use crate::index::{is_everybodys, theirs};
 use crate::lines::{Chain, Narrowed, Sought};
 use crate::rows::*;
 use crate::small::{sort_by, Set};
 use crate::state::Side;
-use crate::voters::uses;
 use alloc::{rc::Rc, vec::Vec};
 use chronolog_grants::{self as grants, is_above, Asked};
 use core::cmp::Reverse;
@@ -83,8 +82,6 @@ pub struct Asking {
 pub struct Given<'a> {
     pub met: &'a [Id],
     pub from: Option<&'a [u8]>,
-    /// It is only to be proposed: a rule that whoever acts meets by using a word is asked like any other, so that there is a ballot in which they say yes.
-    pub proposed: bool,
 }
 
 /// A rule that somebody still has to meet, in the order of `asks`: by place from `/` down, and then by id. Of places that are as far down the name decides.
@@ -214,17 +211,6 @@ impl Asking {
     }
 }
 
-/// These rules, and those on the way that whoever acts meets by using the word that they have.
-pub fn with_used(side: &Side, r: &Reach, asking: &Asking, met: &[Id], now: i64) -> Vec<Id> {
-    let mut all = met.to_vec();
-    for (place, rule) in asking.rules.iter().chain(&asking.heads) {
-        if !all.contains(&rule.id) && uses(side, r, place, rule, now) {
-            all.push(rule.id)
-        }
-    }
-    all
-}
-
 /// Whom a question is about: somebody of the log, or somebody as a row would make them that is not there. So whoever is about to come in is judged by the
 /// same rules, and so is all that one role gives, whoever has it.
 pub enum Subject {
@@ -233,10 +219,6 @@ pub enum Subject {
     As(Who, Row),
 }
 
-/// Whether what is given to this set is for everybody who is somebody. It says nothing of anybody.
-fn is_everybodys(set: u32) -> bool {
-    matches!(set, ANYONE | SIGNED_IN | VISITORS)
-}
 /// The latest of these places that is the one asked about or above it: until when somebody is in there.
 pub(crate) fn in_at<'a>(inside: &'a [Inside], place: &[u8]) -> Option<&'a Inside> {
     inside.iter().filter(|i| above(&i.0, place)).max_by_key(|i| i.1)
@@ -285,38 +267,29 @@ impl Side<'_> {
         }
         let own = if matches!(who, Who::Set(_)) && given.is_none() { Vec::new() } else { named() };
         let person = matches!(who, Who::Person(_)) && row.flags & AGENT == 0;
-        // In force or over: whoever was let in until Friday is no stranger from Saturday on
-        let unnamed = |place: &[u8]| !own.iter().any(|(_, p)| p.given() && above(&p.place, place));
         if r.person.is_some() {
             r.inside = self.inside(row, &own);
             r.sets.push((ANYONE, NEVER));
             r.sets.extend(row.sets.iter().filter(|s| s.0 != ANYONE));
-            let page = in_at(&r.inside, ROOT).map(|i| i.1);
             // Signed in, whether or not any row says so
             r.sets.extend(person.then_some((SIGNED_IN, NEVER)));
-            let here = if person { Some(NEVER) } else { page };
-            r.sets.extend(here.filter(|_| unnamed(ROOT)).map(|until| (VISITORS, until)));
-            r.sets.extend(page.map(|until| (JOINED_HERE, until)));
+            // (and where they are in says each power and rule by its place)
+            r.sets.extend(r.inside.iter().map(|i| i.1).max().map(|until| (MEMBERS, until)));
         }
         self.go_up(&mut r.sets);
         r.has.extend(own.iter().map(|(id, p)| Has { id: *id, via: 0, until: p.until, power: p.clone(), tie: NO_TIE }));
         // Who is in these goes by the place of each power
-        let by_place = |set: u32| r.person.is_some() && matches!(set, VISITORS | JOINED_HERE | OWNERS);
+        let by_place = |set: u32| r.person.is_some() && matches!(set, MEMBERS | OWNERS);
         for (set, until) in r.sets.iter().filter(|s| !by_place(s.0)) {
             for (id, power) in self.powers_of(&Who::Set(*set)) {
                 r.has.push(Has { id, via: *set, until: power.until.min(*until), power, tie: NO_TIE })
             }
         }
         if r.person.is_some() {
-            for via in [VISITORS, JOINED_HERE, OWNERS] {
+            for via in [MEMBERS, OWNERS] {
                 for (id, power) in self.powers_of(&Who::Set(via)) {
-                    let stays = match via {
-                        // (whose the place is that is asked about is looked at then, `lines.rs`)
-                        OWNERS => Vec::from([(NEVER, NO_TIE)]),
-                        VISITORS if !unnamed(&power.place) => Vec::new(),
-                        VISITORS if person => Vec::from([(NEVER, NO_TIE)]),
-                        _ => stays_at(&r.inside, &power.place),
-                    };
+                    // (whose the place is that is asked about is looked at then, `lines.rs`)
+                    let stays = if via == OWNERS { Vec::from([(NEVER, NO_TIE)]) } else { stays_at(&r.inside, &power.place) };
                     r.has.extend(stays.into_iter().map(|(until, tie)| Has { id, via, until: power.until.min(until), power: power.clone(), tie }))
                 }
             }
@@ -361,7 +334,7 @@ impl Side<'_> {
                 continue;
             }
             // What it has by being in is as tied as its person is there: by the one of the two loans that ends first
-            if matches!(h.via, VISITORS | JOINED_HERE) {
+            if h.via == MEMBERS {
                 has.extend(stays_at(&inside, &h.power.place).into_iter().map(|(until, tie)| {
                     let theirs = tie != NO_TIE && (h.tie == NO_TIE || until < h.until);
                     Has { until: h.until.min(until), tie: if theirs { tie } else { h.tie }, ..h.clone() }
@@ -378,8 +351,9 @@ impl Side<'_> {
         while i < sets.len() {
             let (set, until) = sets[i];
             i += 1;
-            for (above, end) in self.row(&Who::Set(set)).sets.iter() {
-                put_in(sets, &mut i, *above, until.min(*end))
+            let row = self.row(&Who::Set(set));
+            for (above, end) in row.sets.iter().copied().chain(row.kind().map(|kind| (kind, NEVER))) {
+                put_in(sets, &mut i, above, until.min(end))
             }
         }
     }
@@ -387,7 +361,7 @@ impl Side<'_> {
     pub fn asked(&self, w: Word, at: &[u8]) -> Asking {
         self.asked_for(&[w], at)
     }
-    fn asked_for(&self, words: &[Word], at: &[u8]) -> Asking {
+    pub(crate) fn asked_for(&self, words: &[Word], at: &[u8]) -> Asking {
         let mut all = Asking { own: 0, rules: Vec::new(), heads: Vec::new() };
         for place in way(at) {
             for rule in self.rules(&place).iter() {
@@ -433,13 +407,13 @@ impl Side<'_> {
     #[allow(clippy::too_many_arguments)] // all that is asked of somebody
     pub fn may_by(&self, r: &Reach, w: Word, acts: &[Word], at: &[u8], g: &Given, now: i64, by: Use) -> (i64, Vec<Id>) {
         let words = core::iter::once(w).chain(acts.iter().copied()).collect();
-        let found = self.find(r, &Question { words, by, ..Question::of(w, at, now) }, g, now);
+        let found = self.find(r, &Question { words, by, ..Question::of(w, at, now) }, g);
         (found.until, found.asks.into_iter().map(|s| s.id).collect())
     }
     /// What a rule decides is a power of its own beside those that somebody has: its words, at its place, without end. It adds nothing to theirs, and has to
     /// pass what is asked as any other. If nothing is enough, each rule that could agree is tried as if it had: those at `g.from` first, then the lowest,
-    /// then by id. So the answer is the same on all devices. A rule that asks for one who has a word is met by whoever acts and has it at `now` (`voters::uses`), unless it is only to be proposed.
-    pub fn find(&self, r: &Reach, q: &Question, g: &Given, now: i64) -> Found {
+    /// then by id. So the answer is the same on all devices.
+    pub fn find(&self, r: &Reach, q: &Question, g: &Given) -> Found {
         let words: Vec<Word> = q.words.iter().chain(&q.also).copied().collect();
         let mut asking = self.asked_for(&words, q.at);
         asking.rules.retain(|(_, rule)| !q.but.contains(&rule.id));
@@ -448,14 +422,11 @@ impl Side<'_> {
                 asking.rules.push((place.to_vec(), rule.clone()))
             }
         }
-        let agreed = g.met;
-        let met = if g.proposed { g.met.to_vec() } else { with_used(self, r, &asking, g.met, now) };
-        let g = &Given { met: &met, from: g.from, proposed: g.proposed };
         // Each way to have it, in the order in which one is used: until when, the rules that have to agree to it yet, and by which powers
         let mut lines: Vec<Chain> = Vec::new();
         for (i, word) in q.words.iter().enumerate() {
             let s = Sought { but: q.apps, named: i > 0, laws: matches!(q.by, Use::Give(_) | Use::Line(_) | Use::PassOn(_)), only: q.only, ..Sought::of(*word, q.at) };
-            lines.extend(self.lines(r, &s).into_iter().filter(|c| q.takes(c)))
+            lines.extend(self.lines(r, &s).into_iter().filter(|c| q.takes(c) && !(matches!(q.by, Use::Give(_)) && self.goes_no_further(*word, q.at, c))))
         }
         by_rank(&mut lines);
         let mut ways: Vec<Found> =
@@ -464,13 +435,13 @@ impl Side<'_> {
         for (place, rule) in asking.rules.iter().filter(|(place, rule)| decides(place, rule)) {
             let (mut met, new) = (g.met.to_vec(), !g.met.contains(&rule.id));
             met.push(rule.id);
-            if let Some(mut asks) = asking.needs(depth(place), rule.about(GOVERN), &Given { met: &met, from: g.from, proposed: g.proposed }) {
+            if let Some(mut asks) = asking.needs(depth(place), rule.about(GOVERN), &Given { met: &met, from: g.from }) {
                 if new {
                     asks.insert(Seat::of(place, rule));
                 }
                 let decided = Found { until: NEVER, asks, links: Vec::new() };
                 // What enough have agreed to is done by that, and by no power of whoever brings it
-                if agreed.contains(&rule.id) { ways.insert(0, decided) } else { ways.push(decided) }
+                if g.met.contains(&rule.id) { ways.insert(0, decided) } else { ways.push(decided) }
             }
         }
         let sure = ways.iter().filter(|w| w.asks.is_empty()).map(|w| w.until).max().unwrap_or(NOT_HELD);
@@ -485,6 +456,10 @@ impl Side<'_> {
         // The one that takes the fewest others, and then the one that holds longest
         let best = ways.into_iter().min_by(|a, b| (a.asks.len(), Reverse(a.until), &a.asks).cmp(&(b.asks.len(), Reverse(b.until), &b.asks)));
         best.map_or_else(|| here(Vec::new()), |w| Found { until: NOT_HELD, ..w })
+    }
+    /// Whether a program lets its word be lent once, and that loan is on the line: a gift would begin a new one.
+    pub(crate) fn goes_no_further(&self, w: Word, at: &[u8], c: &Chain) -> bool {
+        c.line.loans > 0 && self.lend(w, at) == grants::Lend::Once
     }
     /// By which lines somebody may do something there at a time, in the order in which they are used. `only`: for whom those with conditions count.
     pub fn via(&self, r: &Reach, w: Word, at: &[u8], now: i64, only: Narrowed) -> Vec<Chain> {
@@ -512,11 +487,15 @@ impl Reach {
 /// Whether the log names somebody with this row: they were given `read` somewhere, and all of it, themselves or in a set that doesn't take in everybody.
 pub fn named(side: &Side, row: &Row, at: i64) -> bool {
     row.may.iter().filter_map(|id| side.power(id)).any(|p| p.given() && p.only.is_empty() && p.gives(READ) && p.until >= at)
-        || row.sets.iter().any(|(s, u)| *u >= at && *s > INVITED && reads(side, *s, at))
+        || row.sets.iter().any(|(s, u)| *u >= at && *s >= FIRST_SET && reads(side, *s, at))
 }
-/// Whether a set was given `read` somewhere, and not by a set that takes in everybody.
-pub fn reads(side: &Side, set: u32, at: i64) -> bool {
-    side.reach(&Who::Set(set)).has.iter().any(|h| h.power.given() && h.power.only.is_empty() && h.power.gives(READ) && h.until >= at && !is_everybodys(h.via))
+/// Whether a set was given `read` somewhere.
+fn reads(side: &Side, set: u32, at: i64) -> bool {
+    side.reach(&Who::Set(set)).has.iter().any(|h| is_read(side, h, at))
+}
+/// Whether this is `read` that somebody was given, and not by a set that takes in everybody.
+pub fn is_read(side: &Side, h: &Has, at: i64) -> bool {
+    h.power.given() && h.power.only.is_empty() && h.power.gives(READ) && h.until >= at && !is_everybodys(side, h.via)
 }
 /// Every place from which on somebody has a word, until when they have it there, and where the first power of that line was given. What is lent is theirs from the lowest
 /// place on its line on, be that the loan's or one of whoever lent. What the owner of a topic has is found at the topic alone. `only`: for whom lines with conditions count.

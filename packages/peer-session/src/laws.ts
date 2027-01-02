@@ -20,14 +20,15 @@
  * `L + 1` enrolled checkers can convict any false `shown` record permanently; conviction of a source law or lemma
  * transitively invalidates any `by: 'lemma'` record resting on it unless `(program, law)` was shown directly.
  */
-import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
+import type { Who } from '@chronolog/authority'
+import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 
 /** Canonical format tag for a CAS-stored `LawChecker` specification (addressed by `Law.checker`). */
 export const LAW_CHECKER_FORMAT = 'chronolog/law-checker/1' as const
 
-/** Maximum enrolled proof checkers in one log's law policy. */
+/** So many claims or refutations one entry has at most. */
 export const MAX_LAW_CHECKERS = 64
 /** Maximum length of a conviction reason string, in characters. */
 export const MAX_LAW_REASON_BYTES = 256
@@ -43,7 +44,6 @@ export const MAX_LAW_ARG_BYTES = 512
 export const MAX_BIND_LAWS = 16
 
 const HEX32 = /^[0-9a-f]{64}$/u
-const HEX_KEY = /^[0-9a-f]{3904}$/u
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** One pinned WASI checker step inside a `LawChecker`. */
@@ -90,13 +90,14 @@ export interface Law {
 /** Enrolled proof checkers and liar bound `L`: `L + 1` distinct checkers must claim or convict. */
 export interface LawPolicy {
   readonly liars: number
-  /** Strictly sorted ML-DSA-65 public keys (1952 bytes each, hex). */
-  readonly checkers: readonly KeyHex[]
+  /** Whoever checks: a group (`grp:<name>`), or one person or key. Each person in it is one of them, whichever of their keys says it. */
+  readonly checkers: Who
 }
 
 /** One enrolled checker's phase-2 signed reveal for `law_show` (`by: 'claims'`). */
 export interface LawClaim {
-  readonly checker: PrincipalId
+  /** Their whole key: the log knows who it is by its id, and checks the signature with this. */
+  readonly checker: KeyHex
   readonly signatureHex: string
 }
 
@@ -312,23 +313,23 @@ export function lawRefuteMessage(
 /** Sign one enrolled checker's phase-2 `LawClaim`. */
 export function signLawClaim(
   logId: string,
-  checker: { readonly id: PrincipalId; readonly signingSeed: Uint8Array },
+  checker: { readonly publicKeyHex: string; readonly signingSeed: Uint8Array },
   params: { readonly law: string; readonly program: string; readonly proof: string; readonly marks: string; readonly output?: string | null },
 ): LawClaim {
   const msg = lawClaimMessage(logId, params.law, params.program, params.proof, params.marks, params.output ?? null)
-  return { checker: checker.id, signatureHex: bytesToHex(signMLDSA65Sync(checker.signingSeed, msg)) }
+  return { checker: checker.publicKeyHex as KeyHex, signatureHex: bytesToHex(signMLDSA65Sync(checker.signingSeed, msg)) }
 }
 
-/** Co-sign a `law_convict` refutation by `L + 1` enrolled checkers (sorted by principal id). */
+/** Co-sign a `law_convict` refutation by `L + 1` enrolled checkers (sorted by their keys). */
 export function signLawRefutation(
   logId: string,
-  refuters: readonly { readonly id: PrincipalId; readonly signingSeed: Uint8Array }[],
+  refuters: readonly { readonly publicKeyHex: string; readonly signingSeed: Uint8Array }[],
   params: { readonly law: string; readonly program: string; readonly proof: string; readonly reason: string },
-): { readonly refuters: readonly PrincipalId[]; readonly signatures: readonly string[] } {
-  const sorted = [...refuters].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+): { readonly refuters: readonly KeyHex[]; readonly signatures: readonly string[] } {
+  const sorted = [...refuters].sort((a, b) => (a.publicKeyHex < b.publicKeyHex ? -1 : a.publicKeyHex > b.publicKeyHex ? 1 : 0))
   const msg = lawRefuteMessage(logId, params.law, params.program, params.proof, params.reason)
   return {
-    refuters: sorted.map(r => r.id),
+    refuters: sorted.map(r => r.publicKeyHex as KeyHex),
     signatures: sorted.map(r => bytesToHex(signMLDSA65Sync(r.signingSeed, msg))),
   }
 }
@@ -369,28 +370,6 @@ export function verifyLawRefutation(
     throwHostFault(error)
     return false
   }
-}
-
-/** Map each enrolled checker's `PrincipalId` to its ML-DSA-65 public key hex. */
-export function lawCheckersMap(policy: LawPolicy): ReadonlyMap<PrincipalId, KeyHex> {
-  const out = new Map<PrincipalId, KeyHex>()
-  for (const keyHex of policy.checkers) out.set(principalOf(keyHex), keyHex)
-  return out
-}
-
-/** Validate and normalize a `LawPolicy`, or return `null` when malformed. */
-export function parseLawPolicy(raw: unknown): LawPolicy | null {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const r = raw as Record<string, unknown>
-  if (Object.keys(r).some(k => k !== 'liars' && k !== 'checkers')) return null
-  const liars = r['liars'], checkers = r['checkers']
-  if (typeof liars !== 'number' || !Number.isSafeInteger(liars) || liars < 0) return null
-  if (!Array.isArray(checkers) || checkers.length === 0 || checkers.length > MAX_LAW_CHECKERS) return null
-  if (!checkers.every((k): k is KeyHex => typeof k === 'string' && HEX_KEY.test(k))) return null
-  const sorted = [...checkers].sort()
-  if (sorted.some((k, i) => i > 0 && sorted[i - 1] === k)) return null
-  if (liars + 1 > sorted.length) return null
-  return { liars, checkers: sorted }
 }
 
 /**

@@ -2,9 +2,9 @@ import type { LogDraft, LogDraftOptions, LogDraftsApi, LogDraftText } from './lo
 import { errorDetails, SessionError } from './operation-error.js'
 import { otherBuild } from './port-protocol.js'
 import { ROOT_TOPIC, setOwn, type StepName } from '@chronolog/canonical'
-import { PAGE } from '@chronolog/authority'
+import { accountSubject, PAGE } from '@chronolog/authority'
 import type { WhoMay } from '@chronolog/kernel'
-import { rightsBehind } from './asked-right.js'
+import { rightsBehind, subjectOf } from './asked-right.js'
 import { targetOf, targetOfName } from './authority-acts.js'
 import type { AuthorityAt } from './log-authority-view.js'
 import { wordsKnown } from './authority-rights.js'
@@ -88,14 +88,18 @@ function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Re
   return out
 }
 
-/** What a client learns beforehand of `whoMay`: of `self` at each of `topics` and wherever a power or a rule is, of the others on the page. */
-function wireRights(self: string, { whoMay, at: { registers } }: { readonly whoMay: WhoMay; readonly at: AuthorityAt }, topics: readonly string[]): WireRights {
+/** What a client learns beforehand of who may what: of `self` at each of `topics` and wherever a power or a rule is, of all others whom the log knows on the page. */
+function wireRights(self: string, { may, at: { registers } }: { readonly may: Pick<WhoMay, 'words'>; readonly at: AuthorityAt }, topics: readonly string[]): WireRights {
   const mine: Record<string, readonly string[]> = {}, page: Record<string, readonly string[]> = {}
-  for (const at of new Set([PAGE, ...topics.map(targetOfName), ...[...[...registers.powers.values()].map(({ at }) => at), ...registers.ruleAt.keys()].flatMap(place => targetOf(place) ?? [])])) setOwn(mine, at, whoMay.words(self, at))
+  for (const at of new Set([PAGE, ...topics.map(targetOfName), ...[...[...registers.powers.values()].map(({ at }) => at), ...registers.ruleAt.keys()].flatMap(place => targetOf(place) ?? [])])) setOwn(mine, at, may.words(subjectOf(self), at))
   for (const who of registers.devices.keys()) {
-    const words = whoMay.words(who, PAGE)
-    if (words.length > 0) setOwn(page, who, words)
+    const words = may.words(subjectOf(who), PAGE)
+    if (words.length > 0) setOwn(page, subjectOf(who), words)
   }
+  // Of everybody else also that they have nothing: of whom nothing stands here the client knows nothing
+  const { groupMembers, agents, accounts, powerOf } = registers
+  const others = [...[...accounts.values(), ...agents.keys()].map(accountSubject), ...powerOf.keys(), ...[...groupMembers.values()].flatMap(m => [m.group, m.member])]
+  for (const who of new Set(others)) if (!who.startsWith('pid:')) setOwn(page, who, may.words(who, PAGE))
   return { mine, page, declared: [...wordsKnown(registers)] }
 }
 
@@ -327,7 +331,7 @@ export function serveLogApplication(
   const currentRights = (): WireRights | null => {
     const view = session.session.authority, topics = session.session.topicNames()
     sentFor = { version: view?.version ?? null, topics }
-    return view === null ? null : wireRights(session.id, { whoMay: view.whoMay(Number.MAX_SAFE_INTEGER), at: view.latest() }, topics)
+    return view === null ? null : wireRights(session.id, { may: view.named(view.latest(), session.session.nowMs()), at: view.latest() }, topics)
   }
   const rightsIfChanged = (): { readonly rights?: WireRights | null } => {
     const topics = session.session.topicNames()

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { authorId, bytesToHex, hexToBytes, KEY_SCHEME, NO_STEP, principalOf, utf8 } from '@chronolog/canonical'
 import { decodeEntry, voteParts } from '@chronolog/kernel'
 import { computeCasHash, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
-import { ANYONE, UNNAMED, type Power } from '@chronolog/authority'
+import { ACCOUNTS, ANYONE, type Power } from '@chronolog/authority'
 import { handIn, written } from './entries.fixture.js'
 import { votesDomain } from './entry-log.js'
 import { signVote } from './own-votes.js'
@@ -28,7 +28,7 @@ async function page(options: { readonly powers?: readonly Power[]; readonly open
   const key = generateEpochKey()
   const [owner, ben, helper] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(service, {
-    creator: owner, creatorAccountId: 'acct:ada-lovelace', trustedIssuers: [service.identity.publicKeyHex], powers: options.powers ?? [{ who: UNNAMED, may: ['role:writer'], at: '/' }],
+    creator: owner, creatorAccountId: 'acct:ada-lovelace', trustedIssuers: [service.identity.publicKeyHex], powers: options.powers ?? [{ who: ACCOUNTS, may: ['role:writer'], at: '/' }],
     settings: { [DOMAIN]: { readers: { group: GROUP } }, ...(options.open !== undefined ? { [options.open]: { readers: 'public' as const } } : {}) },
     initialGroups: [groupEpoch(GROUP, key)],
   })
@@ -112,7 +112,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     putCertificates: host => host.putCertificates(logId, domain, [{} as never]),
     takeOffers: host => host.takeOffers(logId, req('take_offers', { domain, listener: who.id })),
     submitEntries: host => host.submitEntries(logId, { domain, items: [note] }),
-    submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/' }]) }, { domain, ...note }] }),
+    submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'power', who: ACCOUNTS, may: ['role:reader'], at: '/' }]) }, { domain, ...note }] }),
     compareCopies: host => host.compareCopies(logId, { [domain]: { v: 1, ranges: [] } }, reader()),
     entriesNamed: host => host.entriesNamed(logId, domain, ['a'.repeat(64)], reader()),
     genesisOf: host => host.genesisOf(logId, { reader: req('read', null) }),

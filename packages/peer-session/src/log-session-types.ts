@@ -23,7 +23,7 @@ import type { BytesStore } from '@chronolog/records'
 import type { GenesisSigners } from './authority-signers.js'
 import type { Power, RowId } from '@chronolog/authority'
 import type { AuthorityRegisters, BindRegister, AuthorityRejection } from './authority-registers.js'
-import type { AuthorityAssertion, JoinAttestation } from './authority-statements.js'
+import type { AuthorityAssertion, GenesisGroup, JoinAttestation } from './authority-statements.js'
 import type { SignedHostRequest } from './authority-fold.js'
 import type { StateRef } from './domain-tree.js'
 import type { ResultNode } from './log-result-nodes.js'
@@ -184,6 +184,8 @@ export interface DomainLogGenesis {
    * Each entry seeds a `'builtin'` registry entry at genesis until a `registry_entry` replaces it.
    */
   readonly builtins: Readonly<Record<string, string>>
+  /** The groups it starts with (`AuthorityGenesis.groups`). */
+  readonly groups: readonly GenesisGroup[]
   /** The powers it starts with, the creator's first (`AuthorityGenesis.powers`). */
   readonly powers: readonly Power[]
   /** Whose keys change who signs for the log, and who counts the days (docs/AUTHORITY_MODEL.md §2.11). */
@@ -218,9 +220,12 @@ export interface CreateDomainLogOptions {
   readonly builtins?: Readonly<Record<string, string>>
   /** Whole keys of the services that say whose a key is: each gets `vouch` at `/` by a power of the genesis. */
   readonly trustedIssuers?: readonly string[]
+  /** The groups it starts with, besides `grp:accounts` of whoever signs in (`ACCOUNTS`), unless one of these has that name. */
+  readonly groups?: readonly GenesisGroup[]
   /**
-   * The powers it starts with, besides the creator's own, which the builder puts first, and those of `trustedIssuers` (default: `role:writer` for `@unnamed`, every account
-   * that these attest). An open page has one for `@anyone` (`openPowers`), a page by invitation only none (`[]`).
+   * The powers it starts with, besides the creator's own, which the builder puts first, and those of `trustedIssuers` (default: on a page whose root anybody reads,
+   * `role:writer` for `grp:accounts`, every account that these attest. Where `settings['/'].readers` is a key group: none, so a sign-in alone lets nobody in). Whoever is let in on
+   * purpose has what that act gives (`app.admit`, `app.createInvite`, `app.answerJoin`: `role:admin` unless they say less). An open page has one for `@anyone` (`openPowers`).
    */
   readonly powers?: readonly Power[]
   readonly maxAttestationSkewMs?: number

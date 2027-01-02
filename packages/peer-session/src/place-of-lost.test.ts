@@ -86,7 +86,7 @@ it('gives what the lost phone had by name there only by somebody who may give th
 
 it('where administrators are made by several, it takes them all', async () => {
   const { page, ann, phone, anew, a, b, n, way, stands } = await lost('admin')
-  await says(page.owner, ruleStatement({ at: '/', may: ['admit'], ways: [agree({ of: ['has:admit'], need: 2 })] }))
+  await says(page.owner, ...[page.owner.id, ann.id].map(id => ({ relation: 'group_member', at: '/', group: 'grp:deciders', member: `pid:${id}` }) as const), ruleStatement({ at: '/', may: ['admit'], ways: [agree({ of: 'grp:deciders', need: 2 })] }))
   await way(anew, n)
   await a.sync()
   expect(a.approvalByProposal(anew.id)).toMatchObject({ accountId: null, threshold: 2 })

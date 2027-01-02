@@ -6,7 +6,7 @@
  * One table does both ways, so that whatever is written can be read.
  */
 import {
-  areSignerChanges, fromOf, GUEST, isFullName, isPlace, isSignersWord, isSomebody, MAX_LOANS, MAX_MADE, MAX_ONLY_LENGTH, MAX_ONLY_VALUES, MAX_POWER_LAWS, MAX_POWER_ONLY, MAX_POWER_WORDS, MAX_USES_MS, MIN_USES_MS, nameAt, powerProblem, readRule, ROLE_NAME, SOURCE_NAME,
+  areSignerChanges, GUEST, isFilled, isFullName, isPlace, isSignersWord, isSomebody, MAX_LOANS, MAX_MADE, MAX_ONLY_LENGTH, MAX_ONLY_VALUES, MAX_POWER_LAWS, MAX_POWER_ONLY, MAX_POWER_WORDS, MAX_USES_MS, MIN_USES_MS, nameAt, powerProblem, readRule, ROLE_NAME, SOURCE_NAME,
   subjectKind, wordsProblem, type Condition, type EndRow, type May, type Narrowing, type Place, type Power, type PowerIn, type RowId, type Rule, type Says, type Uses,
 } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type KeyHex, type PrincipalId, type StepName } from '@chronolog/canonical'
@@ -211,7 +211,9 @@ const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[ -~]{0,200})?$/i
 const isReleasePath = (path: string): boolean => path.length >= 1 && path.length <= 512 && !path.startsWith('/') && !path.includes('\\')
   && [...path].every(c => c.charCodeAt(0) >= 0x20) && path.split('/').every(part => part !== '.' && part !== '..' && part !== '')
 const validRecoveryLabel = (v: string): boolean => v.length >= 1 && v.length <= 64 && [...v].every(c => c.charCodeAt(0) >= 0x20 && c.charCodeAt(0) !== 0x7f)
-const IN_GROUPS: ReadonlySet<string> = new Set(['device', 'account', 'group', 'org', 'keyring'])
+/** A group of a statement's own place. */
+const shortGroup = must('group', matching(v => subjectKind(v) === 'group' && !v.includes('@')))
+const IN_GROUPS: ReadonlySet<string> = new Set(['device', 'account', 'group'])
 
 const module = matching(v => MODULE_REF.test(v))
 const account = text(256)
@@ -358,8 +360,9 @@ const TABLE: { readonly [R in Relation]: Kind<FieldsOf<Of<R>>> } = {
   rekey: record({ id: must('id', account), key: orNull('key', record<AgentKey>({ keyHex: must('key', wholeKeyHex), signatureHex: must('signature', bytes(3309)) })) }),
   revoke_device: record({ principalHex: must('key', key) }),
   revoke_keyring: record({ principalHex: must('key', key), keeps: must('keeps', set(hash, MAX_KEYRING_KEEPS)) }),
+  group: record({ at: must('at', place), group: shortGroup, filled: must('filled', of(isFilled)) }),
   group_member: record({
-    at: must('at', place), group: must('group', matching(v => subjectKind(v) === 'group' && fromOf(v) === null && !v.includes('@'))), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))),
+    at: must('at', place), group: shortGroup, member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))),
     until: may('until', time), remove: may('remove', isTrue),
   }, m => m.member !== m.group && m.member !== nameAt(m.group, m.at) && (m.remove === undefined || m.until === undefined)),
   join: record({ attestation: may('attestation', record<JoinAttestation & { readonly accountId: string }>({ accountId: must('account', account), ...attestation }, a => a.agent === undefined || a.inviteId === undefined)) }),
@@ -451,9 +454,8 @@ const TABLE: { readonly [R in Relation]: Kind<FieldsOf<Of<R>>> } = {
   law_policy: record({
     at: must('at', place),
     policy: orNull('policy', record<LawPolicy>({
-      liars: must('liars', count(0, MAX_LAW_CHECKERS - 1)),
-      checkers: must('checkers', set(wholeKeyHex, MAX_LAW_CHECKERS, 1)),
-    }, p => p.liars + 1 <= p.checkers.length)),
+      liars: must('liars', count(0, MAX_LAW_CHECKERS - 1)), checkers: must('checkers', subject(who => isSomebody(who) || subjectKind(who) === 'group')),
+    })),
   }),
   law_commit: record({
     at: must('at', place),
@@ -469,7 +471,7 @@ const TABLE: { readonly [R in Relation]: Kind<FieldsOf<Of<R>>> } = {
     from: may('from', hash),
     output: may('output', hash),
     marks: may('marks', hash),
-    claims: may('claims', list(record<LawClaim>({ checker: must('checker', keyId), signatureHex: must('signature', bytes(3309)) }), 1, MAX_LAW_CHECKERS)),
+    claims: may('claims', list(record<LawClaim>({ checker: must('checker', wholeKeyHex), signatureHex: must('signature', bytes(3309)) }), 1, MAX_LAW_CHECKERS)),
     lawSpec: may('lawSpec', record<Law>({
       checker: must('checker', hash),
       asks: must('asks', list(text(MAX_LAW_ASK_BYTES, 0), 2, 2) as unknown as Kind<readonly [string, string]>),
@@ -498,7 +500,7 @@ const TABLE: { readonly [R in Relation]: Kind<FieldsOf<Of<R>>> } = {
     law: must('law', hash),
     proof: must('proof', hash),
     reason: must('reason', text(MAX_LAW_REASON_BYTES, 1)),
-    refuters: must('refuters', set(keyId, MAX_LAW_CHECKERS, 1)),
+    refuters: must('refuters', set(wholeKeyHex, MAX_LAW_CHECKERS, 1)),
     signatures: must('signatures', list(bytes(3309), 1, MAX_LAW_CHECKERS)),
   }, a => a.refuters.length === a.signatures.length),
 }

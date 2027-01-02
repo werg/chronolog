@@ -97,6 +97,7 @@ others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, 
 | `rights`, `words` | The hashes of the program of rights and of the standard roles it starts with |
 | `interpreter` | The hash of the interpreter of its JavaScript reducers ([Domains](SOVEREIGN_DOMAINS.md) §4) |
 | `builtins` | The builtin modules it starts with, by name |
+| `groups` | The groups it starts with, each with what fills it or the people in it ([groups](POWERS.md#25-groups)) |
 | `powers` | The powers it starts with, the founder's first ([powers](AUTHORITY_MODEL.md#25-powers)) |
 | `signers` | Whose keys change who signs, and who counts the days |
 | `start` | The hash of the lists of signers that follow from the genesis, so that whoever is shown one of them elsewhere needs this part alone ([Going by another log](SHOWN.md)) |
@@ -658,13 +659,14 @@ enters it in the authority first.
 |---|---|
 | `power` | `who`, `may`, `at`, `until?`, `except?`, `lends?`, `laws?`, `only?` [{ `of`, `any` }], `endsWithPerson?`, `from?` (a power's id or `"me"`), `tied?`, `instead?` ([powers](AUTHORITY_MODEL.md#25-powers)) |
 | `words` | `at`, `name`, `may?` (*none*: the role goes) |
-| `rule` | `at` (a place: `/`, a topic, `games/*`, `keys <group>`, `branch <name>`), `may` (words and acts), `to?`, `ways`, `fixed?` (`true`), `instead?` (the id of a rule). A way is `"above"`, `"here"`, `"named"` or { `agree`: { `of`, `need`, … } } ([rules](AUTHORITY_MODEL.md#27-rules)). No `ways`: nobody may |
+| `rule` | `at` (a place: `/`, a topic, `games/*`, `keys <group>`, `branch <name>`), `may` (words and acts), `to?`, `ways`, `fixed?` (`true`), `instead?` (the id of a rule). A way is `"above"`, `"here"`, `"named"` or { `agree`: { `of`, `need`, … } }, and each of `of`, `stop` and `fallback` is one name ([rules](AUTHORITY_MODEL.md#27-rules)). No `ways`: nobody may |
 | `end` | `id` (of a power, a rule or an invitation), or `madeBy` and `since` |
 | `admit` | `key`, `at`, `hostKey?` (whole), `as?`: { `account` }, { `keyring` (its scope), `hostHeld?` (`false`) } or { `device`: `true` } |
 | `agent` | `id`, `person?` (*none*: nobody answers for it), `at`, `page?` |
 | `rekey` | `id`, `key?` { `key` (whole), `signature` } (*none*: it rests) |
 | `revoke_device`, `cancel_recovery`, `recover` | `key` |
 | `revoke_keyring` | `key`, `keeps` (entry ids) |
+| `group` | `at`, `group`, `filled`: `"by hand"`, { `signIn`: `true`, `org?` }, { `log`, `audience` } or { `link` } ([groups](POWERS.md#25-groups)) |
 | `group_member` | `at`, `group`, `who`, `until?` or `remove?` |
 | `join` | `attestation?`: { `account`, `issuer` (whole), `from`, `until`, `signature`, `groups?`, `invite?`, `agent?` { `page?`, `lends` } } |
 | `answer_join` | `key`, `yes`, `gives?` (powers for `@guest`) |
@@ -675,7 +677,10 @@ enters it in the authority first.
 | `audience` | `at`, `name`, `may?` (*none*: it goes) |
 | `signers_rule` | `rule?` { `need`, `by`, `waitMs` } (*none*: none is decided) |
 | `history_retention` | `at`, `retention?` (*none*: what stands above counts) |
-| `law_policy` | `at`, `policy?` { `liars`, `checkers` } (*none*: what stands above counts) |
+| `law_policy` | `at`, `policy?` { `liars`, `checkers` (one name) } (*none*: what stands above counts) |
+| `law_commit` | `at`, `program`, `law`, `commitment` |
+| `law_show` | `at`, `program`, `law`, `by` (`"proof"`, `"claims"`, `"lemma"`), `from?`, `output?`, `marks?`, `claims?` [{ `checker` (whole), `signature` }], ascending by key, `lawSpec?`, `bound?` |
+| `law_convict` | `at`, `program`, `law`, `proof`, `reason`, `refuters` (whole keys, ascending), `signatures` |
 | `guardians` | `guardians?` (*none*: unset) |
 | `hosts` | `hosts?`: 1 to 8 of [address, `"all"`, key] or [address, `"content"`], one of them with `"all"` (*none*: only the host it was opened at) |
 | `signers_ask` | `changes`, `step` { `number`, `hash` } |

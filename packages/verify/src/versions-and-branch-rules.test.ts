@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
@@ -70,7 +71,8 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
 
   it('a branch, its default one too, is never read or given to somebody who has no `read` there', () => {
     const names = ['main', 'next', 'own'] as const, who = { keys: ['aa'.repeat(32)], accountId: 'acc', linkId: 'l1', inviteIds: ['11'.repeat(16)] }
-    const subjects = [`pid:${who.keys[0]!}`, 'acct:acc', 'link:l1', '@anyone', `pid:${'bb'.repeat(32)}`, 'acct:other']
+    // A link by what it is: no name says one
+    const subjects = [`pid:${who.keys[0]!}`, 'acct:acc', { link: 'l1' }, '@anyone', `pid:${'bb'.repeat(32)}`, 'acct:other']
     let none = 0, other = 0
     fc.assert(fc.property(
       fc.array(fc.tuple(fc.constantFrom(...subjects), fc.constantFrom(...names)), { maxLength: 6 }),
@@ -78,8 +80,8 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
       fc.boolean(),
       (given, routes, unknown) => {
         const state: BranchStateLike = { defaultBranch: 'main', branches: { main: {}, next: {}, own: {} }, routes: Object.fromEntries(routes) }
-        const reader: BranchReader | null = unknown ? null : who, reads: BranchReads = (subject, branch) => given.some(([to, at]) => to === subject && at === branch)
-        const readable = names.filter(name => given.some(([to, at]) => at === name && (unknown ? ['@anyone'] : subjects.slice(0, 4)).includes(to)))
+        const reader: BranchReader | null = unknown ? null : who, reads: BranchReads = (subject, branch) => given.some(([to, at]) => isDeepStrictEqual(to, subject) && at === branch)
+        const readable = names.filter(name => given.some(([to, at]) => at === name && (unknown ? to === '@anyone' : subjects.indexOf(to) < 4)))
         for (const name of names) expect(mayReadBranch(state, name, reader, reads)).toBe(readable.includes(name))
         const got = resolveBranch(state, reader, reads)
         expect(got.readable).toEqual(readable)

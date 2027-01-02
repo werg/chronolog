@@ -22,12 +22,6 @@ pub const KEYS: u8 = 7;
 /// What was lent by a power: `FROM`, its id (32), the id of the loan. And by somebody with all that they have: `FROM`, the key of their row without its table (33),
 /// the id of the loan.
 pub const FROM: u8 = 10;
-/// Where a voice is counted: `VOICES`, this, a set (4), and the place of a rule that counts who is in it.
-pub const IN_SET: u8 = 4;
-/// `VOICES`, this, a word (4), a place, 0, and the place of a rule that counts whoever was given the word at the first place. That is each place from the
-/// rule up to `/`, or the rule's alone if a rule there is about `govern`: then nobody further up has a voice in it. So whoever is given something high up
-/// finds the rules that this is a voice in, however many places below govern themselves. A word of an app stands under `EVERY` too, for whoever is given `*`.
-const BY_WORD: u8 = 5;
 
 fn key(table: u8, group: &[u8], zero: bool, name: &[u8]) -> Vec<u8> {
     let mut k = alloc::vec![table];
@@ -57,12 +51,7 @@ fn given_as(place: &[u8], w: Word) -> Vec<u8> {
 fn sides(who: &Who, row: &Row) -> Set<Vec<u8>> {
     let name = &who.key()[1..];
     let mut all = list(row.sets.iter().map(|(s, _)| key(IN, &s.to_le_bytes(), false, name)));
-    // All organizations, and all invitations, for the rules about every one of them
-    for (kind, set) in [(ORG, ORGS), (INVITATION, INVITED)] {
-        if row.flags & kind != 0 {
-            all.push(key(IN, &set.to_le_bytes(), false, name))
-        }
-    }
+    all.extend(row.kind().filter(|_| matches!(who, Who::Set(_))).map(|set| key(IN, &set.to_le_bytes(), false, name)));
     if let Some(person) = &row.whose {
         all.push(key(KEYS, person, false, name))
     }
@@ -111,37 +100,16 @@ pub fn power_of(key: &[u8]) -> Option<Id> {
     key.strip_prefix(&[POWER])?.try_into().ok()
 }
 
-/// Where to look for the rules of a place that count people or guard them.
+/// Where to look for the rules of a place that count who is in a set, or guard them: `VOICES`, the set (4), and the place.
 fn heard_at(place: &[u8], rules: &[Rule]) -> Set<Vec<u8>> {
-    let from = if rules.iter().any(|r| r.about(GOVERN)) { vec![place.to_vec()] } else { way(place) };
-    let mut all = Vec::new();
-    for whom in rules.iter().flat_map(|r| &r.ways).flat_map(|w| w.voices()).flatten() {
-        match whom {
-            Whom::Set(set) => {
-                all.push([&in_set(*set)[..], place].concat())
-            }
-            Whom::Word(word) => {
-                for w in [*word].into_iter().chain((*word >= FIRST_APP).then_some(EVERY)) {
-                    all.extend(from.iter().map(|p| [&by_word(w, p)[..], place].concat()))
-                }
-            }
-        }
-    }
-    Set::from(all)
+    Set::from(list(rules.iter().flat_map(|r| &r.ways).flat_map(|w| w.voices()).flatten().map(|set| [&in_set(*set)[..], place].concat())))
 }
 fn in_set(set: u32) -> Vec<u8> {
-    [&[VOICES, IN_SET][..], &set.to_le_bytes()].concat()
-}
-fn by_word(w: Word, place: &[u8]) -> Vec<u8> {
-    [&[VOICES, BY_WORD][..], &w.to_le_bytes(), place, &[0]].concat()
+    key(VOICES, &set.to_le_bytes(), false, &[])
 }
 /// The places of rules that count who is in this set.
 pub fn counting_set(side: &Side, set: u32) -> Vec<Vec<u8>> {
     listed(side, &in_set(set))
-}
-/// The places of rules that may count who was given this word there.
-pub fn counting_word(side: &Side, w: Word, place: &[u8]) -> Vec<Vec<u8>> {
-    listed(side, &by_word(w, place))
 }
 fn listed(side: &Side, group: &[u8]) -> Vec<Vec<u8>> {
     list(side.list(group).iter().map(|k| k[group.len()..].to_vec()))
@@ -251,13 +219,6 @@ fn named_by(powers: &[(Id, alloc::rc::Rc<Power>)]) -> (Vec<u32>, Vec<Who>) {
     }
     (sets, some)
 }
-/// Whoever was given this word at one of these places. To be lent it is another matter.
-pub fn given(side: &Side, w: Word, places: &[Vec<u8>]) -> (Vec<u32>, Vec<Who>) {
-    let mut all = powers_at(side, w, places);
-    all.retain(|(_, p)| p.given());
-    named_by(&all)
-}
-
 /// By what somebody may have a word that was given on the way to a place, and still holds: where that was, whether each power on the line gives `govern` too, and until
 /// when. One with conditions is there as any other: whoever reads them asks the same rules. Each once, whoever it is. It looks at every power there, so only somebody who hasn't got a word themselves makes a change of rules ask.
 pub fn on_the_way(side: &Side, w: Word, place: &[u8], now: i64) -> Set<(Depth, bool, i64)> {
@@ -273,9 +234,19 @@ pub fn on_the_way(side: &Side, w: Word, place: &[u8], now: i64) -> Set<(Depth, b
     Set::from(all)
 }
 
+/// Whether a set takes in everybody, or everybody who signs in.
+pub fn is_everybodys(side: &Side, set: u32) -> bool {
+    set == ANYONE || side.reach(&Who::Set(SIGNED_IN)).sets.iter().any(|s| s.0 == set)
+}
 /// Whether a set takes in whoever fits, and nobody lists them.
-pub fn is_open(set: u32) -> bool {
-    matches!(set, ANYONE | SIGNED_IN | VISITORS | JOINED_HERE | OWNERS)
+pub fn is_open(side: &Side, set: u32) -> bool {
+    matches!(set, MEMBERS | OWNERS) || is_everybodys(side, set)
+}
+/// What is directly in a set of its own accord, without anybody being put there by name: what a sign-in, an invitation or another log says of somebody fills it.
+pub fn filled_by(side: &Side, set: u32) -> Vec<u32> {
+    let group = key(IN, &set.to_le_bytes(), false, &[]);
+    let proof = |n: &u32| *n < FIRST_SET || side.row(&Who::Set(*n)).flags & (ORG | INVITATION | ELSEWHERE) != 0;
+    list(side.list(&group).iter().filter_map(|k| match somebody(&k[group.len()..]) { Who::Set(n) => Some(n), _ => None }).filter(proof))
 }
 /// Whether nobody is in a set, nor may come into it by showing something.
 pub fn empty(side: &Side, set: u32) -> bool {
@@ -284,19 +255,15 @@ pub fn empty(side: &Side, set: u32) -> bool {
         any = true;
         true
     });
-    !any && !sets.iter().any(|n| is_open(*n) || side.row(&Who::Set(*n)).flags & (ORG | INVITATION) != 0)
+    !any && !sets.iter().any(|n| *n < FIRST_SET || side.row(&Who::Set(*n)).flags & (ORG | INVITATION) != 0)
 }
 
-/// Whether these are nobody but keys that a set names one by one. Who says whose a key is makes nobody one of them. By a word or a person, a group, an
-/// organization or a set of everybody they can.
-pub fn keys_alone(side: &Side, whom: &[Whom]) -> bool {
-    whom.iter().all(|w| match w {
-        Whom::Word(_) => false,
-        Whom::Set(n) => {
-            let group = key(IN, &n.to_le_bytes(), false, &[]);
-            let names = side.list(&group);
-            *n > INVITED && side.row(&Who::Set(*n)).flags & ORG == 0 && !names.is_empty() && names.iter().all(|k| matches!(somebody(&k[group.len()..]), Who::Key(_)))
-        }
+/// Whether these are nobody but keys that a set names one by one. Who says whose a key is makes nobody one of them. By a person, a list or a set of everybody they can.
+pub fn keys_alone(side: &Side, sets: &[u32]) -> bool {
+    sets.iter().all(|n| {
+        let group = key(IN, &n.to_le_bytes(), false, &[]);
+        let names = side.list(&group);
+        *n > INVITED && side.row(&Who::Set(*n)).flags & ORG == 0 && !names.is_empty() && names.iter().all(|k| matches!(somebody(&k[group.len()..]), Who::Key(_)))
     })
 }
 
@@ -310,7 +277,7 @@ pub fn untaken(side: &Side, set: u32) -> bool {
     !any && side.row(&Who::Set(set)).flags & INVITATION != 0
 }
 
-/// Who may do something at a place, and until when, by powers that were given or lent: people, keys that act for nobody, agents, and sets that nobody lists. Each
+/// Who may do something at a place, and until when, by powers that were given or lent: people, keys that act for nobody, agents, and lists that nobody is put into by name. Each
 /// key of a person is theirs (`theirs`), as far as `may` says so.
 pub fn holders(side: &Side, w: Word, at: &[u8], now: i64) -> Vec<(Who, i64)> {
     let (asked, mut all) = (side.asked(w, at), Vec::new());
@@ -324,7 +291,9 @@ pub fn holders(side: &Side, w: Word, at: &[u8], now: i64) -> Vec<(Who, i64)> {
         }
         false
     });
-    for n in sets.into_iter().filter(|n| (is_open(*n) && *n != OWNERS) || side.row(&Who::Set(*n)).flags & ORG != 0) {
+    // (what fills a list has no name)
+    let listed = |n: &u32| *n >= FIRST_SET && side.row(&Who::Set(*n)).flags & (ORG | INVITATION | ELSEWHERE) == 0 && (is_everybodys(side, *n) || !filled_by(side, *n).is_empty());
+    for n in sets.into_iter().filter(|n| matches!(*n, ANYONE | MEMBERS) || listed(n)) {
         let until = until(&Who::Set(n));
         if until >= now {
             all.push((Who::Set(n), until))
@@ -339,7 +308,9 @@ pub fn theirs(side: &Side, person: &[u8; 32]) -> Vec<Who> {
 }
 /// Whether anybody governs the page for good, with a key that can.
 fn governed(side: &Side) -> bool {
-    let (sets, some) = given(side, GOVERN, &[ROOT.to_vec()]);
+    let mut all = powers_at(side, GOVERN, &[ROOT.to_vec()]);
+    all.retain(|(_, p)| p.given());
+    let (sets, some) = named_by(&all);
     let mut found = false;
     let good = |who: &Who| governs(&side.reach(who)) == NEVER;
     go_through(side, sets, some, &mut |who| {
@@ -369,7 +340,7 @@ pub fn shuts_out(before: &Side, after: &Side, who: &[Who], now: i64) -> Option<(
     for rule in rules.iter().filter(|r| r.counts() && grants::must_keep_enough(depth(ROOT), r.about(GOVERN))) {
         // (where nobody could before, it shuts nobody out)
         let new = !old.contains(rule);
-        let other = old != rules || keys || seen.iter().any(|(was, is)| moved(rule, ROOT, now, [(before, was), (after, is)]));
+        let other = old != rules || keys || seen.iter().any(|(was, is)| moved(rule, ROOT, now, was, is));
         if other && !can_pass(after, ROOT, rule, now) && (new || can_pass(before, ROOT, rule, now)) {
             return Some((Why::Few, ROOT.to_vec()));
         }

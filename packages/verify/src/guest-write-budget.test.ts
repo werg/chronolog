@@ -122,7 +122,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   const limits = { windowMs: s.windowMs, perKey: s.perKey, perAccount: s.perAccount, perDomain: s.perDomain }
   const opened = await handIn(api, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.ms,
     assertions: [
-      { relation: 'power', who: s.who === 'anyone' ? '@anyone' : '@signed-in', may: ['role:writer'], at: 'book' },
+      { relation: 'power', who: s.who === 'anyone' ? '@anyone' : 'grp:accounts', may: ['role:writer'], at: 'book' },
       { relation: 'settings', topic: '/', limits: { guests: limits } },
     ] }) })
   expect(opened.ok, JSON.stringify(opened)).toBe(true)

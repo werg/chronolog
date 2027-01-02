@@ -2,7 +2,7 @@
  * What would come of a change if somebody made it, tried on the log's authority as it is now. So whoever asks why something is refused is told of no way out that the log would refuse
  * too (`log-application-why.ts`). It loads with the first such question.
  */
-import { isSomebody, type Enough, type Place, type RowId, type Rule, type Who } from '@chronolog/authority'
+import { ANYONE, isSomebody, MEMBERS, OWNER, SIGNERS, type Enough, type Place, type RowId, type Rule, type Who } from '@chronolog/authority'
 import type { PrincipalId } from '@chronolog/canonical'
 import { isAgentAccount, isJoined, seatDevices } from './authority-asked.js'
 import { triedAs } from './authority-fold.js'
@@ -71,7 +71,7 @@ export class Trials {
   name(who: Who): string {
     const { regs } = this, subject = actsAs(this.state, who) ?? who, named = regs.displayNames.get(subject) ?? regs.displayNames.get(who)
     if (named !== undefined) return named
-    return SETS[subject] ?? (subject.startsWith('pid:') ? `the key ${subject.slice(4, 12)}` : subject.startsWith('has:') ? `those with \`${subject.slice(4)}\`` : subject.replace(/^acct:(?:(?:agent|mcp):)?/u, ''))
+    return SETS[subject] ?? (subject.startsWith('pid:') ? `the key ${subject.slice(4, 12)}` : subject.replace(/^acct:(?:(?:agent|mcp):)?/u, ''))
   }
   names(all: readonly Who[], last = 'or'): string {
     const called = [...new Set(all.map(who => this.name(who)))], some = called.slice(0, 3), more = called.length - some.length
@@ -83,13 +83,13 @@ export class Trials {
   }
   #enough({ of, need, waitMs }: Enough): string {
     const many = need === 'signers' ? 'as many as sign for the log' : typeof need === 'number' ? String(need) : `more than ${need.part.join('/')}${need.of === 'voices' ? ' of the voices' : ''}`
-    return `${many} of ${this.names(of, 'and')} ${need === 1 ? 'agrees' : 'agree'}${waitMs === undefined ? '' : `, and then ${lasting(waitMs)} go by`}`
+    return `${many} of ${this.name(of)} ${need === 1 ? 'agrees' : 'agree'}${waitMs === undefined ? '' : `, and then ${lasting(waitMs)} go by`}`
   }
   /** What these rules take, in a sentence without its end. */
   asked(ids: readonly RowId[]): string { return ids.flatMap(id => this.regs.rules.get(id) ?? []).map(rule => `${at(rule.at)} ${this.takes(rule)}`).join('; ') }
 }
 
-const SETS: Readonly<Record<string, string>> = { '@anyone': 'anybody', '@signed-in': 'whoever is signed in', '@unnamed': 'whoever was given nothing by name', '@joined': 'whoever has joined', '@owner': 'the owner of the topic', '@signers': 'who signs for the log' }
+const SETS: Readonly<Record<string, string>> = { [ANYONE]: 'anybody', [MEMBERS]: 'whoever was let in there', [OWNER]: 'the owner of the topic', [SIGNERS]: 'who signs for the log' }
 const WAYS = { here: 'whoever was given it there', above: 'whoever governs above', named: 'whoever was given `read` by name' } as const
 /** `at crm`, or `on the whole log`. */
 export const at = (place: Place): string => (place === '/' ? 'on the whole log' : `at ${place}`)

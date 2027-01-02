@@ -9,7 +9,7 @@ import { asksFor, proposed, type Acting } from './authority-acting.js'
 import { placeOfDomain, settingsAt, targetOf } from './authority-acts.js'
 import { approverKey, isJoined } from './authority-asked.js'
 import {
-  admissionOf, founderPower, latest, MAX_PROPOSAL_TTL_MS, MAX_PROPOSALS, MAX_PROPOSALS_BELOW, MAX_PROPOSALS_PER_ACCOUNT, oldestFirst, proposalIdOf, reject, sameValue,
+  admissionOf, founderPower, latest, MAX_PROPOSAL_TTL_MS, MAX_PROPOSALS, MAX_PROPOSALS_BELOW, MAX_PROPOSALS_PER_ACCOUNT, oldestFirst, proposalIdOf, reject, ruleInFull, sameValue,
   wrongRule, type AuthorityRegisters, type AuthorityRejected, type AuthorityRejection, type ProposalRegister,
 } from './authority-registers.js'
 import type { Said } from './authority-relations.js'
@@ -63,6 +63,8 @@ export interface MadeSince {
   readonly invites: ReadonlySet<RowId>
   /** By `groupMemberKey` and by `admissionKey`. */
   readonly members: ReadonlySet<string>
+  /** What fills groups, by their names (`fills`). */
+  readonly fills: ReadonlySet<string>
   readonly admissions: ReadonlySet<string>
   /** Keys of any kind, those of a loan (`deputies`) too. */
   readonly devices: ReadonlySet<PrincipalId>
@@ -89,6 +91,7 @@ function makersOf(regs: AuthorityRegisters): ReadonlyMap<string, readonly MadeRo
   // Who comes by an invitation signs for it themselves, and what it gives them names it (`Acting.giveGuest`)
   put('invites', regs.invites, id => id)
   put('members', regs.groupMembers)
+  put('fills', regs.fills)
   put('admissions', regs.admissions)
   put('devices', regs.devices, key => key)
   put('devices', regs.deputies, key => key)
@@ -101,7 +104,7 @@ function makersOf(regs: AuthorityRegisters): ReadonlyMap<string, readonly MadeRo
  * All that came about since a time by a power or a key, by whoever had it from there. Programs and settings aren't undone, and stand in their `made` for whoever wants a list.
  */
 export function madeSince(regs: AuthorityRegisters, { madeBy, since }: Extract<EndRow, { readonly madeBy: unknown }>): MadeSince {
-  const out = { powers: new Set<RowId>(), rules: new Set<RowId>(), invites: new Set<RowId>(), members: new Set<string>(), admissions: new Set<string>(), devices: new Set<PrincipalId>(), agents: new Set<string>(), offers: new Set<string>() }
+  const out = { powers: new Set<RowId>(), rules: new Set<RowId>(), invites: new Set<RowId>(), members: new Set<string>(), fills: new Set<string>(), admissions: new Set<string>(), devices: new Set<PrincipalId>(), agents: new Set<string>(), offers: new Set<string>() }
   // Powers, invitations and keys by which something was made that goes: an id of one is never that of another
   const index = makersOf(regs), makers: string[] = [madeBy]
   for (const maker of makers) for (const { into, key, atMs, makes } of index.get(maker) ?? []) {
@@ -134,6 +137,8 @@ function endMade(act: Acting, a: Extract<EndRow, { readonly madeBy: unknown }>):
     const row = next.groupMembers.get(key)
     if (row !== undefined && governs(placeOfNamed(fromOf(row.group)?.source ?? row.group).at)) did(next.groupMembers.delete(key))
   }
+  // (and then nobody is in it until somebody puts them there)
+  for (const group of made.fills) if (governs(placeOfNamed(group).at)) did(next.fills.delete(group))
   // An agent is where it was let in, and goes where its author governs all of that. So does the question who is to answer for it: a yes to that would still hand it over
   const governsAgent = (account: string): boolean => { const places = act.admittedAt(accountSubject(account)); return (places.length === 0 ? ['/'] : places).every(governs) }
   for (const account of made.offers) {
@@ -212,7 +217,7 @@ export function judgePowers(act: Acting, a: Said, index: number): AuthorityRejec
       if (problem !== null) return reject('AUTHORITY_MALFORMED', problem)
       if (instead !== undefined && !act.endRule(instead)) return reject('AUTHORITY_RULE_UNKNOWN', `there is no rule ${instead}`)
       if ((next.ruleAt.get(rule.at)?.length ?? 0) >= MAX_RULES_AT) return reject('AUTHORITY_MALFORMED', `${rule.at} has ${MAX_RULES_AT} rules: end one, or put this in the place of one`)
-      const row: RuleRow = { ...rule, id: ownRow(), made }
+      const row: RuleRow = { ...ruleInFull(next, rule), id: ownRow(), made }
       next.setRule(row)
       hold(act, row)
       break
@@ -244,7 +249,7 @@ export function judgePowers(act: Acting, a: Said, index: number): AuthorityRejec
       if (next.proposals.has(id)) return reject('AUTHORITY_MALFORMED', 'this proposal is already pending')
       /** The proposal as it opens where `key` does what it says, or why it can't. */
       const opened = (key: PrincipalId): AuthorityRejected | { readonly ok: true; readonly p: ProposalRegister } => {
-        const tried = act.judgeProposed(genesis, regs, key, a.assertions, { proposal: id, met: [], opens: true, ...(a.at === undefined ? {} : { from: a.at }) }, entry, nowMs, check)
+        const tried = act.judgeProposed(genesis, regs, key, a.assertions, { proposal: id, met: [], ...(a.at === undefined ? {} : { from: a.at }) }, entry, nowMs, check)
         if (!tried.ok) return reject(tried.code, `what is proposed: ${tried.reason}`)
         if (tried.asks.length === 0) return reject('AUTHORITY_NOTHING_ASKED', 'this takes nobody else: do it')
         const ballots = a.fallback === true ? act.decides().fallbackBallots(before, id, a.assertions, author) : act.decides().ballotsOf(before, id, tried.asks, author)

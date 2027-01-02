@@ -175,7 +175,7 @@ export const joinWaits = (regs: AuthorityRegisters, signedIn: AuthorityState, de
 /**
  * The authority state a key that has not joined acts in, signed in as `account` (null: as none). One whose join
  * would wait for approval has the standing of a guest: nothing of what its account holds, and
- * nothing but `read` of what the whole page gives `@signed-in` or `@anyone`, since those are what
+ * nothing but `read` of what the whole page gives `@anyone` or a group that a sign-in fills, since those are what
  * its approval lets it have. What they are given below the page is open to guests, and what
  * names the key itself is an admitter's own decision.
  */
@@ -232,7 +232,7 @@ export function visitorOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, e
 /**
  * How a key that has not joined may write `topic` at authority time `timeMs` (a joined device gets
  * `undefined`: it writes as itself), judged from the powers: by its key, the account its credential
- * signs it in as (`@signed-in`), or `@anyone`. Where its join would wait for approval, it is a
+ * signs it in as (a group that a sign-in fills), or `@anyone`. Where its join would wait for approval, it is a
  * guest and no more (`visitorState`).
  * - Where the page is open to it (one of those holds `write` on the page itself: an open page), its
  *   write joins the page (`joins`): it writes as a member under what it is given there, with no

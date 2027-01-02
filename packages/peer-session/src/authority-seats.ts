@@ -11,8 +11,8 @@
  * Where a cohort leads says `cohortUntil` of `authority-rights.ts`, by the rows that rights are judged by: there is no second rule for who may do what.
  */
 import {
-  ACCOUNT_COHORT, AGENT_COHORT, ALL_JOINED, ANYONE, COHORT_BITS, JOINED_COHORT, MAX_LEFT, MAX_SLOTS, MINUTE, NEVER, NOT_HELD, PAGE, PAGE_WORDS, placeOfNamed, RUNTIME_CAPABILITIES,
-  SIGNED_IN, UNNAMED, UNNAMED_COHORT, accountSubject, endMinute, isSomebody, startMinute, topicTarget, wayTo, type LeftSeats, type May, type Place, type Power, type PowerRow,
+  ACCOUNT_COHORT, AGENT_COHORT, ANYONE, COHORT_BITS, MAX_LEFT, MAX_SLOTS, MEMBERS, MEMBERS_COHORT, MINUTE, NEVER, NOT_HELD, PAGE, PAGE_WORDS, placeOfNamed, RUNTIME_CAPABILITIES,
+  SIGNED_IN, accountSubject, endMinute, isSomebody, startMinute, subjectKind, topicTarget, wayTo, type LeftSeats, type May, type Place, type Power, type PowerRow,
 } from '@chronolog/authority'
 import { bytesToHex, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
 import { memberCommitment, vacantSeat } from '@chronolog/crypto'
@@ -89,7 +89,7 @@ export interface SeatRegisters {
 const AGENTS = 'agents'
 /** The cohorts every log has without anybody making them. All others get their numbers as soon as somebody is in them. */
 export const firstCohorts = (): readonly (readonly [string, CohortRegister])[] =>
-  [[SIGNED_IN, { number: ACCOUNT_COHORT }], [AGENTS, { number: AGENT_COHORT }], [UNNAMED, { number: UNNAMED_COHORT }], [ALL_JOINED, { number: JOINED_COHORT }]]
+  [[SIGNED_IN, { number: ACCOUNT_COHORT }], [AGENTS, { number: AGENT_COHORT }], [MEMBERS, { number: MEMBERS_COHORT }]]
 
 const OF_AGENTS = 'agents:'
 /**
@@ -286,8 +286,8 @@ function leftAfter(old: LeftSeats | undefined, gone: readonly number[], atMs: nu
 
 type Answer = Omit<AudienceRegister, 'lost' | 'left'>
 
-/** Where whoever is in this cohort was let in, or null: it isn't one of these (`@joined`, `@joined@games`). */
-const joinedAt = (cohort: string): Place | null => (cohort === ALL_JOINED ? '/' : cohort.startsWith(`${ALL_JOINED}@`) ? cohort.slice(ALL_JOINED.length + 1) : null)
+/** Where whoever is in this cohort was let in, or null: it isn't one of these (`grp:members`, `grp:members@games`). */
+const joinedAt = (cohort: string): Place | null => (subjectKind(cohort) === 'members' ? placeOfNamed(cohort).at : null)
 
 /** Until when each of `among` leads to what is asked, by the rows. */
 function answer(numbers: ReadonlyMap<string, CohortRegister>, among: Iterable<string>, state: AuthorityState, { leading }: Members, { may, at }: Question, now: number): Answer {
@@ -299,7 +299,7 @@ function answer(numbers: ReadonlyMap<string, CohortRegister>, among: Iterable<st
   // What was given at a place leads to nothing above or beside it, and a set leads somewhere only if it was given something, or is in one that was
   const leads = (cohort: string, gives: Gives | undefined): boolean => {
     const joined = joinedAt(cohort)
-    return gives !== undefined ? way.has(gives.at) : joined !== null ? way.has(joined) && leading.has(ALL_JOINED) : leading.has(cohort)
+    return gives !== undefined ? way.has(gives.at) : joined !== null ? way.has(joined) && leading.has(MEMBERS) : leading.has(cohort)
   }
   const anyone = until(ANYONE), cohorts: (readonly [number, number])[] = []
   for (const name of among) {

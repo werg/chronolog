@@ -344,7 +344,7 @@ declare module 'chronolog/reducer' {
       }
     }[]
     /**
-     * Present when the author wrote without joining (a guest: a power for `@anyone`, `@signed-in` or its key gives it `write`): the account its
+     * Present when the author wrote without joining (a guest: a power for `@anyone`, a group of whoever signs in or its key gives it `write`): the account its
      * sign-in credential names, or `null` for anyone's write, and the name a signed-in guest chose to
      * write under (`displayName`; absent when it stays anonymous). Absent: the author is a member.
      */

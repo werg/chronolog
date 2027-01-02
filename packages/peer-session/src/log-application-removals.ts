@@ -1,6 +1,7 @@
 import { inCircle } from './circles.js'
 import { cameInThrough, displayNameKey, type AgentRegister, type AuthorityRegisters, type RemovedKey } from './authority-registers.js'
-import { AGENT_ACCOUNT, capable } from './authority-asked.js'
+import { AGENT_ACCOUNT } from './asked-right.js'
+import { capable } from './authority-asked.js'
 import { principalOfSubject } from './authority-values.js'
 import { workerOf } from './authority-members.js'
 import { powerSaid } from './authority-lets-in.js'
@@ -69,15 +70,16 @@ export class LogRemovals {
   /**
    * Make an agent, or say who answers for one from now on. `id` begins with `agent:` or `mcp:`, and is its account (`acct:<id>` in a power). `person`: who answers, by account. Left out for a new one it is
    * oneself, and for one that is there whoever does already. Somebody else is asked: until they give it a key (`rekey`) the one before goes on. Null: it rests, and its key ends. `key`: its first one, or the next, which whoever
-   * holds it signed (`agentKeyOf`). `lends`: what one lends it of one's own in the same act, and `delegate(id)` lends it all later. The answer has the ids of these.
+   * holds it signed (`agentKeyOf`). `lends`: what one lends it of one's own in the same act. An agent of one's own that is new is lent all that one has at `at`, unless this says less (`[]`: nothing). The answer has the ids of these.
    * It takes no right to have an agent of one's own where one is in, and `admit` to make one for somebody else.
    */
-  async agent({ id, person, at = '/', page, key, lends = [] }: {
+  async agent({ id, person, at = '/', page, key, lends: said }: {
     readonly id: string; readonly person?: string | null; readonly at?: Place; readonly page?: string; readonly key?: AgentKey; readonly lends?: readonly Omit<LentPower, 'to'>[]
   }): Promise<{ readonly loans: readonly RowId[] }> {
     if (!AGENT_ACCOUNT.test(id)) throw Object.assign(new Error('AGENT_ID: an agent\'s id begins with `agent:` or `mcp:`'), { code: 'AGENT_ID' })
     const regs = this.#session.authority?.latest().registers, had = regs?.agents.get(id), whose = person !== undefined ? person : had === undefined ? regs?.accounts.get(this.#parts.identity.id) : had.person
     if (whose === undefined) throw Object.assign(new Error('AGENT_FOR_NOBODY: this device acts for no account, so say who answers for the agent'), { code: 'AGENT_FOR_NOBODY' })
+    const lends = said ?? (had === undefined && whose !== null && whose === regs?.accounts.get(this.#parts.identity.id) ? [{}] : [])
     const says: readonly AuthorityAssertion[] = [
       { relation: 'agent', id, person: whose, at, ...(page === undefined ? {} : { page }) },
       ...(key === undefined ? [] : [{ relation: 'rekey' as const, id, key }]),

@@ -3,7 +3,7 @@
  * follows from them the module alone says. Here people, words and places get the names that a log has for them.
  */
 import {
-  accountSubject, ALL_JOINED, ANYONE, conditionOrder, isAtOrBelow, isSomebody, keyringSubject, kindOf, nameAt, narrowingsOf, NEVER, orgSubject, PAGE, placeOfNamed, sealed, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, UNNAMED, wayTo,
+  accountSubject, ANY_ORG, ANYONE, conditionOrder, isAtOrBelow, isSomebody, kindOf, MEMBERS, nameAt, narrowingsOf, NEVER, orgSet, PAGE, placeOfNamed, sealed, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, wayTo,
   type Condition, type Held, type OnlyLines, type Place, type PowerRow, type RowId, type RuleRow,
 } from '@chronolog/authority'
 import {
@@ -120,14 +120,14 @@ function inCircleOf(state: AuthorityState, circle: string, principal: string): b
 /**
  * Until when `principal` may do what a statement takes (`Taken` of `authority-acts.ts`), by the rules in `met`, and which others that takes: `Rights.may`. `acts` are the
  * names that it is done under: who changes `registry:x` changes the registry, so a rule about either is asked. `from`: whose people are to be asked first.
- * `proposed`: it is only to be proposed, so a rule that they meet by using a word is asked too. `line`: by this line of theirs alone (`Via.links`).
+ * `line`: by this line of theirs alone (`Via.links`).
  */
 export function mayTake(
-  state: AuthorityState, principal: string, { word, target, acts }: { readonly word: string; readonly target: string; readonly acts: readonly string[] }, at: number, met: readonly RowId[], from?: Place, proposed = false, line?: readonly RowId[],
+  state: AuthorityState, principal: string, { word, target, acts }: { readonly word: string; readonly target: string; readonly acts: readonly string[] }, at: number, met: readonly RowId[], from?: Place, line?: readonly RowId[],
 ): { readonly until: number; readonly asks: readonly RowId[] } {
   // Who waits to come in has less than their rows say (`askedOf`), and nobody's agreement gives them more
   if (state.guest?.device === principal && state.guest.waits !== undefined && rightUntil(state, principal, word, target) === NOT_HELD) return { until: NOT_HELD, asks: [] }
-  return state.rights.may(subjectOf(state, principal), wordOf(word), placeOf(target), at, met, from, actWords(acts), proposed, byOf(state, principal), line)
+  return state.rights.may(subjectOf(state, principal), wordOf(word), placeOf(target), at, met, from, actWords(acts), byOf(state, principal), line)
 }
 /** The numbers of these acts. One with a name of its own (`registry:x`) goes by what is said of its kind, too. */
 const actWords = (acts: readonly string[]): readonly number[] =>
@@ -186,27 +186,26 @@ export function withinUntil(state: AuthorityState, principal: string, cap: strin
 export const holdsWithin = (state: AuthorityState, principal: string, cap: string, at: number, domain?: string): boolean => { const until = withinUntil(state, principal, cap, domain); return until !== NOT_HELD && at <= until }
 
 /**
- * `[set, until]` of all that somebody is in themselves: whoever they are, the groups that they were put into, and the sets that nobody lists. Whoever was let in at a place, by
- * an admission that stays or by what they were given there, is in `@joined` of it (`@joined`, `@joined@games`).
+ * `[set, until]` of all that somebody is in themselves: whoever they are, the groups that they were put into, and the sets of what they showed (`setOf`), which fill groups. Whoever
+ * was let in at a place, by an admission that stays or by what they were given there, is of its members (`grp:members`, `grp:members@games`).
  */
 export function cohortsOf(state: AuthorityState, subject: string): readonly (readonly [string, number])[] {
   const who = actsAs(state, subject), { regs } = state
   if (who === null) return []
-  const own = (memberIndex(regs).memberOf.get(who) ?? []).map(([set, until]) => [set, until] as const), kind = subjectKind(who), scope = kind === 'device' ? regs.keyringScopes.get(principalOfSubject(who)) : undefined
+  const own = (memberIndex(regs).memberOf.get(who) ?? []).map(([set, until]) => [set, until] as const), kind = subjectKind(who)
   const given = isSomebody(who) ? regs.powersOf(who).filter(p => p.from === undefined) : [], joined = new Map<Place, number>()
   if (isSomebody(who)) for (const [place, tie] of state.rows.rowOf(partyOf(who)).in) if (tie === null) joined.set(placeNamed(place), NEVER)
   for (const { at, until = NEVER } of given) joined.set(at, Math.max(until, joined.get(at) ?? NOT_HELD))
+  const orgs = kind === 'account' ? regs.joinGroups.get(who.slice(5)) ?? [] : []
   return [
-    [who, NEVER], ...(kind === 'account' ? [[SIGNED_IN, NEVER] as const, ...(regs.joinGroups.get(who.slice(5)) ?? []).map(g => [orgSubject(g), NEVER] as const)] : []),
-    ...(who === SIGNED_IN || ((kind === 'account' || joined.has('/')) && !given.some(({ at }) => at === '/')) ? [[UNNAMED, NEVER] as const] : []),
-    ...(scope === undefined ? [] : [[keyringSubject(scope), NEVER] as const]), ...[...joined].map(([at, until]) => [nameAt(ALL_JOINED, at), until] as const),
-    ...own, ...(kind !== 'group' && who !== ANYONE ? [[ANYONE, NEVER] as const] : []),
+    [who, NEVER], ...(kind === 'account' ? [SIGNED_IN, ...orgs.map(orgSet), ...(orgs.length === 0 ? [] : [ANY_ORG])].map(set => [set, NEVER] as const) : []),
+    ...[...joined].map(([at, until]) => [nameAt(MEMBERS, at), until] as const), ...own, ...(isSomebody(who) ? [[ANYONE, NEVER] as const] : []),
   ]
 }
-/** Whom `principal` acts as at `at`, and every set they are in. */
+/** Whom `principal` acts as at `at`, and every group they are in, by the names that a power or a rule can give. */
 export function subjectsOf(state: AuthorityState, principal: string, at: number): readonly string[] {
   const who = actsAs(state, principal)
-  return who === null ? [] : [who, ...[...state.rights.sets(subjectOf(state, principal))].filter(([, until]) => at <= until).flatMap(([set]) => SETS.name(set) ?? [])]
+  return who === null ? [] : [who, ...[...state.rights.sets(subjectOf(state, principal))].filter(([, until]) => at <= until).flatMap(([set]) => { const name = SETS.name(set); return name !== undefined && subjectKind(name) !== null ? [name] : [] })]
 }
 /** Who may do this at `at`, by the subject each has: people, keys that act for nobody, and sets that nobody lists. */
 export function holdersOf(state: AuthorityState, cap: string, target: string, at: number): readonly string[] {
@@ -220,7 +219,7 @@ const GIVING = new WeakMap<RegisterRows, Map<string, Rights>>()
 const GIVEN_ID: RowId = 'e'.repeat(64), NOBODY = setParty(0)
 /**
  * Until when whoever is in `cohort` has every one of `words` on `target` through it, or `NOT_HELD`. What was lent counts for none. A cohort is a set of people, those who were
- * let in at a place (`@joined@games`), or whoever has a power that gives this, without an end and being in at its place.
+ * let in at a place (`grp:members@games`), or whoever has a power that gives this, without an end and being in at its place.
  */
 export function cohortUntil(state: AuthorityState, cohort: string | Gives, words: readonly string[], target: string): number {
   if (words.length === 0 || targetKind(target) === null) return NOT_HELD
@@ -235,29 +234,29 @@ export function cohortUntil(state: AuthorityState, cohort: string | Gives, words
     if (rights === undefined) some.set(key, rights = new Rights(withPower(rows, GIVEN_ID, powerRow(regs, { ...cohort, who: ANYONE }, NOBODY))))
     return all(rights, { party: NOBODY, row: { ...NO_ROW, in: [[placeKey(at), null]], may: [GIVEN_ID] } }, [GIVEN_ID])
   }
-  const joined = cohort === ALL_JOINED || cohort.startsWith(`${ALL_JOINED}@`) ? placeIn(cohort) : null, set = joined === null ? cohort : ALL_JOINED, who = partyOf(set)
+  const joined = subjectKind(cohort) === 'members' ? placeOfNamed(cohort).at : null, set = joined === null ? cohort : MEMBERS, who = partyOf(set)
   const names = new Set([set, ...[...state.rights.sets(who).keys()].flatMap(n => SETS.name(n) ?? [])])
-  const counts = (p: PowerRow): boolean => p.from === undefined && (joined === null || (p.who === ALL_JOINED && isAtOrBelow(p.at, joined))) && (p.who !== UNNAMED || p.at === '/')
+  const counts = (p: PowerRow): boolean => p.from === undefined && (joined === null || (p.who === MEMBERS && isAtOrBelow(p.at, joined)))
   const by = [...names].flatMap(name => regs.powersOf(name)).filter(counts).map(p => p.id)
   return by.length === 0 ? NOT_HELD : all(state.rights, who, by)
 }
-/** Where whoever is in `@joined` or `@joined@<place>` was let in. */
-const placeIn = (joined: string): Place => (joined === ALL_JOINED ? '/' : placeOfNamed(joined.slice(1)).at)
 
 /** The state as a key that has not joined acts in, signed in as `account` (null: as nobody). `groups`: which organizations its account is in now, as the sign-in says. */
 export function guestState(state: AuthorityState, device: string, account: string | null, groups?: readonly string[]): AuthorityState {
   if (account === null) return state
   const { rows, regs } = state, party = personParty(account), gone = regs.revoked.has(principalOfSubject(device)) || regs.banned.has(device), row = rows.rowOf(party)
-  const orgs = new Set((regs.joinGroups.get(account) ?? []).map(g => SETS.of(orgSubject(g))))
-  const as: PartyRow = { ...row, flags: gone ? row.flags | GONE : row.flags, sets: groups === undefined ? row.sets : [...row.sets.filter(([set]) => !orgs.has(set)), ...groups.map(g => [SETS.of(orgSubject(g)), NEVER] as const)] }
+  const orgs = new Set((regs.joinGroups.get(account) ?? []).map(g => SETS.of(orgSet(g))))
+  const as: PartyRow = { ...row, flags: gone ? row.flags | GONE : row.flags, sets: groups === undefined ? row.sets : [...row.sets.filter(([set]) => !orgs.has(set)), ...groups.map(g => [SETS.of(orgSet(g)), NEVER] as const)] }
   return { ...state, guest: { device, subject: gone || groups !== undefined ? { party, row: as } : party } }
 }
 /** The same where its join would wait for approval: the standing of a guest. */
 export function waitingState(state: AuthorityState, device: string, account: string | null, groups?: readonly string[]): AuthorityState {
   const signedIn = guestState(state, device, account, groups), subject = subjectOf(signedIn, device)
   if (actsAs(state, device) === null || (account !== null && actsAs(state, accountSubject(account)) === null)) return { ...signedIn, guest: { device, subject, waits: { own: [], everybody: [] } } }
-  const everybody = [ANYONE, ...(account === null ? [] : [SIGNED_IN, UNNAMED, ...(groups ?? state.regs.joinGroups.get(account) ?? []).map(orgSubject)])]
-  const own = account !== null ? [] : [device, ...[...state.rights.sets(partyOf(device)).keys()].flatMap(n => SETS.name(n) ?? []).filter(set => ![ANYONE, SIGNED_IN, UNNAMED, ALL_JOINED].includes(set))]
+  const within = (set: string): readonly string[] => [set, ...[...state.rights.sets(partyOf(set)).keys()].flatMap(n => SETS.name(n) ?? [])]
+  const orgs = account === null ? [] : groups ?? state.regs.joinGroups.get(account) ?? []
+  const everybody = [...new Set([ANYONE, ...(account === null ? [] : [SIGNED_IN, ...orgs.map(orgSet), ...(orgs.length === 0 ? [] : [ANY_ORG])].flatMap(within))])]
+  const own = account !== null ? [] : within(device).filter(set => ![ANYONE, SIGNED_IN, MEMBERS].includes(set))
   return { ...signedIn, guest: { device, subject, waits: { own, everybody } } }
 }
 /** Whether the log names somebody: they were given `read` somewhere, themselves or in a set that doesn't take in everybody. */
@@ -332,12 +331,12 @@ export interface Refused { readonly why: RightsRefusal['why']; /** By the name t
 export interface ChangeJudged { readonly refused: Refused | null; readonly asks: readonly RowId[]; readonly used: readonly RowId[] }
 /**
  * Whether what an entry makes of the registers is its author's to do: who has what afterwards that they hadn't, or hasn't any more. `same`: nobody. `met`: the rules that
- * enough have agreed by, to all of it. `from`: the place whose people are to be asked first. `proposed`: as in `mayTake`.
+ * enough have agreed by, to all of it. `from`: the place whose people are to be asked first.
  * `goesBy`: the powers that the entry names, and its author goes by no other.
  */
 export function judgeChange(
   genesis: AuthorityGenesis, regs: AuthorityRegisters, next: AuthorityRegisters,
-  by: { readonly author: PrincipalId; readonly along: readonly PrincipalId[]; readonly at: number; readonly evidence: readonly Evidence[]; readonly met: readonly RowId[]; readonly from?: Place; readonly proposed?: boolean; readonly goesBy?: readonly RowId[] },
+  by: { readonly author: PrincipalId; readonly along: readonly PrincipalId[]; readonly at: number; readonly evidence: readonly Evidence[]; readonly met: readonly RowId[]; readonly from?: Place; readonly goesBy?: readonly RowId[] },
 ): ChangeJudged | 'same' {
   const was = rowsOf(genesis, regs), is = rowsOf(genesis, next), written: RuleRow[] = [], ended: RuleRow[] = []
   for (const id of keysChanged(regs.rules, next.rules)) {
@@ -361,7 +360,7 @@ export function judgeChange(
       : e.kind === 'invited' ? [['shown', partyOf(e.subject), SETS.of(inviteSet(e.inviteId))]]
         : [e.kind === 'answers' ? [e.kind, personIn(e.agent), personIn(e.person)] : [e.kind, keyParty(e.device).slice(1), personIn(e.account)]])
   const { refused, asks, used } = new Rights(rows).gained({
-    author: keyParty(by.author).slice(1), by: by.goesBy ?? [], along: by.along.map(id => keyParty(id).slice(1)), at: by.at, facts, edits, met: by.met, proposed: by.proposed === true, ...(by.from === undefined ? {} : { from: by.from }),
+    author: keyParty(by.author).slice(1), by: by.goesBy ?? [], along: by.along.map(id => keyParty(id).slice(1)), at: by.at, facts, edits, met: by.met, ...(by.from === undefined ? {} : { from: by.from }),
   })
   return {
     refused: refused === null ? null : { why: refused.why, who: refused.party === null ? null : nameOf(refused.party), cap: capOf(refused.word), target: refused.place === '' ? PAGE : targetAt(refused.place) },

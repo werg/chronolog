@@ -4,7 +4,7 @@ import { utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
-import { admitAs, grant, page, type Page } from './authority-page.fixture.js'
+import { admitAs, grant, member, page, type Page } from './authority-page.fixture.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { finalityBinding } from './domain-records.js'
@@ -30,7 +30,7 @@ describe('an app at a place of its own', () => {
   /** The owner `ann` of a log, and others with an account and no role. */
   const world = async (...names: readonly string[]) => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), ann = createLogIdentity()
-    const genesis = await createLog(host, { creator: ann, creatorAccountId: 'ann', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex] })
+    const genesis = await createLog(host, { creator: ann, creatorAccountId: 'ann', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex], powers: [] })
     const device = async (identity = createLogIdentity()) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       open.push(app)
@@ -66,7 +66,8 @@ describe('an app at a place of its own', () => {
     const everywhere = async () => { for (const app of [owner, ben, cem]) await app.sync() }
     await owner.begin('games/7', { readers: 'public' })
     for (const who of ['ben', 'cem']) await owner.session.submitAuthority([grant(`acct:${who}`, 'owner', 'topic:games/7')])
-    await owner.rule({ at: 'games/7', may: ['govern'], ways: [agree({ of: ['acct:ben', 'acct:cem'], need: 2 })] })
+    for (const who of ['acct:ben', 'acct:cem']) await owner.addGroupMember('grp:players', who, { at: 'games/7' })
+    await owner.rule({ at: 'games/7', may: ['govern'], ways: [agree({ of: 'grp:players', need: 2 })] })
     await everywhere()
     expect(await ben.whoDecides('govern', 'games/7')).toMatchObject({ shortestWaitMs: 0, rules: [{ at: 'games/7', ways: [{ people: ['acct:ben', 'acct:cem'], need: 2 }] }] })
     /** An app changes what holds there, and asks whoever decides where it has to. */
@@ -172,14 +173,15 @@ describe('what is final', () => {
 describe('who orders a place that governs itself', () => {
   const NONE = { verifier: 'anchor-quorum', policy: 'none' } as const
   const order = (who: ReturnType<typeof createLogIdentity>) => finalityBinding(sequencerPolicy(orderingKeyOf(who).publicKeyHex, TIMING))
-  const own = (people: readonly string[], instead?: string) => ruleStatement({ at: 'game', may: ['govern'], ways: [agree({ of: people, need: 2 }), 'above'], ...(instead === undefined ? {} : { instead }) })
+  const own = (people: string, instead?: string) => ruleStatement({ at: 'game', may: ['govern'], ways: [agree({ of: people, need: 2 }), 'above'], ...(instead === undefined ? {} : { instead }) })
   /** A page with a domain `game` that two people decide about, and another that they don't. */
   const game = () => {
     const p = page({ settings: { authority: { order: NONE }, '/': { order: NONE } } }), [ben, cem, one, other] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     p.ok(p.owner, [...admitAs(ben.publicKeyHex, null, 'ben'), ...admitAs(cem.publicKeyHex, null, 'cem'), ...admitAs(createLogIdentity().publicKeyHex, null, 'dan'),
       { relation: 'registry_entry', at: '/', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! }, { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'sequencer'].sort() }])
     p.ok(p.owner, [{ relation: 'settings', topic: 'game', readers: 'public', order: order(one) }, { relation: 'settings', topic: 'hall', readers: 'public', order: order(one) },
-      grant('acct:ben', 'owner', 'topic:game'), grant('acct:cem', 'owner', 'topic:game'), own(['acct:ben', 'acct:cem'])])
+      grant('acct:ben', 'owner', 'topic:game'), grant('acct:cem', 'owner', 'topic:game'),
+      ...['acct:ben', 'acct:cem'].map(who => member('grp:first', who)), ...['acct:ben', 'acct:dan'].map(who => member('grp:second', who)), own('grp:first')])
     let nonce = 0
     /** Ben asks and Cem agrees: what becomes of it. */
     const decide = (...assertions: AuthorityAssertion[]): string => {
@@ -195,7 +197,7 @@ describe('who orders a place that governs itself', () => {
   it('changes with the rule in one entry, and its batches bear the name of what decided it', () => {
     const { p, ben, one, other, decide } = game(), was = now(p), change = { relation: 'settings', topic: 'game', order: order(other) } as const
     expect(p.submit(ben, [change])).toMatchObject({ ok: false, code: 'AUTHORITY_RULE_ASKS', rules: was.rules })
-    expect(decide(own(['acct:ben', 'acct:dan'], was.rules![0]), change)).toBe('ok')
+    expect(decide(own('grp:second', was.rules![0]), change)).toBe('ok')
     const is = now(p), decided = p.history.at(-1)!.entry.id
     expect(is.rules).not.toEqual(was.rules)
     expect(is.segments.at(-1)).toMatchObject({ verifier: order(other), by: { decided }, own: true })
@@ -204,16 +206,16 @@ describe('who orders a place that governs itself', () => {
     expect(new Set(names.map(({ hash }) => hash)).size).toBe(names.length)
     // As the headers of batches have it: 0 goes with the genesis alone
     expect(names.map(({ number }) => number)).toEqual([0, 1])
-    expect(p.regs().rules.get(is.rules![0]!)!.ways).toMatchObject([{ agree: { of: ['acct:ben', 'acct:dan'] } }, 'above'])
+    expect(p.regs().rules.get(is.rules![0]!)!.ways).toMatchObject([{ agree: { of: 'grp:second' } }, 'above'])
     // Whoever was replaced doesn't come back
-    p.ok(p.owner, [own(['acct:ben', 'acct:cem'], is.rules![0])])
+    p.ok(p.owner, [own('grp:first', is.rules![0])])
     const back = now(p)
     expect(decide({ ...change, order: order(one) })).not.toBe('ok')
     expect(now(p)).toEqual(back)
   })
 
   it('holds with the rule or not at all, and is said of no domain but its own', () => {
-    const { p, ben, other, decide } = game(), was = now(p), rule = own(['acct:ben', 'acct:dan'], was.rules![0])
+    const { p, ben, other, decide } = game(), was = now(p), rule = own('grp:second', was.rules![0])
     const device = finalityBinding(sequencerPolicy(ben.publicKeyHex, TIMING))
     // Nobody orders with the key of a device
     expect(decide(rule, { relation: 'settings', topic: 'game', order: device })).not.toBe('ok')

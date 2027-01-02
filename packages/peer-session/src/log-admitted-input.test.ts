@@ -1,6 +1,6 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import { seedStandardModules } from '@chronolog/materializer'
-import { SIGNED_IN } from '@chronolog/authority'
+import { ACCOUNTS } from '@chronolog/authority'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
 import { createLog, createLogIdentity } from './log-session.js'
@@ -32,7 +32,7 @@ async function roomPage() {
   expect(await ada.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptor] } } })).toMatchObject({ ok: true })
   await ada.defineWords('guest', ['read', 'write'])
-  await ada.give({ who: SIGNED_IN, may: ['role:guest'], at: 'procs' })
+  await ada.give({ who: ACCOUNTS, may: ['role:guest'], at: 'procs' })
   expect(await final(await write(ada, 'spawn', { pid: 'pi', runFirstQuantum: false,
     permissions: { compute: 'anyone', deliver: 'anyone', signal: 'owner', fork: 'anyone' } }))).toMatchObject({ outcome: 'accepted' })
   return { host, owner, genesis, ada, ownerStore }

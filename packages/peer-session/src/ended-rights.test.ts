@@ -66,8 +66,9 @@ const write = (app: LogApplicationSession, text: string, authorTimeMs?: number) 
 
 describe.each(['service', 'device'] as const)('a quiet page that the %s closes', voter => {
   it('is closed past the ends of an hour with one vote for each domain, and gives none for the time alone', async () => {
-    const p = await page({ voter }), before = p.votes()
-    await p.said({ relation: 'power', who: 'acct:ben', may: ['role:writer'], at: '/', until: p.end + 20 * MINUTE })
+    const p = await page({ voter }), before = p.votes(), ben = createLogIdentity()
+    // (without an account, or they would write on as everybody does who signs in)
+    await p.said({ relation: 'admit', key: ben.id, at: '/' }, grant(`pid:${ben.id}`, 'writer', PAGE, p.end + 20 * MINUTE))
     await p.pass(5_000)
     const quiet = p.votes()
     expect(quiet.every((n, i) => n <= before[i]! + 1)).toBe(true)
@@ -141,7 +142,7 @@ describe('whoever was away when their right ended', () => {
     const p = await page(), a = await p.device(p.ann)
     a.setOnline(false)
     const early = await write(a, 'early')
-    // (with nothing of her own she would have what everybody has who is in, which is to write)
+    // (she stays a reader)
     await p.said({ relation: 'power', who: `pid:${p.ann.id}`, may: ['role:reader'], at: '/', instead: p.desk.powers({ who: `pid:${p.ann.id}` })[0]!.id })
     await p.pass(HOUR)
     a.setOnline(true)

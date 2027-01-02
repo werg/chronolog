@@ -135,7 +135,7 @@ describe('the authority view', () => {
 
   it('tells a program whether what comes was approved wherever a rule asks for that, about its program or about what is written', async () => {
     const HOME = 'https://home.example', { owner, say, view, write } = await rightsFold({ source: 'export default {}', topics: ['crm', 'news', 'notes'] })
-    const window = (at: string, ...may: string[]) => ruleStatement({ at, may, ways: [agree({ of: [pid(owner)], need: 1, together: true, from: HOME })] })
+    const window = (at: string, ...may: string[]) => ruleStatement({ at, may, ways: [agree({ of: pid(owner), need: 1, together: true, from: HOME })] })
     const told = (topic: string, more: Partial<LogEntry> = {}) => {
       const entry = { ...write(owner, topic, 'say', {}), ...more }, at = entry.head.at!
       const standing = view.rulesAt('/', { position: at, dateMs: at }, { fuel: () => 1, signedIn: () => { /* no sign-in in it */ } }).admit(entry, topic)

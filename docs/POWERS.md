@@ -9,7 +9,7 @@ Status: **design, 2027-01-01. Built: powers with ids, given and lent, ending and
 | One government for a log | **Closed:** rules, settings, registries, retention, laws, roles, groups, sources, audiences and who lets in stand at places. `guardians`, banning, `vouch` and `host` are at `/` alone |
 | Programs can't ask about a place | **Closed** ([RIGHTS_IN_PROGRAMS.md](RIGHTS_IN_PROGRAMS.md)) |
 | A limit isn't part of a right | Half closed: it is a condition in `only` (§7), and no command counts by it yet |
-| Nobody can be named by state | sets are lists, sign-ins and other logs' audiences |
+| Nobody can be named by state | groups are filled by hand, by sign-ins, by links and by other logs' audiences |
 | "Enough agree" is written many times | In the log once now (`agree`). Downstream still, §5 |
 | Identity, rights and configuration are one switch of 70 relations | `authority-relations.ts` |
 
@@ -27,7 +27,7 @@ The owner, 2027-01-01: "we want a capable system first and second the documented
 | how far, how long, for what | `at`, `until`, `except`, `only` (how often isn't counted yet, §7) |
 | passing on | `lends: 0` |
 | renewing one's own recovery keys | `rule { at: '/', may: ['renew'], ways: [agree(E)] }` (§6.1) |
-| ask me first | `rule { may, ways: [agree({ of: me, need: 1 })] }`, for anybody or `to` somebody |
+| ask me first | `rule { may, ways: [agree({ of: 'acct:me', need: 1 })] }`, for anybody or `to` somebody |
 | several must agree, or wait, or may stop it | `agree(E)`, `waitMs`, `stop` |
 | for good | a rule without ways, or `fixed` |
 | what programs may do | `laws` |
@@ -43,6 +43,7 @@ power  { who, may, at, until?, except?, lends?, laws?, only?, endsWithPerson?, f
 rule   { at, may, to?, ways, fixed?, instead? }                                            // the same
 end    { id } | { madeBy: id of a power or a key, since }
 words  { at, name, may }                                                                    // a role: a name for a list of words
+group  { at, group, filled }                                                                // who says who is in a group (§2.5)
 invite { key, people, until, gives, account? }
 ```
 
@@ -71,7 +72,7 @@ invite { key, people, until, gives, account? }
 
 - Whoever governs a place has, to give, all words that programs declare there.
 - **What is given carries the locks of what it is given from:** its `laws` and `only` go along, and `lends: 0` keeps from giving and from making devices as it does from lending. Else each lock would be off after one gift.
-- What was lent can only be lent on. To share a count out, whoever has the word without one gives each a part.
+- **Who has something by a loan gives it as their own,** with `admit`, for at most as long as the loan lasts, and with its laws and narrowings. So an agent that is lent everything lets people in and invites, and that stays. `lends: 0` and `tied: true` are the locks, and a word that its program lets be lent `once` isn't given by that loan. What counts uses is only lent: to share a count out, whoever has the word without one gives each a part.
 - A line has the least of its links in words, place, end and `lends`, and all of their laws and `only`. `here` and `above` (§2.3) look at where its **first** power was given, and every link must pass the rules. Whether a loan *lives* goes by its line alone and never by a rule, or a loan could make the rule that ends it. This is checked when it is lent, so nobody is shown more than they get, and again at each use, which is what safety rests on. 8 links is a bound on cost.
 - **`from: 'me'`** lends whatever the lender has there, now and later, as far as `may` names it: `'*'` is all of it, `except` takes out. Which agents have a power along with somebody can be read, and `lends: 0` keeps it from them.
 - Every end that follows from a line, a seat or a shown row counts for closing like one that is written.
@@ -80,7 +81,7 @@ invite { key, people, until, gives, account? }
 
 **`tied: true`** is the lock for loans that must leave nothing behind: whoever is let in by it is in as long as it holds, what it begins belongs to the person at the head of its line, and naming who decides (voters, governors, guardians, the ways of a rule) comes back as a question. Programs it binds stay, and are listed when it ends.
 
-What is lent on from a tied loan is tied too. So is what somebody has only because such a loan let them in (`@joined`, `@unnamed`): they use it and lend it, they let others in for as long as they are in themselves, and they give nobody anything by it.
+What is lent on from a tied loan is tied too. So is what somebody has only because such a loan let them in (`grp:members`): they use it and lend it, they let others in for as long as they are in themselves, and they give nobody anything by it.
 
 That a key is some person's device is a word of its own, `device`, which each has for themselves and can lend like any other. **A device made by a loan counts as that person as far as the loan goes** (place, words, end) and no further, or whoever steals an agent's key would be the whole person by it. It is let in by `admit { as: { device: true } }` and is no device for votes, guardians or seats. A tied loan makes no device: it lends on instead.
 
@@ -90,7 +91,7 @@ That a key is some person's device is a word of its own, `device`, which each ha
 
 `instead: <id>` puts a power in another's place: the loans and the counts of the old one go on under it. It moves an end, changes a limit, hands a loan to another line, and gives more after a question. It takes the right to end the one and to make the other, and may not hang on what stands below the one it replaces.
 
-A power may be ended by whom it names itself, a key or a person (always, alone; `@joined` or a group names nobody, or one newcomer would end it for all), whoever has one above it in its line, whoever governs its place, and whoever could give it now. Powers, rules, invitations, devices, memberships and admissions record the **whole line** by which they were made, a `'me'` loan with its lender and a device with what made it: `end { madeBy, since }` ends what a stolen key made, and what was made by that, at the places that the author governs (`madeBy` names a power or a key). Fixed and sealed rules stay. What can't end by itself (a program, a setting) is listed, to be put back.
+A power may be ended by whom it names itself, a key or a person (always, alone; a group names nobody, or one newcomer would end it for all), whoever has one above it in its line, whoever governs its place, and whoever could give it now. Powers, rules, invitations, devices, memberships and admissions record the **whole line** by which they were made, a `'me'` loan with its lender and a device with what made it: `end { madeBy, since }` ends what a stolen key made, and what was made by that, at the places that the author governs (`madeBy` names a power or a key). Fixed and sealed rules stay. What can't end by itself (a program, a setting) is listed, to be put back.
 
 Two of equal standing who remove each other: the earlier counts, as now, and the signers are asked to close at once. A rule that counts people or an order that neither can date is better, and presets for groups have one. Nobody but the founder takes what the founder has, until the founder gives that up.
 
@@ -102,11 +103,11 @@ A rule holds back the words or acts it names, at its place and below. Its `ways`
 |---|---|
 | `here` | a power given at this place or below |
 | `above` | a power with the word **and** `govern`, given at a place **strictly above** this one |
-| `agree(E)` | enough of a set agree, §5 |
+| `agree(E)` | enough of a group agree, §5 |
 | `named` | whoever comes in was given `read` by name. Only for `enter` |
 | none | nobody: sealed |
 
-- **One power meets a way.** The word and the `govern` of `above` come from one power: with `write` by one and `govern` by another, both from above, nobody has met it. So giving either of them makes nobody more than the giver sees, and who counts by `has:<word>` (§5) is worked out in the same way.
+- **One power meets a way.** The word and the `govern` of `above` come from one power: with `write` by one and `govern` by another, both from above, nobody has met it. So giving either of them makes nobody more than the giver sees.
 - **Which rules are asked:** those from the place up to the nearest one that governs itself (§3), by the rows before the entry. For a power given above that, those from there up to `/` too. A rule without ways is always asked below its place. All that are asked must pass. The rights module alone says which they are (`Side::asks` in `rust/core/rights/src/may.rs`): for an act, for `app.whoDecides`, and for a seal, which is a rule among them without ways.
 - **An act on a name that stands for many topics also asks the rules at each of them.** Another program for `account/*` is one for `account/7` too, so a seal there holds it back, and so does one at a place between the two. A topic that has a program of its own isn't meant.
 - **Two things about rules are read from the registers and not asked of the module,** since they aren't whether somebody may. A rule without ways that names a part of the settings (`settings.order`) keeps that part of a domain as it is, also where a topic above or a step of the signers would change it. One about `govern` or `*` doesn't, or a place could seal what stands above it. And whether whoever comes in waits (`enter`, at `/` alone) is also for services and checkpoints to know.
@@ -126,6 +127,50 @@ An agent is an account with one key (§6.1). The account is what programs see, w
 - **`rekey { id, key: null }`** lets the agent rest: it keeps its account and its rows, and nothing acts for it until a key is set again.
 - **Handing it on** is an offer: naming another person in `agent { id, person }` asks them for 14 days, and their `rekey` accepts. Then loans to the agent from others end, and so do its `endsWithPerson` powers.
 - **`endsWithPerson: true`** ends a power when who answers for the agent changes or is removed, instead of letting it rest until somebody else answers.
+
+### 2.5 Groups
+
+Whatever takes more than one person takes the name of a **group**: `grp:<name>`. A power gives to it, a rule counts it (`of`), lets it stop (`stop`), puts it in the place of others (`fallback`) or guards it (`to`), and a law policy has its checkers by it. Nothing takes a list of people, and no name says where the people come from.
+
+```ts
+group { at, group: 'grp:team', filled }
+
+filled = 'by hand'                                       // by nothing but `group_member`: so is every group without this row
+       | { signIn: true }                                // whoever a sign-in service of the log vouches for
+       | { signIn: true, org: 'github-org:acme' | '*' }  // whom it says to be in that organization, or in any
+       | { log: 'home', audience: 'writers' }            // whoever is in that audience of another log, by the name of its `source` here
+       | { link: '<id>' | '*' }                          // whoever a host says to have that link; `*`: whoever took an invitation, until that is taken back
+```
+
+- **Who fills a group stands in its row and never in its name.** So that can change, and no power and no rule that names the group is touched: a team by hand today is the audience of another log tomorrow.
+- **A group stands at a place,** as all names do (§2): `grp:team` at `games/7` is not the one at `/`, and its full name is `grp:team@games/7`. The short one means the nearest at or above the row that uses it. The row keeps the full name, in a rule as in a power. One that isn't there yet begins at that row's place, and for a key group or a branch at the nearest place above, since no name stands at these. A device that is put into a group stands for its person, with all of their devices: a rule that means one key names it.
+- **Saying who fills it takes `admit` at its place** and the right to give all that the group has and all that the groups have that it is in, as putting a person into it does. It is the act `groups`, which a rule can hold back.
+- **In a group is whoever was put into it by name, and whoever the one proof in its row brings.** Each can be said before or after the other. `filled: 'by hand'` ends the proof, and whoever was put in by name stays. Groups nest, 4 deep: for people of several proofs, put a group of each into another.
+- A change needs care where people decide: by a tied loan nobody changes who fills a group that a rule counts.
+- **What the kind of a group rules out is refused when it is said,** whether the power came first or the filling, and through groups in groups too. `anchor` can't go to a group that a sign-in or a link fills, since finality is counted over people whom somebody chose. A loan goes to any group, as a gift does.
+- `end { madeBy }` takes back who fills a group like all else that was made by a power or a key: then only those are in it who were put in by name. A takeover that is undone puts back what filled it before.
+
+**People can be named in the call itself.** `app.rule`, `app.begin`, `app.give`, `app.lend`, `app.delegate` and `setLawPolicy` take a list of people, or what fills a group, wherever a name can stand. The same entry makes the group and names it, so the log still holds one name.
+
+```ts
+const { groups: [board] } = await app.rule({ at: 'games', may: ['bind'], ways: [agree({ of: ['acct:ann', 'acct:bob'], need: 2 })] })
+await app.give({ who: { signIn: true, org: 'github-org:acme' }, may: ['role:writer'], at: '/' })
+
+app.rules('games')                                                 // … agree: { of: 'grp:deciders-1f0c…@games', … }
+app.groupMembers().filter(({ group }) => group === board)          // who is in it
+await app.decided(() => app.addGroupMember(board, 'acct:cem'))     // asks the others, as the rule says
+```
+
+- The name follows from who is in it, so the same call again makes no second group. Once somebody changed who is in one, it is no longer the group of these people, and the same list gets another.
+- The answer has the name: `groups` of `rule`, `who` of `give` and `lend`. An agent finds it later by `app.rules()`, `app.powers()`, `app.groups()` and `app.groupMembers()`, and changes it by `addGroupMember`, `removeGroupMember` and `fillGroup`, like any other.
+- **A rule that counts a group is asked when somebody changes who is in it.** One of two deciders can't add a third, or take the other out, alone: the plain call is refused (`AUTHORITY_RULE_ASKS`), and `decided` asks.
+- Making the group takes `admit` at its place, besides what the rule takes. Where the rule is only proposed, its group is too.
+- A device's key in a list stands for its person, and the answer warns of it. Alone, a key means just that key.
+- `ruleStatements` gives the same statements without a log, for `initialAuthority`.
+
+**Two groups are there in every log, and nobody fills them.** `grp:members` is whoever was let in at the place of the row that names it, or above. `grp:signers` is who signs for the log, each by their key, and only a rule names it. A genesis says with which groups a log begins (`groups`), each with what fills it or with the people in it. `createLog` always begins one, `grp:accounts`, which is filled by `{ signIn: true }` unless `groups` says otherwise. It is a group like any other.
+
+*Not built:* a group that a program fills (§6).
 
 ## 3. A subtree that governs itself
 
@@ -161,7 +206,18 @@ Each has a test that fails without its guard, and a state in the models (§13).
 
 ### 3.3 Coming in
 
-`admit` at a place lets a **key** into the log, with powers at that place and below. Each place keeps whom it let in, and a given power that names somebody lets them in at its place (a loan lets nobody in). So no other place's decision takes it from them. `@joined` is whoever was let in at or above the place of the row, so a newcomer of a tenant gets nothing of the page's. `remove_person` at a place ends what lets them in there and below: they are out of the log when no place has them. Only `/` bars a key. Groups, roles, sources and audiences stand at places too, and signers named by words are asked at the topic that began the domain.
+| Who comes | Has, if nothing else is said | To change it |
+|---|---|---|
+| by a sign-in, where anybody reads `/` | `role:writer`, by `grp:accounts` | `powers` of `createLog` |
+| by a sign-in, where `/` has readers of its own | nothing, so they aren't in | `powers` of `createLog`, e.g. `{ who: 'grp:accounts', may: ['role:reader'], at: '/' }` |
+| on purpose: `app.admit`, `app.createInvite`, `app.answerJoin` | `role:admin`, or as much of it as whoever lets them in has | `gives`, and `gives: []` for nothing |
+| by a seat in another log | what that seat gives here | the powers of the group that the log's audience fills |
+| another device of somebody who is here | what that person has | |
+| an agent that somebody makes for themselves | all that its person has there, by a loan | `lends`, and `lends: []` for nothing |
+
+`role:admin` is all but `govern`, `seal`, `device`, `vouch`, `enter` and `host`, and has `moderate`. A sign-in says who somebody is, and nobody gets `admin` by that alone.
+
+`admit` at a place lets a **key** into the log, with powers at that place and below. Each place keeps whom it let in, and a given power that names somebody lets them in at its place (a loan lets nobody in). So no other place's decision takes it from them. `grp:members` is whoever was let in at or above the place of the row, so a newcomer of a tenant gets nothing of the page's. `remove_person` at a place ends what lets them in there and below: they are out of the log when no place has them. Only `/` bars a key. Groups, roles, sources and audiences stand at places too, and signers named by words are asked at the topic that began the domain.
 
 **Who a key is, is the log's business.** That it belongs to an account is believed only when a sign-in service of the log or a device of that person here says so, so `admit` below `/` names no account. Until then it is a key with a name somebody gave it. `vouch` and `host` are at `/` alone. Otherwise a tenant could let in its own key as Alice.
 
@@ -175,7 +231,10 @@ One list for powers, programs, SQL, sessions and screens:
 
 - Commands that could be reached by several names (`command`, `input.command`, `input.action`) need what any of these names needs.
 - A command takes `write`, or `do:` for it alone, always. What a program declares for it (`commands: { retire: { needs: 'bind' } }`) is asked **besides**, by the kernel, before the program runs. Screens and agents read the same declaration.
-- **Any word can be given to anybody,** `@anyone` and `@signed-in` too: a page that everybody may rebuild is a use. Only `anchor` takes a list, since finality is counted over one. What a device lacks that only signed in is a fixed list (`CONFIRMED_CAPABILITIES`). *Not built:* one list that the log sets (step 5).
+- **Whoever governs gives a word of a program without having it,** and passes what the rules there say of that word, as with any other. A rule that takes the agreement of others about such a word asks them
+  when somebody is given it: at its place, below it, and from further up, where it would reach there too. It takes the word from nobody: whoever has it goes on using it, also from further up, and so does
+  whoever is made to govern there. Using it asks nobody: that happens within a command, which the log takes as it is, and nobody can propose one. `app.rule` tells so in `warnings`.
+- **Any word can be given to anybody,** `@anyone` and whoever signs in too: a page that everybody may rebuild is a use. Only `anchor` takes people whom somebody chose (§2.5), since finality is counted over them. What a device lacks that only signed in is a fixed list (`CONFIRMED_CAPABILITIES`). *Not built:* one list that the log sets (step 5).
 - Gone: `administrator`, `publisher`, `writer`, `member`, `reader`, `admin`, `deliver_keys`, `scope:<x>`, `requiredScope`, `requiredCapability`. `administrator` meant `bind` or `govern`, so each of its uses is decided one by one. The rest is renaming.
 
 - **A program says how far a word of its own may be lent:** `lend: 'never'` or `'once'` in `describe().words`. `never`: only given, and only to a person's own key or account; not to one marked as an agent, not carried by a device that a loan made, and not part of `'*'`. It is judged at each use, so a program that is rebound can tighten it. `once`: what is lent of it is lent no further. The binding carries the words, and the log refuses every command of a topic whose program says otherwise (`COMMAND_WORDS_NOT_AS_BOUND:<topic>`).
@@ -209,13 +268,13 @@ An entry may name the powers it goes by (the note `by`); then no others count. W
 E = { of: who, need: number | { part, of } | 'signers', least?, each?, acts?, keys?, notAuthor?, together?, from?, voteMs?, waitMs?, stop?, votes?, fallback? }
 ```
 
-`need` as a number is *at least*; as a part it is *strictly more than*, of all or of those who voted. It may be any number of them, `f + 1` included, and nobody assumes a majority. `together`: met by the signatures in one entry. `voteMs`: decided when the vote closes, which a part of the voices and `least` need. `waitMs`: how long after; if voices fall away and others make up for them, it begins again. `stop`: who may stop it meanwhile. `acts`, `keys`: for which acts, and which kinds of keys (a passkey). `votes`: the topic where voices stand, if not here; more than 64 voters need one. It goes with a `waitMs`, and agents can't count by the head there. `'signers'`: as many as a step of the log's signers takes. `from`: the page that may ask, with `together`, so that no other site opens the window.
+`of`, `stop` and `fallback` are each one name: a person, a key, or a group (§2.5). `need` as a number is *at least*; as a part it is *strictly more than*, of all or of those who voted. It may be any number of them, `f + 1` included, and nobody assumes a majority. `together`: met by the signatures in one entry. `voteMs`: decided when the vote closes, which a part of the voices and `least` need. `waitMs`: how long after; if voices fall away and others make up for them, it begins again. `stop`: who may stop it meanwhile. `acts`, `keys`: for which acts, and which kinds of keys (a passkey). `votes`: the topic where voices stand, if not here; more than 64 voters need one. It goes with a `waitMs`, and agents can't count by the head there. `'signers'`: as many as a step of the log's signers takes. `from`: the page that may ask, with `together`, so that no other site opens the window.
 
-- A proposal has one **ballot** for each rule that it needs: a fixed rule beside a place's own, or what the root relies on, asks two sets of people. A voice is given once and counts in each.
+- A proposal has one **ballot** for each rule that it needs: a fixed rule beside a place's own, or what the root relies on, asks two groups of people. A voice is given once and counts in each.
 - Nobody is added to a ballot after it opens. If a rule comes in that holds back what is still open, the proposal gets a ballot for it, in which voices already given count if they are theirs. Two proposals about the same thing are decided each by its own voices. Whoever is gone when it is carried counts no more, and the number needed stays.
 - **Where a rule counts people, each counts once,** together with their agents, and an agent gives its person's voice if they lent it that: `govern` there, or every word that the rule holds back. A device that a loan made is nobody's voice. An agent that a rule names, itself or by a group, counts by itself. `each: 'agent'` counts all by the head. `notAuthor` leaves out the author and their agents.
-- **Who counts, and for whom a key speaks, the rights module alone answers** (`rust/core/rights/src/voters.rs`): for the ballots, for who may let somebody in among them, and for the lockout at `/`. A key that a rule names (`pid:`, `@signers`) is that key and no other of its person's. A keyring speaks for its person only to let a device of theirs back in, but for a passkey, and for a code where `keys` has `code` or the rule names it. An agent's account that a host runs is an agent like any other.
-- **Where one who has a word is enough, whoever uses it has met the rule:** `agree({ of: ['has:<word>'], need: 1 })` with nothing more said asks nobody else. Proposed all the same, it has a ballot that their own voice passes at once. Agents don't meet it so, nor a key that a host has too.
+- **Who counts, and for whom a key speaks, the rights module alone answers** (`rust/core/rights/src/voters.rs`): for the ballots, for who may let somebody in among them, and for the lockout at `/`. A key that a rule names (`pid:`, `grp:signers`) is that key and no other of its person's. A keyring speaks for its person only to let a device of theirs back in, but for a passkey, and for a code where `keys` has `code` or the rule names it. An agent's account that a host runs is an agent like any other.
+- **Who counts is a group and never who has a word:** the people who decide are those whom somebody put there, and a power that is given later makes nobody a voter. Where anybody who was given the word is enough, the way is `here` (§2.3), and nobody is asked.
 - **A voice is a power of the rule that counts it.** Letting somebody in among those who count takes that rule's own decision, unless a sign-in service vouches for them. Otherwise one person with `admit` lets in a hundred keys and decides.
 - A voice can be handed on. If too few are left at `/`, `fallback` puts new voters in their place, after the rule's wait and 30 days more, and does nothing else. A rule about `govern` there with `votes` has to have one.
 - **It is done in the name of somebody who said so:** its proposer if they may do all of it, else of those who said yes and count the one with the lowest id who may. So a yes also lends one's own rights to what is proposed, and nobody else's are used. A proposal opens only if its proposer may do it once the rules agree, or somebody may who has a voice in it. To let somebody in is the same act whoever does it, so there those who said yes come before the proposer. What is about whoever says it (a keyring that is let in, guardians, accepting an agent) is done by the proposer or not at all.
@@ -235,22 +294,27 @@ No app brings machinery of its own for agreeing. Members may be numbered and in 
 
 ## 6. Who
 
-| Kind | Forms |
+| Form | Who |
 |---|---|
-| **Listed** | a key, a person, `grp:`, `keyring:`, `org:`, `pn:` (a pseudonym), `link:`, `from:<log>/<audience>`; `agentOf:<person>` isn't built |
-| **Everybody such** | `@joined`, `@signed-in`, `@anyone`, `@unnamed` (signed in, and given nothing by name here or above), `@owner` (whoever introduced the topic, or has it from them), `@signers`, `has:<word>` (whoever has it at the place of the row; in a rule only who was given it within the same self-governing place, or the root's governors would vote in every tenant) |
-| **By state** | `row:{ topic, set, age? }` (not built) |
+| `acct:<id>`, `pid:<key>`, `pn:<pseudonym>` | somebody: a person or an agent, a key, a pseudonym |
+| `grp:<name>`, `grp:<name>@<place>` | a group, whatever fills it (§2.5) |
+| `grp:members` | whoever was let in at the place of the row or above |
+| `grp:signers` | who signs for the log. Only in rules |
+| `@anyone` | any key, signed in or not |
+| `@owner` | whoever introduced the topic, or has it from them. In powers, and in no rule |
 
-A key that a rule names, itself or as a signer (`@signers`), is that key: no other key of its person speaks for it. A person's keyring is for coming back: by itself it lets their own new device in. A passkey kept in one says more; a recovery code only where the `agree` asks for it (`keys` has `code`, or names that key). A keyring whose secret the host has does neither.
+There is no other way to name anybody. Who signs in, comes from an organization, by a link or an invitation, or is in an audience of another log is in the groups that say so, and by no name of its own. *Not built:* `agentOf:<person>`, and a group that the state of a topic fills.
 
-**By state** (not built): a topic's program writes rows `sets/<set>/<who>`, each with an end. "Holds this asset" and "reputation of at least n" are rows it writes when that becomes true. No program runs to answer.
+A key that a rule names, itself or as a signer (`grp:signers`), is that key: no other key of its person speaks for it. A person's keyring is for coming back: by itself it lets their own new device in. A passkey kept in one says more; a recovery code only where the `agree` asks for it (`keys` has `code`, or names that key). A keyring whose secret the host has does neither.
+
+**By state** (not built): a group whose row names a topic, whose program writes rows `sets/<set>/<who>`, each with an end. "Holds this asset" and "reputation of at least n" are rows it writes when that becomes true. No program runs to answer.
 
 - In the same domain the row is read from the state as the commands before it in the entry left it, and is a recorded read. It serves for `write`, `do:` and declared words.
 - Elsewhere, and for votes, the row is shown under a final root, older than the entry that shows it, and holds until the root's time plus `age`. So a set can't rest on what it causes. Anybody may show a newer row without the person.
 - **Votes by holding** are counted at the newest final cut before the proposal, which the proposer doesn't choose, and can't be the only rule about `govern` at `/`. This is an option: a ledger of people stays with one a person.
 - **Whoever writes such a power gives it to whoever the program will name, and answers for that.** Commands of the program ask nothing more. The power names the program it trusts, and rests when another one runs, until its giver says so again. So nobody can block a neighbour's upgrade by naming their topic.
 
-Sealed topics are read by lists only: a key must be wrapped for somebody.
+Sealed topics are read only by those who are listed: a key must be wrapped for somebody.
 
 ### 6.1 Agents are users of their own
 
@@ -293,7 +357,7 @@ Guests' limits are one power with three counts, and their own counting goes. The
 The module answers, from the rows and without a solver:
 
 1. Who can do this here, and by which line?
-2. **What can these people reach with nobody else?** The least fixed point over their powers and what those let them take: groups they fill, rows they write, programs they change, guardians and sources they name, agents they answer for.
+2. **What can these people reach with nobody else?** The least fixed point over their powers and what those let them take: groups whose filling they can change, rows they write, programs they change, guardians and sources they name, agents they answer for.
 3. What does this change give and take, in those terms?
 4. Who still governs each place?
 5. What has no effect?
@@ -310,8 +374,9 @@ Money: nothing leaves an account but by its own word, and **entries of a batch p
 
 | Statement | What it is |
 |---|---|
-| `power` | gives or lends. A default is a power for `@unnamed`, and a trusted issuer one of `vouch` |
+| `power` | gives or lends. A default is a power for `grp:accounts`, and a trusted issuer one of `vouch` |
 | `words` | a role, at a place |
+| `group` | who says who is in a group (§2.5) |
 | `rule`, `end` | `end { id }` of a power, rule or invitation, or `{ madeBy, since }` |
 | `invite`, `redeem`, `answer_join`, `join` | an invitation counts people and says what whoever redeems it gets (`gives`), as given by whoever invited, judged when they did. A `join` without an attestation comes in by itself |
 | `admit`, `agent`, `rekey`, `revoke_device`, `revoke_keyring`, `group_member`, `ban`, `remove_person`, `guardians`, `recovery_request`, `recovery_number`, `recovery_share`, `cancel_recovery`, `recover`, `display_name`, `withdraw`, `hide`, `stands`, `present`, `seat_secret`, `new_seat`, `refresh` | identity |
@@ -391,7 +456,7 @@ Models before code. Each step lands whole and deletes what it replaces.
 
 In `specs/tla`, each with the head that says what its guards are and what it leaves out:
 
-- `PowersModel`, over `/`, `g`, `g/x`, `h`, with people, an agent, a tenant's newcomer and a group: `NoEscalation` (also of a thief with a stolen key), `EveryRightHasARoot`, `LoanLeavesNothing` for tied loans, `MadeByReachesAll` for the others, `LineIsLeast`, `ChildStaysBelow`, `RootReaches`, `TenantsPeopleStayThere`.
+- `PowersModel`, over `/`, `g`, `g/x`, `h`, with people, an agent, a tenant's newcomer and a group: `NoEscalation` (also of a thief with a stolen key), `EveryRightHasARoot`, `LoanLeavesNothing` for tied loans, `MadeByReachesAll` for the others, `LineIsLeast`, `ChildStaysBelow`, `RootReaches`, `TenantsPeopleStayThere`. Of groups: `FillTouchesNothingElse`. Of a program's word under a rule by agreement: `AppWordIsAgreed`, `WordFromAboveIsKept`.
 - `PowersProposals`, in four stories. Two proposals at one place: `DecidedByItsOwnVoices`, `NoBallotOfAnEndedRule`, `NothingElseIsCleared`, `RulesOfNowAreMet`, `ReplacesWhatStands`. A seal at `/` or between it and a place that governs itself, also against a program for `g/*` and a step of the signers: `SealHolds`.
   In whose name something is carried out: `SomebodyCanDoIt`, `AgreedIsDone`, `DoneByWhoAgreed`, `NoneAfterItLapsed`. Somebody renews a key of theirs: `KeysAreWhoseTheySay`, `RenewalGainsNothing`.
 - `PowersRules`, with rules at `/` and `g`: `DecidedWhereItCounts`, `OnlyVotersMakeVoters`, `OneBodyOneVoice`, `FixedRuleHolds`, `NoticeKept`, `RootIsNeverHeldUp`, `NoStopForEver`, `ReliedOnNeedsBoth`. `RootIsNeverHeldUp` says also that `/` keeps enough people who have a key that its rule takes, whoever leaves and whatever number it asks for.

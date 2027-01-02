@@ -20,6 +20,6 @@
     "rust/core/rights/src/voters.rs",
     "rust/core/rights/src/wasm.rs"
   ],
-  "sourceSha256": "6a80751a9dd6450479197b56d5401ae27872932eb2f773e3d48741ac4f694b91",
-  "wasmSha256": "d3e8ee911800dd74f3a2b9d6ab7e11416ca2f9b383651fc765e0e1cfb140459f"
+  "sourceSha256": "d35db14843f75d6c3baccf9bc25610d2abbc57f537c623a760aa11378cc67e94",
+  "wasmSha256": "8471427d2a35a0518b08d30488570ddf610723d8f410a17bde73ecfa60d536f4"
 }

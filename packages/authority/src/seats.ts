@@ -24,11 +24,10 @@ export const COHORT_BITS = 64
 export const MAX_AUDIENCES = 64
 /** Devices and cohorts of one person, together. */
 export const MAX_SLOTS = 1024
-/** The cohorts every log has: whoever has an account, agents, whoever was given nothing by name at `/` (`UNNAMED`), and whoever was let in there (`ALL_JOINED`). */
+/** The cohorts every log has: whoever has an account, agents, and whoever was let in at `/` (`grp:members`). */
 export const ACCOUNT_COHORT = 0
 export const AGENT_COHORT = 1
-export const UNNAMED_COHORT = 2
-export const JOINED_COHORT = 3
+export const MEMBERS_COHORT = 2
 
 /** What stands in the slot of a device that is in the log on a sign-in's word alone, by its key's id. */
 export const onSignIn = (device: Uint8Array): Uint8Array => sha256Sync(concatBytes(ON_SIGN_IN, device))

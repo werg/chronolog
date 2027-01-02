@@ -10,7 +10,7 @@ import { LogSession, createLog, createLogIdentity, type DomainLogGenesis, type S
 import { LogService } from './log-service-runtime.js'
 import { domainsOf } from './domain-records.js'
 import { restoreLog } from './log-restore.js'
-import { ANYONE, SIGNED_IN, placeOfTarget } from '@chronolog/authority'
+import { ACCOUNTS, ANYONE, placeOfTarget } from '@chronolog/authority'
 import { credentialNote, guestNameNote, guestStanding } from './authority-credentials.js'
 import { domainFactKey } from './authority-registers.js'
 import { deviceSubjectOf } from './authority-values.js'
@@ -55,12 +55,12 @@ const GUESTBOOK = `export default {
 
 /**
  * Open guest writes as a page does: a power with the `guest` role (read and write, no decide) to
- * `@signed-in` or `@anyone` on each topic (`null`: the page, which opens the page: a visitor's write
+ * `grp:accounts` or `@anyone` on each topic (`null`: the page, which opens the page: a visitor's write
  * then joins it), and the limits of the domain.
  */
 async function openGuests(app: LogApplicationSession, who: 'signed-in' | 'anyone', topics: readonly string[] | null, limits?: Partial<GuestLimits>): Promise<void> {
   if (!app.words().has('guest')) await app.defineWords('guest', ['read', 'write'])
-  const subject = who === 'anyone' ? ANYONE : SIGNED_IN
+  const subject = who === 'anyone' ? ANYONE : ACCOUNTS
   for (const target of topics === null ? ['page'] : topics.map(t => `topic:${t}`)) await app.give({ who: subject, may: ['role:guest'], at: placeOfTarget(target) })
   if (limits !== undefined) await app.setGuestLimits(limits)
 }
@@ -69,7 +69,7 @@ async function guestbookPage() {
   const sequencer = createLogIdentity()
   const host = new LogService({ identity: sequencer, store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  // Closed to anyone who has not joined: no genesis grant to `@signed-in` or `@anyone`
+  // Closed to anyone who has not joined: no genesis grant to `grp:accounts` or `@anyone`
   const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
     powers: [],
@@ -384,7 +384,7 @@ describe('guest writes: writing to a public log without joining it', () => {
 
     // Once signed-in accounts decide (the writer role on the page, which has decide), same-fact
     // execution claims alongside an authorized guest command are accepted
-    await owned.give({ who: SIGNED_IN, may: ['role:writer'], at: '/' })
+    await owned.give({ who: ACCOUNTS, may: ['role:writer'], at: '/' })
     const okRes = await handIn(host, genesis.logId, { domain: '/', ...mk([cmd], [cred, execClaim]) })
     expect(okRes.ok, JSON.stringify(okRes)).toBe(true)
 

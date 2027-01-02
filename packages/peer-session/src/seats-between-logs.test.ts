@@ -1,5 +1,5 @@
 /** Two logs on a service, or on two: people come into the one by their seat in the other, and lose there what they lose here (docs/SHOWN.md §1). */
-import { fromSubject, PAGE } from '@chronolog/authority'
+import { PAGE } from '@chronolog/authority'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
@@ -7,7 +7,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogEntrance } from './log-entrance.js'
 import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLogIdentity, LogSession } from './log-session.js'
-import { both, closeAll, grant, log, says, service, SLACK, takes, until } from './seats-between-logs.fixture.js'
+import { AT_HOME, both, closeAll, grant, log, says, service, SLACK, takes, until } from './seats-between-logs.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
 import { SessionRoots } from './log-session-roots.js'
 
@@ -82,7 +82,7 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(`export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text] } } }`), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
   await setup.close()
-  await says(page.owner, grant(fromSubject('home', 'writer'), 'writer'))
+  await says(page.owner, { relation: 'group', at: '/', group: AT_HOME, filled: { log: 'home', audience: 'writer' } }, grant(AT_HOME, 'writer'))
   await says(home.owner, { relation: 'admit', key: ann.id, at: '/' }, grant(`pid:${ann.id}`, 'writer'))
   const own = await home.device(ann)
   await pass(0, home.owner, own, page.owner)

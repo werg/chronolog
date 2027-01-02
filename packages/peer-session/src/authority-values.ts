@@ -2,10 +2,13 @@
  * The values that the authority's statements are made of: what is allowed as one, and the one form it is written in. The table of
  * statements (`authority-relations.ts`) and the rules (`authority-fold.ts`) both go by these.
  */
-import { areSignerChanges } from '@chronolog/authority'
+import { ACCOUNTS, areSignerChanges } from '@chronolog/authority'
 import { principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
-import type { AuthorityAssertion, HistoryRetention, SignersRule } from './authority-statements.js'
+import type { AuthorityAssertion, GenesisGroup, HistoryRetention, SignersRule } from './authority-statements.js'
 import { MAX_WINDOW_MS, type GuestLimits } from '@chronolog/kernel'
+
+/** The group that a log has from its start without being told: whoever signs in. */
+export const SIGN_INS: readonly GenesisGroup[] = Object.freeze([{ group: ACCOUNTS, filled: { signIn: true } }])
 
 /** The most topics one binding names. */
 export const MAX_BIND_TOPICS = 64

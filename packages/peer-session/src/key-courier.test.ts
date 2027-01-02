@@ -46,7 +46,7 @@ describe('Milestone 3: narrow courier role', () => {
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner, creatorAccountId: 'owner',
       trustedIssuers: [issuer.publicKeyHex],
-      settings: { '/': { readers: { group: 'default' } } },
+      powers: [{ who: 'grp:accounts', may: ['role:writer'], at: '/' }], settings: { '/': { readers: { group: 'default' } } },
     })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -162,7 +162,7 @@ describe('Milestone 3: narrow courier role', () => {
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner, creatorAccountId: 'owner',
       trustedIssuers: [issuer.publicKeyHex],
-      settings: { '/': { readers: { group: 'default' } } },
+      powers: [{ who: 'grp:accounts', may: ['role:writer'], at: '/' }], settings: { '/': { readers: { group: 'default' } } },
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = createInProcessSandbox()

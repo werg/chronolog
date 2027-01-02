@@ -1,4 +1,4 @@
-import { GUEST, PAGE, PAGE_WORDS, RUNTIME_CAPABILITIES, SIGNED_IN, STANDARD_WORDS_REF, UNNAMED, type Power } from '@chronolog/authority'
+import { ACCOUNTS, GUEST, PAGE, PAGE_WORDS, RUNTIME_CAPABILITIES, STANDARD_WORDS_REF, type Power } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { authorityStateOf } from './authority-rights.js'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
@@ -7,7 +7,7 @@ import { isMember } from './authority-asked.js'
 import { applyAuthorityEntry, createAuthorityEntry, replayAuthority } from './authority-fold.js'
 import type { AuthorityAssertion, AuthorityGenesis, JoinAttestation } from './authority-statements.js'
 import { AuthorityRegisters, inviteAccountDigest } from './authority-registers.js'
-import { deviceSubjectOf } from './authority-values.js'
+import { deviceSubjectOf, SIGN_INS } from './authority-values.js'
 import { guestStanding, pageOpensTo, signInviteRedeem, signJoinAttestation, credentialNote } from './authority-credentials.js'
 import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
@@ -17,14 +17,15 @@ import { admitAs, ending, given, grant, inviteOf, openTo, wholeCheck, wordsIn, p
 import { approvedFirst, ruleStatement } from './log-session-rules.js'
 
 const LOG = 'c'.repeat(64)
-const EVERYBODY_WRITES = [openTo(UNNAMED, 'writer')]
+/** Every signed-in account writes, as pages of a host let them. */
+const EVERYBODY_WRITES = [openTo(ACCOUNTS, 'writer')]
 
-/** A private page whose first fact lets every signed-in account write, as pages of a host do. Nobody but those who sign is there: each fact is one device's own. */
-function page(powers: readonly Power[] = EVERYBODY_WRITES) {
+/** A private page that gives whoever signs in `powers`, or nothing. Nobody but those who sign is there: each fact is one device's own. */
+function page(powers: readonly Power[] = []) {
   const issuer = createLogIdentity(), owner = createLogIdentity()
   const genesis: AuthorityGenesis = {
     logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', rights: RIGHTS_REF, words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
-    powers: [{ who: 'acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, ...powers], maxAttestationSkewMs: 300_000,
+    groups: SIGN_INS, powers: [{ who: 'acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, ...powers], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis), now = 1_000
   const history: { entry: LogEntry; timeMs: number }[] = []
@@ -88,11 +89,12 @@ describe('an accepted invitation is the account\'s', () => {
     })
   }
 
-  it('whoever the page does not name has what everybody signed in has', () => {
-    const p = page(), [visitor, reader] = two()
+  it('whoever signs in has what everybody who does has, and an invitation adds to that and takes nothing', () => {
+    const p = page(EVERYBODY_WRITES), [visitor, reader] = two(), admin = createLogIdentity()
     expect(p.submit(visitor, [p.join(visitor, 'vic')])).toBe('ok')
     expect(p.invite('reader').accept(reader, 'ann')).toBe('ok')
-    expect([p.caps(visitor), p.caps(reader)]).toEqual([wordsIn('writer'), wordsIn('reader')])
+    expect(p.invite('admin').accept(admin, 'ben')).toBe('ok')
+    expect([p.caps(visitor), p.caps(reader), p.caps(admin)]).toEqual([wordsIn('writer'), wordsIn('writer'), wordsIn('admin')])
   })
 
   it('a role changed afterwards changes on every device', () => {
@@ -145,7 +147,7 @@ describe('an accepted invitation is the account\'s', () => {
   })
 
   it('it takes nothing away from who is in already', () => {
-    const p = page(), [laptop, visitor] = two(), link = p.invite('reader')
+    const p = page(EVERYBODY_WRITES), [laptop, visitor] = two(), link = p.invite('reader')
     expect(p.submit(laptop, [p.join(laptop, 'owner')])).toBe('ok')
     expect(p.submit(p.owner, [{ relation: 'admit', key: laptop.id, at: '/', as: { account: 'owner' } }])).toBe('ok')
     expect(p.submit(visitor, [p.join(visitor, 'vic')])).toBe('ok')
@@ -177,24 +179,26 @@ describe('a sign-in attested for an invitation', () => {
     expect(p.submit(phone, [attested, link.redeem(phone)])).toBe('ok')
   })
 
-  it('is no credential for a guest, and opens the page to nobody', () => {
-    const p = page(), [phone, visitor] = two(), link = p.invite('reader')
+  it('is no credential for a guest', () => {
+    const p = page(EVERYBODY_WRITES), [phone, visitor] = two(), link = p.invite('reader')
     const writes = (device: LogPrincipalIdentity, accountId: string, inviteId?: string) => {
       const fact = written(device, { logId: LOG, domain: 'app', at: p.now(), notes: [credentialNote(accountId, p.attest(device, accountId, inviteId))] }).said
       return guestStanding(p.genesis, p.regs(), fact, 'app', p.now())
     }
     expect(writes(visitor, 'vic')).toMatchObject({ account: 'vic' })
     expect(writes(phone, 'ann', link.inviteId)).toBeUndefined()
-    // once ann is a reader, no further device of theirs writes as a mere visitor either
-    expect(pageOpensTo(p.genesis, p.regs(), visitor.id, 'ann')).toBe(true)
-    expect(link.accept(phone, 'ann')).toBe('ok')
-    expect(pageOpensTo(p.genesis, p.regs(), visitor.id, 'ann')).toBe(false)
-    expect(writes(visitor, 'ann')).toBeUndefined()
+  })
+
+  it('opens the page to nobody else where signing in alone gives nothing', () => {
+    const closed = page(), open = page(EVERYBODY_WRITES), [phone, visitor] = two()
+    expect([closed, open].map(p => pageOpensTo(p.genesis, p.regs(), visitor.id, 'vic'))).toEqual([false, true])
+    expect(closed.invite('writer').accept(phone, 'ann')).toBe('ok')
+    expect(pageOpensTo(closed.genesis, closed.regs(), visitor.id, 'vic')).toBe(false)
   })
 })
 
 describe('somebody without an account', () => {
-  it('has the role as a key; once they sign in it is the account\'s, and not what everybody has beside it', () => {
+  it('has the role as a key; once they sign in it is the account\'s', () => {
     const p = page(), [phone, laptop] = two(), link = p.invite('reader')
     expect(p.submit(phone, [link.redeem(phone)])).toBe('ok')
     expect(p.caps(phone)).toEqual(wordsIn('reader'))
@@ -219,7 +223,7 @@ describe('somebody without an account', () => {
 
 describe('approval', () => {
   it('whoever answers for a device of somebody who has more than they have says only that it may come in', () => {
-    const p = page(), [phone, tablet] = two(), admin = createLogIdentity()
+    const p = page(EVERYBODY_WRITES), [phone, tablet] = two(), admin = createLogIdentity()
     expect(p.submit(p.owner, admitAs(admin.publicKeyHex, 'admin', 'adam'))).toBe('ok')
     expect(p.submit(p.owner, [ruleStatement(approvedFirst('unnamed'))])).toBe('ok')
     for (const device of [phone, tablet]) expect(p.submit(device, [p.join(device, 'ann')])).toBe('ok')
@@ -229,52 +233,41 @@ describe('approval', () => {
     expect([phone, tablet].map(d => [p.regs().settledJoins.get(d.id), p.caps(d).includes('write'), p.caps(d).includes('govern')])).toEqual([[true, true, true], [false, true, false]])
     p.agrees()
   })
-  it('another device of a reader does not become what newcomers are by default, and an earlier request does not undo a change', () => {
-    const p = page(), [phone, laptop] = two(), newcomer = createLogIdentity(), link = p.invite('writer')
+  it('another device of a writer does not become what newcomers are by default, and an earlier request does not undo a change', () => {
+    const p = page([openTo(ACCOUNTS, 'reader')]), [phone, laptop] = two(), newcomer = createLogIdentity(), link = p.invite('admin')
     expect(p.submit(p.owner, [ruleStatement(approvedFirst('every'))])).toBe('ok')
-    expect(p.submit(p.owner, [{ relation: 'power', who: UNNAMED, may: ['role:writer'], at: '/' }])).toBe('ok')
     const letIn = (d: LogPrincipalIdentity) => p.submit(p.owner, [{ relation: 'answer_join', key: d.id, yes: true }])
     expect([link.accept(phone, 'ann'), link.accept(laptop, 'ann'), letIn(phone)]).toEqual(['ok', 'ok', 'ok'])
-    expect(p.submit(p.owner, [...ending(p.regs(), 'acct:ann', 'writer'), grant('acct:ann', 'reader')])).toBe('ok')
+    expect(p.submit(p.owner, [...ending(p.regs(), 'acct:ann', 'admin'), grant('acct:ann', 'writer')])).toBe('ok')
     expect(letIn(laptop)).toBe('ok')
-    expect([p.caps(phone), p.caps(laptop)]).toEqual([wordsIn('reader'), wordsIn('reader')])
+    expect([p.caps(phone), p.caps(laptop)]).toEqual([wordsIn('writer'), wordsIn('writer')])
     expect([p.submit(newcomer, [p.join(newcomer, 'vic')]), letIn(newcomer)]).toEqual(['ok', 'ok'])
-    expect(p.caps(newcomer)).toEqual(wordsIn('writer'))
+    expect(p.caps(newcomer)).toEqual(wordsIn('reader'))
     p.agrees()
   })
 })
 
 describe('an account the page names', () => {
-  it('has what every account has on a topic, and keeps being named when its role runs out', () => {
-    const p = page([...EVERYBODY_WRITES, openTo(SIGNED_IN, 'writer', 'topic:comments')]), [phone] = two()
+  it('has what every account has beside what it was given, and keeps that when its own runs out', () => {
+    const p = page([openTo(ACCOUNTS, 'reader'), openTo(ACCOUNTS, 'writer', 'topic:comments')]), [phone] = two()
     expect(p.submit(phone, [p.join(phone, 'ann')])).toBe('ok')
-    expect(p.submit(p.owner, [grant('acct:ann', 'reader', PAGE, p.now() + 100)])).toBe('ok')
-    expect([p.caps(phone), p.caps(phone, 'topic:app'), p.caps(phone, 'topic:comments')]).toEqual([wordsIn('reader'), wordsIn('reader'), wordsIn('writer')])
-    expect([p.caps(phone, PAGE, p.now() + 200), p.caps(phone, 'topic:comments', p.now() + 200)]).toEqual([[], wordsIn('writer')])
-    // a role on a topic alone does not name it on the page
+    expect(p.submit(p.owner, [grant('acct:ann', 'writer', PAGE, p.now() + 100)])).toBe('ok')
+    expect([p.caps(phone), p.caps(phone, 'topic:app'), p.caps(phone, 'topic:comments')]).toEqual([wordsIn('writer'), wordsIn('writer'), wordsIn('writer')])
+    expect([p.caps(phone, PAGE, p.now() + 200), p.caps(phone, 'topic:comments', p.now() + 200)]).toEqual([wordsIn('reader'), wordsIn('writer')])
+    // A role on a topic is one there alone
     const [other] = two()
     expect(p.submit(other, [p.join(other, 'ben')])).toBe('ok')
-    expect(p.submit(p.owner, [grant('acct:ben', 'reader', 'topic:app')])).toBe('ok')
-    expect(p.caps(other)).toEqual(wordsIn('writer'))
+    expect(p.submit(p.owner, [grant('acct:ben', 'writer', 'topic:app')])).toBe('ok')
+    expect([p.caps(other), p.caps(other, 'topic:app')]).toEqual([wordsIn('reader'), wordsIn('writer')])
   })
 
-  it('is named only by who holds what it loses by that', () => {
-    const p = page([openTo(UNNAMED, 'admin')]), [phone, helper] = two()
-    expect(p.submit(p.owner, [{ relation: 'words', at: '/', name: 'doorkeeper', may: ['admit', 'read'] }])).toBe('ok')
-    expect(p.submit(p.owner, admitAs(helper.id, 'doorkeeper'))).toBe('ok')
-    expect(p.submit(phone, [p.join(phone, 'ann')])).toBe('ok')
-    expect(p.submit(helper, [grant('acct:ann', 'reader')])).toBe('AUTHORITY_UNAUTHORIZED')
-    expect(p.submit(p.owner, [grant('acct:ann', 'reader')])).toBe('ok')
-    // a second role takes nothing away
-    expect(p.submit(helper, [grant('acct:ann', 'doorkeeper')])).toBe('ok')
-  })
-
-  it('that reads no more because of it: the page\'s keys are renewed', () => {
-    const G = 'a'.repeat(64), p = page(), [phone, laptop] = two()
+  it('that reads no more: the page\'s keys are renewed', () => {
+    const G = 'a'.repeat(64), p = page(EVERYBODY_WRITES), [phone, laptop] = two()
     expect(p.submit(p.owner, [{ relation: 'words', at: '/', name: 'sender', may: ['write'] }, { relation: 'group_epoch', group: G, epoch: 'b'.repeat(64), pseudonyms: [] } as unknown as AuthorityAssertion])).toBe('ok')
     expect(p.submit(phone, [p.join(phone, 'ann')])).toBe('ok')
-    expect(p.regs().staleGroups.has(G)).toBe(false)
     expect(p.submit(p.owner, [grant('acct:ann', 'sender')])).toBe('ok')
+    expect(p.regs().staleGroups.has(G)).toBe(false)
+    expect(p.submit(p.owner, ending(p.regs(), ACCOUNTS, 'writer'))).toBe('ok')
     expect(p.regs().staleGroups.has(G)).toBe(true)
     expect([p.caps(phone), p.member(laptop)]).toEqual([['write'], false])
   })

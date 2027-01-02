@@ -72,11 +72,6 @@ pub fn may_end(place: Depth, given: Depth, fast: bool) -> bool {
     !fast || is_above(given, place)
 }
 
-/// Whether somebody who was given a word at `given` is among those who have it (`has:<word>`) for a rule at a place where `own` governs itself. Else whoever
-/// has a word at `/` would have a voice in every place below.
-pub fn has_voice(own: Depth, given: Depth) -> bool {
-    !is_above(given, own)
-}
 /// Whether a change may not leave fewer than a rule needs. Anywhere else those above name others, and a removal that waited for it would be a veto.
 pub fn must_keep_enough(place: Depth, about_govern: bool) -> bool {
     place == 0 && about_govern
@@ -158,10 +153,10 @@ pub fn lives(line: Line, at: i64) -> bool {
 pub fn may_lend(line: Line) -> bool {
     line.left > 0
 }
-/// What was lent can only be lent on, and what may not be lent isn't given either: else each lock would be off after one gift. Nor does anybody give what they have by a tied
-/// loan that let them in: the gift would stay when it ends.
+/// What somebody has by a loan they give as their own, and that stays when the loan ends. The locks are `lends: 0`, which would be off after one gift, and a tied loan: nobody gives by
+/// that, nor by what they have only because one let them in.
 pub fn may_give(line: Line) -> bool {
-    line.loans == 0 && line.left > 0 && !line.tied
+    line.left > 0 && !line.tied
 }
 /// Nobody names by a tied loan who decides: that would stay when it ends.
 pub fn may_decide(line: Line) -> bool {

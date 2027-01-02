@@ -1,4 +1,4 @@
-import { USUAL_WAIT_MS, type SignerChange, type SignersWord, UNNAMED } from '@chronolog/authority'
+import { ACCOUNTS, USUAL_WAIT_MS, type SignerChange, type SignersWord } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -23,7 +23,7 @@ const DAY = 24 * 60 * 60 * 1000
 /** By which step a segment came; -1: a place decided it. */
 const stepOf = ({ by }: FinalitySegment): number => ('step' in by ? by.step.number : -1)
 /** The log's signers decide, as many as it takes to make a step. */
-const bySigners = (may: readonly ('admit' | 'govern')[]): AuthorityAssertion => ({ relation: 'rule', at: '/', may, ways: [{ agree: { of: ['@signers'], need: 'signers' } }] })
+const bySigners = (may: readonly ('admit' | 'govern')[]): AuthorityAssertion => ({ relation: 'rule', at: '/', may, ways: [{ agree: { of: 'grp:signers', need: 'signers' } }] })
 
 /** A log on a service whose clock the test turns, with facts straight from whoever signs them. */
 async function log(owner: LogPrincipalIdentity, options: Partial<CreateDomainLogOptions> = {}) {
@@ -312,9 +312,9 @@ describe('who signs for a log', () => {
     const now = await p.regs()
     expect([now.signers.step.number, Object.keys(now.signers.devices).sort(), Object.keys(now.signerLists.get('roots')!.signers).sort()]).toEqual([1, ...Array(2).fill([ann, ben, cem, eva].map(k => k.id).sort())])
     // The new one has a voice from then on, and whoever left has none any more
-    expect(await propose(dee, [], { relation: 'power', who: UNNAMED, may: ['role:writer'], at: '/' })).toBe('waits')
+    expect(await propose(dee, [], { relation: 'power', who: ACCOUNTS, may: ['role:writer'], at: '/' })).toBe('waits')
     expect([...(await p.regs()).proposals.values()].at(-1)).toMatchObject({ proposer: dee.id, guest: true, voices: {} })
-    expect(await propose(eva, [ann, ben], { relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/' })).toBe('applied')
+    expect(await propose(eva, [ann, ben], { relation: 'power', who: ACCOUNTS, may: ['role:reader'], at: '/' })).toBe('applied')
     // Too few of them would be left: a step comes first
     expect(await propose(ann, [ben, cem], { relation: 'remove_person', at: '/', who: { account: 'eva' } }, { relation: 'remove_person', at: '/', who: { account: 'cem' } })).not.toBe('applied')
     const folded = replayAuthority(authorityGenesisOf(p.genesis), p.history, wholeCheck).registers
@@ -324,10 +324,10 @@ describe('who signs for a log', () => {
   it('lets its one signer decide alone where the rule names the signers', async () => {
     const [owner, other] = [createLogIdentity(), createLogIdentity()]
     const p = await log(owner)
-    // In the place of what the log gives newcomers from its start
-    const instead = powerId(await p.regs(), UNNAMED, 'writer')
-    expect([await p.submit(owner, [bySigners(['govern'])]), await p.submit(owner, [{ relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/', instead }])]).toEqual(['ok', 'ok'])
-    expect(given(await p.regs(), UNNAMED)).toEqual(['role:reader'])
+    // In the place of what the log gives whoever signs in from its start
+    const instead = powerId(await p.regs(), ACCOUNTS, 'writer')
+    expect([await p.submit(owner, [bySigners(['govern'])]), await p.submit(owner, [{ relation: 'power', who: ACCOUNTS, may: ['role:reader'], at: '/', instead }])]).toEqual(['ok', 'ok'])
+    expect(given(await p.regs(), ACCOUNTS)).toEqual(['role:reader'])
     for (const signers of [{ devices: [owner.id, other.id], need: 1 }, { devices: [owner.id], need: 2 }, { need: 1, waitMs: DAY, by: [other.id] }, { need: 1, proofs: { [other.id]: 'code' as const } }]) await expect(log(owner, { signers })).rejects.toThrow('GENESIS_SIGNERS_INVALID')
   })
 

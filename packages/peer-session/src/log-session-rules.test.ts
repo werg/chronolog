@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { rowIdOf, type Enough, type Place, type Rule, type RuleRow } from '@chronolog/authority'
+import { rowIdOf, SIGNERS, type Enough, type Place, type Rule, type RuleRow } from '@chronolog/authority'
 import { page } from './authority-page.fixture.js'
 import { rulesAsked } from './authority-rights.js'
 import { waitsToEnter } from './authority-asked.js'
@@ -15,7 +15,7 @@ function registers(...rules: readonly Rule[]) {
   for (const row of rows) regs.setRule(row)
   return { regs, state: p.state(regs), ids: rows.map(({ id }) => id) }
 }
-const two = agree({ of: ['acct:ben', 'acct:ann'], need: 2 }), waits = (days: number) => agree({ of: ['acct:ann'], need: 1, waitMs: days * DAY })
+const two = agree({ of: 'grp:two', need: 2 }), waits = (days: number) => agree({ of: 'acct:ann', need: 1, waitMs: days * DAY })
 
 describe('which rules are asked', () => {
   it('are those from the nearest place that governs itself down, for a power from above it those above too, and a sealed one always', () => {
@@ -39,7 +39,7 @@ describe('which rules are asked', () => {
     expect([asked({ may: ['govern'] }, 'route', 'release', 'renew', 'withdraw'), asked({ may: ['bind'] }, 'release'), asked({ may: ['moderate'] }, 'withdraw')]).toEqual([[true, false, false, false], [true], [true]])
     // `*` is every word, and doesn't keep anybody from coming in
     expect(asked({ may: ['*'] }, 'write', 'route', 'enter')).toEqual([true, true, false])
-    expect(asked({ may: ['write'], to: 'org:*' }, 'write')).toEqual([false])
+    expect(asked({ may: ['write'], to: 'grp:partners' }, 'write')).toEqual([false])
   })
 
   it('let whoever comes in wait, all of them or those nobody named', () => {
@@ -64,15 +64,22 @@ describe('how soon something can change at a place', () => {
 })
 
 describe('what an app writes', () => {
-  it('names people in any order, and is refused where it is no rule', () => {
-    expect(ruleStatement({ at: '/', may: ['govern', 'bind'], ways: [two] })).toEqual({ relation: 'rule', at: '/', may: ['bind', 'govern'], ways: [{ agree: { of: ['acct:ann', 'acct:ben'], need: 2 } }] })
+  it('names words in any order, and is refused where it is no rule', () => {
+    expect(ruleStatement({ at: '/', may: ['govern', 'bind'], ways: [agree({ of: 'grp:two', need: 2, keys: ['passkey', 'device'] })] }))
+      .toEqual({ relation: 'rule', at: '/', may: ['bind', 'govern'], ways: [{ agree: { of: 'grp:two', need: 2, keys: ['device', 'passkey'] } }] })
     expect(() => ruleStatement({ at: 'games 7', may: ['govern'], ways: [] })).toThrow('RULE_INVALID')
     expect(ruleStatement(onlyHere('games/7'))).toMatchObject({ at: 'games/7', may: ['*'], ways: ['here', 'above'] })
   })
 
   it('says that a rule which only asks people to agree to writes is for the program to enforce', () => {
-    const agreed = agree({ of: ['has:write'], need: 2 }), says = (may: Rule['may'], ways: Rule['ways']) => ruleWarnings({ at: 'notes', may, ways }).some(line => line.includes('tx.approved'))
+    const agreed = agree({ of: 'grp:board', need: 2 }), says = (may: Rule['may'], ways: Rule['ways']) => ruleWarnings({ at: 'notes', may, ways }).some(line => line.includes('tx.approved'))
     expect([says(['write'], [agreed]), says(['do:pay'], [agreed]), says(['write'], ['above', agreed]), says(['bind'], [agreed])]).toEqual([true, true, false, false])
+  })
+
+  it('says that whoever has a program\'s word uses it without asking', () => {
+    const agreed = agree({ of: 'grp:board', need: 2 }), says = (may: Rule['may'], ways: Rule['ways']) => ruleWarnings({ at: 'os', may, ways }).filter(line => line.includes('each time it is used'))
+    expect([says(['os.sudo'], [agreed]), says(['*'], [agreed])].map(lines => lines.length)).toEqual([1, 1])
+    expect([...says(['os.sudo'], ['here', agreed]), ...says(['moderate'], [agreed])]).toEqual([])
   })
 
   it('says beforehand what can\'t be taken back, and who decides alone', () => {
@@ -82,9 +89,9 @@ describe('what an app writes', () => {
   })
   it('and where too few are there to agree, at any place', () => {
     const says = (enough: Enough, count: number, at = 'games/7') => ruleWarnings({ at, may: ['bind'], ways: ['above', agree(enough)] }, { voters: () => count, signers: 2 })
-    expect([says({ of: ['has:bind'], need: 2 }, 2), says({ of: ['has:bind'], need: 2 }, 1).length, says({ of: ['has:bind'], need: 2 }, 1, '/').length]).toEqual([[], 1, 1])
-    expect([says({ of: ['@signers'], need: 'signers' }, 1).length, says({ of: ['@signers'], need: 'signers' }, 2).length]).toEqual([1, 0])
+    expect([says({ of: 'grp:board', need: 2 }, 2), says({ of: 'grp:board', need: 2 }, 1).length, says({ of: 'grp:board', need: 2 }, 1, '/').length]).toEqual([[], 1, 1])
+    expect([says({ of: SIGNERS, need: 'signers' }, 1).length, says({ of: SIGNERS, need: 'signers' }, 2).length]).toEqual([1, 0])
     // More than half of nobody is somebody
-    expect(says({ of: ['grp:none'], need: { part: [1, 2], of: 'all' } }, 0)).toHaveLength(1)
+    expect(says({ of: 'grp:none', need: { part: [1, 2], of: 'all' } }, 0)).toHaveLength(1)
   })
 })

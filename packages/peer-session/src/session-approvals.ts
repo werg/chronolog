@@ -5,13 +5,13 @@
 import { bytesToHex, hexToBytes, isTemplate, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, utf8, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { draftParts, encodeEntry, readEntry, type EntryDraft, type RootVote } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { agreesOf, roleMay, SIGNERS, type Held, type Place, type Rule, type RuleRow } from '@chronolog/authority'
+import { agreesOf, roleMay, SIGNERS, type Held, type Place, type Rule, type RuleRow, type Who } from '@chronolog/authority'
 import type { ApprovalObject } from './approval.js'
-import type { RuleRegisters } from './authority-acts.js'
 import { writeStatement } from './authority-relations.js'
 import { lettingIn } from './authority-lets-in.js'
 import { deviceSubjectOf } from './authority-values.js'
-import { displayNameKey, type AuthorityRegisters } from './authority-registers.js'
+import { personOf } from './authority-members.js'
+import { displayNameKey, memberIndex, type AuthorityRegisters } from './authority-registers.js'
 import { said, type AuthoredEntry } from './authority-fold.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { domainLabel } from './domain-records.js'
@@ -28,9 +28,12 @@ export { sealApproved }
 const random = (): Uint8Array => globalThis.crypto.getRandomValues(new Uint8Array(32))
 
 /** `approver`, with whom this device signs along where a rule takes a key of a device beside the one in the window, and nobody else was named. */
-export function withDevice(approver: Approver, regs: RuleRegisters | undefined, device: LogPrincipalIdentity): Approver {
-  const me = deviceSubjectOf(device.id), asks = (rule: RuleRow): boolean => agreesOf(rule).some(({ together, keys, of }) => together === true && keys?.join() === 'device' && of.includes(me))
-  return approver.also !== undefined || regs === undefined || ![...regs.rules.values()].some(asks) ? approver : alsoApproved(approver, signsAlso(device))
+export function withDevice(approver: Approver, regs: AuthorityRegisters | undefined, device: LogPrincipalIdentity): Approver {
+  if (approver.also !== undefined || regs === undefined) return approver
+  // By its key, as one that signs for the log, or in a group, where it stands for its person
+  const me = deviceSubjectOf(device.id), counts = (of: Who): boolean => of === me || (of === SIGNERS ? device.id in regs.signers.devices : memberIndex(regs).members.get(of)?.has(personOf(regs, me)) === true)
+  const asks = (rule: RuleRow): boolean => agreesOf(rule).some(({ together, keys, of }) => together === true && keys?.join() === 'device' && counts(of))
+  return ![...regs.rules.values()].some(asks) ? approver : alsoApproved(approver, signsAlso(device))
 }
 
 interface Asks { readonly logId: string; readonly creator: PrincipalId; readonly approver: Approver }
@@ -88,7 +91,7 @@ export interface AskedFirst {
 const GUARDED: readonly Held[] = ['bind', 'release', 'sources', 'withdraw']
 
 /** Whether a rule asks for nothing but an approval in a window, or the second key beside it, or for the log's signers in its place. */
-const asksWindow = (rule: Rule): boolean => agreesOf(rule).some(a => a.from !== undefined || (a.together === true && a.keys?.join() === 'device')) && rule.ways.every(w => typeof w === 'object' && (w.agree.together === true || w.agree.of.join() === SIGNERS))
+const asksWindow = (rule: Rule): boolean => agreesOf(rule).some(a => a.from !== undefined || (a.together === true && (a.keys?.join() === 'device' || a.keys?.join() === 'passkey'))) && rule.ways.every(w => typeof w === 'object' && (w.agree.together === true || w.agree.of === SIGNERS))
 const sameRule = ({ at, may, to, ways, fixed }: Rule): string => canonicalJson({ at, may, to: to ?? null, ways, fixed: fixed ?? false } as unknown as JsonValue)
 
 /**
@@ -101,16 +104,18 @@ export function approvalChanges(regs: AuthorityRegisters, on: readonly Place[], 
   if (ask !== null && group && ask.by === undefined) throw Object.assign(new Error('APPROVAL_NOBODY: a group has this log, so the rule names whose approval counts (`by`)'), { code: 'APPROVAL_NOBODY' })
   const passkeys = ask?.by?.map(key => principalOf(key)) ?? Object.entries(signers.proofs).flatMap(([key, kind]) => (kind === 'passkey' ? [principalOf(key)] : []))
   if (ask !== null && passkeys.length === 0) throw Object.assign(new Error('APPROVAL_NOBODY: nobody of this log could approve anything: it takes a passkey that signs here'), { code: 'APPROVAL_NOBODY' })
-  const of = passkeys.map(deviceSubjectOf), devices = Object.keys(signers.devices).map(key => deviceSubjectOf(principalOf(key)))
+  const of = passkeys.map(deviceSubjectOf), devices = Object.keys(signers.devices)
   const rules = (at: Place, may: readonly Held[]): readonly Rule[] => {
     if (ask === null) return []
-    const window = { together: true, from: ask.origin } as const, asGroup = group ? [agree({ of: [SIGNERS], need: 'signers' })] : []
-    const first: Rule = { at, may, ways: [agree({ of, need: 1, keys: ['passkey'], ...window }), ...asGroup] }
+    // A way for each passkey, by its key: a rule that names a key means that key, whoever's it is, and in a group it could be one of somebody's others
+    const asGroup = group ? [agree({ of: SIGNERS, need: 'signers' })] : [], by = (key: Who, from = {}) => agree({ of: key, need: 1, keys: ['passkey'], together: true, ...from })
+    const first: Rule = { at, may, ways: [...of.map(key => by(key, { from: ask.origin })), ...asGroup] }
     if (ask.need === undefined) return [first]
     if (devices.length === 0 && of.length < 2) throw Object.assign(new Error('APPROVAL_NOBODY: nobody could approve anything: it takes a second key of the owner'), { code: 'APPROVAL_NOBODY' })
-    // A rule beside the first one, which asks for the window, asks for the second key: a device, which no window has, or two of the passkeys. A key that a rule names counts as itself, whoever's it is
-    const second = [...(devices.length === 0 ? [] : [agree({ of: devices, need: 1, keys: ['device'], together: true })]), ...(of.length < 2 ? [] : [agree({ of, need: 2, keys: ['passkey'], ...window })])]
-    return [first, { at, may, ways: [...second, ...asGroup] }]
+    // Rules beside the first one, which asks for the window, ask for the second key: a device that signs for the log, which no window has, or any passkey but this one. All of
+    // them hold together, so without a device it takes two passkeys
+    const device = devices.length === 0 ? [] : [agree({ of: SIGNERS, need: 1, keys: ['device'], together: true })]
+    return [first, ...of.map((key): Rule => ({ at, may, ways: [...device, ...of.filter(other => other !== key).map(other => by(other)), ...asGroup] }))]
   }
   const windowsAt = (at: Place, may: readonly Held[]): readonly RuleRow[] =>
     (regs.ruleAt.get(at) ?? []).flatMap(id => regs.rules.get(id) ?? []).filter(rule => rule.may.join() === may.join() && asksWindow(rule)).sort((a, b) => a.ways.length - b.ways.length || (sameRule(a) < sameRule(b) ? -1 : 1))

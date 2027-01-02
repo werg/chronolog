@@ -34,7 +34,7 @@ type Fields<A> = A extends unknown ? Omit<A, 'relation'> : never
 const SAID: { readonly [R in Relation]: readonly Fields<Extract<AuthorityAssertion, { readonly relation: R }>>[] } = {
   power: [
     { who: 'acct:ann', may: ['*'], at: '/' }, { who: `pid:${ann}`, may: ['read', 'role:writer'], at: 'notes', until: T0, lends: 0, laws: [hash('law')], instead: hash('power') },
-    ...['@anyone', '@signed-in', '@joined', '@unnamed', '@owner', 'org:github:choir', 'link:a7', 'grp:choir@notes', 'from:home/admins'].map(who => ({ who, may: ['read'], at: 'notes' })),
+    ...['@anyone', '@owner', 'grp:members', 'grp:choir', 'grp:choir@notes'].map(who => ({ who, may: ['read'], at: 'notes' })),
     { who: 'acct:agent:7', may: ['*', 'os.sudo'], at: 'notes', except: ['govern'], from: 'me' as const, tied: true as const, endsWithPerson: true as const }, { who: 'grp:choir', may: ['do:post'], at: 'branch beta', from: hash('power'), only: [{ of: 'host', any: ['a.example', 'b.example'] }, { of: 'path', any: ['docs'] }] },
     { who: 'acct:ann', may: ['write'], at: '/', only: [{ of: 'path', any: ['docs'] }, { n: 10 }, { n: 3, per: 60_000, each: 'person' as const }] },
   ],
@@ -48,16 +48,20 @@ const SAID: { readonly [R in Relation]: readonly Fields<Extract<AuthorityAsserti
   revoke_device: [{ principalHex: ann }],
   revoke_keyring: [{ principalHex: ann, keeps: [] }, { principalHex: ann, keeps: [ben, log].sort() }],
   group_member: [{ at: '/', group: 'grp:choir', member: 'acct:ann', until: T0 }, { at: 'notes', group: 'grp:choir', member: `pid:${ann}`, remove: true }, { at: 'notes', group: 'grp:choir', member: 'grp:tenors@notes' }],
+  group: [
+    { at: '/', group: 'grp:accounts', filled: { signIn: true } }, { at: '/', group: 'grp:acme', filled: { signIn: true, org: 'github-org:acme' } }, { at: '/', group: 'grp:work', filled: { signIn: true, org: '*' } },
+    { at: 'notes', group: 'grp:guests', filled: { log: 'home@notes', audience: 'admins@choir' } }, { at: '/', group: 'grp:testers', filled: { link: 'a7' } }, { at: 'notes', group: 'grp:choir', filled: 'by hand' },
+  ],
   join: [{}, { attestation: { accountId: 'ann', ...attested } }, { attestation: { accountId: 'ann', ...attested, groups: ['github:org/a', 'github:org/b'], inviteId: hash('invite') } }, { attestation: { accountId: 'ann', ...attested, agent: { lends: [loan, { ...loan, at: '/', may: ['read'] }], page: 'tendriller.dev/choir' } } }],
   hosts: [{ hosts: [{ address: 'https://one.test/log', keeps: 'all', key: ann }, { address: 'https://files.test/', keeps: 'content' }] }, { hosts: null }],
   rule: [
-    { at: '/', may: ['govern'], ways: [{ agree: { of: ['has:admit'], need: 2 } }], fixed: true },
+    { at: '/', may: ['govern'], ways: [{ agree: { of: 'grp:board', need: 2 } }], fixed: true },
     { at: 'notes', may: ['*'], ways: ['here', 'above'], instead: hash('rule') },
     { at: `keys ${hash('team')}`, may: ['admit'], ways: [] },
-    { at: '/', may: ['admit'], to: 'org:*', ways: [{ agree: { of: ['acct:ann', 'acct:ben'], need: { part: [2, 3], of: 'voices' }, least: 2, voteMs: 3_600_000, waitMs: 60_000, keys: ['passkey'], stop: ['grp:guards'] } }] },
-    { at: '/', may: ['govern'], ways: [{ agree: { of: ['@signers'], need: 'signers', fallback: ['grp:guards'], waitMs: 60_000 } }] },
-    { at: 'source', may: ['bind', 'release'], ways: ['above', { agree: { of: [`pid:${ann}`], need: 1, acts: ['release'], together: true, from: 'https://home.example', notAuthor: true } }] },
-    { at: 'games/*', may: ['moderate'], ways: [{ agree: { of: ['grp:team'], need: 1, each: 'agent' } }, { agree: { of: ['grp:team'], need: 3, waitMs: 60_000, votes: 'council' } }] },
+    { at: '/', may: ['admit'], to: 'grp:work', ways: [{ agree: { of: 'grp:members', need: { part: [2, 3], of: 'voices' }, least: 2, voteMs: 3_600_000, waitMs: 60_000, keys: ['passkey'], stop: 'acct:ann' } }] },
+    { at: '/', may: ['govern'], ways: [{ agree: { of: 'grp:signers', need: 'signers', fallback: 'grp:guards', waitMs: 60_000 } }] },
+    { at: 'source', may: ['bind', 'release'], ways: ['above', { agree: { of: `pid:${ann}`, need: 1, acts: ['release'], together: true, from: 'https://home.example', notAuthor: true } }] },
+    { at: 'games/*', may: ['moderate'], ways: [{ agree: { of: 'grp:team', need: 1, each: 'agent' } }, { agree: { of: 'grp:team', need: 3, waitMs: 60_000, votes: 'council' } }] },
   ],
   end: [{ id: hash('rule') }, { madeBy: ann, since: T0 }],
   signers_rule: [{ rule: { need: 2, by: [ann], waitMs: 60_000 } }, { rule: null }],
@@ -111,14 +115,14 @@ const SAID: { readonly [R in Relation]: readonly Fields<Extract<AuthorityAsserti
     { topic: 'app', limits: { fuel: null, guests: null }, rulesMs: null },
   ],
   registry_entry: [{ at: '/', registry: 'interpreter', name: 'other-js', ref: MODULE, profile: 'p' }, { at: 'notes', registry: 'proof', name: 'own', ref: MODULE, profile: 'p', body: new Uint8Array([1, 2]) }],
-  law_policy: [{ at: '/', policy: { liars: 0, checkers: [whole as KeyHex] } }, { at: 'notes', policy: null }],
+  law_policy: [{ at: '/', policy: { liars: 1, checkers: 'grp:checkers' } }, { at: 'notes', policy: { liars: 0, checkers: `pid:${ann}` } }, { at: 'notes', policy: null }],
   law_commit: [{ at: '/', program: hash('prog'), law: hash('law'), commitment: hash('commit') }],
   law_show: [
     { at: 'notes', program: hash('prog'), law: sampleLawId, lawSpec: sampleLaw, by: 'proof', from: hash('proof'), output: hash('out') },
-    { at: '/', program: hash('prog'), law: hash('law'), by: 'claims', from: hash('proof'), marks: hash('marks'), claims: [{ checker: ann, signatureHex: some(3309, 6) }] },
+    { at: '/', program: hash('prog'), law: hash('law'), by: 'claims', from: hash('proof'), marks: hash('marks'), claims: [{ checker: whole as KeyHex, signatureHex: some(3309, 6) }] },
     { at: '/', program: hash('prog'), law: hash('law2'), by: 'lemma', from: hash('law') },
   ],
-  law_convict: [{ at: 'notes', program: hash('prog'), law: hash('law'), proof: hash('proof'), reason: 'wrong marks', refuters: [ann], signatures: [some(3309, 7)] }],
+  law_convict: [{ at: 'notes', program: hash('prog'), law: hash('law'), proof: hash('proof'), reason: 'wrong marks', refuters: [whole as KeyHex], signatures: [some(3309, 7)] }],
 }
 
 const all = Object.entries(SAID).flatMap(([relation, said]) => said.map(fields => ({ relation, ...fields }) as AuthorityAssertion))
@@ -176,6 +180,10 @@ describe('how the authority\'s statements are written', () => {
     // At a place nobody says whose a key is, or what is for the whole log
     expect([{ account: 'ann' }, { keyring: 'recovery' }, { device: true }].map(as => reads({ relation: 'admit', key: ann, at: 'notes', as }))).toEqual([false, false, true])
     expect(reads({ relation: 'words', at: 'notes', name: 'helper', may: ['host'] })).toBe(false)
+    // How somebody came into a group is no name for them, and a group is named without the place where it is said
+    expect(['@signed-in', '@joined', 'org:github-org:acme', 'from:home/admins', 'link:a7', 'grp:signers', 'grp:members@notes'].map(who => reads({ ...to, who }))).toEqual(Array(7).fill(false))
+    const fills = { relation: 'group', at: 'notes', group: 'grp:choir', filled: { signIn: true } }
+    expect([fills, { ...fills, group: 'grp:choir@notes' }, { ...fills, group: 'grp:members' }, { ...fills, filled: { signIn: false } }, { ...fills, filled: { link: 'a 7' } }, { ...fills, filled: 'by nobody' }].map(reads)).toEqual([true, false, false, false, false, false])
     expect([['role:writer'], ['*'], []].map(may => reads({ relation: 'audience', at: '/', name: 'editors', may }))).toEqual([false, false, false])
     const invite = { relation: 'invite', publicKeyHex: whole, people: 1, until: T0 }
     expect([[to], [loan], []].map(gives => reads({ ...invite, gives }))).toEqual([false, false, false])

@@ -144,14 +144,12 @@ export {
   isLaw,
   isLawChecker,
   isLawShown,
-  lawCheckersMap,
   lawClaimMessage,
   lawCommit,
   lawId,
   lawProofKey,
   lawRefuteMessage,
   lemmaProgramId,
-  parseLawPolicy,
   putLawChecker,
   readLawChecker,
   shownId,
@@ -186,7 +184,8 @@ export * from './log-authority-view.js'
 export * from './authority-index.js'
 export * from './log-session-store.js'
 export * from './log-application.js'
-export { agree, approvedFirst, onlyHere, ruleStatement, ruleWarnings, type DecidingWay, type PeopleThere, type RuleParams, type WhoDecides } from './log-session-rules.js'
+export { InlineGroups, type Filling, type SaidEnough, type SaidRule, type SaidWay, type SaidWho } from './inline-groups.js'
+export { agree, approvedFirst, onlyHere, ruleStatement, ruleStatements, ruleWarnings, type DecidingWay, type PeopleThere, type RuleParams, type WhoDecides } from './log-session-rules.js'
 export { approvalByProposal, type ApprovalByProposal } from './approval-by-proposal.js'
 export type { AskedFirst } from './session-approvals.js'
 export type { AlsoSigns, ApprovalAsk, ApprovedEntry, ApprovedSigner, Approver } from './log-approver.js'
@@ -233,6 +232,7 @@ export * from './log-branch.js'
 export * from './live-topic.js'
 // Types: the code loads with its first use, the ways in from `@chronolog/peer-session/entrance`
 export type * from './log-sql-branch.js'
+export type * from './semantic.js'
 export type { LogJoin } from './log-entrance.js'
 export type { RecoveryNumber } from './log-recovery.js'
 export type { RecoveryGuardianSpec } from './recovery-shares.js'
@@ -260,7 +260,7 @@ export type {
 } from './effect-delivery.js'
 export type { Stated } from './authority-acting.js'
 export {
-  AGENT_ACCOUNT, approverKey, authorityPrincipals, capable, confirmersOf, endsOf, entersNamed, epochReaderExpired, groupAdmits, guestLimitsOf,
+  approverKey, authorityPrincipals, capable, confirmersOf, endsOf, entersNamed, epochReaderExpired, groupAdmits, guestLimitsOf,
   historyRetentionOf, isAgentAccount, isHostedAccount, isJoined, isMember, keyringKind, mayAgree, mayRestore, membersOf, opensWrites, orderingKeys,
   ordersDomain, pageRoleOf, rulesOf, seatDevices, signsAs, stopsVoting, validatesFor, voterName, votersFrom, waitsToEnter, type Confirmers,
 } from './authority-asked.js'
@@ -269,6 +269,7 @@ export {
   isBannedSigner, joinAttestationMessage, laterSignedInGuest, pageOpensTo, signedInAs, signedInGuestMaySignal, signedInGuestOf,
   signInviteRedeem, signJoinAttestation, visitorOf, vouches, type GuestEntry, type SignedInGuest,
 } from './authority-credentials.js'
+export { AGENT_ACCOUNT } from './asked-right.js'
 export { inviteToken, lettingIn, readInviteToken, type Gift } from './authority-lets-in.js'
 export {
   applyAuthorityEntry, assertionOf, createAuthorityEntry, holdsOrder, isReadRefused, mayRemove, needsMore, replayAuthority, said, setsMore, setsOrder,
@@ -277,11 +278,11 @@ export {
 export { beginsUnder, builtinRefusal, interpreterRefusal, registryAt } from './authority-names.js'
 export {
   admissionKey, admissionOf, ASKED_ANEW_MS, AuthorityRegisters, cameInThrough, displayNameKey, domainFactKey, domainFinalityAt, domainPrivacyAt, domainSourceKey, domainUsesAt,
-  earlierBindings, epochsByNumber, factsNamedIn, founderPower, genesisPowersProblem, genesisRulesProblem, givesWord, groupMemberKey, inviteAccountDigest, lawCommitsAt,
+  earlierBindings, epochsByNumber, factsNamedIn, founderPower, genesisGroupsProblem, genesisPowersProblem, genesisRulesProblem, givesWord, groupMemberKey, inviteAccountDigest, lawCommitsAt,
   lawPolicyAt, lawShownAt, MAX_BALLOTS, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSAL_TTL_MS, MAX_PROPOSALS, MAX_PROPOSALS_BELOW,
   MAX_PROPOSALS_PER_ACCOUNT, MAX_RECOVERY_REQUESTS, memberIndex, oldestFirst, PROPOSAL_TTL_MS, proposalIdOf, RECOVERY_REQUEST_TTL_MS,
   recoveryShareCount, sealsAt, shownAt, withheldFrom, type AdmissionRegister, type AgentRegister, type AuthorityApplyResult, type AuthorityRegistersRecord, type AuthorityRejected,
-  type AuthorityRejection, type BindRegister, type DeputyRegister, type FinalitySegment, type GroupEpochRegister,
+  type AuthorityRejection, type BindRegister, type DeputyRegister, type FillRegister, type FinalitySegment, type GroupEpochRegister,
   type GroupMemberRegister, type InviteRegister, type JoinRequest, type KeyRegister, type KeyringOwner, type LogGuardiansRegister, type PrivacySegment,
   type ProposalBallot, type ProposalRegister, type RecoveryExchange, type RecoveryRequestRegister, type ReleaseRegister, type RemovedKey,
   type RemovedKeyring, type ReturnRegister, type RulesOrder, type SegmentMade, type SettingsOfTopic, type StopRegister, type Takeover, type UsesSegment,
@@ -289,13 +290,13 @@ export {
 } from './authority-registers.js'
 export { authorityStateOf, type AuthorityState } from './authority-rights.js'
 export {
-  DEFAULT_HISTORY_RETENTION, type AdmittedAs, type AgentKey, type AgentSignIn, type AuthorityAssertion, type AuthorityGenesis, type HistoryRetention,
+  DEFAULT_HISTORY_RETENTION, type AdmittedAs, type AgentKey, type AgentSignIn, type AuthorityAssertion, type AuthorityGenesis, type GenesisGroup, type HistoryRetention,
   type JoinAttestation, type JoinAttestationBody, type LogGuardian, type LogGuardiansConfig, type ReleaseFile, type Removed, type SealedRecoveryShare,
   type SignersRule, type WithdrawnRequest, type WithdrawnSealings,
 } from './authority-statements.js'
 export {
   canonicalOrgGroups, DEFAULT_GUEST_LIMITS, deviceSubjectOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, MAX_ATTESTED_GROUPS,
-  MAX_BIND_TOPICS, parseGuestLimits, parseHistoryRetention, principalOfSubject, validDisplayName, validOrgGroups,
+  MAX_BIND_TOPICS, parseGuestLimits, parseHistoryRetention, principalOfSubject, SIGN_INS, validDisplayName, validOrgGroups,
 } from './authority-values.js'
 export type { RegistryKind, RegistrySegment } from './program-registry.js'
 export { AUTHORITY_DOMAIN } from '@chronolog/canonical'

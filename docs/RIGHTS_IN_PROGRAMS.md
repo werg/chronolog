@@ -134,7 +134,7 @@ export default defineReducer({
 - **In a query nobody is the author.** Say `who`, or `can` is no and `need` is an error (`capability:nobody`).
 - **`tx.agent === true`**: the author's account is an agent's. **`tx.confirmed === true`**: more than a sign-in says that the device is its person's ([a device that only signed in](AUTHORITY_MODEL.md#215-a-device-that-only-signed-in)). Both are absent
   otherwise. They say who somebody is, and aren't words.
-- **`tx.guest`** is there if somebody writes without being a member, because the log lets `@anyone` or `@signed-in` write. They hold what the log gave to everybody.
+- **`tx.guest`** is there if somebody writes without being a member, because the log lets `@anyone` or a group of whoever signs in write. They hold what the log gave to everybody.
 - **`ctx.inCircle(id, who)`** is for [circles](AUTHORITY_MODEL.md#212-circles).
 
 A program without `defineReducer` says what its commands need in `describe()`:
@@ -169,7 +169,7 @@ applyRls(db, { items: { insert: 'NEW.by_actor = actor()', update: "OLD.by_actor 
 ```ts
 app.can('write', { at: 'crm' })              // this device, in crm
 app.can('bind')                              // this device, on the whole page
-app.can('write', { at: 'crm', who: ann.id }) // somebody else, by key or id
+app.can('write', { at: 'crm', who: ann.id }) // somebody else: a key or its id, `acct:ann`, an agent, a group
 app.rights({ at: 'crm' })                    // all its words there
 app.isMember(ann.id)
 app.members()                                // everybody, with `capabilities` on the page and `agent`

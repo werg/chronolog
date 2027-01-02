@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { accountSubject, ALL_JOINED, PAGE, SIGNED_IN, type Place } from '@chronolog/authority'
+import { accountSubject, ACCOUNTS, MEMBERS, PAGE, type Place } from '@chronolog/authority'
 import { can, type AuthorityState } from './authority-rights.js'
 import { isAgentAccount, isMember, seatDevices } from './authority-asked.js'
 import { signInviteRedeem } from './authority-credentials.js'
 import { admissionKey } from './authority-registers.js'
 import type { AuthorityAssertion, AuthorityGenesis } from './authority-statements.js'
 import {
-  admitAs, agent, agentOf, expectReplay, grant, HOUR, inviteOf, lend, loan, LOG, member, only, openTo, page, pid, powerId, powerWords, quorumRule, rekey, revoke, secretOf, speaksAs, START, wordsIn,
+  admitAs, agent, agentOf, expectReplay, GOVERNORS, grant, HOUR, inviteOf, lend, loan, LOG, member, only, openTo, page, pid, powerId, powerWords, quorumRule, rekey, revoke, secretOf, speaksAs, START, wordsIn,
   type Page, type SignedAgent,
 } from './authority-page.fixture.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
@@ -17,7 +17,7 @@ import { STANDARD_USES } from './program-registry.js'
 const keys = () => Array.from({ length: 5 }, () => createLogIdentity()) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
 const TEAM = 'a'.repeat(64), DAY = 24 * HOUR, order = { verifier: 'anchor-quorum', policy: 'none' } as const
 const SIGNED_IN_WRITES: Partial<AuthorityGenesis> = {
-  powers: [openTo(SIGNED_IN, 'writer')],
+  powers: [openTo(ACCOUNTS, 'writer')],
   // (as `settingsOf` writes them: the root lists the verifier that its domains start under)
   settings: { authority: { order }, '/': { order, allows: [...STANDARD_USES] }, team: { readers: { group: TEAM } }, talk: { readers: { group: TEAM } } },
 }
@@ -48,7 +48,7 @@ describe('what a person lends an agent', () => {
     expect(p.submit(phone, lend(other, 'boss', ['reader']))).toMatchObject({ ok: false })
     expect(p.submit(boss, lend(other, 'owner', ['reader']))).toMatchObject({ ok: false })
     // What is lent for longer than they have it ends with what they have. Powers add up, so what everybody signed in has goes first
-    p.ok(p.owner, [revoke(SIGNED_IN, 'writer'), grant('acct:ann', 'writer', PAGE, START + 3 * HOUR)])
+    p.ok(p.owner, [revoke(ACCOUNTS, 'writer'), grant('acct:ann', 'writer', PAGE, START + 3 * HOUR)])
     expect([can(p.state(), pid(key), 'write', 'topic:notes', START + 3 * HOUR), can(p.state(), pid(key), 'write', 'topic:notes', START + 3 * HOUR + 1)]).toEqual([true, false])
     // Ann may only read from here on, then nothing
     p.ok(p.owner, [grant('acct:ann', 'reader'), revoke('acct:ann', 'writer')])
@@ -66,12 +66,17 @@ describe('what a person lends an agent', () => {
     expectReplay(p)
   })
 
-  it('may be all there is, also over who is in and over the rules, and nobody is given anything by it', () => {
-    const { p, key, other } = withAnn()
-    p.ok(p.owner, [agent(agentOf(key), 'owner'), rekey(agentOf(key), 'owner', key), loan(accountSubject(agentOf(key)))])
+  it('may be all there is, also over who is in and over the rules, and it gives as its person would, unless that is locked', () => {
+    const { p, key, other } = withAnn(), who = accountSubject(agentOf(key))
+    p.ok(p.owner, [agent(agentOf(key), 'owner'), rekey(agentOf(key), 'owner', key), loan(who, ['*'], PAGE, { tied: true })])
+    expect(p.submit(key, only(grant('acct:ben', 'reader')))).toMatchObject(refused('AUTHORITY_TIED'))
+    p.ok(p.owner, [loan(who)])
     expect(caps(p.state(), pid(key), PAGE, p.now())).toBe('read,write,moderate,admit,govern,bind')
-    expect(p.submit(key, only(grant('acct:ben', 'reader')))).toMatchObject(refused('AUTHORITY_LENT'))
-    expect(p.submit(key, admitAs(other.publicKeyHex, 'reader'))).toMatchObject(refused('AUTHORITY_LENT'))
+    p.ok(key, only(grant('acct:ben', 'reader')))
+    p.ok(key, admitAs(createLogIdentity().publicKeyHex, 'reader'))
+    // That names the loan, so its giver can take all of it back, and it stays when the loan only ends
+    const given = p.regs().powersOf('acct:ben')[0]!, untied = p.regs().powersOf(who).find(power => power.tied !== true)!
+    expect(given.made.by).toContain(untied.id)
     // An agent has no agents
     expect(p.submit(key, lend(other, agentOf(key), ['reader']))).toMatchObject(refused('AUTHORITY_AGENT'))
     p.ok(key, only(ruleStatement(approvedFirst('unnamed'))))
@@ -247,7 +252,7 @@ describe('a device that a loan made', () => {
     expect(p.submit(tool, only({ relation: 'admit', key: third.id, at: '/', as: { account: 'owner' } }))).toMatchObject({ ok: false })
     expect(p.join(tool, 'owner')).toMatchObject(refused('AUTHORITY_AGENT'))
     expect(p.submit(p.owner, only(grant(pid(tool), 'admin')))).toMatchObject(refused('AUTHORITY_AGENT'))
-    p.ok(p.owner, only(ruleStatement(quorumRule(1))))
+    p.ok(p.owner, [member(GOVERNORS, 'acct:owner'), ruleStatement(quorumRule(1))])
     expect([p.owner, key, tool].map(one => speaksAs(p.state(), one.id))).toEqual(['acct:owner', null, null])
     // Whoever lent that takes it away
     p.ok(key, out(tool))
@@ -271,8 +276,8 @@ describe('a tied loan', () => {
     const { p, key, other: guest, id, who } = withAnn(), [cem] = keys()
     // (confirmed, or the device would lack `moderate` whatever Cem has)
     p.ok(p.owner, admitAs(cem.publicKeyHex, null, 'cem'))
-    p.ok(p.owner, [agent(id, 'owner'), rekey(id, 'owner', key), loan(who, ['*'], PAGE, { tied: true }), { relation: 'power', who: ALL_JOINED, may: ['write'], at: 'notes' }])
-    p.ok(p.owner, [member('grp:board', 'acct:owner'), ruleStatement({ ...quorumRule(1, { of: ['grp:board'], may: ['bind'] }), at: 'notes' })])
+    p.ok(p.owner, [agent(id, 'owner'), rekey(id, 'owner', key), loan(who, ['*'], PAGE, { tied: true }), { relation: 'power', who: MEMBERS, may: ['write'], at: 'notes' }])
+    p.ok(p.owner, [member('grp:board', 'acct:owner'), ruleStatement({ ...quorumRule(1, { of: 'grp:board', may: ['bind'] }), at: 'notes' })])
     const rule = p.regs().ruleAt.get('notes')![0]!
     for (const says of [only(ruleStatement(approvedFirst('unnamed'))), only({ relation: 'end' as const, id: rule }), only(member('grp:board', 'acct:cem'))]) expect(p.submit(key, says)).toMatchObject(refused('AUTHORITY_TIED'))
     expect(p.submit(key, only(grant('acct:cem', 'admin')))).toMatchObject({ ok: false })
@@ -287,7 +292,7 @@ describe('a tied loan', () => {
 
   it('whoever is in by it has what everybody has who is in, and leaves nothing by that either', () => {
     const { p, key, other: guest, third: friend, id, who } = withAnn()
-    p.ok(p.owner, [agent(id, 'owner'), rekey(id, 'owner', key), loan(who, ['*'], PAGE, { tied: true }), { relation: 'power', who: ALL_JOINED, may: ['admit', 'introduce', 'write'], at: 'notes' }, { relation: 'settings', topic: 'notes/*', readers: 'public' }])
+    p.ok(p.owner, [agent(id, 'owner'), rekey(id, 'owner', key), loan(who, ['*'], PAGE, { tied: true }), { relation: 'power', who: MEMBERS, may: ['admit', 'introduce', 'write'], at: 'notes' }, { relation: 'settings', topic: 'notes/*', readers: 'public' }])
     const by = p.regs().powersOf(who)[0]!.id, lets = (one: LogPrincipalIdentity, at: Place): AuthorityAssertion[] => only({ relation: 'admit', key: one.id, at })
     p.ok(key, lets(guest, '/'))
     expect(p.submit(guest, only({ relation: 'power', who: 'acct:cem', may: ['write'], at: 'notes' }))).toMatchObject(refused('AUTHORITY_TIED'))
@@ -335,7 +340,7 @@ describe('an agent that its person makes by signing in', () => {
       if (which === 'every') {
         expect([caps(p.state(), pid(key), PAGE, p.now()), p.regs().joinRequests.get(key.id)?.agent, p.regs().agents.size]).toMatchObject(['', { id, lends }, 0])
         // Her other device may not make one either, here she only asks: it takes whoever may let people in
-        expect(p.submit(phone, lend(own, 'ann', ['reader']))).toMatchObject(refused('AUTHORITY_RULE_ASKS'))
+        expect(p.submit(phone, lend(own, 'ann', ['reader']))).toMatchObject(refused('AUTHORITY_UNAUTHORIZED'))
         expect(p.submit(p.owner, only({ relation: 'admit', key: key.id, at: '/', as: { account: 'ann' } }))).toMatchObject(refused('AUTHORITY_AGENT'))
         expect(p.submit(p.owner, only({ relation: 'answer_join', key: key.id, yes: true, gives: [openTo('@guest', 'admin')] }))).toMatchObject(refused('AUTHORITY_MALFORMED'))
         p.ok(p.owner, only({ relation: 'answer_join', key: key.id, yes: true }))
@@ -348,7 +353,7 @@ describe('an agent that its person makes by signing in', () => {
 
 it('agents have no more room for what they propose than the person for whom they work, and that one\'s own stays', () => {
   const { p, phone, key, other, third } = withAnn(), [boss] = keys(), agents = [key, other, third]
-  p.ok(p.owner, [...admitAs(boss.publicKeyHex, 'owner', 'boss'), ruleStatement(quorumRule(2))])
+  p.ok(p.owner, [...admitAs(boss.publicKeyHex, 'owner', 'boss'), member(GOVERNORS, 'acct:owner'), member(GOVERNORS, 'acct:boss'), ruleStatement(quorumRule(2))])
   for (const one of agents) p.ok(phone, lend(one, 'ann', ['reader']))
   for (const [n, by] of [phone, ...agents].entries()) {
     p.ok(by, [{ relation: 'propose', nonce: String(n).repeat(32), expiresAtMs: p.now() + HOUR, assertions: [{ relation: 'history_retention', at: '/', retention: { keep: 'auto', minAgeMs: (n + 1) * DAY } }] }])
@@ -382,7 +387,7 @@ describe('an agent', () => {
     p.ok(ann, only(rekey(job, 'ann', two)))
     expect([has(one), has(two), p.regs().revoked.has(one.id), p.seat(who)!.seat]).toEqual(['', 'read,write', true, seat.seat])
     // Ann may only read: what the page gave the agent is the agent's
-    p.ok(p.owner, [revoke(SIGNED_IN, 'writer'), grant('acct:ann', 'reader')])
+    p.ok(p.owner, [revoke(ACCOUNTS, 'writer'), grant('acct:ann', 'reader')])
     expect([caps(p.state(), pid(ann), PAGE, p.now()), has(two)]).toEqual(['read', 'read,write'])
     // It changes hands, and works on until Ben says yes by a key that signs for him
     p.ok(p.owner, only(agent(job, 'ben')))
@@ -457,7 +462,7 @@ describe('an agent', () => {
   it('gets its key by the word of a device where the page takes that, and by somebody who lets people in otherwise', () => {
     const p = page(SIGNED_IN_WRITES), [ann, one] = keys()
     p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'writer', 'ann'), ruleStatement(approvedFirst('every')), agent(job, 'ann'), grant(who, 'writer')])
-    expect(p.submit(ann, only(rekey(job, 'ann', one)))).toMatchObject(refused('AUTHORITY_RULE_ASKS'))
+    expect(p.submit(ann, only(rekey(job, 'ann', one)))).toMatchObject(refused('AUTHORITY_UNAUTHORIZED'))
     expect([p.regs().agents.get(job)?.key, caps(p.state(), pid(one), PAGE, p.now())]).toEqual([null, ''])
   })
 
@@ -495,7 +500,7 @@ describe('an agent', () => {
     p.ok(p.owner, only(agent(job, 'ben')))
     p.ok(ben, only(rekey(job, 'ben', two)))
     // What was to end with Ann has
-    expect([has(two), has(two, 'topic:notes'), p.seat(who)!.seat]).toEqual(['read,write', 'read,write,admit,bind', seat])
+    expect([has(two), has(two, 'topic:notes'), p.seat(who)!.seat]).toEqual(['read,write', 'read,write,moderate,admit,bind', seat])
     expectReplay(p)
   })
 })

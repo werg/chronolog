@@ -1,7 +1,7 @@
 /** A log's authority without a log: facts one after the other, a minute apart, and what became of them. */
 import { expect } from 'vitest'
 import {
-  accountSubject, agreesOf, PAGE, placeOfTarget, roleMay, STANDARD_WORDS, STANDARD_WORDS_REF, UNNAMED, type Enough, type Held, type Place, type Power, type RowId, type Who,
+  accountSubject, ACCOUNTS, agreesOf, PAGE, placeOfTarget, roleMay, STANDARD_WORDS, STANDARD_WORDS_REF, type Enough, type Held, type Place, type Power, type RowId, type Who,
 } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { bytesToHex, principalOf } from '@chronolog/canonical'
@@ -15,7 +15,7 @@ import { AuthorityRegisters } from './authority-registers.js'
 import { agentKeyOf, signJoinAttestation } from './authority-credentials.js'
 import { applyAuthorityEntry, createAuthorityEntry, replayAuthority } from './authority-fold.js'
 import { authorityStateOf, capsOf, type AuthorityState } from './authority-rights.js'
-import { deviceSubjectOf } from './authority-values.js'
+import { deviceSubjectOf, SIGN_INS } from './authority-values.js'
 import type { AgentSignIn, AuthorityAssertion, AuthorityGenesis } from './authority-statements.js'
 import { genesisSigners } from './authority-signers.js'
 import type { LogApplicationSession } from './log-application.js'
@@ -70,8 +70,8 @@ export async function endGiven(app: Pick<LogApplicationSession, 'powers' | 'end'
   const ids = app.powers({ who }).filter(power => power.from === undefined && power.at === at && String(power.may) === String(may)).map(({ id }) => id)
   for (const id of ids.length === 0 ? [NO_ROW] : ids) await app.end(id)
 }
-/** What those have on an open page whom it gives nothing by name. */
-export const givenUnnamed = (app: Pick<LogApplicationSession, 'powers'>): readonly string[] => app.powers({ who: UNNAMED, at: '/' }).flatMap(({ may }) => may)
+/** What whoever signs in has on an open page. */
+export const givenToAccounts = (app: Pick<LogApplicationSession, 'powers'>): readonly string[] => app.powers({ who: ACCOUNTS, at: '/' }).flatMap(({ may }) => may)
 /** What a page can be told: statements, and what takes back a role. */
 export type Told = AuthorityAssertion | Taken
 export const saying = (regs: Pick<AuthorityRegisters, 'powersOf'>, told: readonly Told[]): AuthorityAssertion[] => told.flatMap(a => (a.relation === 'take' ? ending(regs, a.subject, a.role, a.target) : [a]))
@@ -110,8 +110,10 @@ export const lend = (key: LogPrincipalIdentity, person: string, ...roles: [role:
   return [agent(id, person), rekey(id, person, key), ...roles.map(([role, target, until]) => loan(accountSubject(id), wordsIn(role), target, until === undefined ? {} : { until }))]
 }
 export const only = <A extends Told>(one: A): A[] => [one]
+/** Those who govern together in these tests: a group by hand, to put people into (`member(GOVERNORS, who)`). */
+export const GOVERNORS = 'grp:governors'
 /** So many of these people have to agree before anybody uses `may` on the log: a rule at `/`. */
-export const quorumRule = (need: number, { of = ['has:govern'], may = ['govern'], ...more }: { readonly of?: readonly Who[]; readonly may?: readonly Held[] } & Partial<Omit<Enough, 'of' | 'need'>> = {}): RuleParams =>
+export const quorumRule = (need: number, { of = GOVERNORS, may = ['govern'], ...more }: { readonly of?: Who; readonly may?: readonly Held[] } & Partial<Omit<Enough, 'of' | 'need'>> = {}): RuleParams =>
   ({ at: '/', may, ways: [agree({ of, need, ...more })] })
 /** For whom a key speaks where several decide together who governs the log: its person, or itself. Null: for nobody, or nobody has to agree. */
 export const speaksAs = (state: AuthorityState, keyOrId: string): string | null =>
@@ -140,7 +142,7 @@ export function page(overrides: Partial<AuthorityGenesis> = {}, check: Authority
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
   const begun = {
     logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex, service?.publicKeyHex), creatorAccountId: 'owner', rights: RIGHTS_REF, words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
-    maxAttestationSkewMs: 300_000, ...overrides,
+    maxAttestationSkewMs: 300_000, groups: SIGN_INS, ...overrides,
   }
   const founder = begun.creatorAccountId === undefined ? deviceSubjectOf(begun.creator) : accountSubject(begun.creatorAccountId)
   const genesis: AuthorityGenesis = { ...begun, powers: [{ who: founder, may: ['*'], at: '/' }, { who: pid(issuer), may: ['vouch'], at: '/' }, ...overrides.powers ?? []] }

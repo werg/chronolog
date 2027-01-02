@@ -1,7 +1,7 @@
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
 import {
-  accountSubject, agreesOf, ANYONE, CONFIRMED_CAPABILITIES, ENTERS, fromOf, fromSubject, isRuntimeCapability, lowestAbove, MAX_SLOTS, nearestName, NEVER, orgSubject, PAGE, roleMay, roleOf, sealed,
-  SIGNED_IN, SIGNERS, subjectKind, UNNAMED, type Power, type RowId, type RuleRow,
+  accountSubject, agreesOf, ANY_ORG, ANYONE, CONFIRMED_CAPABILITIES, ENTERS, fromOf, fromSet, isRuntimeCapability, lowestAbove, MAX_SLOTS, nearestName, NEVER, orgSet, PAGE, roleMay, roleOf, sealed,
+  SIGNED_IN, SIGNERS, subjectKind, type Power, type RowId, type RuleRow,
 } from '@chronolog/authority'
 import { NOT_HELD } from '@chronolog/authority/rights'
 import { AUTHORITY_DOMAIN, bytesToHex, hexToBytes, isTemplate, KEY_SCHEME, principalOf, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
@@ -140,13 +140,13 @@ export function triedAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, aut
 }
 
 /** Statements that are judged by nothing but what they make of people's rights: where that is nothing, only somebody of the log says them. */
-const BY_EFFECT: ReadonlySet<string> = new Set(['agent', 'ban', 'end', 'group_member', 'power', 'remove_person', 'revoke_device', 'revoke_keyring', 'rule'])
+const BY_EFFECT: ReadonlySet<string> = new Set(['agent', 'ban', 'end', 'group', 'group_member', 'power', 'remove_person', 'revoke_device', 'revoke_keyring', 'rule'])
 /** What guardians and signers decide, by a rule of its own. */
 const BY_RULE: ReadonlySet<string> = new Set(['recover', 'guardians', 'signers_ask', 'signers_say'])
 
 /** Assertions that can take `read` away from someone (then key groups may need a new epoch). */
 const NARROWING: ReadonlySet<string> = new Set([
-  'admit', 'revoke_device', 'revoke_keyring', 'power', 'words', 'group_member', 'rule', 'end', 'ban', 'guardians', 'recover', 'settings', 'remove_person', 'agent', 'rekey', 'source',
+  'admit', 'revoke_device', 'revoke_keyring', 'power', 'words', 'group', 'group_member', 'rule', 'end', 'ban', 'guardians', 'recover', 'settings', 'remove_person', 'agent', 'rekey', 'source',
 ])
 
 /** Refuse `regs` where a key that orders a domain, or did, is or was a device, has a power or is in a group, or signs anything else. */
@@ -359,7 +359,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     const place = target === PAGE ? '' : ` on ${target}`, whom = who === null ? '' : ` of ${who}`, lacks = { word: cap, at: target }
     if (why === 'nobody') return reject('AUTHORITY_UNGOVERNABLE', 'this would leave no one governing the page')
     if (why === 'few') return reject('AUTHORITY_TOO_FEW_DECIDE', 'this would leave fewer who decide than a rule asks for: a person counts once, with all their devices and keyrings')
-    if (why === 'lent') return reject('AUTHORITY_LENT', `${cap}${place}${whom} is there by a loan, or is not to be passed on: what is lent is given to nobody, makes no device, and goes on only as far as its \`lends\` lets it`, lacks)
+    if (why === 'lent') return reject('AUTHORITY_LENT', `${cap}${place}${whom} is not to be passed on: it goes on only as far as its \`lends\` and the program of the word let it, by a loan, by a gift or by a device`, lacks)
     if (why === 'tied') return reject('AUTHORITY_TIED', `by a tied loan nobody and nothing stays, and nobody is named who decides (${cap}${place}${whom}): let the person do it whose power it is`, lacks)
     if (why === 'laws') return reject('AUTHORITY_LAWS_DROPPED', `${cap}${place} is there under laws that this leaves out: name them in \`laws\``, lacks)
     if (why === 'only') return reject('AUTHORITY_ONLY_DROPPED', `${cap}${place} is there only under conditions (\`only\`): what is given by it has the same narrowings, what counts uses can only be lent, and nothing else is done by it`, lacks)
@@ -395,7 +395,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   }
   /** Whether whoever is in this audience of a source reads the page. */
   const seatReads = ({ source, audience }: { readonly source: string; readonly audience: string }): boolean =>
-    cohortUntil(before, fromSubject(source, audience), ['read'], PAGE) >= at
+    cohortUntil(before, fromSet(source, audience), ['read'], PAGE) >= at
 
   /**
    * Whether a device of `who` needs nobody to confirm it, though it comes in on a sign-in's word. Whoever holds an invitation to more than reading
@@ -459,7 +459,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
       act.bind(author, join.account)
       act.setOrganizations(join.account, join.groups)
       // Whoever comes in as anybody does, or as one of a group that reads here, is in at `/`. Whoever was given something by name is in where that stands, and nowhere else by it
-      const anybody = waitsToEnter(next, false) ? [] : [ANYONE, SIGNED_IN, UNNAMED], sets = [...anybody, ...join.groups.map(orgSubject), ...(memberIndex(regs).memberOf.get(who) ?? []).map(([set]) => set)]
+      const anybody = waitsToEnter(next, false) ? [] : [ANYONE, SIGNED_IN], sets = [...anybody, ...join.groups.map(orgSet), ...(join.groups.length === 0 ? [] : [ANY_ORG]), ...(memberIndex(regs).memberOf.get(who) ?? []).map(([set]) => set)]
       if (bySeat || sets.some(set => cohortUntil(before, set, ['read'], PAGE) >= at)) act.admitAt(who, '/')
       if (gives.length > 0) {
         const refused = giveInvited(act, act.redeemed!.inviteId, who, gives)
@@ -510,7 +510,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   if (stepRule(next.signers) !== stepRule(regs.signers) && (regs.signersRule === null || stepRule(next.signers) !== stepRule(regs.signersRule))) {
     const asked = rulesAsked(before, 'signers', '/')
     if (asked.some(sealed)) return reject('AUTHORITY_SEALED', 'how signers make their steps is sealed')
-    const over = asked.filter(row => agreesOf(row).some(enough => !enough.of.includes(SIGNERS)) && !agreed.includes(row.id))
+    const over = asked.filter(row => agreesOf(row).some(enough => enough.of !== SIGNERS) && !agreed.includes(row.id))
     const { need, by, waitMs } = next.signers
     if (over.length > 0) return { ...asksFor(regs, over.map(row => row.id), [{ relation: 'signers_rule', rule: { need, by, waitMs } }]), reason: 'how signers make their steps is for whoever decides about the rules: propose it (`signers_rule`), and make the step then' }
   }
@@ -549,7 +549,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     if (fromOf(m.group) !== null) evidence.push({ kind: 'in', subject: m.member, set: m.group })
   }
   for (const [was, is] of parts) {
-    const judged = judgeChange(genesis, was, is, { author, along: entry.along.map(id => bytesToHex(id) as PrincipalId), at, evidence, met: agreed, proposed: decided?.opens === true, goesBy: entry.powers ?? [], ...(decided?.from === undefined ? {} : { from: decided.from }) })
+    const judged = judgeChange(genesis, was, is, { author, along: entry.along.map(id => bytesToHex(id) as PrincipalId), at, evidence, met: agreed, goesBy: entry.powers ?? [], ...(decided?.from === undefined ? {} : { from: decided.from }) })
     if (judged === 'same') {
       // What is so already may be said again, and by nobody whom the log doesn't know
       if (isJoined(regs, author) || isJoined(next, author) || !ruled.some(a => BY_EFFECT.has(a.relation))) continue
@@ -598,7 +598,8 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
       ...taken, out: taken.out.filter(key => next.revoked.has(key)), came: [...new Set([...taken.came, ...[...enrolled].map(principalOfSubject).filter(key => !regs.devices.has(key) || regs.revoked.has(key)), ...confirmed])].filter(key => key !== taken.device && !next.revoked.has(key)),
       powers: { ended: [...taken.powers.ended, ...gone(next.powers, regs.powers, taken.powers.made).map(([, row]) => row)], made: added(next.powers, regs.powers, taken.powers.made).filter(id => next.powers.has(id)) },
       admissions: { ended: [...taken.admissions.ended, ...gone(next.admissions, regs.admissions, taken.admissions.made)], made: added(next.admissions, regs.admissions, taken.admissions.made).filter(key => next.admissions.has(key)) },
-      members: added(next.groupMembers, regs.groupMembers, taken.members), invites: added(next.invites, regs.invites, taken.invites),
+      members: added(next.groupMembers, regs.groupMembers, taken.members),
+      fills: [...taken.fills, ...changed(regs.fills, next.fills).filter(group => !taken.fills.some(([had]) => had === group)).map(group => [group, regs.fills.get(group) ?? null] as const)], invites: added(next.invites, regs.invites, taken.invites),
       // (one that it made itself and ended again was never there before)
       rules: { ended: [...taken.rules.ended, ...ended.filter(row => !taken.rules.made.includes(row.id)).sort((a, b) => (a.id < b.id ? -1 : 1))], made: added(next.rules, regs.rules, taken.rules.made).filter(id => next.rules.has(id)) },
     })

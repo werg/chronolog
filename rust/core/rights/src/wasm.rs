@@ -82,11 +82,8 @@ fn path(key: &[u8]) -> Vec<u8> {
     })];
     let at = match table {
         WHO => 1,
-        index::IN => 4,
+        index::IN | VOICES => 4,
         index::KEYS => 32,
-        // Whose voice: a set, or a word and a place with its zero (`index.rs`)
-        VOICES if rest.first() == Some(&index::IN_SET) => 5,
-        VOICES => rest.iter().skip(5).position(|b| *b == 0).map_or(rest.len(), |n| n + 6),
         // What a loan hangs on, and its id
         index::FROM if rest.len() >= 64 => rest.len() - 32,
         // A place has no zero in it, nor has the word beside it
@@ -205,7 +202,6 @@ fn from(r: &mut Reader) -> Option<Vec<u8>> {
 /// edits   n u32, then n of: key (size u16, bytes), 0 (the row goes) or 1, size u32, the row
 /// met     n u16, then n ids (32 each)    the rules that are met, in any order
 /// from    0, or 1 and a place (size u16, name)
-/// proposed  u8    1: it is only to be proposed, and a rule that its author meets by using a word is asked too
 /// who     1, set u32 | 2, person 32 | 3, key 32
 /// ```
 fn change(r: &mut Reader) -> Change {
@@ -225,7 +221,7 @@ fn change(r: &mut Reader) -> Change {
             (key, (r.u8() == 1).then(|| { let n = r.u32() as usize; r.take(n).to_vec() }))
         })
         .collect();
-    Change { author, by, at, along, facts, edits: Edits::from(edits), met: r.ids(), from: from(r), proposed: r.u8() == 1 }
+    Change { author, by, at, along, facts, edits: Edits::from(edits), met: r.ids(), from: from(r) }
 }
 /// One `agree` of a rule at a time, which need not be in force: its place (size u16, name), `at` i64, which of the rule's ways it is (u8), and the rule as a place
 /// would have it alone (size u32, `read_rules`).
@@ -261,7 +257,7 @@ fn poll(r: &mut Reader) -> (Vec<u8>, i64, Rule, usize) {
 ///                  loans u8, tied u8, 0 or 1 and who lent first, n u16 and n ids (all powers, from the first), n u16 and n laws (32 each, ascending),
 ///                  n u16 and n conditions (as in the row of a power)
 /// 10     asks      who (as in 1), word u32, n u8, n acts (u32 each), place (size u16, name), at i64,
-///                  met (n u16, n ids), from (0, or 1 and a place), proposed u8 (as in a change),
+///                  met (n u16, n ids), from (0, or 1 and a place),
 ///                  and nothing more, or n u16 and the n ids of one line (`links` of 6): by that one alone
 ///        answers   until i64, n u16, n ids (32 each)     with ids `until` is -1. With none it is the end, which may be over, or -1: nobody's agreement helps
 /// 13     asks      word u32, n u8, n acts (u32 each), place (size u16, name), the place on the way to it where the power was given (size u16, name)
@@ -349,7 +345,7 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
             // (by the powers that they name, and by what a set of theirs has only if they name none)
             if !by.is_empty() {
                 row.may.retain(|id| by.contains(id));
-                row.sets.retain(|(set, _)| side.powers_of(&Who::Set(*set)).iter().any(|(id, _)| by.contains(id)))
+                row.sets.retain(|(set, _)| side.reach(&Who::Set(*set)).has.iter().any(|h| by.contains(&h.id)))
             }
             out.push(named(&side, &row, at) as u8)
         }
@@ -357,10 +353,10 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
             let side = Side::new(&state, None);
             let (who, word) = (asker(&mut r, &side), r.u32());
             let acts: Vec<Word> = (0..r.u8()).map(|_| r.u32()).collect();
-            let (place, at, met, from, proposed) = (r.bytes(), r.i64(), r.ids(), from(&mut r), r.u8() == 1);
+            let (place, at, met, from) = (r.bytes(), r.i64(), r.ids(), from(&mut r));
             let line = (!r.done()).then(|| r.ids());
             let by = line.as_ref().map_or(Use::Act, |links| Use::Line(links));
-            let (until, asks) = side.may_by(&who, word, &acts, place, &Given { met: &met, from: from.as_deref(), proposed }, at, by);
+            let (until, asks) = side.may_by(&who, word, &acts, place, &Given { met: &met, from: from.as_deref() }, at, by);
             out.extend_from_slice(&until.to_le_bytes());
             put_ids(&mut out, &asks)
         }

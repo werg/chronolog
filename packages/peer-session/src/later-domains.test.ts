@@ -223,8 +223,9 @@ describe('a domain that begins later', () => {
   // What code the rules need, a device has to find in what a checkpoint says too: in the proposals that are open, and in the rules in force
   it.each(['a topic', 'the rule'] as const)('waits for a second voice where a log asks for one, also from a device that knows the proposal only by a checkpoint: of %s', async what => {
     const { desk, hers, ann, device, make, settle, say, tick } = await log(), pid = (k: LogPrincipalIdentity) => `pid:${k.id}`
-    const both = { of: [pid(ann), pid(desk.session.identity)], need: 2 }, governs = (ways: Rule['ways'], instead?: string) => ruleStatement({ at: '/', may: ['govern'], ways, ...(instead === undefined ? {} : { instead }) })
-    expect(await say(desk, { relation: 'power', who: pid(ann), may: ['role:owner'], at: '/' }, governs([agree(both)]))).toMatchObject({ ok: true })
+    const both = { of: 'grp:both', need: 2 }, governs = (ways: Rule['ways'], instead?: string) => ruleStatement({ at: '/', may: ['govern'], ways, ...(instead === undefined ? {} : { instead }) })
+    expect(await say(desk, { relation: 'power', who: pid(ann), may: ['role:owner'], at: '/' },
+      ...[ann, desk.session.identity].map((who): AuthorityAssertion => ({ relation: 'group_member', at: '/', group: 'grp:both', member: pid(who) })), governs([agree(both)]))).toMatchObject({ ok: true })
     const vault: AuthorityAssertion = { relation: 'settings', topic: 'vault', readers: 'public' }
     const { proposalId, applied } = await desk.propose([what === 'a topic' ? vault : governs([agree({ ...both, waitMs: 60_000 })], desk.rules('/')[0]!.id)])
     expect([applied, domainsOf(desk)]).toEqual([false, ['/']])

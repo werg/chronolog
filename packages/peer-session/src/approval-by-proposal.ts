@@ -2,7 +2,6 @@ import { accountSubject, agreesOf, decidingOf, ENTERS, fewest, type Enough, type
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
 import { standOf } from './authority-counts.js'
 import { authorityStateOf, rulesAsked, type AuthorityState } from './authority-rights.js'
-import { isUse } from './authority-rows.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { speaksFor, votersOf } from './authority-voters.js'
 import { entersNamed } from './authority-asked.js'
@@ -61,12 +60,10 @@ export function approvalByProposal(state: AuthorityState, keyOrId: string, viewe
   return { code: 'APPROVAL_BY_PROPOSAL', principalHex, accountId: request.accountId ?? null, proposalId: pending?.[0] ?? null, ...needs.reduce(more) }
 }
 
-/** What a rule will ask for somebody who waits, before anybody proposed it: nothing where one who governs is let through. */
+/** What a rule will ask for somebody who waits, before anybody proposed it: nothing where one who governs is let through, or where whoever was given `admit` lets them in (`here`). */
 function asked(state: AuthorityState, rule: RuleRow, comes: () => Comes, lacks: (enough: Enough, people: number, yes: number) => Lacks, hears: Hears): readonly Lacks[] {
   const { regs } = state, ways = agreesOf(rule).filter(({ together }) => together !== true)
   if (rule.to !== undefined || ways.length === 0 || rule.ways.includes('here') || rule.ways.includes('above') || !hears(rule)) return []
-  // Where one of whoever may admit is enough, letting somebody in is that agreement
-  if (ways.some(enough => isUse(enough) && enough.of.includes('has:admit'))) return []
   const need = ways.map(enough => lacks(enough, votersOf(state, rule, enough, regs.timeMs).length, 0)).reduce(fewer)
   const counts = (): boolean => {
     if (entersNamed(regs)) return false

@@ -115,7 +115,8 @@ export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type Fold
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
 export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogTrial, type LogAnswer, type LogAsking, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions, type AskingRight, asksRules, type RuleAsksError, type LogRuled, type DecidedOptions, type ProposeOptions, type LogProposal, type LogProposalResult, type AskingWhy, type Fix, type Missing, type WhoCan, type Why, type WhyLine } from './log-application.js'
-export { agree, approvedFirst, onlyHere, ruleStatement, ruleWarnings, type DecidingWay, type PeopleThere, type RuleParams, type WhoDecides } from './log-session-rules.js'
+export { InlineGroups, type Filling, type SaidEnough, type SaidRule, type SaidWay, type SaidWho } from './inline-groups.js'
+export { agree, approvedFirst, onlyHere, ruleStatement, ruleStatements, ruleWarnings, type DecidingWay, type PeopleThere, type RuleParams, type WhoDecides } from './log-session-rules.js'
 export type { AskedFirst } from './session-approvals.js'
 /** A right that was missing (`LogMaterialized.lacks`), and how a refusal says it. */
 export { AUTHORITY_ASK, askReason, lacksIn, type Lacks, type WhoMay } from '@chronolog/kernel'
@@ -398,14 +399,12 @@ export {
   isLaw,
   isLawChecker,
   isLawShown,
-  lawCheckersMap,
   lawClaimMessage,
   lawCommit,
   lawId,
   lawProofKey,
   lawRefuteMessage,
   lemmaProgramId,
-  parseLawPolicy,
   putLawChecker,
   readLawChecker,
   shownId,

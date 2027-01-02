@@ -3,12 +3,12 @@ import { assertKnownOptions, bytesToHex, optionKeys, AUTHORITY_DOMAIN } from '@c
 import { createAuthorityEntry, type AuthoredEntry } from './authority-fold.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { lettingIn, type Gift } from './authority-lets-in.js'
-import { deviceSubjectOf } from './authority-values.js'
+import { deviceSubjectOf, SIGN_INS } from './authority-values.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, CreateDomainLogOptions, EntryReceipt } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { assertGenesisRecords, settingsOf } from './domain-records.js'
-import { accountSubject, roleMay, STANDARD_WORDS_REF, type Power, UNNAMED } from '@chronolog/authority'
+import { accountSubject, ACCOUNTS, roleMay, STANDARD_WORDS_REF, type Power } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -38,7 +38,7 @@ async function settleAuthority(
  * entries over the peer fabric (`ingestPeerEntries`), or open it on a service (`openLog`).
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
-  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'settings', 'builtins', 'trustedIssuers', 'powers', 'maxAttestationSkewMs',
+  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'settings', 'builtins', 'trustedIssuers', 'groups', 'powers', 'maxAttestationSkewMs',
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'signers',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
@@ -65,7 +65,8 @@ export function buildLogGenesis(
   const powers: readonly Power[] = [
     { who: options.creatorAccountId === undefined ? deviceSubjectOf(options.creator.id) : accountSubject(options.creatorAccountId), may: ['*'], at: '/' },
     ...[...new Set(issuers.map(deviceSubjectOf))].map(who => ({ who, may: ['vouch'], at: '/' })),
-    ...(options.powers ?? [{ who: UNNAMED, may: [roleMay('writer')], at: '/' }]),
+    // A private page is for those who are let in, and a sign-in says only who somebody is
+    ...(options.powers ?? ((options.settings?.['/']?.readers ?? 'public') === 'public' ? [{ who: ACCOUNTS, may: [roleMay('writer')], at: '/' }] : [])),
   ]
   const body: Omit<DomainLogGenesis, 'logId'> = {
     seed: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
@@ -75,6 +76,7 @@ export function buildLogGenesis(
     words: STANDARD_WORDS_REF,
     interpreter: QUICKJS_INTERPRETER_REF,
     builtins: options.builtins ? { ...options.builtins } : { [DEFAULT_SQLITE_BUILTIN]: SQLITE_BUILTIN_REF },
+    groups: [...(options.groups?.some(({ group }) => group === ACCOUNTS) === true ? [] : SIGN_INS), ...options.groups ?? []],
     powers,
     signers: genesisSigners(options.creator.publicKeyHex, info.voterId, options.signers),
     settings: settingsOf(options.settings ?? {}, options.finality ?? DEFAULT_SETTLEMENT),

@@ -352,9 +352,13 @@ export class SessionPrograms {
     return sealed ? (await this.ownContent_()).bound(domain, program) : program
   }
 
-  /** One entry to fold on its own, by the newest rules or as of `position`. `unlimited`: a guest may write as much as they like. */
+  /**
+   * One entry to fold on its own, by the newest rules or as of `position`. By the newest what ends by the clock is judged at the entry's own date, as in the fold that it goes into: the newest
+   * change may be a day old, and what somebody had until an hour ago is over. `unlimited`: a guest may write as much as they like.
+   */
   trialOf_(domain: string, entry: LogEntry, { position = Number.MAX_SAFE_INTEGER, unlimited }: { readonly position?: number; readonly unlimited?: boolean } = {}): FoldRow {
-    return { entry, rules: this.rulesAt_(domain, { position, dateMs: entry.head.at! }, unlimited) }
+    const dateMs = entry.head.at!, place = position === Number.MAX_SAFE_INTEGER ? { position: dateMs, placeMs: position } : { position }
+    return { entry, rules: this.rulesAt_(domain, { ...place, dateMs }, unlimited) }
   }
 
   /**

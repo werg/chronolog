@@ -16,7 +16,8 @@ import { actsAs, bossOf, can, holdersOf, mayTake, narrowedIn, rulesFor, subjects
 import type { AuthorityAssertion } from './authority-statements.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { at as said, Trials } from './authority-trials.js'
-import { subjectOf, type GivenPower, type LentPower } from './log-application-rights.js'
+import { subjectOf } from './asked-right.js'
+import type { GivenPower, LentPower } from './log-application-rights.js'
 import type { LogRules } from './log-application-rules.js'
 import type { WhoDecides } from './log-session-rules.js'
 import type { LogSession } from './log-session.js'
@@ -166,7 +167,8 @@ function has(state: AuthorityState, { word, acts, target, who, reads }: Asked, n
   if (who.startsWith('pid:') && !isJoined(state.regs, who.slice('pid:'.length))) return false
   if (acts.length === 0) {
     if (!can(state, who, word, target, nowMs, reads)) return false
-    if (rulesFor(state, { word, target, acts }).length === 0) return true
+    // (for a program's own word others were asked as it was given: nobody is asked again as it is used)
+    if (PROGRAM_WORD.test(word) || rulesFor(state, { word, target, acts }).length === 0) return true
   }
   // Having the word isn't doing it alone where a rule asks others. `mayTake` reads no conditions, so with `reads` only what it asks counts
   const { until, asks } = mayTake(state, who, { word, target, acts }, nowMs, [])

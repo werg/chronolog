@@ -1,5 +1,5 @@
 /** What is said to let a key in and give it something in the same entry (docs/POWERS.md §3), and the token of an invitation. */
-import { accountSubject, conditionOrder, isUses, type Condition, type Place, type Power, type RowId, placeOfTarget } from '@chronolog/authority'
+import { accountSubject, conditionOrder, isUses, type Condition, type Place, type Power, type RowId, placeOfTarget, roleMay } from '@chronolog/authority'
 import { bytesToHex, hexToBytes, principalOf } from '@chronolog/canonical'
 import type { AdmittedAs, AuthorityAssertion } from './authority-statements.js'
 import { deviceSubjectOf } from './authority-values.js'
@@ -22,6 +22,14 @@ export const inviteToken = (inviteId: RowId, seed: Uint8Array): string => invite
 /** The same read back; null: it is none. */
 export const readInviteToken = (token: string): { readonly inviteId: RowId; readonly seed: Uint8Array } | null =>
   (/^[0-9a-f]{128}$/u.test(token) ? { inviteId: token.slice(0, 64), seed: hexToBytes(token.slice(64)) } : null)
+
+/**
+ * What whoever is let in on purpose gets where nothing else is said: `role:admin`, or as much of that as `can` says of whoever lets them in. They give less by naming it, and nothing by `[]`.
+ */
+export function usualGift(admin: readonly string[], can: (word: string) => boolean, at: Place = '/'): readonly Gift[] {
+  const may = admin.filter(can)
+  return may.length === 0 ? [] : [{ may: may.length === admin.length ? [roleMay('admin')] : may, at }]
+}
 
 export function lettingIn(key: string, gives: readonly Gift[], as?: AdmittedAs, at: Place = '/'): readonly AuthorityAssertion[] {
   const who = as !== undefined && 'account' in as ? accountSubject(as.account) : deviceSubjectOf(key)

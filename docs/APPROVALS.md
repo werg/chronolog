@@ -21,8 +21,8 @@ await app.askFirst(['branch main', 'source'], {   // what is guarded
 
 - `source` asks for an approval for every change of the default branch, and `publications` for publishing on it. A program of your own reads `tx.approved`: true or false where a rule about `bind`, `rebind` or `write` on the way to its topic asks for an approval, absent where none does. It is true only if all of these rules are met. A rule about `write` is the program's to enforce: the log takes the entry, and the program refuses it where `tx.approved` is false.
 - **Setting it** takes `govern`, and there has to be a passkey of the owner that signs here. `askFirst` lets that key in, so it can do what it approves. Changing it, or ending it (`askFirst(places, null)`), takes an approval.
-- **What it writes:** at each place a rule about `bind`, `release`, `sources` and `withdraw`, which is met `together`, by one of the owner's passkeys, `from` that page. Beside them stand rules at `/` about `route` or `sources`. For anything else, write such a rule yourself:
-  `app.rule({ at: 'ledger', may: ['govern'], ways: [agree({ of, need: 1, keys: ['passkey'], together: true, from: origin })] })`.
+- **What it writes:** at each place a rule about `bind`, `release`, `sources` and `withdraw`, which is met `together`, by one of the owner's passkeys, `from` that page. Each passkey is a way of its own. Beside them stand rules at `/` about `route` or `sources`. For anything else, write such a rule yourself:
+  `app.rule({ at: 'ledger', may: ['govern'], ways: [agree({ of: 'pid:<the passkey>', need: 1, keys: ['passkey'], together: true, from: origin })] })`, with one such way for each passkey.
   Without `above` among the ways it binds whoever governs the page too.
 - **Upgrades still arrive.** What the release line of a topic brings (`follows`, [releases](SHOWN.md)) needs no approval. Following another line does, and so does putting another log behind its name (`setSource`).
 - **In a log that a group has**, `by` names whose approval counts, a key of each. As many of the group's `signers` as a step takes can agree in its place, by a proposal and without a window. So they can put
@@ -41,7 +41,7 @@ release it replaces (`AUTHORITY_RELEASE_STALE`).
 
 ## Two keys
 
-With `need: 2` an approval takes two of the owner's keys. A second rule stands beside the first, and both have to be met. The passkey approves in the window, and a second key signs along the same entry (`with`, [format](ENTRY_FORMAT.md)):
+With `need: 2` an approval takes two of the owner's keys. Beside the first rule stands one for each passkey, which that passkey alone doesn't meet: it takes a device that signs for the log, or another passkey. All of them have to be met. The passkey approves in the window, and a second key signs along the same entry (`with`, [format](ENTRY_FORMAT.md)):
 
 - **A device that signs for the log.** The page's session does it by itself, so nobody clicks more than before. Only a step lets such a device in ([authority model](AUTHORITY_MODEL.md)): one that merely signed in, or that an administrator let in, doesn't count.
 - **Or a second passkey, in a window at another host.** `alsoApproved(first, other.second(publicKey))` puts them together. The second window shows what the first one signed, from its bytes, and signs just that.

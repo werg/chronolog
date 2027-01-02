@@ -1,20 +1,22 @@
 /** Who is who: keys, accounts, keyrings, agents, people coming in and going, recovery, seats and names. One of the four judges of what an entry of the authority says (`authority-fold.ts`). */
 import {
-  accountSubject, agreesOf, ANYONE, CONFIRMED_CAPABILITIES, fromOf, isAtOrBelow, MAX_GROUP_DEPTH, MAX_LOANS, nameAt, NEVER, PAGE, PAGE_WORDS, placeOfNamed, roleOf, RUNTIME_CAPABILITIES,
-  subjectKind, UNNAMED, wayTo, type Condition, type Place, type Power, type PowerRow, type Who,
+  accountSubject, agreesOf, ANYONE, CONFIRMED_CAPABILITIES, fromOf, isAtOrBelow, MAX_LOANS, nameAt, NEVER, PAGE, PAGE_WORDS, placeOfNamed, roleOf, RUNTIME_CAPABILITIES, setOf,
+  subjectKind, MEMBERS, wayTo, type Condition, type Place, type Power, type PowerRow, type Who,
 } from '@chronolog/authority'
 import type { Via } from '@chronolog/authority/rights'
 import { AUTHORITY_DOMAIN, bytesToHex, hexToBytes, principalOf, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import { throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { copyBySealing } from '@chronolog/kernel'
+import { PROGRAM_WORD } from '@chronolog/protocol'
 import type { Acting } from './authority-acting.js'
 import { takenBy, targetOf } from './authority-acts.js'
-import { AGENT_ACCOUNT, approvedAccount, capable, entersNamed, isJoined, isMember, namedOnPage, rulesOf, validatesFor, votersFrom, waitsToEnter } from './authority-asked.js'
+import { AGENT_ACCOUNT } from './asked-right.js'
+import { approvedAccount, capable, entersNamed, isJoined, isMember, namedOnPage, rulesOf, validatesFor, votersFrom, waitsToEnter } from './authority-asked.js'
 import { acceptedBy, inviteRedeemMessage, joinWaits, signsInAgain, verifyJoinAttestation, vouches, worksForSomebody } from './authority-credentials.js'
 import {
-  admissionKey, cameInThrough, displayNameKey, domainFactKey, domainFinalityAt, domainPrivacyAt, groupMemberKey, inviteAccountDigest,
+  admissionKey, cameInThrough, displayNameKey, domainFactKey, domainFinalityAt, domainPrivacyAt, groupMemberKey, groupNestingProblem, inviteAccountDigest,
   MAX_RECOVERY_REQUESTS, memberIndex, queueJoinRequest, queueRecoveryRequest, recoveryShareCount, reject, seatSide, type AgentRegister,
-  type AuthorityRejected, type GroupMemberRegister, type InviteRegister, type JoinRequest,
+  type AuthorityRejected, type InviteRegister, type JoinRequest,
 } from './authority-registers.js'
 import { readStatement, type Said } from './authority-relations.js'
 import { can, cohortUntil, lacksOf, rightUntil } from './authority-rights.js'
@@ -35,32 +37,6 @@ const OFFER_MS = 14 * 24 * 60 * 60 * 1000
 export const digestsOf = (a: { readonly changingHex: string; readonly lastingHex: string | null }): SeatDigests =>
   ({ changing: hexToBytes(a.changingHex), ...(a.lastingHex !== null ? { lasting: hexToBytes(a.lastingHex) } : {}) })
 
-/** Whether adding `member` to `group` would close a cycle or nest groups deeper than `MAX_GROUP_DEPTH`. */
-function groupNestingProblem(members: ReadonlyMap<string, GroupMemberRegister>, group: string, member: string): string | null {
-  if (subjectKind(member) !== 'group') return null
-  const inner = new Map<string, string[]>()
-  for (const m of members.values()) if (subjectKind(m.member) === 'group') inner.set(m.group, [...(inner.get(m.group) ?? []), m.member])
-  inner.set(group, [...(inner.get(group) ?? []), member])
-  // Depth below `group` and above it: a path longer than the bound, or one back to itself, is refused
-  const down = (g: string, seen: ReadonlySet<string>): number => {
-    if (seen.has(g)) return Infinity
-    let d = 0
-    for (const m of inner.get(g) ?? []) d = Math.max(d, 1 + down(m, new Set([...seen, g])))
-    return d
-  }
-  const outer = new Map<string, string[]>()
-  for (const [g, ms] of inner) for (const m of ms) outer.set(m, [...(outer.get(m) ?? []), g])
-  const up = (g: string, seen: ReadonlySet<string>): number => {
-    if (seen.has(g)) return Infinity
-    let d = 0
-    for (const o of outer.get(g) ?? []) d = Math.max(d, 1 + up(o, new Set([...seen, g])))
-    return d
-  }
-  const depth = down(group, new Set()) + up(group, new Set())
-  if (!Number.isFinite(depth)) return `${member} in ${group} closes a cycle of groups`
-  return depth > MAX_GROUP_DEPTH ? `groups nest at most ${MAX_GROUP_DEPTH} deep` : null
-}
-
 /** Where rights at a place are asked. (None are asked of `<topic> keys <group>` by itself.) */
 const targetAt = (place: Place): string => targetOf(place) ?? PAGE
 /** The line by which the author has `admit` at a place, the best of several: a tied one only where there is no other. Undefined: they let somebody in by what is their own. */
@@ -76,15 +52,15 @@ const isInAt = ({ next, at }: Acting, who: Who, place: Place): boolean =>
   wayTo(place).some(above => next.admissions.has(admissionKey(who, above))) || next.powersOf(who).some(p => p.from === undefined && isAtOrBelow(place, p.at) && at <= (p.until ?? NEVER))
 /**
  * Somebody came in by themselves. They are in at `/` if everybody may who reads there. Where only whom the log names comes in, they are in where it does that and nowhere else:
- * whoever was given something at a topic is no reader of what `@joined` has at `/` (docs/POWERS.md §3.3). Nor does a key for which nobody vouches take the default for
- * newcomers (`@unnamed`) by this: where that is more than `@anyone` has, the key is known here and goes on having what `@anyone` has, and is let in nowhere.
+ * whoever was given something at a topic is no reader of what the members (`grp:members`) have at `/` (docs/POWERS.md §3.3). Nor does a key for which nobody vouches become a
+ * member by this: where members have more than `@anyone`, the key is known here and goes on having what `@anyone` has, and is let in nowhere.
  */
 function comesIn(act: Acting, who: Who): void {
   const { before, at } = act
   // Whoever is in already, by name or by having come before, comes in nowhere new: writing that again would be letting somebody in
   if (isInAt(act, who, '/') || waitsToEnter(act.next, false) || !can(before, act.me, 'read', PAGE, at)) return
   const until = (set: Who, cap: string, target: string): number => cohortUntil(before, set, [cap], target)
-  if (subjectKind(who) === 'device' && lacksOf(before, UNNAMED, at, (cap, target) => until(ANYONE, cap, target) >= Math.max(at, until(UNNAMED, cap, target))) !== null) return
+  if (subjectKind(who) === 'device' && lacksOf(before, MEMBERS, at, (cap, target) => until(ANYONE, cap, target) >= Math.max(at, until(MEMBERS, cap, target))) !== null) return
   letInAt(act, who, '/')
 }
 
@@ -95,11 +71,11 @@ type AskingAgent = NonNullable<JoinRequest['agent']>
 /** How many loans may still follow on this line. Each link says how many may come after it. */
 const leftOf = ({ next }: Acting, { links, loans }: Via): number =>
   links.reduce((left, power, i) => Math.min(left, (next.powers.get(power)?.lends ?? MAX_LOANS) - (links.length - 1 - i)), MAX_LOANS - loans)
-/** Whether the author could give this themselves now: with each word, by powers that were all given, for as long, and with the laws and conditions that these have. */
+/** Whether the author could give this themselves now: with each word, by no tied loan, for as long, and with the laws and conditions that these have. */
 function couldGive(act: Acting, { may, except = [], at, until = NEVER, laws = [], only = [] }: PowerRow): boolean {
   const { next } = act, target = targetAt(at)
   const gives = (word: string, fits: (line: Via) => boolean = () => true, kept: readonly Condition[] = only): boolean =>
-    act.via(word, target, kept).some(line => line.loans === 0 && line.until >= until && line.laws.every(law => laws.includes(law)) && leftOf(act, line) > 0 && fits(line))
+    act.via(word, target, kept).some(line => !line.tied && (line.loans === 0 || !lentOnce(next, word)) && line.until >= until && line.laws.every(law => laws.includes(law)) && leftOf(act, line) > 0 && fits(line))
   const words = new Set(may.flatMap(one => { const role = roleOf(one); return role === null ? [one] : next.words.get(role)?.may ?? [] }))
   // All there is takes somebody who has all there is, and in it words that nobody has named yet. (`device` is no part of what is given)
   const all = (line: Via): boolean => {
@@ -108,6 +84,8 @@ function couldGive(act: Acting, { may, except = [], at, until = NEVER, laws = []
   }
   return gives('admit', undefined, []) && [...words].every(word => (word !== '*' ? gives(word) : RUNTIME_CAPABILITIES.every(one => PAGE_WORDS.has(one) || one === 'device' || except.includes(one) || gives(one, all))))
 }
+/** Whether a program lets a word of its own be lent no more than once. */
+const lentOnce = ({ bindings }: Acting['next'], word: string): boolean => PROGRAM_WORD.test(word) && [...bindings.values()].some(({ words }) => words !== undefined && Object.hasOwn(words, word) && words[word]!.lend === 'once')
 /** Whether the author could give an agent all that it was given, also while it rests, when it has none of it. */
 const equalsAgent = (act: Acting, agent: Who): boolean =>
   act.next.powersOf(agent).every(p => p.from !== undefined || couldGive(act, p)) && [...act.next.groupMembers.values()].every(m => m.member !== agent || act.equals(m.group, true))
@@ -200,11 +178,21 @@ function makeDeputy(act: Acting, key: PrincipalId, place: Place): AuthorityRejec
 
 // ---- coming in and going ----
 
+/** A group and every one that it is in. */
+function over({ next }: Acting, group: string): ReadonlySet<string> {
+  const all = new Set([group])
+  for (const name of all) for (const m of next.groupMembers.values()) if (m.member === name) all.add(m.group)
+  return all
+}
 /** Whether a rule counts whoever is in this group, by its name or by one that it is in. */
-function isCounted({ next }: Acting, group: string): boolean {
-  const over = new Set([group])
-  for (const name of over) for (const m of next.groupMembers.values()) if (m.member === name) over.add(m.group)
-  return [...next.rules.values()].some(rule => agreesOf(rule).some(({ of }) => of.some(who => over.has(who))))
+function isCounted(act: Acting, group: string): boolean {
+  const all = over(act, group)
+  return [...act.next.rules.values()].some(rule => agreesOf(rule).some(({ of }) => all.has(of)))
+}
+/** Why a group can't have any more what it was given, or what one that it is in was, now that others come into it. */
+function unfit(act: Acting, group: string): AuthorityRejected | null {
+  for (const name of over(act, group)) for (const power of act.next.powersOf(name)) { const wrong = act.unfit(power); if (wrong !== null) return wrong }
+  return null
 }
 /** Somebody who is taken off the page doesn't come back by the seat they have in another log. */
 function bar(act: Acting, name: string, seat: number): void {
@@ -263,6 +251,8 @@ function moveAll(act: Acting, from: Who, to: Who): void {
     next.admissions.delete(admissionKey(from, at))
     act.admitAt(to, at, tie)
   }
+  // (and the invitations that they took)
+  for (const [id, invite] of [...next.invites]) if (invite.redeemers.includes(from)) next.invites.set(id, { ...invite, redeemers: [...new Set(invite.redeemers.map(who => (who === from ? to : who)))] })
   act.given.add(to)
 }
 /** Whether somebody has all that an invitation gives. (One that gives all there is, or ends, always gives something.) */
@@ -318,7 +308,7 @@ function asked(act: Acting, device: PrincipalId, { accountId, groups = [] }: Joi
 
 /** The statements that are judged here. */
 export type IdentitySaid =
-  | 'admit' | 'agent' | 'rekey' | 'revoke_device' | 'revoke_keyring' | 'group_member' | 'answer_join' | 'join' | 'redeem' | 'ban' | 'withdraw' | 'hide' | 'guardians' | 'recovery_request' | 'recovery_number' | 'recovery_share' | 'cancel_recovery' | 'recover'
+  | 'admit' | 'agent' | 'rekey' | 'revoke_device' | 'revoke_keyring' | 'group' | 'group_member' | 'answer_join' | 'join' | 'redeem' | 'ban' | 'withdraw' | 'hide' | 'guardians' | 'recovery_request' | 'recovery_number' | 'recovery_share' | 'cancel_recovery' | 'recover'
   | 'remove_person' | 'refresh' | 'stands' | 'present' | 'seat_secret' | 'new_seat' | 'display_name'
 
 /** Who is who: keys, accounts, keyrings, agents, people coming in and going, recovery, seats and names: why `a` can't be, null once it is done, and undefined for a statement of another judge. */
@@ -539,6 +529,23 @@ export function judgeIdentity(act: Acting, a: Said): AuthorityRejected | null | 
       // (also where the same entry took them out before)
       const here = next.groupMembers.get(key), had = here ?? regs.groupMembers.get(key)
       if (had !== undefined && had.until === a.until) { if (here === undefined) next.groupMembers.set(key, had) } else next.groupMembers.set(key, { group, member, ...(a.until !== undefined ? { until: a.until } : {}), made: act.made })
+      const wrong = subjectKind(member) === 'group' ? unfit(act, group) : null
+      if (wrong !== null) return wrong
+      break
+    }
+    case 'group': {
+      const refused = act.takes(a, 'saying who fills a group')
+      if (refused !== null) return refused
+      const group = nameAt(a.group, a.at), filled = act.filledAt(a.filled, a.at), had = next.fills.get(group)
+      if (filled === 'by hand') {
+        next.fills.delete(group)
+        break
+      }
+      if (admitting(act, a.at)?.tied === true && isCounted(act, group)) return TIED(`who is in ${group}, which a rule counts,`)
+      // (said again it came about as it did)
+      if (had === undefined || setOf(had.filled) !== setOf(filled)) next.fills.set(group, { filled, made: act.made })
+      const wrong = unfit(act, group)
+      if (wrong !== null) return wrong
       break
     }
     case 'answer_join': {

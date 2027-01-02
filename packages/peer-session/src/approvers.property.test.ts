@@ -33,7 +33,7 @@ it('lets somebody in where one of those who agreed may, whoever proposed it, and
     for (const { name } of people) if (chance(0.4)) p.ok(p.owner, [grant(`acct:${name}`, 'there', PLANS)])
     // What works for an approver agrees to nothing. Only who answers for an agent gives it its key, so Ann makes it
     p.ok(people[0]!.device, lend(helper, 'ann', ['reader']))
-    p.ok(p.owner, [ruleStatement(quorumRule(3, { of: ['grp:approvers'], may: ['enter', ...gated] }))])
+    p.ok(p.owner, [ruleStatement(quorumRule(3, { of: 'grp:approvers', may: ['enter', ...gated] }))])
     expect(p.join(comes, 'eve')).toMatchObject({ ok: true })
     const before = p.regs(), asks = { relation: 'answer_join', key: comes.id, yes: true, gives: [{ who: GUEST, may: ['role:comes'], at: '/' }] } as const, state = p.state(), at = p.now(), eve = 'acct:eve'
     expect(before.joinRequests.has(comes.id)).toBe(true)

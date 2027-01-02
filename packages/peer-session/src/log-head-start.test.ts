@@ -61,7 +61,7 @@ async function page() {
   onTestFinished(() => { spy.mockRestore() })
   const ask = (command: string, more: { readonly signal?: AbortSignal } = {}) => a.submit({ updates: [{ topic: 'proc', command, input: 'it' }], mayOnlyRead: true, ...more })
   const written = (app: LogApplicationSession) => app.session.heldEntries('/')!.filter(({ said }) => said.commands.length > 0).length
-  return { a, b, run, ask, written }
+  return { a, b, ben, run, ask, written }
 }
 
 it('a quick look is answered and nobody hears of it', async () => {
@@ -129,3 +129,16 @@ it('one that is stopped before it goes out leaves nothing behind, and one that i
   await b.sync()
   expect([op.stored, await b.query('proc', null)]).toEqual([true, [OUT]])
 })
+
+it('a look is refused once the right that it takes has run out, though nothing was said in the log since', async () => {
+  const { a, b, ben } = await page(), source = `export default { reduce(state, tx, ctx) { ctx.need('moderate'); return { ok: true, keep: true, result: 'seen' } }, query(state) { return state } }`
+  const { ref: module } = await putPackageDag(a.cas, { name: 'test/guarded', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' } }, 'public')
+  expect((await a.session.bindTopic({ topic: 'guarded', module, imports: {} })).ok).toBe(true)
+  const until = Date.now() + 5_000, look = () => b.simulate({ updates: [{ topic: 'guarded', command: 'look', input: null }] })
+  await a.give({ who: `pid:${ben.id}`, may: ['moderate'], at: 'guarded', until })
+  await a.sync()
+  await b.sync()
+  expect(await look()).toMatchObject({ onlyRead: true, outcomes: [{ outcome: 'accepted', result: 'seen' }] })
+  await new Promise(done => setTimeout(done, until - Date.now() + 50))
+  expect((await look()).outcomes).toMatchObject([{ outcome: 'rejected' }])
+}, 60_000)

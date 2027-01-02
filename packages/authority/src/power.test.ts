@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { fromOf, fromSubject, GUEST, STANDARD_WORDS, subjectKind } from './model.js'
+import { fromOf, fromSet, GUEST, STANDARD_WORDS, subjectKind } from './model.js'
 import { chainPowerProblem, conditionOrder, isMeant, MAX_USES_MS, nameAt, narrowingsOf, nearestName, placeOfNamed, powerProblem, readPower, wordsProblem, type Power } from './power.js'
 
 const id = 'a1'.repeat(32), law = 'b2'.repeat(32), to: Power = { who: 'acct:ann', may: ['write'], at: 'crm' }, lent: Power = { ...to, from: 'me' }
@@ -7,8 +7,8 @@ const id = 'a1'.repeat(32), law = 'b2'.repeat(32), to: Power = { who: 'acct:ann'
 describe('a power', () => {
   it('has one form, for each use that the design names', () => {
     for (const power of [
-      to, { who: 'acct:ann', may: ['*'], at: '/' }, { who: '@signed-in', may: ['role:writer'], at: '/' }, { who: '@unnamed', may: ['read'], at: '/' }, { who: '@joined', may: ['read'], at: 'games' },
-      { who: '@owner', may: ['*'], at: 'games/*' }, { who: 'link:a7', may: ['read'], at: 'branch beta' }, { who: 'from:home/admins', may: ['bind', 'do:post', 'os.sudo'], at: '*' },
+      to, { who: 'acct:ann', may: ['*'], at: '/' }, { who: 'grp:accounts', may: ['role:writer'], at: '/' }, { who: '@anyone', may: ['read'], at: '/' }, { who: 'grp:members', may: ['read'], at: 'games' },
+      { who: '@owner', may: ['*'], at: 'games/*' }, { who: 'grp:testers', may: ['read'], at: 'branch beta' }, { who: 'grp:home-admins', may: ['bind', 'do:post', 'os.sudo'], at: '*' },
       { who: `pid:${id}`, may: ['vouch'], at: '/' }, { who: 'acct:ann', may: ['*', 'host'], at: '/', except: ['govern', 'os.login'], until: 1, laws: [law], lends: 0 },
       { who: 'acct:agent:1', may: ['write'], at: 'crm', endsWithPerson: true }, lent, { ...lent, from: id, tied: true, lends: 8 }, { ...lent, who: 'grp:staff@crm', at: 'crm/eu' },
       { ...to, may: ['role:seller@crm/*'], at: 'crm/eu' }, { ...to, only: [{ of: 'command', any: ['run'] }, { of: 'path', any: ['a'] }, { of: 'path', any: ['a', 'b'] }, { of: 'path', any: ['b'] }] }, { ...lent, only: [{ of: 'host', any: ['a.example', 'Ä'] }] },
@@ -28,12 +28,12 @@ describe('a power', () => {
         [{ of: 'path', any: ['a'], not: [] }], [{ of: 'path', any: ['a'] }, { of: 'path', any: ['a'] }], [{ of: 'path', any: ['a'] }, { of: 'command', any: ['a'] }], [{ of: 'path', any: ['a', 'b'] }, { of: 'path', any: ['a'] }],
         Array.from({ length: 9 }, (_, i) => ({ of: `k${i}`, any: ['a'] })), wide(247), [{ of: 'path', any: Array.from({ length: 65 }, (_, i) => String(1000 + i)) }],
       ].map(only => [{ ...to, only }, '`only`'] as const),
-      [{ ...to, until: undefined }, '`until`'], [{ ...to, who: 'row:crm' }, '`who`'], [{ ...to, who: GUEST }, GUEST], [{ ...to, who: '@signers' }, '`who`'],
+      [{ ...to, until: undefined }, '`until`'], [{ ...to, who: 'row:crm' }, '`who`'], [{ ...to, who: GUEST }, GUEST], ...['grp:signers', 'grp:members@crm', '@signed-in', 'org:github-org:acme', 'from:home/admins', 'link:a7'].map(who => [{ ...to, who }, '`who`'] as const),
       [{ ...to, may: [] }, '`may`'], [{ ...to, may: ['write', 'read'] }, 'ascending'], [{ ...to, may: ['administrator'] }, '`may`'], [{ ...to, may: ['role:Staff'] }, '`may`'], [{ ...to, at: 'crm/*/*' }, '`at`'],
       [{ ...to, except: ['read'] }, 'goes with `*`'], [{ ...to, may: ['*'], except: ['role:writer'] }, '`except`'], [{ ...to, lends: 9 }, '`lends`'], [{ ...to, laws: ['x'] }, '`laws`'], [{ ...to, tied: true }, 'goes with `from`'],
-      [{ ...to, who: 'grp:staff', endsWithPerson: true }, '`endsWithPerson`'], [{ ...to, from: 'you' }, '`from`'], [{ ...lent, may: ['role:writer'] }, 'no role'], [{ ...lent, who: '@joined' }, 'is lent to'],
+      [{ ...to, who: 'grp:staff', endsWithPerson: true }, '`endsWithPerson`'], [{ ...to, from: 'you' }, '`from`'], [{ ...lent, may: ['role:writer'] }, 'no role'], [{ ...lent, who: 'grp:members' }, 'is lent to'],
       ...['enter', 'host', 'vouch'].map(w => [{ ...to, may: [w] }, 'at `/` alone'] as const),
-      [{ ...to, who: 'grp:staff@games' }, 'means nothing'], [{ ...to, who: 'from:home@games admins' }, 'means nothing'], [{ ...to, may: ['role:staff@crm'], at: '/' }, 'means nothing'],
+      [{ ...to, who: 'grp:staff@games' }, 'means nothing'], [{ ...to, may: ['role:staff@crm'], at: '/' }, 'means nothing'],
     ] as const) { expect(powerProblem(odd), JSON.stringify(odd)).toContain(why); expect(readPower(odd)).toBeNull() }
   })
 
@@ -89,8 +89,9 @@ describe('a name', () => {
 
   it('of an audience elsewhere tells where its source stands from where the audience does', () => {
     for (const [source, audience] of [['home', 'admins'], ['home', 'admins@games/duel'], ['home@games/duel', 'admins'], ['home@a@b/c', 'admins@d/e@f']] as const) {
-      expect(fromOf(fromSubject(source, audience))).toEqual({ source, audience })
-      expect(subjectKind(fromSubject(source, audience))).toBe('group')
+      expect(fromOf(fromSet(source, audience))).toEqual({ source, audience })
+      // No statement names such a set: a group that it fills has a name of its own
+      expect(subjectKind(fromSet(source, audience))).toBeNull()
     }
     for (const none of ['from:home', 'from:home@games/admins', 'from:home/', 'from:/admins', 'from:home admins', 'from:home/Admins']) expect(fromOf(none), none).toBeNull()
   })

@@ -11,6 +11,34 @@ Protocol 19.
 - **Breaking:** `Power.only` is a list of conditions: narrowings `{ of, any }`, and counts of uses `{ n, per?, each?: 'key' | 'person' }`. A power with a count can be written, lent and replaced. Nothing counts uses yet, so it gives nothing so far. What one has only under a count can be lent and not given (`AUTHORITY_ONLY_DROPPED`). `narrowingOrder` is `conditionOrder`. Chains of powers outside a log, such as sign-ins with a home, refuse counts (`chainPowerProblem`).
 - `app.why(word | error, { at, who })` says by which powers somebody can do something, or what is missing and which calls would change it, with who can make them. `app.whoCan(word, { at })` lists everybody who can. Both only read, work through a client, and load with their first use.
 - A refused change of the authority says which right was missing (`error.lacks`), as refused writes do.
+- **Breaking: a group has one name, whatever says who is in it** ([groups](docs/POWERS.md#25-groups)). A power or a rule names somebody (`acct:`, `pid:`, `pn:`), a group (`grp:<name>`), `@anyone` or `@owner`, and nothing else. Who fills a group stands in its own row, the new statement
+  `group { at, group, filled }`: `'by hand'`, `{ signIn: true, org? }`, `{ log, audience }` or `{ link }`. So that changes without a change of any power or rule. New: `app.fillGroup(group, filled, { at })`, `app.groups()`, and `groups` of `createLog` and of a genesis, which has one part more. `of`, `stop` and `fallback` of an
+  `agree` are one name each. Logs and statements from before aren't read.
+
+  | Until now | From now on |
+  | --- | --- |
+  | `@signed-in` | a group filled by `{ signIn: true }`. `createLog` begins `grp:accounts` |
+  | `org:<org>`, `org:*` | `{ signIn: true, org: '<org>' }`, `org: '*'` |
+  | `from:<log>/<audience>` | `{ log, audience }` |
+  | `link:<id>`, and `@invite` in the `to` of a rule | `{ link: '<id>' }`, `{ link: '*' }` |
+  | `@joined`, `@signers` | `grp:members`, `grp:signers`, which nobody fills |
+  | `@unnamed` | gone: a default is a power for `grp:accounts` or `grp:members`, and it holds for those too who were given something by name. By default `createLog` gives `role:writer` to `grp:accounts` where anybody reads the root |
+  | `has:<word>` in a rule | a group of those who decide. Where anybody who was given the word is enough: the way `here`. `approvedFirst` uses it |
+  | `keyring:<scope>` | the keyring's key, or a group of such keys |
+  | `agree({ of: ['acct:ann', 'acct:ben'], … })` | the same call: `app.rule` makes a group of them. In the log, and for `ruleStatement`, it is one name |
+  | `law_policy` with a list of keys | `checkers` is a group or somebody. `L + 1` different people are counted. Claims and refuters name whole keys; `parseLawPolicy` is gone |
+
+  In a group is whoever was put into it by name and whoever its row brings. One that a sign-in or a link fills can't have `anchor`. For `askFirst` each passkey is now a way of its own. A rule may have 64 ways (until now 8).
+- **People can be named in the call** ([groups](docs/POWERS.md#25-groups)): `app.rule`, `app.begin`, `app.give`, `app.lend`, `app.delegate` and `setLawPolicy` take a list of people, or what fills a group (`{ signIn: true, org }`), and make the group in the same entry. The same people are the same group. `groups` of `rule`'s answer and `who` of `give`'s are its name. New: `ruleStatements`, `InlineGroups`.
+- `app.can`, `app.rights`, `app.only`, `app.isMember` and a view's `can` answer for an account, an agent and a group as for a key, and say the same as `app.why`. Until now they said no to all but keys, and yes to a right that had run out until the next entry. `LogAuthorityView.named` is new.
+- **Breaking: a loan can give.** Whoever has something by a loan, such as an agent, gives it, lets people in and invites, and that stays. To lock it: `tied: true` or `lends: 0`. What its program lets be lent `once` isn't given by that loan.
+- **Breaking: who has what by default** ([coming in](docs/POWERS.md#33-coming-in)). Whoever is let in on purpose (`app.admit`, `app.createInvite`, `app.answerJoin`) gets `role:admin` unless `gives` says less, and that role has `moderate`. Whoever comes by a seat in another log has what that seat gives here. A sign-in alone gives nothing on a page whose root has readers of its own, and `role:writer` on any other. `powers` of `createLog` says otherwise.
+  A new agent of one's own is lent all that one has; `lends: []` lends nothing.
+- Fixed: a rule about a word of a program was accepted and held nothing back, since whoever governs gives such a word without having it, and was asked only about `govern`. Now giving the word alone asks the rule, at its place, below it, and from further up. Whoever has the word keeps it and uses it, and `app.rule` tells in `warnings` that using it asks nobody.
+- Fixed: giving somebody a word at a place where a rule lets through only what is given there (`here`) asked nothing of the giver if they had the word from further up, where that rule holds it back. It takes who has the word at that place now, as for anybody else.
+- Whoever signs in where that is enough to come in is one of `grp:members` at once, also where a rule counts these. A keyring whose secret a host has too lets in devices of its own person where somebody has to let in each one, and nobody else's.
+- Fixed: a group that was first named in a power or a rule at a key group or a branch got a name that no statement can say, so nobody could ever be put into it. It begins at the nearest place above that can have names.
+- Fixed: a command that only looks, and the trial of one (`simulate`), were judged with the rights at the time of the newest entry of the authority and not of their own, so a right that had run out in between still counted. They go by their own date now, and by all the changes there are.
 
 ## 0.28.0
 

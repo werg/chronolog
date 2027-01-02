@@ -129,7 +129,7 @@ describe('a binding that follows a release line', () => {
   it('brings no program that isn\'t shown to keep the laws of the topic', async () => {
     const w = await world(), own = await w.session(w.lineGenesis, createLogIdentity()), { session } = w.page, digest = (label: string) => bytesToHex(sha256Sync(utf8(label)))
     const law = lawId({ checker: digest('checker'), asks: ['keeps(', ')'], shell: null, of: 'answer' })
-    await session.setLawPolicy({ liars: 0, checkers: [w.owner.publicKeyHex] })
+    await session.setLawPolicy({ liars: 0, checkers: `pid:${w.owner.id}` })
     const show = async (program: string) => {
       const said = { law, program, proof: digest(`proof ${program}`), marks: digest('marks') }
       await session.commitLawCheck(said)

@@ -2,7 +2,7 @@
  * What a page does now and then about who somebody is: a device is confirmed, or takes a page back (docs/AUTHORITY_MODEL.md §2.15), a keyring is enrolled, somebody is invited or goes, and
  * who signs for the log is changed. Loaded with the first of these, so a page that starts has none of it.
  */
-import { askNow, CONFIRMED_CAPABILITIES, GUEST, roleMay, rowIdOf, standsAlone, type May, type Place, type SignerChange } from '@chronolog/authority'
+import { accountSubject, askNow, CONFIRMED_CAPABILITIES, GUEST, roleMay, rowIdOf, standsAlone, type May, type Place, type SignerChange } from '@chronolog/authority'
 import { subjectsOf } from './authority-rights.js'
 import { bytesToHex, decodeUtf8, principalOf, utf8, type PrincipalId, type StepName, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
@@ -14,6 +14,7 @@ import { givesWord, inviteAccountDigest, type AuthorityRegisters } from './autho
 import type { AuthorityAssertion, AuthorityGenesis } from './authority-statements.js'
 import type { ConfirmNeeds, TakenOver } from './device-confirm.js'
 import { keysOf } from './log-application-removals.js'
+import type { LogRights } from './log-application-rights.js'
 import type { Comparing } from './device-number.js'
 import type { KeyringEnrollment, LogApplicationSession, LogInvitation, RemovalOptions, Removed, SeatOfPerson } from './log-application.js'
 import { openGroupLockbox, type LogPrincipalIdentity } from './log-session-identity.js'
@@ -29,6 +30,7 @@ type Now = ReturnType<NonNullable<LogSession['authority']>['latest']>
 /** What these acts take from the app beside what anybody can call. */
 export interface DeviceActsDesk {
   readonly app: LogApplicationSession
+  readonly rights: Pick<LogRights, 'isNew' | 'usualGift'>
   readonly genesis: AuthorityGenesis
   readonly store: BytesStore
   /** The number that a person is comparing. */
@@ -100,7 +102,11 @@ const atHand = ({ proofs = [], approved }: RemovalOptions): readonly OwnersKey[]
 export async function answerJoin(desk: DeviceActsDesk, id: PrincipalId, yes: boolean, gives?: readonly Gift[]): Promise<void> {
   const request = desk.app.session.authority?.latest().registers.joinRequests.get(id)
   if (request === undefined) throw Object.assign(new Error('JOIN_REQUEST_UNKNOWN'), { code: 'JOIN_REQUEST_UNKNOWN' })
-  const answer: AuthorityAssertion = { relation: 'answer_join', key: id, yes, ...(yes && gives !== undefined ? { gives: gives.map(gift => ({ ...powerSaid(gift), who: GUEST })) } : {}) }
+  // (who comes by a seat in another log has what that seat gives here, for as long as they have it)
+  const { rights } = desk, stranger = request.inviteId === undefined && request.agent === undefined && request.signIn === undefined && (request.seats ?? []).length === 0 &&
+    rights.isNew(request.accountId === undefined ? deviceSubjectOf(id) : accountSubject(request.accountId))
+  const all = gives ?? (stranger ? rights.usualGift() : undefined)
+  const answer: AuthorityAssertion = { relation: 'answer_join', key: id, yes, ...(yes && all !== undefined ? { gives: all.map(gift => ({ ...powerSaid(gift), who: GUEST })) } : {}) }
   if (!yes) { await desk.authority([answer]); return }
   if (request.signIn !== undefined) await desk.remove(answer, new Set([id]))
   else await desk.authority([answer])
@@ -324,14 +330,14 @@ async function keyringLockboxes({ app }: DeviceActsDesk, keyring: LogPrincipalId
 }
 
 /** `LogApplicationSession.createInvite`. */
-export async function createInvite(desk: DeviceActsDesk, params: Parameters<LogApplicationSession['createInvite']>[0]): Promise<LogInvitation> {
+export async function createInvite(desk: DeviceActsDesk, params: NonNullable<Parameters<LogApplicationSession['createInvite']>[0]>): Promise<LogInvitation> {
   const { app } = desk
   if (app.session.host === null) throw new Error('SESSION_NO_HOST')
   const seed = crypto.getRandomValues(new Uint8Array(32))
   const key = await importSigningPrivateKey(seed)
   const publicKeyHex = bytesToHex(key.publicKey())
   key.destroy()
-  const { people = 1 } = params, gives = params.gives.map(powerSaid)
+  const { people = 1 } = params, gives = (params.gives ?? desk.rights.usualGift()).map(powerSaid)
   // The service judges expiry by its clock: a week by that clock, whatever this device's says
   const until = params.until ?? app.session.nowMs() + 7 * 24 * 60 * 60 * 1000
   const { factId, sent } = await desk.authority([{

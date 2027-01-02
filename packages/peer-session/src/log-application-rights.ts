@@ -1,14 +1,16 @@
-import { askedRight, isInWith, mayBy, mayWithout, type AskingRight } from './asked-right.js'
+import { askedRight, isInWith, mayBy, mayWithout, subjectOf, type AskingRight } from './asked-right.js'
 import { personOf, workerOf } from './authority-members.js'
 import type { AudienceRegister } from './authority-seats.js'
-import { AGENT_ACCOUNT, isAgentAccount, pageRoleOf } from './authority-asked.js'
-import { deviceSubjectOf, validDisplayName } from './authority-values.js'
-import { lettingIn, powerSaid, sorted, type Gift } from './authority-lets-in.js'
+import { authorityPrincipals, isAgentAccount, isJoined, pageRoleOf } from './authority-asked.js'
+import { deviceSubjectOf, principalOfSubject, validDisplayName } from './authority-values.js'
+import { lettingIn, powerSaid, sorted, usualGift, type Gift } from './authority-lets-in.js'
 import {
-  displayNameKey, type AgentRegister, type AuthorityRegisters, type GroupMemberRegister, type InviteRegister, type KeyringOwner, type RemovedKeyring, type ReturnRegister,
+  displayNameKey, memberIndex, type AgentRegister, type AuthorityRegisters, type GroupMemberRegister, type InviteRegister, type KeyringOwner, type RemovedKeyring, type ReturnRegister,
 } from './authority-registers.js'
 import type { AdmittedAs, AuthorityAssertion } from './authority-statements.js'
 import { madeSince } from './judge-powers.js'
+import { InlineGroups, type SaidWho } from './inline-groups.js'
+import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogAuthorityWriter } from './log-application-authority.js'
 import type { LogDevices } from './log-application-devices.js'
 import type { LogGroupKeys } from './log-application-group-keys.js'
@@ -20,7 +22,7 @@ import { authorityGenesisOf } from './log-session-genesis.js'
 import type { DomainLogGenesis, LogPrincipalIdentity, LogSession } from './log-session.js'
 import { SessionError } from './operation-error.js'
 import {
-  accountSubject, isAtOrBelow, isKind, MAX_LOANS, NEVER, PAGE, fromOf, placeOfNamed, rowIdOf, type EndRow, type Made, type May, type OnlyLines, type Place, type Power, type PowerRow, type RowId, type Who,
+  accountSubject, isAtOrBelow, isKind, MAX_LOANS, NEVER, PAGE, fromOf, placeOfNamed, rowIdOf, setOf, subjectKind, type EndRow, type Filled, type Made, type May, type OnlyLines, type Place, type Power, type PowerRow, type RowId, type Who,
 } from '@chronolog/authority'
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
 import { PROGRAM_WORD } from '@chronolog/protocol'
@@ -57,19 +59,16 @@ export interface LogMember {
   readonly displayName?: string
 }
 
-/** Somebody as the authority names them: a key or its id, in hex, becomes `pid:<id>`, and an agent's account `acct:<agent>`. */
-export function subjectOf(subject: string): Who {
-  return /^(?:[0-9a-f]{2}){32,}$/u.test(subject) ? deviceSubjectOf(subject) : AGENT_ACCOUNT.test(subject) ? accountSubject(subject) : subject
-}
-
 /** What `LogApplicationSession.give` takes. `instead`: the power in whose place this stands, whose loans go on under it. */
-export type GivenPower = Omit<Power, 'from' | 'tied'> & { readonly instead?: RowId }
+export type GivenPower = Omit<Power, 'who' | 'from' | 'tied'> & { readonly who: SaidWho; readonly instead?: RowId }
 /** What `LogApplicationSession.lend` takes. Left out, `from` is `me`, `may` is all there is, and `at` the whole page. */
-export interface LentPower extends Partial<Omit<Power, 'who' | 'endsWithPerson'>> { readonly to: Who; readonly instead?: RowId }
+export interface LentPower extends Partial<Omit<Power, 'who' | 'endsWithPerson'>> { readonly to: SaidWho; readonly instead?: RowId }
 /** A power that was written. */
 export interface LogGiven {
   /** What `end`, `instead` and a loan's `from` take. */
   readonly id: RowId
+  /** Whom it names: somebody, or a group, also the one that stands for a list of people. */
+  readonly who: Who
   /** What may not be meant: words that no program here declares, or a loan that gives nothing more than another one does already. */
   readonly warnings: readonly string[]
 }
@@ -101,12 +100,19 @@ export class LogRights {
 
   /**
    * Whether somebody has `word` at a place: one of `LOG_WORDS`, one that the log declares (`<ns>.<name>`), or `do:<command>`. `at` is a topic by its name, `/`
-   * for the whole page (the default), or `topic:`, `branch:`, `keys:` with a name; `who` a key or its id (default: this device). It is what the log goes by
-   * when it takes a write there, and throws at a word that the log doesn't know (`capability:unknown`). What a command needs says `needOf`.
+   * for the whole page (the default), or `topic:`, `branch:`, `keys:` with a name; `who` a key or its id, `acct:<id>`, an agent or a group (default: this device). It is what the
+   * log goes by when it takes a write there, and throws at a word that the log doesn't know (`capability:unknown`). What a command needs says `needOf`.
+   *
+   * Whoever has a word may still need others to agree each time (`whoDecides`). `why` says whether they can do it alone.
    */
   can(word: string, asking?: AskingRight): boolean {
-    const asked = askedRight(asking, this.#parts.identity.id), whoMay = this.#session.authority?.whoMay(Number.MAX_SAFE_INTEGER)
-    return whoMay === undefined ? mayWithout(false, word) : mayBy(whoMay, word, asked)
+    const asked = askedRight(asking, this.#parts.identity.id), may = this.#now()
+    return may === undefined ? mayWithout(false, word) : mayBy(may, word, asked)
+  }
+  /** What anybody may now. Undefined: nobody has read the log's authority here. */
+  #now(): ReturnType<LogAuthorityView['named']> | undefined {
+    const view = this.#session.authority
+    return view?.named(view.latest(), this.#session.nowMs())
   }
 
   /**
@@ -116,18 +122,18 @@ export class LogRights {
    *     isMeant(app.only('db.read', { at: 'crm', who, reads: ['table'] }), { table: 'orders' })
    */
   only(word: string, { reads = [], ...asking }: AskingRight & { readonly reads?: readonly string[] } = {}): OnlyLines {
-    const { at, who } = askedRight(asking, this.#parts.identity.id), whoMay = this.#session.authority?.whoMay(Number.MAX_SAFE_INTEGER)
+    const { at, who } = askedRight(asking, this.#parts.identity.id), may = this.#now()
     if (!Array.isArray(reads) || !reads.every(isKind)) throw new SessionError('capability:asking', 'capability:asking: `reads` names kinds of narrowings')
     // A word that the log doesn't know is a mistake here too
-    if (whoMay === undefined) mayWithout(false, word)
-    else mayBy(whoMay, word, { at, who })
-    return whoMay?.only(who, word, at, reads) ?? []
+    if (may === undefined) mayWithout(false, word)
+    else mayBy(may, word, { at, who })
+    return may?.only(who, word, at, reads) ?? []
   }
 
   /** All words of somebody at a place, sorted (`can`). */
   rights(asking?: AskingRight): readonly string[] {
     const { at, who } = askedRight(asking, this.#parts.identity.id)
-    return this.#session.authority?.whoMay(Number.MAX_SAFE_INTEGER).words(who, at) ?? []
+    return this.#now()?.words(who, at) ?? []
   }
 
   /**
@@ -139,22 +145,24 @@ export class LogRights {
   }
 
   /** Whether somebody is in: they have any word on the whole page besides `device`, which everybody with an account has for themselves. */
-  isMember(principalHex: string = this.#parts.identity.id): boolean {
-    return isInWith(this.rights({ who: principalHex }))
+  isMember(who: string = this.#parts.identity.id): boolean {
+    return isInWith(this.rights({ who }))
   }
 
   /** The log's members as this device folded its authority. */
   members(): readonly LogMember[] {
-    const view = this.#session.authority
-    if (view === null) return []
-    const at = view.latest(), { words } = view.whoMay(Number.MAX_SAFE_INTEGER)
+    const view = this.#session.authority, may = this.#now()
+    if (view === null || may === undefined) return []
+    const at = view.latest()
     const out: LogMember[] = [], seats = new Map<string, Map<string, SeatOfPerson>>(), places = new Map<string, string>()
     for (const { group, member, seen, replaces } of at.registers.groupMembers.values()) if (seen !== undefined) {
       if (replaces !== undefined) places.set(member, replaces)
       const { source } = fromOf(group)!
       seats.set(member, (seats.get(member) ?? new Map<string, SeatOfPerson>()).set(`${source}/${seen.seat}`, [source, seen.seat]))
     }
-    for (const principalHex of view.members(Number.MAX_SAFE_INTEGER)) {
+    for (const principalHex of [...authorityPrincipals(at.registers)].sort()) {
+      const capabilities = may.words(deviceSubjectOf(principalHex), PAGE)
+      if (!isInWith(capabilities)) continue
       const accountId = at.registers.accounts.get(principalHex)
       const keyringScope = at.registers.keyringScopes.get(principalHex)
       const displayName = at.registers.displayNames.get(displayNameKey(principalHex, accountId))
@@ -171,7 +179,7 @@ export class LogRights {
         ...(from !== undefined ? { seats: [...from.values()] } : {}),
         ...(places.has(deviceSubjectOf(principalHex)) ? { replaces: places.get(deviceSubjectOf(principalHex))! } : {}),
         ...(accountId !== undefined && isAgentAccount(at.registers, accountId) ? { agent: true as const } : {}),
-        capabilities: words(principalHex, PAGE),
+        capabilities,
         wrapKey: at.registers.wrapKeys.has(principalHex),
         ...(displayName !== undefined ? { displayName } : {}),
       })
@@ -209,13 +217,13 @@ export class LogRights {
 
   /**
    * Say something of the rights and hand on what keys it gives. Where it may take some from somebody (`less`), the key groups that they read rotate first.
-   * `id`: of the row that the first statement makes.
+   * `id`: of the row that the last statement makes.
    */
   async #say(says: readonly AuthorityAssertion[], { less = false, approved }: Signed & { readonly less?: boolean } = {}): Promise<{ readonly id: RowId }> {
     const { factId } = await this.#parts.authority.say_(says, withApproval(approved === undefined ? {} : { approved }))
     if (less) await this.#parts.groups.rotateStale_()
     await this.#parts.delivery.handOnKeys_()
-    return { id: rowIdOf(factId, 0) }
+    return { id: rowIdOf(factId, says.length - 1) }
   }
 
   /** The powers in this log (docs/POWERS.md §2): all, or those that name `who` (a key, `acct:<id>`, a group), those that reach `at`, or those made `by` a power or a key, or lent from it. */
@@ -225,30 +233,36 @@ export class LogRights {
   }
 
   /**
-   * Let somebody do something at a place and below it: `who` is a key (`pid:<id>`, or the key or its id in hex), `acct:<id>`, an agent, a group (`grp:`, `org:<kind>:<id>`, `from:<source>/<audience>`),
-   * the keyrings of a scope (`keyring:<scope>`), `@anyone` or `@signed-in`. `may`: words, `role:<name>`, or `*`. Needs `admit` there and each of them, by a power that was
+   * Let somebody do something at a place and below it: `who` is a key (`pid:<id>`, or the key or its id in hex), `acct:<id>`, an agent, a group (`grp:<name>`, whatever fills it:
+   * `fillGroup`), or `@anyone`. `may`: words, `role:<name>`, or `*`. Needs `admit` there and each of them, by a power that was
    * given and not lent. Somebody who is named comes in by it. Where a rule asks others, `decided` asks them.
    *
+   * `who` takes several people too, or what fills a group. Then the same entry makes the group, `who` in the answer is its name, and the same people are the same group each time.
+   *
    *     await app.give({ who: 'acct:ann', may: ['role:writer'], at: 'games/7' })
+   *     await app.give({ who: ['acct:ann', 'acct:bob'], may: ['moderate'], at: 'games/7' })
+   *     await app.give({ who: { signIn: true, org: 'github-org:acme' }, may: ['role:writer'] , at: '/' })
    */
   async give({ instead, ...power }: GivenPower, options: Signed = {}): Promise<LogGiven> {
-    return this.#write({ ...powerSaid(power), who: subjectOf(power.who) }, instead, options)
+    return this.#write(power, instead, options)
   }
 
   /**
    * Lend somebody what one may do oneself: it ends or shrinks with that. `from` `me`: whatever one has there, now and later. Or the id of one power. They may lend it on, unless `lends`
-   * says how often. All else is as with `give`, but words are named one by one or all (`*`), and no roles.
+   * says how often. All else is as with `give`, also that `to` takes several people, but words are named one by one or all (`*`), and no roles.
    */
   async lend({ to, from = 'me', may = ['*'], at = '/', instead, ...rest }: LentPower, options: Signed = {}): Promise<LogGiven> {
-    return this.#write(powerSaid({ ...rest, who: subjectOf(to), may, at, from }), instead, options)
+    return this.#write({ ...rest, who: to, may, at, from }, instead, options)
   }
 
   /** Let an agent, a device or a person do all that one may do oneself at a place, now and later, and lend it on. It is `lend` and nothing else: that takes what is to be left out. */
-  delegate(agent: Who, { at = '/', ...options }: Signed & { readonly at?: Place } = {}): Promise<LogGiven> { return this.lend({ to: agent, from: 'me', may: ['*'], at }, options) }
+  delegate(agent: SaidWho, { at = '/', ...options }: Signed & { readonly at?: Place } = {}): Promise<LogGiven> { return this.lend({ to: agent, from: 'me', may: ['*'], at }, options) }
 
-  async #write(power: Power, instead: RowId | undefined, options: Signed): Promise<LogGiven> {
-    const regs = this.#session.authority?.latest().registers, warnings = regs === undefined ? [] : this.#warnings(regs, power, instead)
-    return { ...await this.#say([{ relation: 'power', ...(instead === undefined ? {} : { instead }), ...power }], { ...options, less: instead !== undefined }), warnings }
+  async #write({ who, ...said }: Omit<Power, 'who'> & { readonly who: SaidWho }, instead: RowId | undefined, options: Signed): Promise<LogGiven> {
+    const regs = this.#session.authority?.latest().registers, groups = new InlineGroups(regs), plain = powerSaid(said), power: Power = { ...plain, who: groups.name(who, plain.at, 'people') }
+    const warnings = [...groups.warnings, ...(regs === undefined ? [] : this.#warnings(regs, power, instead))]
+    const { id } = await this.#say([...groups.says, { relation: 'power', ...(instead === undefined ? {} : { instead }), ...power }], { ...options, less: instead !== undefined })
+    return { id, who: power.who, warnings }
   }
 
   #warnings(regs: AuthorityRegisters, power: Power, instead: RowId | undefined): readonly string[] {
@@ -294,9 +308,32 @@ export class LogRights {
     await this.#say([{ relation: 'words', at, name, may: may === null ? null : sorted(may) }], { ...options, less: true })
   }
 
-  /** Members of named groups (`grp:<name>`), each with its end if any. */
+  /** Everybody who is in a group by a row of their own, each with its end if any: whoever was put there, and whoever showed a seat in the log that fills it. */
   groupMembers(): readonly GroupMemberRegister[] {
-    return [...(this.#session.authority?.latest().registers.groupMembers.values() ?? [])]
+    const regs = this.#session.authority?.latest().registers
+    if (regs === undefined) return []
+    const filledBy = new Map<string, string[]>()
+    for (const [group, { filled }] of regs.fills) { const set = setOf(filled)!; filledBy.set(set, [...filledBy.get(set) ?? [], group]) }
+    return [...regs.groupMembers.values()].flatMap(m => (fromOf(m.group) === null ? [m] : (filledBy.get(m.group) ?? []).map(group => ({ ...m, group }))))
+  }
+
+  /** What fills each group of this log that somebody is in, that was given something, or that is filled by more than hand (docs/POWERS.md §2.5), by full names. */
+  groups(): ReadonlyMap<string, Filled> {
+    const regs = this.#session.authority?.latest().registers, out = new Map<string, Filled>()
+    if (regs === undefined) return out
+    for (const name of [...regs.powerOf.keys(), ...this.groupMembers().flatMap(m => [m.group, m.member])]) if (subjectKind(name) === 'group') out.set(name, 'by hand')
+    for (const [name, { filled }] of regs.fills) out.set(name, filled)
+    return out
+  }
+
+  /**
+   * Say what fills a group, besides those who were put into it by name: whoever signs in (`{ signIn: true }`, or of one organization with `org`), whoever is in an audience of another
+   * log (`{ log, audience }`), or whoever has a link. `'by hand'`: nothing any more. Needs `admit` where the group stands, and the right to give all that it has. Powers and rules that name it stay as they are.
+   *
+   *     await app.fillGroup('grp:staff', { signIn: true, org: 'github-org:acme' })
+   */
+  async fillGroup(group: string, filled: Filled, { at, ...options }: Signed & { readonly at?: Place } = {}): Promise<void> {
+    await this.#say([{ relation: 'group', ...groupAt(group, at), filled }], { ...options, less: true })
   }
 
   /** Add `member` (a subject, or a group) to `group` (needs `admit` where the group stands, and the right to give all that it has). `at`: where that is, if its name doesn't say it (`grp:staff@games`). */
@@ -343,16 +380,30 @@ export class LogRights {
    * Let a key in at a place, with powers of its own, or its account's where it is a device of one (`as`). `power` lets in whom it names, so this is for a device of an account, a keyring kept
    * elsewhere, one's own key for something else (`device`), or a key that is offline: with `wrapKeyHex` it gets the page's keys at once. A member who may read reads everything written
    * since the log began, in private domains too: for one who must not, start a new log.
+   *
+   * Without `gives`, somebody who is new here gets `role:admin` at that place, or as much of it as this device has: to let them in with less, say so (`[{ may: ['role:reader'] }]`), and
+   * `[]` gives nothing. Another device of somebody who is here gets what they have.
    */
-  async admit({ key, gives = [], as, at = '/', wrapKeyHex, hostKeyHex, ...options }: Signed & {
+  async admit({ key, gives, as, at = '/', wrapKeyHex, hostKeyHex, ...options }: Signed & {
     readonly key: string; readonly gives?: readonly (Omit<Gift, 'at'> & { readonly at?: Place })[]; readonly as?: AdmittedAs; readonly at?: Place; readonly wrapKeyHex?: string; readonly hostKeyHex?: string
   }): Promise<void> {
-    const id = principalOf(key)
+    const id = principalOf(key), isNew = as === undefined || ('account' in as && this.isNew(accountSubject(as.account)))
+    const all = gives ?? (isNew && this.isNew(deviceSubjectOf(key)) ? this.usualGift(at) : [])
     await this.#say([
-      ...lettingIn(key, gives.map(gift => powerSaid({ at, ...gift })), as, at).map(a => (a.relation === 'admit' && hostKeyHex !== undefined ? { ...a, hostKeyHex } : a)),
+      ...lettingIn(key, all.map(gift => powerSaid({ at, ...gift })), as, at).map(a => (a.relation === 'admit' && hostKeyHex !== undefined ? { ...a, hostKeyHex } : a)),
       ...(wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex: id, wrapKeyHex }] : []),
     ], options)
     await this.#parts.devices.letSignToo_(id)
+  }
+
+  /** What somebody gets who is let in on purpose (`usualGift`). */
+  usualGift(at: Place = '/'): readonly Gift[] {
+    return usualGift(this.#session.authority?.latest().registers.words.get('admin')?.may ?? [], word => word === '*' ? this.can('govern', { at }) : this.can(word, { at }), at)
+  }
+  /** Whether nobody here is that yet: no device of theirs was let in, and nothing was given to them by name. */
+  isNew(who: Who): boolean {
+    const regs = this.#session.authority?.latest().registers
+    return regs === undefined || ((memberIndex(regs).devices.get(who)?.size ?? 0) === 0 && regs.powersOf(who).length === 0 && (!who.startsWith('pid:') || !isJoined(regs, principalOfSubject(who))))
   }
 
   /**
@@ -375,4 +426,4 @@ function groupAt(group: string, at?: Place): { readonly group: string; readonly 
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */
-export type LogRightsCalls = Pick<LogRights, 'can' | 'only' | 'rights' | 'needOf' | 'isMember' | 'members' | 'keyrings' | 'removedKeyrings' | 'setDisplayName' | 'powers' | 'give' | 'lend' | 'delegate' | 'end' | 'words' | 'defineWords' | 'groupMembers' | 'addGroupMember' | 'removeGroupMember' | 'audiences' | 'declareAudience' | 'banned' | 'ban' | 'admit' | 'newSeat' | 'invites'>
+export type LogRightsCalls = Pick<LogRights, 'can' | 'only' | 'rights' | 'needOf' | 'isMember' | 'members' | 'keyrings' | 'removedKeyrings' | 'setDisplayName' | 'powers' | 'give' | 'lend' | 'delegate' | 'end' | 'words' | 'defineWords' | 'groups' | 'fillGroup' | 'groupMembers' | 'addGroupMember' | 'removeGroupMember' | 'audiences' | 'declareAudience' | 'banned' | 'ban' | 'admit' | 'newSeat' | 'invites'>

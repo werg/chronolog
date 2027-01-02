@@ -24,7 +24,7 @@ VARIABLES out, basis, missing, challenged, closed, released, reads, seen, at, ho
 vars == <<out, basis, missing, challenged, closed, released, reads, seen, at, honest, standing, published, effectVerify, checkpointVerify>>
 Replicas == {"paranoid", "truster"}
 \* The signer's standing (docs/AUTHORITY_MODEL.md): whether some grant gives it `decide` on the page,
-\* whether that grant reaches it only through its sign-in (a grant to `@signed-in` or to its
+\* whether that grant reaches it only through its sign-in (a grant to a group that sign-ins fill, or to its
 \* account, for a key that has not joined), whether its fact carries a verified credential for that
 \* sign-in, and whether its key or account is banned.
 Standings == [holdsDecide : BOOLEAN, viaSignIn : BOOLEAN, verifiedCredential : BOOLEAN, banned : BOOLEAN]

@@ -1,6 +1,6 @@
 import { createInProcessSandbox, seedStandardModules, type ReducerSandbox } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
-import { ANYONE, SIGNED_IN } from '@chronolog/authority'
+import { ACCOUNTS, ANYONE } from '@chronolog/authority'
 import { createLogIdentity } from './log-session.js'
 import { rightsFold, type FoldingDevice } from './rights-fold.fixture.js'
 import { admitAs } from './authority-page.fixture.js'
@@ -191,7 +191,7 @@ describe('a key that has not joined', () => {
   }, 60_000)
 
   it('has what its sign-in gives a guest, at the one topic that is open', async () => {
-    const { write, credential, device } = await page(BOOK, { powers: [{ who: SIGNED_IN, may: ['role:writer'], at: 'crm' }] }), d = device(), guest = createLogIdentity()
+    const { write, credential, device } = await page(BOOK, { powers: [{ who: ACCOUNTS, may: ['role:writer'], at: 'crm' }] }), d = device(), guest = createLogIdentity()
     const notes = [credential(guest, 'visitor')]
     // Without its sign-in it is nobody
     expect(await d.fold(write(guest, 'crm', 'sign', {}))).toMatchObject({ status: 'rejected', reason: 'AUTHORITY_ASK:write@topic:crm' })

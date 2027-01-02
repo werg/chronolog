@@ -1,10 +1,10 @@
 /** Rules that stand at places (docs/POWERS.md §2.3, §3): what a subtree decides about itself and what it can't reach, and what holds at a place because it was said there or above it. */
-import { PAGE, rowIdOf, type Held, type Place, type Rule } from '@chronolog/authority'
+import { ACCOUNTS, PAGE, rowIdOf, type Held, type Place, type Rule } from '@chronolog/authority'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { rulesAt } from './authority-acts.js'
-import { admitAs, agent, agentOf, expectReplay, grant, loan, page, powerId, rekey, START, wholeCheck, type Page } from './authority-page.fixture.js'
+import { admitAs, agent, agentOf, expectReplay, grant, loan, page, pid, powerId, rekey, START, wholeCheck, type Page } from './authority-page.fixture.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { readStatement } from './authority-relations.js'
 import { isBindSealed } from './authority-rights.js'
@@ -20,7 +20,9 @@ import { placeOf } from '@chronolog/protocol'
 
 const DAY = 86_400_000, GAMES = 'topic:games'
 const rule = (at: Place, may: readonly Held[], ways: Rule['ways'], more: { readonly fixed?: true; readonly instead?: string } = {}): AuthorityAssertion => ruleStatement({ at, may, ways, ...more })
-const both = agree({ of: ['acct:ben', 'acct:cem'], need: 2 })
+/** Ben and Cem together, as a group that stands where the rule does or above it. */
+const both = agree({ of: 'grp:both', need: 2 })
+const pair = (at: Place): AuthorityAssertion[] => ['acct:ben', 'acct:cem'].map(who => ({ relation: 'group_member', at, group: 'grp:both', member: who }))
 const keeps = (at: Place, days: number): AuthorityAssertion => ({ relation: 'history_retention', at, retention: { keep: 'auto', minAgeMs: days * DAY } })
 const digest = (of: string): string => bytesToHex(sha256Sync(utf8(of)))
 
@@ -28,10 +30,10 @@ const program = (text: string) => ({ module: programRef(utf8(text)), exportName:
 /** A page that may bind such a program: a binding names an interpreter that its topic allows. */
 const NONE = { verifier: 'none', policy: 'none' } as const, RUNS: Partial<AuthorityGenesis> = { settings: { authority: { order: NONE }, '/': { order: NONE, allows: ['quickjs'] } } }
 
-/** Ben and Cem own `games` and have nothing above it. */
+/** Ben and Cem own `games`, are a group there, and have nothing above it. */
 function world(more: Partial<AuthorityGenesis> = {}) {
   const p = page(more), [ben, cem] = [createLogIdentity(), createLogIdentity()]
-  p.ok(p.owner, [...admitAs(ben.id, null, 'ben'), ...admitAs(cem.id, null, 'cem'), grant('acct:ben', 'owner', GAMES), grant('acct:cem', 'owner', GAMES)])
+  p.ok(p.owner, [...admitAs(ben.id, null, 'ben'), ...admitAs(cem.id, null, 'cem'), grant('acct:ben', 'owner', GAMES), grant('acct:cem', 'owner', GAMES), ...pair('games')])
   let n = 0
   const propose = (who: LogPrincipalIdentity, ...assertions: AuthorityAssertion[]) => {
     const nonce = (++n).toString(16).padStart(32, '0')
@@ -160,7 +162,7 @@ describe('a name that stands for many topics', () => {
 
   it('takes the word of whoever decides about one of them', () => {
     const w = bound('account/*')
-    w.ok(w.owner, [...admitAs(createLogIdentity().id, null, 'ben'), ...admitAs(createLogIdentity().id, null, 'cem'), rule('account/7', ['bind'], [both])])
+    w.ok(w.owner, [...admitAs(createLogIdentity().id, null, 'ben'), ...admitAs(createLogIdentity().id, null, 'cem'), ...pair('account/7'), rule('account/7', ['bind'], [both])])
     expect(w.rebind('account/*')).toMatchObject({ ...refused('AUTHORITY_RULE_ASKS'), rules: [rulesAt(w.regs(), 'account/7')[0]!.id] })
   })
 })
@@ -209,11 +211,11 @@ describe('a rule', () => {
 
   it('that one voice is enough for is met by whoever has that voice, without a proposal, and no other', () => {
     const w = world()
-    w.ok(w.owner, [rule('games', ['govern'], [agree({ of: ['acct:ben'], need: 1 })])])
+    w.ok(w.owner, [rule('games', ['govern'], [agree({ of: 'acct:ben', need: 1 })])])
     expect(w.submit(w.cem, [keeps('games', 1)])).toMatchObject(refused('AUTHORITY_RULE_ASKS'))
     expect(w.submit(w.ben, [keeps('games', 1)]).ok).toBe(true)
     // Where there is time to object it is proposed like anything else. That this is so from now on takes the one voice, too
-    expect(w.submit(w.ben, [rule('games', ['govern'], ['above', agree({ of: ['acct:ben'], need: 1, waitMs: DAY })], { instead: w.at('games')[0]!.id })]).ok).toBe(true)
+    expect(w.submit(w.ben, [rule('games', ['govern'], ['above', agree({ of: 'acct:ben', need: 1, waitMs: DAY })], { instead: w.at('games')[0]!.id })]).ok).toBe(true)
     expect(w.submit(w.ben, [keeps('games', 2)])).toMatchObject(refused('AUTHORITY_RULE_ASKS'))
     expectReplay(w.p)
   })
@@ -221,7 +223,7 @@ describe('a rule', () => {
 
 describe('a rule about coming in', () => {
   it('is met by somebody with `admit`, and with it goes whoever waited', () => {
-    const w = world({ powers: [{ who: '@signed-in', may: ['role:writer'], at: '/' }] }), [fay, gus] = [createLogIdentity(), createLogIdentity()]
+    const w = world({ powers: [{ who: ACCOUNTS, may: ['role:writer'], at: '/' }] }), [fay, gus] = [createLogIdentity(), createLogIdentity()]
     w.ok(w.owner, [ruleStatement(approvedFirst('unnamed'))])
     expect([w.join(fay, 'fay').ok, w.join(gus, 'gus').ok, w.regs().joinRequests.size]).toEqual([true, true, 2])
     expect(w.submit(w.ben, [{ relation: 'answer_join', key: fay.id, yes: true }]).ok).toBe(false)
@@ -266,10 +268,10 @@ describe('what is said at a place', () => {
 
   it('a law is shown by those whom the place trusts, for what is there and below, and a conviction from above reaches it', () => {
     const w = world(), [near, far] = [createLogIdentity(), createLogIdentity()], [program, law, proof, marks] = ['program', 'law', 'proof', 'marks'].map(digest) as [string, string, string, string]
-    const trusts = (at: Place, who: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'law_policy', at, policy: { liars: 0, checkers: [who.publicKeyHex] } })
+    const trusts = (at: Place, who: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'law_policy', at, policy: { liars: 0, checkers: pid(who) } })
     w.ok(w.owner, [...admitAs(near.id, 'reader', 'near'), ...admitAs(far.id, 'reader', 'far')])
     expect(w.submit(w.ben, [trusts('games', near)]).ok).toBe(true)
-    expect(['/', 'games/7', 'shop'].map(at => lawPolicyAt(w.regs(), at)?.checkers)).toEqual([undefined, [near.publicKeyHex], undefined])
+    expect(['/', 'games/7', 'shop'].map(at => lawPolicyAt(w.regs(), at)?.checkers)).toEqual([undefined, pid(near), undefined])
     const shows = (who: LogPrincipalIdentity, at: Place): AuthorityAssertion => ({ relation: 'law_show', at, program, law, by: 'claims', from: proof, marks, claims: [signLawClaim(w.genesis.logId, who, { law, program, proof, marks })] })
     const commits = (who: LogPrincipalIdentity, at: Place): AuthorityAssertion => ({ relation: 'law_commit', at, program, law, commitment: lawCommit(law, program, proof, who.id, marks) })
     const shown = () => ['/', 'games', 'games/7', 'shop'].map(at => lawShownAt(w.regs(), program, law, at))
@@ -289,7 +291,7 @@ describe('what is said at a place', () => {
 
   it('a conviction by the checkers of a place says nothing above it', () => {
     const w = world(), [near, far] = [createLogIdentity(), createLogIdentity()], [program, law, proof, marks] = ['program', 'law', 'proof', 'marks'].map(digest) as [string, string, string, string]
-    const trusts = (at: Place, who: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'law_policy', at, policy: { liars: 0, checkers: [who.publicKeyHex] } })
+    const trusts = (at: Place, who: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'law_policy', at, policy: { liars: 0, checkers: pid(who) } })
     w.ok(w.owner, [...admitAs(near.id, 'reader', 'near'), ...admitAs(far.id, 'reader', 'far'), trusts('/', far), trusts('games', near)])
     w.ok(far, [{ relation: 'law_commit', at: '/', program, law, commitment: lawCommit(law, program, proof, far.id, marks) }])
     w.ok(far, [{ relation: 'law_show', at: '/', program, law, by: 'claims', from: proof, marks, claims: [signLawClaim(w.genesis.logId, far, { law, program, proof, marks })] }])
@@ -303,7 +305,7 @@ describe('what is said at a place', () => {
 
   it('what a checker commits to for one place counts at no other', () => {
     const w = world(), near = createLogIdentity(), [program, law, proof, marks] = ['program', 'law', 'proof', 'marks'].map(digest) as [string, string, string, string]
-    const policy = { liars: 0, checkers: [near.publicKeyHex] }, said = { program, law }
+    const policy = { liars: 0, checkers: pid(near) }, said = { program, law }
     w.ok(w.owner, [...admitAs(near.id, 'reader', 'near'), { relation: 'law_policy', at: 'games', policy }, { relation: 'law_policy', at: 'shop', policy }])
     const commits = (at: Place): AuthorityAssertion => ({ relation: 'law_commit', at, ...said, commitment: lawCommit(law, program, proof, near.id, marks) })
     const shows = (at: Place): AuthorityAssertion => ({ relation: 'law_show', at, ...said, by: 'claims', from: proof, marks, claims: [signLawClaim(w.genesis.logId, near, { law, program, proof, marks })] })

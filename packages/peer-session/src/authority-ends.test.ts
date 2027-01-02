@@ -1,6 +1,6 @@
 /** When rights end by the clock, and when a domain has to be closed past it. */
 import { describe, expect, it } from 'vitest'
-import { ANYONE, GUEST, PAGE, SIGNED_IN } from '@chronolog/authority'
+import { ACCOUNTS, ANYONE, GUEST, PAGE } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { acceptMessage } from './authority-credentials.js'
@@ -15,7 +15,7 @@ const order = { verifier: 'none', policy: 'none' } as const, SETTINGS = { author
 /** What is given further up lets nobody write in `team` who doesn't govern there too. */
 const OWN_WRITERS: AuthorityAssertion = { relation: 'rule', at: 'team', may: ['write'], ways: ['here', 'above'] }
 /** Who comes in waits for an approval, and with `named` only whom the log doesn't name. */
-const approved = (...named: 'named'[]): AuthorityAssertion => ({ relation: 'rule', at: '/', may: ['enter'], ways: [...named, { agree: { of: ['has:admit'], need: 1 } }] })
+const approved = (...named: 'named'[]): AuthorityAssertion => ({ relation: 'rule', at: '/', may: ['enter'], ways: [...named, 'here'] })
 const open = (more: Partial<AuthorityGenesis> = {}): Page => page({ settings: SETTINGS, ...more })
 /** Ben comes in with a device, and lends an agent that they answer for what they have at a place. */
 const benLends = (p: Page, at: string): void => {
@@ -100,7 +100,7 @@ describe('ends of rights', () => {
   })
 
   it('are none for a thousand guests a day, whose sign-ins end: the same account may sign in again', () => {
-    const p = open({ powers: [{ who: SIGNED_IN, may: ['role:writer'], at: '/' }] })
+    const p = open({ powers: [{ who: ACCOUNTS, may: ['role:writer'], at: '/' }] })
     for (let i = 0; i < 40; i++) expect(p.join(createLogIdentity(), `guest-${i}`).ok).toBe(true)
     expect([ends(p), ends(p, 'authority')]).toEqual([[], []])
     // With an end for each of them it is one vote an hour at most
@@ -114,7 +114,7 @@ describe('ends of rights', () => {
 it('until when somebody writes in a domain is one answer, however they come to it: `holdsWithin` says yes exactly until then', () => {
   const p = open(), who = ['ann', 'ben', 'cleo', 'dan', 'agent:bot']
   p.ok(p.owner, [member('grp:team', 'acct:ann', FRIDAY + 3), grant('grp:team', 'writer', 'topic:polls', FRIDAY + 5), grant('grp:team', 'reader')])
-  p.ok(p.owner, [grant('acct:ben', 'writer', 'topic:team', FRIDAY), grant('acct:ben', 'writer', 'topic:team/plans', FRIDAY + 9), grant(SIGNED_IN, 'writer', 'topic:team/plans', FRIDAY + 1)])
+  p.ok(p.owner, [grant('acct:ben', 'writer', 'topic:team', FRIDAY), grant('acct:ben', 'writer', 'topic:team/plans', FRIDAY + 9), grant(ACCOUNTS, 'writer', 'topic:team/plans', FRIDAY + 1)])
   p.ok(p.owner, [grant('acct:cleo', 'admin'), OWN_WRITERS])
   benLends(p, 'team')
   const seen = new Set<number>()
@@ -203,10 +203,9 @@ describe('nobody passes on a right for longer than they have it', () => {
     expect(can(p.state(), 'acct:cleo', 'admit', PAGE, FRIDAY + DAY)).toBe(true)
   })
 
-  it('by a key bound to an account, or a keyring', () => {
-    const { p, says } = until('owner', [grant('acct:cleo', 'writer'), grant('keyring:backup', 'reader')]), [key, ring] = [createLogIdentity(), createLogIdentity()]
+  it('by a key bound to an account', () => {
+    const { p, says } = until('owner', [grant('acct:cleo', 'writer')]), key = createLogIdentity()
     expect(says({ relation: 'admit', key: key.id, at: '/', as: { account: 'cleo' } })).toMatch(NO_END)
-    expect(says({ relation: 'admit', key: ring.id, at: '/', as: { keyring: 'backup' } })).toMatch(NO_END)
     // An account whose rights end first
     p.ok(p.owner, [grant('acct:dan', 'writer', PAGE, FRIDAY - 1)])
     expect(says({ relation: 'admit', key: key.id, at: '/', as: { account: 'dan' } })).toBe('ok')

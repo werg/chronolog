@@ -93,6 +93,7 @@ function tookWriting(before: AuthorityState, is: AuthorityRegisters, way: readon
     const old = was.groupMembers.get(key)
     if (old !== undefined && writesAt(before, old.group, way, was.timeMs) >= 0) return true
   }
+  for (const group of keysChanged(was.fills, is.fills)) if (was.fills.has(group) && writesAt(before, group, way, was.timeMs) >= 0) return true
   return [...keysChanged(was.admissions, is.admissions)].some(key => was.admissions.has(key) && !is.admissions.has(key)) || [...keysChanged(was.agents, is.agents)].some(account => was.agents.has(account))
 }
 /** Whether somebody who counts by a rule, and still does, was kept from writing where its voices stand, or has that only from further up. */
@@ -110,7 +111,7 @@ function keptOut(genesis: AuthorityGenesis, was: AuthorityRegisters, is: Authori
 }
 
 /** By what it changes who can write. */
-const WRITERS = ['powers', 'words', 'groupMembers', 'admissions', 'agents', 'rules'] as const
+const WRITERS = ['powers', 'words', 'groupMembers', 'fills', 'admissions', 'agents', 'rules'] as const
 
 /** The rules about `govern` of each place whose ground an entry moved, from `/` down. Whether its author meets one of them by themselves says the rights module, as for any other rule. */
 export function reliedAsks(genesis: AuthorityGenesis, was: AuthorityRegisters, is: AuthorityRegisters): readonly RowId[] {

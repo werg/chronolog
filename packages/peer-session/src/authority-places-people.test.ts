@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ALL_JOINED, type Place } from '@chronolog/authority'
+import { MEMBERS, type Place } from '@chronolog/authority'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { admitAs, agent, expectReplay, grant, member, only, page, pid, rekey } from './authority-page.fixture.js'
 import { can } from './authority-rights.js'
@@ -12,7 +12,7 @@ function places() {
   p.ok(p.owner, [
     ...admitAs(g.publicKeyHex, null, 'gov-g'), ...admitAs(h.publicKeyHex, null, 'gov-h'),
     gives('acct:gov-g', ['admit', 'govern', 'introduce', 'write'], 'g'), gives('acct:gov-h', ['admit', 'govern', 'introduce', 'write'], 'h'),
-    gives(ALL_JOINED, ['read'], '/'), gives(ALL_JOINED, ['write'], 'g'), gives(ALL_JOINED, ['write'], 'h'),
+    gives(MEMBERS, ['read'], '/'), gives(MEMBERS, ['write'], 'g'), gives(MEMBERS, ['write'], 'h'),
   ])
   const may = (who: string, word: string, target: string): boolean => can(p.state(), who, word, target, p.now())
   return { p, g, h, eve, may }

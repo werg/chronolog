@@ -1,12 +1,12 @@
 /** How what takes the agreement of several is decided (docs/POWERS.md §5): the fold alone, and where it is about who counts, the counting itself. */
 import { describe, expect, it } from 'vitest'
-import { PAGE, rowIdOf, type Enough, type PowerRow, type RowId, type SignerChange, GUEST } from '@chronolog/authority'
+import { ACCOUNTS, GUEST, MEMBERS, PAGE, rowIdOf, type Enough, type PowerRow, type RowId, type SignerChange, type Who } from '@chronolog/authority'
 import { can, authorityStateOf } from './authority-rights.js'
 import { approvalByProposal } from './approval-by-proposal.js'
 import { hexToBytes, principalOf, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
-import { admitAs, agent, agentOf, ending, given, grant, loan, pid, rekey, wordsIn } from './authority-page.fixture.js'
+import { admitAs, agent, agentOf, ending, given, grant, loan, member, pid, rekey, wordsIn } from './authority-page.fixture.js'
 import * as Decides from './authority-decides.js'
 import { relied, reliedAsks } from './authority-relies.js'
 import type { AuthorityCheck } from './authority-sources.js'
@@ -30,6 +30,9 @@ const [ann, ben, cem, dan, eve] = some(5) as [LogPrincipalIdentity, LogPrincipal
 const [service, other] = some(2) as [LogPrincipalIdentity, LogPrincipalIdentity]
 const NAMES = new Map([[ann, 'ann'], [ben, 'ben'], [cem, 'cem'], [dan, 'dan'], [eve, 'eve']])
 const acct = (who: LogPrincipalIdentity) => `acct:${NAMES.get(who)!}`
+/** Those who decide in these tests, each a group of its own from the start: three of them, all five, and two of them. */
+const THREE = 'grp:three', ALL = 'grp:all', BEN_CEM = 'grp:ben-cem', BEN_DAN = 'grp:ben-dan', ANN_BEN = 'grp:ann-ben'
+const GROUPS: readonly (readonly [group: string, who: readonly LogPrincipalIdentity[]])[] = [[THREE, [ann, ben, cem]], [ALL, [ann, ben, cem, dan, eve]], [BEN_CEM, [ben, cem]], [BEN_DAN, [ben, dan]], [ANN_BEN, [ann, ben]]]
 const route = (branch: string): AuthorityAssertion => ({ relation: 'route', key: 'default', branch })
 const rebind = (fee: number, was: { programHash: string; revision: number }): AuthorityAssertion => ({ relation: 'rebind', topics: ['ledger'], ...program('export default {}', { fee }), from: was })
 
@@ -63,6 +66,7 @@ class Log {
     this.ok(ann, { relation: 'bind', topics: ['ledger'], ...program('export default {}') })
     for (const who of [ben, cem, dan, eve]) this.ok(ann, ...admitAs(who.publicKeyHex, 'admin', NAMES.get(who)))
     for (const who of [ben, cem, dan, eve]) this.ok(ann, { relation: 'power', who: acct(who), may: ['role:owner'], at: '/' })
+    this.ok(ann, ...GROUPS.flatMap(([group, people]) => people.map(who => member(group, acct(who)))))
   }
 
   /** What becomes of it: `ok` or the code. */
@@ -118,6 +122,8 @@ class Log {
   fee(n: number): AuthorityAssertion { return rebind(n, { programHash: this.ledger.programHash, revision: this.ledger.revision }) }
   get fees(): JsonValue | undefined { return (this.ledger.config as { fee?: number } | null)?.fee }
   get branch(): string | null | undefined { return this.regs.routes.get('default') }
+  /** Puts all of them into a group, before a rule is there that would ask somebody, and gives its name. */
+  group(name: string, ...who: Who[]): Who { this.ok(ann, ...who.map(one => member(`grp:${name}`, one))); return `grp:${name}` }
   /** Writes a rule by which enough agree, and gives its id. */
   rule(agree: Enough, { at = '/', may = ['*', 'govern'] as readonly string[], by = ann } = {}): RowId {
     const had = new Set(this.regs.rules.keys())
@@ -141,7 +147,8 @@ class Log {
     expect([rejected, encodeKernelCbor(registers.toRecord())]).toEqual([0, encodeKernelCbor(this.regs.toRecord())])
   }
 }
-const THREE = [acct(ann), acct(ben), acct(cem)], ALL = [...THREE, acct(dan), acct(eve)]
+/** The people of `THREE` and `ALL`, as a roll has them. */
+const TRIO = [acct(ann), acct(ben), acct(cem)], FIVE = [...TRIO, acct(dan), acct(eve)]
 const MORE_THAN_TWO_THIRDS = { part: [2, 3], of: 'all' } as const, HALF = { part: [1, 2], of: 'all' } as const
 /** ku's start: governors by name, more than two thirds, two weeks' notice. */
 const governors: Enough = { of: THREE, need: MORE_THAN_TWO_THIRDS, waitMs: 14 * DAY }
@@ -254,17 +261,17 @@ describe('stopping it', () => {
     const log = new Log(), rule = log.rule(stopped)
     const out = log.passes([ann, ben, cem], { relation: 'remove_person', at: '/', who: { account: 'eve' } })
     expect([log.voice(eve, out, 'stop'), log.voice(dan, out, 'stop')]).toEqual(['AUTHORITY_UNAUTHORIZED', 'ok'])
-    const less = log.passes([ann, ben, cem], { relation: 'rule', at: '/', may: ['*', 'govern'], instead: rule, ways: [{ agree: { ...stopped, of: [acct(ann), acct(ben)] } }] })
+    const less = log.passes([ann, ben, cem], { relation: 'rule', at: '/', may: ['*', 'govern'], instead: rule, ways: [{ agree: { ...stopped, of: ANN_BEN } }] })
     expect([log.voice(cem, less, 'stop'), log.voice(ann, less, 'stop')]).toEqual(['AUTHORITY_UNAUTHORIZED', 'ok'])
   })
 })
 
 describe('stopping what a place decided', () => {
-  const at = (stop: readonly LogPrincipalIdentity[]): Enough => ({ of: [acct(ben), acct(cem)], need: 2, waitMs: DAY, stop: stop.map(acct) })
+  const at = (stop: LogPrincipalIdentity): Enough => ({ of: BEN_CEM, need: 2, waitMs: DAY, stop: acct(stop) })
   it('is for whom the rule of that place names, and a rule elsewhere that decided nothing here lets nobody stop it', () => {
     const log = new Log()
-    log.rule(at([dan]), { at: 'g' })
-    log.rule(at([eve]), { at: 'h' })
+    log.rule(at(dan), { at: 'g' })
+    log.rule(at(eve), { at: 'h' })
     const here = log.passes([ben, cem], gives('writer', 'g'))
     expect([log.voice(eve, here, 'stop'), log.voice(dan, here, 'stop')]).toEqual(['AUTHORITY_UNAUTHORIZED', 'ok'])
     // Where both decided, one of them is enough
@@ -276,8 +283,8 @@ describe('stopping what a place decided', () => {
   it('is not for whom it takes out there, and is for whom it takes out somewhere else', () => {
     const log = new Log()
     for (const place of ['g', 'h']) log.ok(ann, gives('writer', place, acct(dan)))
-    log.rule(at([dan]), { at: 'g' })
-    log.rule(at([eve]), { at: 'h' })
+    log.rule(at(dan), { at: 'g' })
+    log.rule(at(eve), { at: 'h' })
     const out = (place: string): AuthorityAssertion => ({ relation: 'remove_person', at: place, who: { account: 'dan' } })
     expect(log.voice(dan, log.passes([ben, cem], out('g')), 'stop')).toBe('AUTHORITY_UNAUTHORIZED')
     expect(log.voice(dan, log.passes([ben, cem], gives('writer', 'g'), out('h')), 'stop')).toBe('ok')
@@ -345,7 +352,7 @@ describe('who counts', () => {
     const log = new Log()
     log.rule({ of: ALL, need: HALF })
     const id = log.passes([ann, ben], route('beta'))
-    expect(log.regs.proposals.get(id)!.ballots[0]!.rolls).toEqual([[...ALL].sort()])
+    expect(log.regs.proposals.get(id)!.ballots[0]!.rolls).toEqual([FIVE])
     log.passes([ann, cem, dan], { relation: 'ban', subject: acct(ben), banned: true })
     expect([log.regs.banned.has(acct(ben)), log.voice(cem, id), log.branch]).toEqual([true, 'ok', undefined])
     // Three of the five who were there, not of the four who are left
@@ -355,9 +362,9 @@ describe('who counts', () => {
 
   it('takes nobody in who came later', () => {
     const log = new Log(), [late] = some(1) as [LogPrincipalIdentity]
-    log.rule({ of: ['has:govern'], need: HALF })
+    log.rule({ of: ALL, need: HALF })
     const id = log.propose(ann, [route('beta')])
-    log.passes([ben, cem, dan], ...admitAs(late.publicKeyHex, null, 'late'), gives('owner', '/', 'acct:late'))
+    log.passes([ben, cem, dan], ...admitAs(late.publicKeyHex, null, 'late'), gives('owner', '/', 'acct:late'), member(ALL, 'acct:late'))
     expect([log.voice(late, id), log.voice(ben, id), log.branch, log.voice(cem, id), log.branch]).toEqual(['AUTHORITY_UNAUTHORIZED', 'ok', undefined, 'ok', 'beta'])
     log.replays()
   })
@@ -383,10 +390,10 @@ describe('who counts', () => {
     return { log, bot, scribe }
   }
   it('somebody and their agent are one voice, and two where the rule names the agent or counts them by the head', () => {
-    const { log, bot } = withAgents(), both = [[acct(ann), ann, 'yes'], [own(bot), bot, 'yes']] as const
-    const [one, named, heads] = [log.rule(two, { may: ['route'] }), log.rule({ of: [...THREE, own(bot)].sort(), need: 2 }, { may: ['route'] }), log.rule({ ...two, each: 'agent' }, { may: ['route'] })]
+    const { log, bot } = withAgents(), withBot = log.group('with-bot', ...TRIO, own(bot)), both = [[acct(ann), ann, 'yes'], [own(bot), bot, 'yes']] as const
+    const [one, named, heads] = [log.rule(two, { may: ['route'] }), log.rule({ of: withBot, need: 2 }, { may: ['route'] }), log.rule({ ...two, each: 'agent' }, { may: ['route'] })]
     expect([one, named, heads].map(rule => log.counts(log.ballot([rule], ben, both)))).toEqual([[false], [true], [true]])
-    expect([one, named].map(rule => log.ballot([rule], ben, []).ballots[0]!.rolls[0])).toEqual([THREE, [...THREE, own(bot)].sort()])
+    expect([one, named].map(rule => log.ballot([rule], ben, []).ballots[0]!.rolls[0])).toEqual([TRIO, [...TRIO, own(bot)].sort()])
   })
 
   it('an agent speaks for its person if it was lent that, until the person does', () => {
@@ -395,13 +402,13 @@ describe('who counts', () => {
   })
 
   it('whoever proposes counts as nobody where the rule says so, nor does what works for them', () => {
-    const { log, bot } = withAgents(), rule = log.rule({ of: [...THREE, own(bot)].sort(), need: 2, notAuthor: true }, { may: ['route'] })
+    const { log, bot } = withAgents(), rule = log.rule({ of: log.group('with-bot', ...TRIO, own(bot)), need: 2, notAuthor: true }, { may: ['route'] })
     for (const by of [ann, bot]) expect(log.ballot([rule], by, []).ballots[0]!.rolls).toEqual([[acct(ben), acct(cem)]])
     expect(log.counts(log.ballot([rule], ann, [[acct(ann), ann, 'yes'], [acct(ben), ben, 'yes']]))).toEqual([false])
   })
 
   it('has room for 64 people: more need a domain for their voices', () => {
-    const log = new Log(), rule = log.rule({ of: ['@signed-in'], need: 1 }, { may: ['bind'] }), all = some(60)
+    const log = new Log(), rule = log.rule({ of: MEMBERS, need: 1 }, { may: ['bind'] }), all = some(60)
     for (let i = 0; i < 59; i += 12) log.ok(ann, ...all.slice(i, Math.min(i + 12, 59)).flatMap((key, n) => admitAs(key.publicKeyHex, 'writer', `p${i + n}`)))
     expect(log.ballot([rule], ann, []).ballots[0]!.rolls[0]).toHaveLength(64)
     log.ok(ann, ...admitAs(all[59]!.publicKeyHex, 'writer', 'p59'))
@@ -454,19 +461,19 @@ describe('voices in the authority', () => {
 describe('a ballot for each rule', () => {
   /** `g` decides about itself, and `/` about the rest. */
   const placed = (at = two) => {
-    const log = new Log(), g = log.rule({ of: [acct(ben), acct(cem)], need: 2 }, { at: 'g' }), root = log.rule(at)
+    const log = new Log(), g = log.rule({ of: BEN_CEM, need: 2 }, { at: 'g' }), root = log.rule(at)
     return { log, g, root }
   }
 
   it('from `/` down, each with those whom its rule names, and voices count in all of them', () => {
     const { log, g, root } = placed(), p = log.ballot([g, root], ann, [[acct(ben), ben, 'yes'], [acct(ann), ann, 'yes']])
-    expect(p.ballots.map(({ rule, at, rolls }) => [rule, at, rolls])).toEqual([[root, '/', [THREE]], [g, 'g', [[acct(ben), acct(cem)]]]])
+    expect(p.ballots.map(({ rule, at, rolls }) => [rule, at, rolls])).toEqual([[root, '/', [TRIO]], [g, 'g', [[acct(ben), acct(cem)]]]])
     expect([log.counts(p), Decides.dueMs(log.regs, Decides.counted(authorityStateOf(log.rules, log.regs), p, log.regs.timeMs)!)]).toEqual([[true, false], null])
   })
 
   it('is added for a rule that comes in while it is open, and who voted already counts there if that one names them', () => {
     const { log } = placed(), id = log.propose(ben, [{ relation: 'bind', topics: ['g/more'], ...program('export default {}') }])
-    log.passes([ben, cem], { relation: 'rule', at: 'g', may: ['bind'], ways: [{ agree: { of: [acct(ben), acct(dan)], need: 2 } }] })
+    log.passes([ben, cem], { relation: 'rule', at: 'g', may: ['bind'], ways: [{ agree: { of: BEN_DAN, need: 2 } }] })
     expect(log.regs.proposals.get(id)!.ballots).toHaveLength(1)
     expect([log.voice(cem, id), log.regs.proposals.get(id)?.ballots.length, log.regs.bindings.has('g/more')]).toEqual(['ok', 2, false])
     expect([log.voice(dan, id), log.regs.bindings.has('g/more')]).toEqual(['ok', true])
@@ -479,7 +486,7 @@ describe('a ballot for each rule', () => {
     log.passes([ben, cem], gives('owner', 'g', acct(dan)))
     log.passes([ben, cem], { relation: 'rule', at: 'g', may: ['moderate'], ways: ['here'] })
     expect([...log.regs.proposals.keys()].sort()).toEqual([above, here].sort())
-    log.passes([ben, cem], { relation: 'rule', at: 'g', may: ['*', 'govern'], instead: g, ways: [{ agree: { of: [acct(ben), acct(dan)], need: 2 } }] })
+    log.passes([ben, cem], { relation: 'rule', at: 'g', may: ['*', 'govern'], instead: g, ways: [{ agree: { of: BEN_DAN, need: 2 } }] })
     expect([[...log.regs.proposals.keys()], log.regs.rules.has(g), log.regs.rules.has(root)]).toEqual([[above], false, true])
     log.replays()
   })
@@ -487,7 +494,7 @@ describe('a ballot for each rule', () => {
   it('has room of its own at each place, and voters have theirs beside everybody else', () => {
     const log = new Log(), guests = some(20)
     for (const [i, key] of guests.entries()) log.ok(ann, ...admitAs(key.publicKeyHex, 'writer', `guest${i}`))
-    log.rule({ of: [acct(ben), acct(cem)], need: 2 }, { at: 'g' })
+    log.rule({ of: BEN_CEM, need: 2 }, { at: 'g' })
     log.rule(two)
     const above = log.propose(ann, [route('beta')])
     const mine = [ben, cem].flatMap(by => Array.from({ length: 8 }, () => log.propose(by, [gives('writer', 'g')])))
@@ -503,7 +510,7 @@ describe('a ballot for each rule', () => {
   it('has as much room below all topics together as the settings of `/*` say', () => {
     const open = (proposals?: number): number => {
       const log = new Log()
-      for (const at of ['g', 'h']) log.rule({ of: [acct(ben), acct(cem)], need: 2 }, { at })
+      for (const at of ['g', 'h']) log.rule({ of: BEN_CEM, need: 2 }, { at })
       if (proposals !== undefined) log.regs.setSettings('/*', { limits: { proposals }, made: { key: ann.id, atMs: 0, by: [] } })
       const ids = ['g', 'h'].map(at => log.propose(ben, [gives('writer', at)]))
       // The newest stays in any case
@@ -518,12 +525,15 @@ describe('met by who signs one entry', () => {
   const ORIGIN = 'https://home.example'
   const signed = (by: LogPrincipalIdentity, along: readonly LogPrincipalIdentity[], more: object = {}) => ({ by: principalOf(by.publicKeyHex), says: [], along: along.map(who => hexToBytes(principalOf(who.publicKeyHex))), ...more })
 
-  it('counts people, and keys only where the rule names them', () => {
+  it('counts people, and no other key of theirs where the rule names one. In a group a device is its person', () => {
     const log = new Log(), [phone] = some(1) as [LogPrincipalIdentity]
     log.ok(ann, ...admitAs(phone.publicKeyHex, null, 'ann'))
-    const people = log.rule({ of: THREE, need: 2, together: true }, { may: ['route'] }), keys = log.rule({ of: [pid(ann), pid(phone)].sort(), need: 2, together: true }, { may: ['route'] }), later = log.rule(two, { may: ['route'] })
-    const met = (...along: LogPrincipalIdentity[]) => Decides.metByEntry(authorityStateOf(log.rules, log.regs), [people, keys, later], signed(ann, along))
-    expect([met(), met(phone), met(ben), met(dan), met(phone, cem)]).toEqual([[], [keys], [people], [], [people, keys]])
+    const people = log.rule({ of: THREE, need: 2, together: true }, { may: ['route'] }), keys = log.group('keys', pid(ann), pid(phone))
+    const one = log.rule({ of: pid(phone), need: 1, together: true }, { may: ['route'] }), phones = log.rule({ of: log.group('phones', pid(phone), acct(cem)), need: 2, together: true }, { may: ['route'] })
+    // Two keys of one person are one of the two that it takes, also where both were put into the group
+    const both = log.rule({ of: keys, need: 2, together: true }, { may: ['route'] }), later = log.rule(two, { may: ['route'] })
+    const met = (...along: LogPrincipalIdentity[]) => Decides.metByEntry(authorityStateOf(log.rules, log.regs), [people, one, phones, both, later], signed(ann, along))
+    expect([met(), met(phone), met(ben), met(dan), met(cem), met(phone, cem)]).toEqual([[], [one], [people], [], [people, phones], [people, one, phones]])
   })
 
   it('only as the page that it names asked for it, and not by whoever wrote it where that is asked', () => {
@@ -536,7 +546,7 @@ describe('met by who signs one entry', () => {
 
 describe('nothing gets around whoever decides', () => {
   it("the rule in force judges its own successor, never the new one's word", () => {
-    const log = new Log(), rule = log.rule(governors), alone: Enough = { of: [acct(ann)], need: 1 }
+    const log = new Log(), rule = log.rule(governors), alone: Enough = { of: acct(ann), need: 1 }
     const id = log.propose(ann, [{ relation: 'rule', at: '/', may: ['*', 'govern'], instead: rule, ways: [{ agree: alone }] }])
     expect([log.regs.proposals.get(id)!.passed, log.carryOut(ann, id)]).toEqual([undefined, 'AUTHORITY_PROPOSAL_WAITS'])
     for (const who of [ben, cem]) expect(log.voice(who, id)).toBe('ok')
@@ -583,14 +593,15 @@ describe('nothing gets around whoever decides', () => {
 
   it('and `/` does not lock itself out', () => {
     const log = new Log()
-    for (const agree of [{ ...governors, need: 4 }, { ...governors, of: ['acct:gone', 'acct:nobody'] }]) expect(log.say(ann, [{ relation: 'rule', at: '/', may: ['*', 'govern'], ways: [{ agree }] }])).toBe('AUTHORITY_TOO_FEW_DECIDE')
+    log.group('gone', 'acct:gone', 'acct:nobody')
+    for (const agree of [{ ...governors, need: 4 }, { ...governors, of: 'grp:gone' }, { ...governors, of: 'grp:empty' }]) expect(log.say(ann, [{ relation: 'rule', at: '/', may: ['*', 'govern'], ways: [{ agree }] }])).toBe('AUTHORITY_TOO_FEW_DECIDE')
     log.rule(governors)
   })
 })
 
 describe('voices in a topic of their own', () => {
   const COUNTS = { need: [1, 2], of: 'voices', least: 2, voteMs: DAY } as const
-  const VOTES: Enough = { of: ['@signed-in'], need: { part: [1, 2], of: 'voices' }, least: 2, voteMs: DAY, waitMs: 14 * DAY, votes: 'council', fallback: THREE }
+  const VOTES: Enough = { of: MEMBERS, need: { part: [1, 2], of: 'voices' }, least: 2, voteMs: DAY, waitMs: 14 * DAY, votes: 'council', fallback: THREE }
   const binds = (rule: JsonValue, more: object = {}) => ({ topics: [...votesTopics('council')] as string[], ...program('votes', { rule, instanceCommands: ['voice', 'count'], ...more }) })
   const counting = () => { const log = new Log().ok(ann, { relation: 'bind', ...binds(COUNTS) }); return { log, rule: log.rule(VOTES) } }
 
@@ -653,9 +664,9 @@ describe('voices in a topic of their own', () => {
     const { log, rule } = counting(), takes: AuthorityAssertion = { relation: 'rule', ...Decides.fallbackRule(log.regs.rules.get(rule)!), instead: rule }
     expect(() => log.propose(dan, [takes], { fallback: true })).toThrow('AUTHORITY_UNAUTHORIZED')
     expect(() => log.propose(ann, [log.fee(1)], { fallback: true })).toThrow('AUTHORITY_MALFORMED')
-    expect(() => log.propose(ann, [{ ...takes, ways: [{ agree: { of: [acct(ann)], need: 1 } }] }], { fallback: true })).toThrow('AUTHORITY_MALFORMED')
+    expect(() => log.propose(ann, [{ ...takes, ways: [{ agree: { of: acct(ann), need: 1 } }] }], { fallback: true })).toThrow('AUTHORITY_MALFORMED')
     const id = log.propose(ann, [takes], { fallback: true })
-    expect(log.regs.proposals.get(id)!.ballots[0]!.rolls).toEqual([THREE])
+    expect(log.regs.proposals.get(id)!.ballots[0]!.rolls).toEqual([TRIO])
     expect([log.voice(dan, id), log.voice(ben, id), log.regs.proposals.get(id)!.passed]).toEqual(['AUTHORITY_UNAUTHORIZED', 'ok', undefined])
     expect(log.voice(cem, id)).toBe('ok')
     expect(log.regs.proposals.get(id)!.passed!.dueMs).toBe(log.time + 44 * DAY)
@@ -681,9 +692,9 @@ describe('what a place rests on elsewhere', () => {
   const rests = () => {
     // Not everybody who signs in writes here, as a log lets them from its start: so those who count can lose it
     const log = new Log()
-    log.ok(ann, ...ending(log.regs, '@unnamed', 'writer')).ok(ann, { relation: 'bind', topics: [...votesTopics('council')], ...program('votes', { rule: { need: 2 }, instanceCommands: ['voice', 'count'] }) })
-    log.rule({ of: [acct(dan)], need: 1 }, { at: 'council' })
-    return { log, rule: log.rule({ ...two, waitMs: DAY, votes: 'council', fallback: [acct(eve)] }) }
+    log.ok(ann, ...ending(log.regs, ACCOUNTS, 'writer')).ok(ann, { relation: 'bind', topics: [...votesTopics('council')], ...program('votes', { rule: { need: 2 }, instanceCommands: ['voice', 'count'] }) })
+    log.rule({ of: acct(dan), need: 1 }, { at: 'council' })
+    return { log, rule: log.rule({ ...two, waitMs: DAY, votes: 'council', fallback: acct(eve) }) }
   }
   /** Which rules it takes that something changed. */
   const asks = (log: Log, change: (is: AuthorityRegisters) => unknown) => { const is = log.regs.clone(); change(is); return reliedAsks(log.rules, log.regs, is) }
@@ -707,7 +718,7 @@ describe('what a place rests on elsewhere', () => {
     const takes = (is: AuthorityRegisters) => { for (const { id } of [...is.powersOf(acct(ben)), ...is.powersOf(pid(ben))]) is.endPower(id) }
     expect(asks(log, takes)).toEqual([rule])
     // Where everybody signed in writes, they still can
-    expect(asks(log, is => { takes(is); is.setPower({ ...theirs, id: '2'.repeat(64), who: '@signed-in', may: ['role:writer'], at: '/' }) })).toEqual([])
+    expect(asks(log, is => { takes(is); is.setPower({ ...theirs, id: '2'.repeat(64), who: ACCOUNTS, may: ['role:writer'], at: '/' }) })).toEqual([])
   })
 
   it('and a domain of this log that it goes by as a source', () => {
@@ -720,8 +731,8 @@ describe('what a place rests on elsewhere', () => {
 
 describe('who proposes', () => {
   it('is anybody who is in, also for what they could not do themselves', () => {
-    const log = new Log().ok(ann, { relation: 'power', who: '@signed-in', may: ['role:reader'], at: '/' }), [fay, gus] = some(2) as [LogPrincipalIdentity, LogPrincipalIdentity]
-    log.rule({ of: ['@signed-in'], need: HALF, waitMs: DAY })
+    const log = new Log().ok(ann, { relation: 'power', who: ACCOUNTS, may: ['role:reader'], at: '/' }), [fay, gus] = some(2) as [LogPrincipalIdentity, LogPrincipalIdentity]
+    log.rule({ of: MEMBERS, need: HALF, waitMs: DAY })
     expect(log.joins(fay, 'fay')).toBe('ok')
     const id = log.propose(fay, [log.fee(4)])
     expect([log.joins(gus, 'gus'), log.voice(gus, id), log.say(fay, [log.fee(5)])]).toEqual(['ok', 'AUTHORITY_UNAUTHORIZED', 'AUTHORITY_RULE_ASKS'])
@@ -750,7 +761,7 @@ describe('who proposes', () => {
 
   it('opens nothing that none of its voters could do, whoever else could', () => {
     const { log, kim } = withReaders()
-    log.rule({ of: ['acct:kim', 'acct:lou'], need: 2 }, { may: ['bind'] })
+    log.rule({ of: log.group('readers', 'acct:kim', 'acct:lou'), need: 2 }, { may: ['bind'] })
     // ann may give it, and counts by a rule, but by none that this takes
     log.rule(two, { may: ['route'] })
     expect(() => log.propose(kim, [log.fee(4), gives('writer', '/')])).toThrow('AUTHORITY_UNAUTHORIZED')
@@ -761,7 +772,7 @@ describe('who proposes', () => {
 
   it('uses nobody\'s rights who didn\'t say yes, and they can take that back', () => {
     const { log, kim, lou, zoe } = withReaders()
-    log.rule({ of: [acct(ann), 'acct:kim', 'acct:lou'], need: 2, waitMs: DAY }, { may: ['bind'] })
+    log.rule({ of: log.group('readers', acct(ann), 'acct:kim', 'acct:lou'), need: 2, waitMs: DAY }, { may: ['bind'] })
     const id = log.propose(kim, [log.fee(4), gives('writer', '/')])
     // Two are enough, and neither may do all of it
     expect([log.voice(lou, id), log.voice(ann, id), log.voice(lou, id)]).toEqual(['AUTHORITY_UNAUTHORIZED', 'ok', 'ok'])
@@ -791,7 +802,7 @@ describe('who proposes', () => {
 
   it('gives no voter the keyring of a proposer who has left', () => {
     const log = new Log(), [ring] = some(1) as [LogPrincipalIdentity]
-    log.rule({ of: ['has:govern'], need: 2 }, { may: ['admit'] })
+    log.rule({ of: ALL, need: 2 }, { may: ['admit'] })
     const id = log.propose(ben, [{ relation: 'admit', key: ring.id, at: '/', as: { keyring: 'approval', hostHeld: false } }])
     log.ok(ben, { relation: 'revoke_device', principalHex: ben.id })
     expect([log.voice(ann, id), log.voice(cem, id)]).toEqual(['ok', 'AUTHORITY_UNAUTHORIZED'])
@@ -816,7 +827,7 @@ describe('what is shown of a vote', () => {
 })
 
 describe('who confirms accounts', () => {
-  const signedIn = (log: Log) => log.ok(ann, { relation: 'power', who: '@signed-in', may: ['role:reader'], at: '/' })
+  const signedIn = (log: Log) => log.ok(ann, { relation: 'power', who: ACCOUNTS, may: ['role:reader'], at: '/' })
   const all = [service, other]
   /** That only these confirm: what the others have for that ends, and who hasn't got it is given it. */
   const names = (log: Log, ...who: LogPrincipalIdentity[]): AuthorityAssertion[] => [
@@ -854,7 +865,7 @@ describe('who confirms accounts', () => {
 
   it('a request that waits on its word goes with it', () => {
     const log = signedIn(new Log()), [fay] = some(1) as [LogPrincipalIdentity]
-    log.ok(ann, { relation: 'rule', at: '/', may: ['enter'], ways: [{ agree: { of: ['has:admit'], need: 1 } }] })
+    log.ok(ann, { relation: 'rule', at: '/', may: ['enter'], ways: [{ agree: { of: ALL, need: 1 } }] })
     expect([log.joins(fay, 'fay'), log.regs.joinRequests.size, log.step(ann, { distrust: [service.id] }), log.regs.joinRequests.size]).toEqual(['ok', 1, 'ok', 0])
   })
 

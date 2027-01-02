@@ -1,5 +1,5 @@
 import type { Place } from '@chronolog/authority'
-import type { PrincipalId } from '@chronolog/canonical'
+import type { KeyHex } from '@chronolog/canonical'
 import { FoldInterruptedError, isZkShownProof, type LogEntry, type ShownCheck } from '@chronolog/kernel'
 import { putBlobDag } from '@chronolog/records'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -8,6 +8,7 @@ import { readStatement } from './authority-relations.js'
 import { type AuthorityCheck, needsLawProof, needsSources } from './authority-sources.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { type FoldsOnto, holdsOrder, needsMore, setsMore, setsOrder } from './authority-fold.js'
+import { InlineGroups, type SaidWho } from './inline-groups.js'
 import { lawCommitsAt, lawPolicyAt, lawShownAt, shownAt } from './authority-registers.js'
 import { type Law, type LawClaim, lawCommit, type LawPolicy, type LawProofCheckResult, lawProofKey, shownId, type ShownRecord } from './laws.js'
 import type { SessionAuthority } from './log-session-authority-state.js'
@@ -20,6 +21,9 @@ import type { SessionLife } from './log-session-life.js'
 import type { SessionBase } from './log-session-parts.js'
 import type { SessionPublishing } from './log-session-publishing.js'
 import type { AuthorityFactResult, BatchBindRefused, ShownWithKeys } from './log-session-types.js'
+
+/** `LawPolicy` as an app says it: `checkers` may be several people. */
+export type SaidLawPolicy = Omit<LawPolicy, 'checkers'> & { readonly checkers: SaidWho }
 
 /** What `SessionLaws` uses of the session. */
 export interface SessionLawsParts extends Pick<SessionBase, 'identity' | 'keyOf' | 'modulePrograms'> {
@@ -88,9 +92,13 @@ export class SessionLaws {
     return lawCommitsAt(registers, at).filter(({ shownKey }) => wantKey === undefined || shownKey === wantKey)
   }
 
-  /** Say who checks the laws that are asked at `at` and below, and how many of them may lie (`law_policy`); null: whoever stands above does. */
-  async setLawPolicy(policy: LawPolicy | null, { at = '/', ...options }: SubmitAuthorityOptions & { readonly at?: Place } = {}): Promise<AuthorityFactResult | BatchBindRefused> {
-    return this.#parts.changes.submitAuthority([{ relation: 'law_policy', at, policy }], options)
+  /**
+   * Say who checks the laws that are asked at `at` and below, and how many of them may lie (`law_policy`); null: whoever stands above does. `checkers` may be several people: then the
+   * same entry makes a group of them.
+   */
+  async setLawPolicy(policy: SaidLawPolicy | null, { at = '/', ...options }: SubmitAuthorityOptions & { readonly at?: Place } = {}): Promise<AuthorityFactResult | BatchBindRefused> {
+    const groups = new InlineGroups(this.#parts.authority.view_?.latest().registers), said = policy === null ? null : { ...policy, checkers: groups.name(policy.checkers, at, 'checkers') }
+    return this.#parts.changes.submitAuthority([...groups.says, { relation: 'law_policy', at, policy: said }], options)
   }
 
   /** Phase-1 anti-copying commitment for `(program, law)` by a checker of the place `at` (`law_commit`). */
@@ -217,7 +225,7 @@ export class SessionLaws {
       readonly law: string
       readonly proof: string
       readonly reason: string
-      readonly refuters: readonly PrincipalId[]
+      readonly refuters: readonly KeyHex[]
       readonly signatures: readonly string[]
     },
     options?: SubmitAuthorityOptions,

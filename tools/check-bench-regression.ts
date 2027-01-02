@@ -21,7 +21,7 @@ import { createSqliteCasDriver } from 'chronolog-db'
 import { bytesToHex, perfCounters, principalOf, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { NegentropyReconciler } from '@chronolog/kernel/negentropy'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
-import { genesisSigners, ANYONE, UNNAMED, STANDARD_WORDS_REF, LogApplicationSession, LogService, type LogSession, generateEpochKey, groupEpoch, createLogIdentity, notaryPolicy, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, createLog, replayAuthority, QUICKJS_INTERPRETER_REF } from '@chronolog/peer-session'
+import { genesisSigners, ACCOUNTS, ANYONE, SIGN_INS, STANDARD_WORDS_REF, LogApplicationSession, LogService, type LogSession, generateEpochKey, groupEpoch, createLogIdentity, notaryPolicy, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, createLog, replayAuthority, QUICKJS_INTERPRETER_REF } from '@chronolog/peer-session'
 import type { AuthorityAssertion, AuthorityGenesis } from '@chronolog/peer-session'
 import { encodeLogWire } from '../packages/peer-session/src/log-wire.js'
 import { LOG_BATCH_BYTES } from '../packages/peer-session/src/log-session-wire-limits.js'
@@ -142,7 +142,8 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
     creatorAccountId: 'acct:owner',
     rights: RIGHTS_REF,
     words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
-    powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: UNNAMED, may: ['role:writer'], at: '/' }, { who: ANYONE, may: ['role:reader'], at: '/' }],
+    groups: SIGN_INS,
+    powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: ACCOUNTS, may: ['role:writer'], at: '/' }, { who: ANYONE, may: ['role:reader'], at: '/' }],
     maxAttestationSkewMs: 300_000,
   }
   const device = (i: number): string => {

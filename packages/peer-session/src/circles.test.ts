@@ -17,7 +17,7 @@ import type { AuthorityAssertion } from './authority-statements.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { agree, ruleStatement } from './log-session-rules.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
-import { admitAs, admitKeyringAs } from './authority-page.fixture.js'
+import { admitAs, admitKeyringAs, GOVERNORS, member } from './authority-page.fixture.js'
 
 const RANDOM = '01'.repeat(16)
 const lists = (l: Partial<Pick<CircleAssertion, 'keepers' | 'members' | 'gone'>>) => ({ keepers: [], members: [], gone: [], ...l })
@@ -236,7 +236,7 @@ describe('circles in the log', () => {
   })
 
   it('no rule that counts people changes one, and no proposal names one', () => {
-    const p = new Page().act(owner, { relation: 'power', who: 'acct:ada', may: ['role:owner'], at: '/' }).act(owner, ruleStatement({ at: '/', may: ['admit', 'govern'], ways: [agree({ of: ['has:govern'], need: 2 })] }))
+    const p = new Page().act(owner, { relation: 'power', who: 'acct:ada', may: ['role:owner'], at: '/' }).act(owner, member(GOVERNORS, 'acct:ann'), member(GOVERNORS, 'acct:ada'), ruleStatement({ at: '/', may: ['admit', 'govern'], ways: [agree({ of: GOVERNORS, need: 2 })] }))
     p.act(ben, circle({ members: ids(cem) }), epoch(2))
     expect(p.try(owner, { relation: 'propose', nonce: 'a'.repeat(32), expiresAtMs: p.time + 100_000, assertions: [circle({ members: ids(owner) }) as never] })).not.toBe('ok')
   })

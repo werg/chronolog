@@ -30,8 +30,8 @@ export const isOpen = (roll: readonly string[] | number): boolean => (typeof rol
 /** How enough agree to a proposal by a rule: as it says, or, where those who stand by propose, as it would with them in the place of its people (`fallbackOf`), and by no other way. */
 export function agreesFor({ fallback }: Pick<ProposalRegister, 'fallback'>, rule: RuleRow): readonly Enough[] {
   const ways = agreesOf(rule), instead = fallback === true ? fallbackOf(rule) : null
-  // What they propose is a rule, whatever the people whose place they take decide about
-  return instead === null ? ways : agreesOf(instead).map((enough, i) => { const { acts: _, ...rest } = enough; return ways[i]!.fallback === undefined ? { ...enough, of: [] } : rest })
+  // What they propose is a rule, whatever the people whose place they take decide about. (A way in which nobody stands by has no ballot, as one that one entry meets has none)
+  return instead === null ? ways : agreesOf(instead).map((enough, i) => { const { acts: _, ...rest } = enough; return ways[i]!.fallback === undefined ? { ...enough, together: true } : rest })
 }
 
 /** Since when a ballot takes voices: since it was proposed, or since its rule came in. */

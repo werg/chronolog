@@ -11,6 +11,7 @@ import {
   AuthorityRegisters,
   applyAuthorityEntry,
   approvedFirst,
+  SIGN_INS,
   capable,
   createAuthorityEntry,
   createLogIdentity,
@@ -83,7 +84,8 @@ describe('join-carried display names (Layer 3)', () => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
         rights: RIGHTS_REF, words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
-        powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, { who: '@signed-in', may: ['role:writer'], at: '/' }, ...(open ? [{ who: '@anyone', may: ['role:writer'], at: '/' }] : [])],
+        groups: SIGN_INS,
+        powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, { who: 'grp:accounts', may: ['role:writer'], at: '/' }, ...(open ? [{ who: '@anyone', may: ['role:writer'], at: '/' }] : [])],
         maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
@@ -175,7 +177,8 @@ describe('guest names (Layer 3)', () => {
     const genesisFor = (who: 'signed-in' | 'anyone'): AuthorityGenesis => ({
       logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
       rights: RIGHTS_REF, words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
-      powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, { who: who === 'anyone' ? '@anyone' : '@signed-in', may: ['role:writer'], at: 'book' }],
+      groups: SIGN_INS,
+      powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, { who: who === 'anyone' ? '@anyone' : 'grp:accounts', may: ['role:writer'], at: 'book' }],
       maxAttestationSkewMs: 300_000,
     })
     const guestKey = devices[0]!
@@ -193,7 +196,7 @@ describe('guest names (Layer 3)', () => {
         const command = { topic: 'book', command: 'sign', input: 1 }
         const notes = credential === 'none' ? [] : [credentialNote('mail:ada', attestation)]
         const fact = (withName: boolean) => written(guestKey, { logId: LOG, domain: 'app', at: t, commands: [command], notes: [...notes, ...(withName && name !== null ? [guestNameNote(name)] : [])] }).said
-        // Who writes without joining has `write` by a power of @signed-in or @anyone (here on the topic)
+        // Who writes without joining has `write` by a power of `grp:accounts` or `@anyone` (here on the topic)
         const genesis = genesisFor(who)
         const regs = AuthorityRegisters.initial(genesis)
         if (banned) regs.banned.add('acct:mail:ada')

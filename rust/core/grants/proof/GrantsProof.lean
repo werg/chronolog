@@ -74,9 +74,6 @@ theorem who_holds_fast_is_ended_from_above_alone (place given : U32) (fast : Boo
 theorem nobody_ends_what_holds_fast_at_the_root (given : U32) : may_end 0#u32 given true = ok false := by
   rw [who_holds_fast_is_ended_from_above_alone]; simp
 
-theorem a_voice_by_a_word_is_given_in_the_same_place (own given : U32) : has_voice own given = ok (decide (own.val ≤ given.val)) := by
-  unfold has_voice; simp [is_above_is]
-
 theorem only_who_governs_all_may_not_become_too_few (place : U32) (about_govern : Bool) :
     must_keep_enough place about_govern = ok (decide (place.val = 0) && about_govern) := by
   unfold must_keep_enough
@@ -228,14 +225,11 @@ theorem a_line_has_eight_loans_at_most (place : U32) (first : Link) (links : Lis
   have := goes_adds_its_links g (by omega)
   omega
 
-theorem a_gift_comes_from_gifts (l : Line) (h : may_give l = ok true) : l.loans.val = 0 ∧ 0 < l.left.val ∧ l.tied = false := by
+theorem a_gift_passes_both_locks (l : Line) (h : may_give l = ok true) : 0 < l.left.val ∧ l.tied = false := by
   unfold may_give at h
   split at h
-  · rename_i z
-    split at h
-    · rename_i p
-      exact ⟨by rw [z]; rfl, by scalar_tac, by simpa using h⟩
-    · simp at h
+  · rename_i p
+    exact ⟨by scalar_tac, by simpa using h⟩
   · simp at h
 
 theorem a_tied_line_gives_and_decides_nothing (l : Line) (tied : l.tied = true) :
@@ -396,11 +390,10 @@ theorem at_least_is_safe (a b : Line) (h : AtLeast a b) :
     have : 0 < b.left.val := by scalar_tac
     scalar_tac
   · intro k
-    obtain ⟨z, p, t⟩ := a_gift_comes_from_gifts b k
-    have az : a.loans = 0#u8 := UScalar.eq_of_val_eq (by simp; omega)
+    obtain ⟨p, t⟩ := a_gift_passes_both_locks b k
     have ap : a.left > 0#u8 := by scalar_tac
     unfold may_give
-    rw [if_pos az, if_pos ap]
+    rw [if_pos ap]
     simp [untied t]
   · intro k
     have t : b.tied = false := by simpa [may_decide] using k
@@ -691,7 +684,6 @@ theorem never_more_than_the_total {l : Limit} {c n : Count} {us : List (U64 × U
 #print axioms a_rule_holds_fast_if_sealed_or_fixed
 #print axioms who_holds_fast_is_ended_from_above_alone
 #print axioms nobody_ends_what_holds_fast_at_the_root
-#print axioms a_voice_by_a_word_is_given_in_the_same_place
 #print axioms only_who_governs_all_may_not_become_too_few
 #print axioms a_number_needs_that_many
 #print axioms fewest_is_enough_and_one_less_is_not
@@ -699,7 +691,7 @@ theorem never_more_than_the_total {l : Limit} {c n : Count} {us : List (U64 × U
 #print axioms lent_is
 #print axioms lent_is_never_more
 #print axioms a_line_has_eight_loans_at_most
-#print axioms a_gift_comes_from_gifts
+#print axioms a_gift_passes_both_locks
 #print axioms a_tied_line_gives_and_decides_nothing
 #print axioms never_is_never_lent
 #print axioms once_is_lent_once

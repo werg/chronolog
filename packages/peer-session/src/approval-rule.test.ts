@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { principalIdSync, utf8 } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import { sealChecks } from '@chronolog/kernel'
-import { agreesOf, SIGNERS, type Place, UNNAMED } from '@chronolog/authority'
+import { ACCOUNTS, agreesOf, SIGNERS, type Place } from '@chronolog/authority'
 import { applyAuthorityEntry, createAuthorityEntry } from './authority-fold.js'
 import { AuthorityRegisters } from './authority-registers.js'
 import type { AuthorityAssertion } from './authority-statements.js'
@@ -78,7 +78,7 @@ describe('what a log lets change only with an approval', () => {
   const onlyApproved = async ({ log, owner, admin, passkey, yes }: Awaited<ReturnType<typeof owned>>, change: AuthorityAssertion) => {
     for (const who of [owner, admin, passkey, approvedBy(owner, HOME), approvedBy(passkey, 'https://other.example')]) {
       expect(await log.say(who, change)).toBe('AUTHORITY_RULE_ASKS')
-      expect(await log.say(who, { relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/' }, change)).toBe('AUTHORITY_RULE_ASKS')
+      expect(await log.say(who, { relation: 'power', who: ACCOUNTS, may: ['role:reader'], at: '/' }, change)).toBe('AUTHORITY_RULE_ASKS')
     }
     expect(await log.say(yes, change)).toBe('ok')
   }
@@ -201,9 +201,9 @@ describe('what a log lets change only with an approval', () => {
     const rebind = (text: string): AuthorityAssertion => ({ relation: 'rebind', topics: ['source'], ...program(text), from: { programHash: log.regs.bindingOf('source')!.programHash, revision: log.regs.bindingOf('source')!.revision ?? 0 } })
     return { log, ann, ben, cem, passkey, other, propose, yesTo, together, rule, rebind }
   }
-  const bySigners = ruleStatement({ at: '/', may: ['govern'], ways: [agree({ of: [SIGNERS], need: 'signers' })] })
+  const bySigners = ruleStatement({ at: '/', may: ['govern'], ways: [agree({ of: SIGNERS, need: 'signers' })] })
   /** Whose approval counts at `source`. */
-  const approvers = (log: Log): readonly string[] => (log.regs.ruleAt.get('source') ?? []).flatMap(id => agreesOf(log.regs.rules.get(id)!).flatMap(a => (a.from === undefined ? [] : a.of)))
+  const approvers = (log: Log): readonly string[] => (log.regs.ruleAt.get('source') ?? []).flatMap(id => agreesOf(log.regs.rules.get(id)!).flatMap(a => (a.from === undefined ? [] : [a.of])))
   const ALL = ['ok', 'ok', 'ok']
 
   it('a group says whose approval counts, and whoever agrees last adds nothing of their own', async () => {
@@ -242,7 +242,7 @@ describe('what a log lets change only with an approval', () => {
     const { log, ann, passkey, propose, together, rule, rebind } = await shared()
     expect(await log.say(ann, bySigners)).toBe('ok')
     expect(await together(...rule(passkey))).toEqual(ALL)
-    const alone = ruleStatement({ at: 'source', may: ['bind'], ways: ['here', agree({ of: ['acct:ann'], need: 1 })] })
+    const alone = ruleStatement({ at: 'source', may: ['bind'], ways: ['here', agree({ of: 'acct:ann', need: 1 })] })
     for (const change of [rule(ann), log.asks(['source'], null), [alone], [rebind('two')]]) {
       expect(await log.say(ann, ...change)).toBe('AUTHORITY_RULE_ASKS')
       // Proposed, it has one voice of the three that it takes
@@ -257,7 +257,7 @@ describe('what a log lets change only with an approval', () => {
     const p = page({ creator: owner.id, signers: genesisSigners(owner.publicKeyHex) })
     p.ok(owner, [grant('acct:dora', 'owner')])
     for (const d of [phone, laptop]) expect(p.join(d, 'dora').ok).toBe(true)
-    p.ok(owner, [ruleStatement({ at: 'source', may: ['bind'], ways: [agree({ of: [phone, laptop].map(k => `pid:${k.id}` as const), need: 1, together: true, from: HOME })] })])
+    p.ok(owner, [ruleStatement({ at: 'source', may: ['bind'], ways: [phone, laptop].map(k => agree({ of: `pid:${k.id}`, need: 1, together: true, from: HOME })) })])
     const asks = p.regs().ruleAt.get('source')!
     const counts = (by: LogPrincipalIdentity, askedFrom = HOME) => metByEntry(p.state(), asks, { by: by.id, says: [], along: [], approved: true, askedFrom }).length
     expect([phone, laptop].map(d => counts(d))).toEqual([0, 0])
@@ -293,7 +293,7 @@ it('an approver in another realm signs the same, and says no with its reason', a
     expect([first.topic, ...rest]).toEqual(['source', null, 3])
     return first.approved
   }
-  const params = { logId: id(1), creator: owner.id, now: () => T0, assertions: [{ relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/' }] as const }
+  const params = { logId: id(1), creator: owner.id, now: () => T0, assertions: [{ relation: 'power', who: ACCOUNTS, may: ['role:reader'], at: '/' }] as const }
   const { said } = await createApprovedAuthorityEntry({ ...params, approver: await over(approvedBy(passkey, HOME)) })
   expect(said).toMatchObject({ by: passkey.id, approved: true, askedFrom: HOME })
   const two = await createApprovedAuthorityEntry({ ...params, approver: await over(alsoApproved(approvedBy(passkey, HOME), signsAlso(owner))) })

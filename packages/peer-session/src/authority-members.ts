@@ -4,14 +4,14 @@
  * next, so a fact costs what it changes and not what the page has. It also says whom and what a fact changed,
  * which is all that seats and audiences are made anew from.
  */
-import { NEVER, accountSubject, isSomebody, type Until } from '@chronolog/authority'
+import { NEVER, accountSubject, isSomebody, setOf, type Until } from '@chronolog/authority'
 import { admissionOf, type AgentRegister, type AuthorityRegistersRecord } from './authority-registers.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
 import { keysChanged, LayeredMap } from './layered-map.js'
 
 /** The registers that say who is where. */
-export type MemberRegisters = Pick<AuthorityRegistersRecord, 'devices' | 'accounts' | 'deputies' | 'keyringScopes' | 'revoked' | 'powers' | 'words' | 'groupMembers' | 'admissions' | 'agents' |
+export type MemberRegisters = Pick<AuthorityRegistersRecord, 'devices' | 'accounts' | 'deputies' | 'keyringScopes' | 'revoked' | 'powers' | 'words' | 'groupMembers' | 'fills' | 'admissions' | 'agents' |
   'banned' | 'removedPeople' | 'joinGroups' | 'domainFinality'>
 
 /** For whom a key works: an agent's for whoever answers for that (null while nobody does), and one that a loan made for the person who lent. Undefined for everybody else. */
@@ -31,7 +31,7 @@ export interface Members {
   readonly devices: ReadonlyMap<string, ReadonlyMap<string, true>>
   /** What works for an account (`workerOf`), removed ones too: agents by their accounts, and keys that a loan made. */
   readonly workers: ReadonlyMap<string, ReadonlyMap<string, true>>
-  /** The members of each group, with their ends. */
+  /** The members of each group, with their ends. Among them the set that fills it (`setOf`), if one does. */
   readonly members: ReadonlyMap<string, ReadonlyMap<string, number>>
   /** The other way round: which groups somebody, or a set, was put into. */
   readonly memberOf: ReadonlyMap<string, readonly Until[]>
@@ -76,7 +76,7 @@ class Nested<V> {
 
 const EMPTY: Members = { devices: new LayeredMap(), workers: new LayeredMap(), members: new LayeredMap(), memberOf: new LayeredMap(), leading: new LayeredMap(), ends: new LayeredMap() }
 const NO_REGISTERS: MemberRegisters = {
-  devices: new Map(), accounts: new Map(), deputies: new Map(), keyringScopes: new Map(), revoked: new Map(), powers: new Map(), words: new Map(), groupMembers: new Map(), admissions: new Map(),
+  devices: new Map(), accounts: new Map(), deputies: new Map(), keyringScopes: new Map(), revoked: new Map(), powers: new Map(), words: new Map(), groupMembers: new Map(), fills: new Map(), admissions: new Map(),
   agents: new Map(), banned: new Set(), removedPeople: new Map(), joinGroups: new Map(), domainFinality: new Map(),
 }
 
@@ -154,6 +154,12 @@ export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_R
     if ((a?.until ?? NEVER) === (b?.until ?? NEVER) && (a === undefined) === (b === undefined)) continue
     if (a !== undefined) leave(a.member, a.group, a.until ?? NEVER)
     if (b !== undefined) enter(b.member, b.group, b.until ?? NEVER)
+  }
+  for (const group of keysChanged(was.fills, now.fills)) {
+    const [a, b] = [was.fills.get(group), now.fills.get(group)].map(row => (row === undefined ? null : setOf(row.filled))) as [string | null, string | null]
+    if (a === b) continue
+    if (a !== null) leave(a, group, NEVER)
+    if (b !== null) enter(b, group, NEVER)
   }
 
   // What works for somebody may do more or less when they may, and so what works for that (which is gone through here too, as it comes in)

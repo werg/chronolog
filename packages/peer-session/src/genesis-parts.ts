@@ -75,6 +75,7 @@ function partsOf(genesis: Omit<DomainLogGenesis, 'logId'>): GenesisParts {
     words: refBytes(genesis.words),
     interpreter: refBytes(genesis.interpreter),
     builtins: builtinPairs(genesis.builtins),
+    groups: genesis.groups,
     powers: genesis.powers,
     signers: { ...signers, proofs: pairs(proofs), helpers: helpers === null ? null : { ...helpers, weights: pairs(helpers.weights) } },
     start: startOf(genesis),
@@ -131,6 +132,7 @@ export function readGenesis(bytes: Uint8Array): DomainLogGenesis {
       words: REF + at<string>('words'),
       interpreter: REF + at<string>('interpreter'),
       builtins: readBuiltins(parts.get('builtins')),
+      groups: at('groups'),
       powers: at('powers'),
       signers: {
         ...fromPart(signers) as Omit<GenesisSigners, 'proofs' | 'helpers'>,

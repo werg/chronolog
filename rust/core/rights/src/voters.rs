@@ -5,15 +5,14 @@
 //! - A person counts once, whatever they are named by, and each of their keys speaks for them. So does a keyring that is kept for them, within limits
 //!   (`Poll::speaks`): a person has no voice by what their keyring alone was given.
 //! - Where a rule names a key, or a group that a key is in, it means that key and no other of its person's.
-//! - An agent, whoever runs it, and a key that a loan let in are none of a crowd and have no voice by a word: only what names them, or a group that they are in,
-//!   counts them. Where a rule doesn't, an agent speaks for its person if they lent it their voice, or for itself beside them where agents count by the head.
-//! - By a word counts whoever was given it where they have a voice (`grants::has_voice`) and passes, by the same power, what is asked there. What is lent is
-//!   no voice, or somebody could lend ten keys a vote.
-use crate::index::{given, go_through, theirs};
+//! - An agent, whoever runs it, and a key that a loan let in are none of a crowd: only what names them, or a list that they were put into, counts them.
+//!   Where a rule doesn't, an agent speaks for its person if they lent it their voice, or for itself beside them where agents count by the head.
+//! - Nobody counts by what they have: what is lent or given to ten keys is no vote of theirs. Whom a rule means is on its list.
+use crate::index::{go_through, theirs};
 use crate::lines::Sought;
-use crate::may::{lacks, latest, Counting, Reach};
+use crate::may::{in_at, lacks, Reach};
 use crate::rows::*;
-use crate::small::{list, Map, Set};
+use crate::small::{list, Set};
 use crate::state::Side;
 use alloc::vec::Vec;
 use chronolog_grants as grants;
@@ -22,9 +21,10 @@ use chronolog_grants as grants;
 pub struct Seen {
     /// Whose voice it is: a person's, by each key of theirs, or that of the key or the set itself.
     pub voice: Who,
-    /// What they have. By a word that a key lacks it has no voice, whatever its person has.
+    /// What they have and are in.
     pub reach: Reach,
-    agent: bool,
+    /// Nobody's agent: they are one of those who are in at a place.
+    crowd: bool,
     sets: Vec<(u32, i64)>,
     /// The sets of a key that stands for a person: who is counted by them is that key.
     own: Vec<(u32, i64)>,
@@ -49,24 +49,18 @@ impl Seen {
         let crowd = !agent && (voice != *who || row.flags & KEYRING == 0);
         let sets = if crowd { reach.sets.clone() } else { by_name(side, &side.row(&voice)) };
         let own = if voice == *who { Vec::new() } else { by_name(side, &row) };
-        Seen { voice, reach, agent, sets, own }
+        Seen { voice, reach, crowd, sets, own }
     }
     /// Until when they are one of these for a rule at this place, by whichever lasts longest. Whoever was let in can give their voice, whatever they may read.
-    pub fn counted(&self, side: &Side, whom: &[Whom], place: &[u8]) -> i64 {
-        let until = |w: &Whom| match w {
-            Whom::Set(set) => within(&self.sets, *set),
-            Whom::Word(_) if self.agent => NOT_HELD,
-            Whom::Word(word) => voiced(side, &self.reach, *word, place),
-        };
-        if self.reach.gone { NOT_HELD } else { whom.iter().map(until).max().unwrap_or(NOT_HELD).max(self.named(whom)) }
+    pub fn counted(&self, counted: &[u32], place: &[u8]) -> i64 {
+        // (who is in at a place is a member there, and in no list for that)
+        let member = || in_at(&self.reach.inside, place).filter(|_| self.crowd).map_or(NOT_HELD, |i| i.1);
+        let until = |set: &u32| if *set == MEMBERS { member() } else { within(&self.sets, *set) };
+        if self.reach.gone { NOT_HELD } else { counted.iter().map(until).max().unwrap_or(NOT_HELD).max(self.named(counted)) }
     }
     /// The same where the key itself is meant, and not its person.
-    pub fn named(&self, whom: &[Whom]) -> i64 {
-        let until = |w: &Whom| match w {
-            Whom::Set(set) => within(&self.own, *set),
-            Whom::Word(_) => NOT_HELD,
-        };
-        if self.reach.gone { NOT_HELD } else { whom.iter().map(until).max().unwrap_or(NOT_HELD) }
+    pub fn named(&self, counted: &[u32]) -> i64 {
+        if self.reach.gone { NOT_HELD } else { counted.iter().map(|set| within(&self.own, *set)).max().unwrap_or(NOT_HELD) }
     }
     /// The sets that a key which stands for a person is in itself.
     pub fn own(&self) -> impl Iterator<Item = u32> + '_ {
@@ -76,24 +70,12 @@ impl Seen {
 fn within(sets: &[(u32, i64)], set: u32) -> i64 {
     sets.iter().find(|s| s.0 == set).map_or(NOT_HELD, |s| s.1)
 }
+
 /// The sets that somebody was put into, and all that these are in: none that takes in whoever is anybody, or whoever an organization vouches for.
 fn by_name(side: &Side, row: &Row) -> Vec<(u32, i64)> {
     let mut sets: Vec<(u32, i64)> = row.sets.iter().filter(|(s, _)| *s > INVITED && side.row(&Who::Set(*s)).flags & ORG == 0).copied().collect();
     side.go_up(&mut sets);
     sets
-}
-/// Until when somebody has a voice by a word: they were given it where that gives one, and pass by the same power all that is asked at this place.
-fn voiced(side: &Side, r: &Reach, word: Word, place: &[u8]) -> i64 {
-    let asked = side.asked(word, place);
-    let mut lines = side.lines(r, &Sought::of(word, place));
-    lines.retain(|c| c.line.loans == 0 && grants::has_voice(asked.own, c.line.first));
-    latest(&lines, &asked, &Counting::Aside)
-}
-/// Whether whoever acts meets a rule by using the word that they have: it asks for one who has it, and no more (`Agree::is_use`). No agent does,
-/// nor what a host has the secret of: it could speak with it.
-pub fn uses(side: &Side, r: &Reach, place: &[u8], rule: &Rule, now: i64) -> bool {
-    let has = |w: &Whom| matches!(w, Whom::Word(word) if voiced(side, r, *word, place) >= now);
-    !r.gone && !r.agent && r.flags & KEPT == 0 && rule.ways.iter().any(|way| matches!(way, Way::Agree(a) if a.is_use() && a.counted.iter().any(has)))
 }
 
 /// Whose voice it is when this key or person speaks.
@@ -137,11 +119,11 @@ pub struct Poll<'a> {
 }
 impl Poll<'_> {
     fn counts(&self, seen: &Seen) -> bool {
-        seen.counted(self.side, &self.agree.counted, self.place) >= self.now
+        seen.counted(&self.agree.counted, self.place) >= self.now
     }
     /// Whether the rule names this one, and no set that they are in. Those who sign for the log stand for themselves in no rule.
     fn names(&self, who: &Who) -> bool {
-        self.side.row(who).sets.iter().any(|(s, _)| *s != SIGNERS && self.agree.counted.contains(&Whom::Set(*s)))
+        self.side.row(who).sets.iter().any(|(s, _)| *s != SIGNERS && self.agree.counted.contains(s))
     }
     /// Whether somebody was let in, or the rule names them: they count also while they have no device here, so nobody gains by taking away the only one.
     fn knows(&self, who: &Who) -> bool {
@@ -155,19 +137,7 @@ impl Poll<'_> {
     /// Everybody who counts, each once: people, and agents that the rule names or counts by the head. `author`: the key that asks for it.
     pub fn voters(&self, author: Option<&[u8; 32]>) -> Set<Who> {
         let side = self.side;
-        let (mut sets, mut some, mut all) = (Vec::new(), Vec::new(), Set::new());
-        for whom in &self.agree.counted {
-            match whom {
-                Whom::Set(set) => sets.push(*set),
-                Whom::Word(word) => {
-                    let own = side.asked(*word, self.place).own;
-                    let places = list(way(self.place).into_iter().filter(|p| grants::has_voice(own, depth(p))));
-                    let (more, by_name) = given(side, *word, &places);
-                    sets.extend(more);
-                    some.extend(by_name)
-                }
-            }
-        }
+        let mut all = Set::new();
         let mut each = |who: Who| {
             let seen = Seen::of(side, &who);
             if self.counts(&seen) && (self.knows(&seen.voice) || self.names(&who)) {
@@ -175,9 +145,9 @@ impl Poll<'_> {
             }
             false
         };
-        let sets = go_through(side, sets, some, &mut each);
+        let sets = go_through(side, self.agree.counted.clone(), Vec::new(), &mut each);
         // Nobody lists everybody: where they all count, it is whoever has a key here
-        if sets.iter().any(|s| matches!(*s, ANYONE | SIGNED_IN | VISITORS)) {
+        if sets.iter().any(|s| matches!(*s, ANYONE | SIGNED_IN | MEMBERS)) {
             for k in side.list(&[WHO, 3]) {
                 each(Who::read(&k).expect("a key"));
             }
@@ -194,12 +164,8 @@ impl Poll<'_> {
     }
 
     /// For whom a key speaks: itself or its person, if they count now. `back`: what is said only lets a device of that person back in. A sign-in service is
-    /// believed whose a key is, also for somebody whom the rule names; by a word counts no key that lacks it until somebody confirms it.
+    /// believed whose a key is.
     pub fn speaks(&self, key: &[u8; 32], back: bool) -> Option<Who> {
-        self.speaks_once(key, back, false)
-    }
-    /// `confirmed`: as if somebody had said that the key is its person's.
-    fn speaks_once(&self, key: &[u8; 32], back: bool, confirmed: bool) -> Option<Who> {
         let who = Who::Key(*key);
         let row = self.side.row(&who);
         let kind = match row.flags {
@@ -207,12 +173,9 @@ impl Poll<'_> {
             f if f & (CODE | KEYRING) != 0 => BY_CODE,
             _ => BY_DEVICE,
         };
-        let mut me = Seen::of(self.side, &who);
+        let me = Seen::of(self.side, &who);
         if row.flags & JOINED == 0 || me.reach.gone || (self.agree.keys != 0 && self.agree.keys & kind == 0) {
             return None;
-        }
-        if confirmed && row.flags & UNCONFIRMED != 0 {
-            me.reach.lacks &= !UNCONFIRMED_LACKS
         }
         // A keyring of a person is for coming back. A passkey votes too, and a recovery code where the rule asks for one or names it; never with a secret that a
         // host has, which could speak with it
@@ -225,9 +188,7 @@ impl Poll<'_> {
         }
         // (a key that a loan let in is nobody's voice)
         let person = boss(self.side, &me.voice).filter(|_| row.flags & DEPUTY == 0)?;
-        let mut theirs = Seen::of(self.side, &person);
-        theirs.reach.lacks |= me.reach.lacks;
-        if !self.counts(&theirs) {
+        if !self.counts(&Seen::of(self.side, &person)) {
             return None;
         }
         if self.agree.is(EACH_AGENT) { Some(me.voice) } else { self.lent(&me, &person).then_some(person) }
@@ -253,17 +214,14 @@ impl Poll<'_> {
             return false;
         }
         let all = self.voters(None);
-        // Each voice that there is a key for, and whose it is
-        let mut voices: Map<Who, Who> = Map::new();
+        // Each voice that there is a key for: two keys of one person are one, also where a group has both
+        let mut voices = Set::new();
         for key in all.iter().flat_map(|w| keys(self.side, w)) {
-            if let Some(whose) = self.speaks_once(&key, false, true) {
-                let key = Who::Key(key);
-                voices.insert(if self.agree.is(TOGETHER) && self.names(&key) { key } else { whose.clone() }, whose);
-            }
+            voices.extend(self.speaks(&key, false));
         }
         let without = |own: &Set<Who>| {
             let people = all.iter().filter(|w| !own.contains(w)).count() as u64;
-            voices.iter().filter(|(_, whose)| !own.contains(whose)).count() as u64 >= self.fewest(people)
+            voices.iter().filter(|w| !own.contains(w)).count() as u64 >= self.fewest(people)
         };
         if !self.agree.is(NOT_AUTHOR) {
             return without(&Set::new());
@@ -295,7 +253,6 @@ pub fn can_pass(side: &Side, place: &[u8], rule: &Rule, now: i64) -> bool {
     })
 }
 /// Whether somebody counts by one of these ways on one side of a change and not on the other.
-pub fn moved(rule: &Rule, place: &[u8], now: i64, [(a, was), (b, is)]: [(&Side, &Seen); 2]) -> bool {
-    let counts = |side: &Side, seen: &Seen, whom: &[Whom]| seen.counted(side, whom, place) >= now;
-    rule.ways.iter().map(|way| way.voices()[0]).any(|whom| counts(a, was, whom) != counts(b, is, whom))
+pub fn moved(rule: &Rule, place: &[u8], now: i64, was: &Seen, is: &Seen) -> bool {
+    rule.ways.iter().map(|way| way.voices()[0]).any(|sets| (was.counted(sets, place) >= now) != (is.counted(sets, place) >= now))
 }

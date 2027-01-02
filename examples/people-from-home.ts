@@ -14,7 +14,8 @@ try {
   // A page. Whoever may write in the Home may write here
   const pageGenesis = await newLog(olga), page = await openLog(pageGenesis, olga)
   await page.setSource('home', { logId: home.logId })
-  await page.give({ who: 'from:home/writer', may: ['role:writer'], at: '/' })
+  await page.fillGroup('grp:team', { log: 'home', audience: 'writer' })
+  await page.give({ who: 'grp:team', may: ['role:writer'], at: '/' })
 
   // Ann comes in by herself: her Home is open on her device, and the page is told nothing about her
   const annsHome = await openLog(home.genesis, ann), entrance = new LogEntrance({ host: service, logId: page.logId, identity: ann })
