@@ -6,11 +6,11 @@
  * What it can show are the `ApprovalKind`s and `EntryReader`s it is started with, a file each. What none of them knows is never signed.
  */
 import { APPROVAL_PROTOCOL, type ApprovalObject, type ApprovalRefusal, type FromWindow } from './approval.js'
-import { drawShown, type Shown } from './approval-view.js'
-import { PasskeyError, askPasskey, createPasskey, type PasskeySecret } from './passkey.js'
+import { drawShown, NotShown, type Shown } from './approval-view.js'
+import { runWays, usePasskey, type WayReader, type WaysAnswer } from './approval-ways.js'
+import { PasskeyError, type PasskeySecret } from './passkey.js'
 
-/** This can't be shown, so it can't be approved. The message is for the person. */
-export class NotShown extends Error {}
+export { NotShown }
 
 /** Bytes by their hash, checked. Rejects with `NotShown` where the page has none or others. */
 export type ObjectReader = (what: ApprovalObject) => Promise<Uint8Array>
@@ -34,6 +34,8 @@ export interface ApprovalKind {
   readonly kind: string
   /** What the person sees, and what their yes gives. */
   show(asked: AskedFor): Promise<{ readonly shown: Shown; readonly yes: (secret: PasskeySecret) => Promise<Agreed> }>
+  /** Where it also changes whose keys count, with keys that only this window has: a second way in, and back in (`approval-ways.ts`). */
+  readonly ways?: WayReader
 }
 
 export interface ApprovalWindowConfig {
@@ -49,12 +51,18 @@ export interface ApprovalWindowConfig {
 const SEAL_MS = 30_000
 /** Longer than a double click: somebody who clicked twice on the page didn't agree to what came up under it. */
 const SETTLE_MS = 700
+/** What a page asks for to have keys added, and not for one of the `kinds`: each of its parts is. */
+const WAYS = 'ways'
 const MAX_OBJECT_BYTES = 256 * 1024 * 1024
 
 /** Run the window. */
 export function startApprovalWindow({ root, kinds, holds, passkey }: ApprovalWindowConfig): void {
   const opener = window.opener as Window | null
-  const say = (text: string) => { root.replaceChildren(Object.assign(document.createElement('p'), { textContent: text })) }
+  const say = (text: string) => {
+    const line = Object.assign(document.createElement('p'), { textContent: text })
+    line.setAttribute('role', 'status')
+    root.replaceChildren(line)
+  }
   // Its headers forbid a frame already. In one, a page could lay something over the button
   if (window.top !== window.self) { say('This window only works by itself.'); return }
   if (opener === null) { say('A page opens this window when it needs your approval. There is nothing to approve now.'); return }
@@ -94,18 +102,19 @@ export function startApprovalWindow({ root, kinds, holds, passkey }: ApprovalWin
       const kind = kinds.find(k => k.kind === name)
       try {
         if (!/^https?:\/\//u.test(origin)) throw new NotShown('The page that asks has no address of its own.')
-        if (kind === undefined) throw new NotShown('This window doesn\'t know what the page asks for.')
         say('Reading what is asked…')
+        if (name === WAYS) { await ways(id, of); return }
+        if (kind === undefined) throw new NotShown('This window doesn\'t know what the page asks for.')
         const { shown, yes } = await kind.show({ origin, of, object })
         let agreed = false
         const view = drawShown(root, {
           origin, shown, settleMs: SETTLE_MS,
           async approve(make) {
             if (agreed) return
-            const secret = await askSecret(passkey, make, text => { view.say(text) })
-            if (secret === null) return
+            const used = await usePasskey(passkey, make, text => { view.say(text) })
+            if (used === null) return
             agreed = true
-            const { answer, then } = await yes(secret)
+            const { answer, then } = await yes(used.secret)
             if (then !== undefined) await answerAll(then, () => { tell({ to: id, answer }) })
             else tell({ to: id, answer })
             view.done()
@@ -122,6 +131,21 @@ export function startApprovalWindow({ root, kinds, holds, passkey }: ApprovalWin
         say(wordsOf(error))
         no(error instanceof NotShown ? 'unknown' : 'failed', wordsOf(error))
       }
+    }
+
+    async function ways(id: number, of: unknown): Promise<void> {
+      let early: WaysAnswer | null = null
+      // What they came for is approved by then, and the rest is an offer: whoever closes the window has said no only to that
+      const leaves = (): void => { if (early !== null) tell({ to: id, answer: early }) }
+      window.addEventListener('pagehide', leaves)
+      try {
+        const answer = await runWays({ root, origin, of, object, kinds, passkey, settleMs: SETTLE_MS, begun(answer) { early = answer }, wordsOf(error) { known(error); return wordsOf(error) } })
+        early = null
+        if (answer === null) no('declined', 'Nobody approved it.')
+        else tell({ to: id, answer })
+        say(answer === null ? 'Nothing was approved. You can close this window.' : 'Approved. You can close this window.')
+        window.close()
+      } finally { window.removeEventListener('pagehide', leaves) }
     }
 
     function answerAll({ times, answer, end }: NonNullable<Agreed['then']>, begin: () => void): Promise<void> {
@@ -143,16 +167,4 @@ export function startApprovalWindow({ root, kinds, holds, passkey }: ApprovalWin
 
 /** What the person can do nothing about goes to whoever serves the window. */
 const known = (error: unknown): void => { if (!(error instanceof NotShown || error instanceof PasskeyError)) console.error(error) }
-const wordsOf = (error: unknown): string => (error instanceof NotShown || error instanceof PasskeyError ? error.message : 'Something went wrong here. Nothing was approved.')
-
-/** The person's passkey, in the click that asked for it, or a new one where they have none. Null: nobody confirmed, which they may do again. */
-async function askSecret({ rpId, name }: ApprovalWindowConfig['passkey'], make: boolean, say: (text: string) => void): Promise<PasskeySecret | null> {
-  try {
-    return (make ? await createPasskey({ rp: { id: rpId, name }, user: { name, displayName: name } }, { secret: true }) : await askPasskey({ rpId }, { secret: true })).secret
-  } catch (error) {
-    if (!(error instanceof PasskeyError) || error.code === 'failed') throw error
-    say(error.code === 'unsupported' ? 'This passkey can\'t approve anything, since it gives no secret. Use one on your phone.'
-      : error.code === 'exists' ? 'This device has a passkey for this already. Use that one.' : 'Nobody confirmed. Nothing was approved.')
-    return null
-  }
-}
+const wordsOf = (error: unknown): string => (error instanceof NotShown || error instanceof PasskeyError ? error.message : 'Something went wrong here. Nothing more was approved.')

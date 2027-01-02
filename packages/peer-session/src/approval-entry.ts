@@ -7,13 +7,10 @@ import { NO_SEED, type ApprovalObject } from './approval.js'
 import type { Shown, ShownWrite } from './approval-view.js'
 import { NotShown, type ApprovalKind, type ObjectReader } from './approval-window.js'
 import { programRef } from './program-bodies.js'
-import type { PasskeyPurpose } from './passkey.js'
+import { approvalPurpose } from './approval-ways.js'
+import { namesProofs, signersWays } from './approval-signers.js'
 
-/**
- * What the key is for that approves in the log that `creator` began. Not by the log's own id: that comes out of its genesis, which names the key. A page may say another
- * creator than the log's: then a key signs that this log doesn't know. No page gets it, and nothing else is derived for this purpose (docs/APPROVALS.md).
- */
-export const approvalPurpose = (creator: string): PasskeyPurpose => ['approve', creator]
+export { approvalPurpose }
 const MAX_NAME_BYTES = 1_024
 /** How far the date of an entry may lie from this device's clock. */
 export const MAX_APPROVAL_SKEW_MS = 5 * 60_000
@@ -68,6 +65,8 @@ async function readAsked(readers: readonly EntryReader[], of: unknown, object: O
   const { commands, says, notes, expects, content, vote } = entry
   // A write for other logs too, one of another log, or with more than one key beside its author's
   if (entry.wrong !== null || entry.approved !== (dated !== undefined) || (dated !== undefined && entry.askedFrom !== dated.origin) || entry.family !== null || entry.takes !== null || entry.along.length > 1 || entry.shown.length > 0 || notes.length > 0) throw unreadable()
+  // Who is the owner takes keys that this window makes itself: a page that names one here could name its own
+  if (await namesProofs(entry.says, object)) throw new NotShown('This would change which passkeys and recovery codes count. Keys come in only where this window makes them, so nobody can be asked for it like this.')
   for (const reader of readers) {
     const shown = await reader({ log, domain, entry: { commands, says, notes, expects, content, vote }, object, now })
     if (shown !== null) return { log, creator, domain, entry, shown: { ...shown, facts: [...shown.facts, ...once(entry), ...entry.along.map(key => ['Signs along', bytesToHex(key)] as const), ...entry.signers.map(key => ['Holds a signature of', bytesToHex(key)] as const), ['Log', log]] } }
@@ -119,6 +118,7 @@ export function entryKind(readers: readonly EntryReader[], now: () => number = D
         },
       }
     },
+    ways: signersWays,
   }
 }
 

@@ -29,7 +29,7 @@ await app.askFirst(['branch main', 'source'], {   // what is guarded
   another approver in the place of one who is gone.
 
 - **`need: 2`** is for whoever doesn't want to rely on the window alone: see [two keys](#two-keys).
-- **A lost passkey** is replaced by a step of who signs, with the recovery code or the devices ([authority model](AUTHORITY_MODEL.md)). `askFirst` with the same lets the new one in.
+- **A lost passkey** is replaced in the window, with the recovery code or another passkey ([a second way in](#a-second-way-in)). `askFirst` with the same lets the new one in.
 
 ## What counts as an approval
 
@@ -112,10 +112,61 @@ Give it an **origin of its own**, with nothing else on it that others can change
 A host adds other requests as `kinds`, and what its own programs do as `readers`, a function for each kind of write. It gets the entry and returns what to show, null for a write that isn't its own, or throws `NotShown`.
 What the page says stands in a log is only its word. `checkedRows(shown, log, domain)` takes what `app.show(domain, rows)` gave the page and returns the rows, if the signers of that log vouch for them ([rows of a log](SHOWN.md)).
 
+## A second way in
+
+Whoever loses their only passkey loses what it opens. So the window makes a second passkey, or a recovery code to write down, and puts their keys into whatever says who somebody is: an account of a
+ledger, and the log's own step of who signs. One visit does all of it, with one yes. It works for every kind that has `ways`.
+
+```js
+// What they came for, then the offer. `parts`: all that one yes is for
+const { first, parts } = await openApproval({ url }).request('ways', {
+  act: 'add',
+  first: { kind: 'transaction', of: payment },
+  parts: [{ kind: 'account', creator: ledgerCreator, of: account }, { kind: 'entry', creator, of: { log, step, proofs, helpers, waitMs } }],
+})
+```
+
+| `act` | Who says it | What comes of it |
+|---|---|---|
+| `add` | a passkey that is there | a second passkey, a recovery code, or both |
+| `recover` | the code, typed into the window | a new passkey after the wait. With a passkey that they still have as well, at once. In a log all other passkeys count no more |
+| `stop` | any passkey that is there | the recovery that waits is over |
+
+- **It prompts and never blocks.** `first` is approved before the offer, and its answer comes back whatever they choose then, also if they close the window. `parts` is null for "Not now". Without `first`, a no rejects as `declined`.
+  `first` can't be a kind that signs in several steps, such as `entry`. If the passkey says that no copy of it is kept elsewhere (`synced`), the window asks more strongly.
+- **A new key has worked before anything relies on it.** The second passkey is used once after it was made, and can't be where the first one is. The code is typed in again from the paper. Both sign what lets them in.
+- **A recovery code** has 32 characters in eight groups, without any two that look alike: 128 bits by chance, and 18 that catch a mistake in writing. It is shown once and kept nowhere, and becomes keys just as a passkey does.
+- **While a recovery waits,** the window says from which date the new passkey counts, and that any of the passkeys can stop it.
+
+**For the log itself** the kind is `entry`, and `of` is what `whoSigns()` says: `{ log, step, proofs, helpers, waitMs }`, or `{ log, ask }` for `stop` (`signersWaiting()`). The answer is `{ entries, ask }`, finished and signed. Hand them in as they are, then let this device
+say its word. Two of the owner's three keys make the step at once:
+
+```js
+await service.submitEntries(log, { domain: 'authority', items: entries })
+await app.sync()
+await app.answerSigners(ask)   // after `add`. After `stop` with { no: true }, which takes a device as well
+```
+
+**A host's own kind** has `ways` beside `show`. It gets `{ act, held, made, of, origin, object, now }`, where `held` and `made` name the keys by `passkey` and `code`, each `{ id, publicKey }`. It returns `{ shown, others, waitMs, yes }`. It writes the change itself, with the keys that it
+was given. `yes({ held, made })` gets their signing seeds and returns what the page gets. **Everybody else who counts afterwards has to be in `others`,** by id: the window shows each, and can't know of one that a kind leaves out.
+
+**What a page can't do:**
+
+- **Get the code, or a key.** It hears nothing until the end, and then only what the kinds signed.
+- **Name a key of its own.** The window takes no new key from a page. One that the page says was there before stands on the screen, with a warning if this window has never seen it. An ordinary approval that changes the log's `proofs`, or says yes to one that does, is refused, whoever asks.
+- **Begin a recovery.** That takes the code, and the passkey it brings is made in front of the person. A page that is asked to hand in a recovery can still keep it back, so look at the log afterwards.
+
+**To lock it further:**
+
+- No paper: don't make a code. Then nobody gets in without a passkey.
+- A longer wait, or nobody who counts the days (`by: []`). In a log one key alone then waits for ever, and a recovery takes two keys.
+- Another person in place of the paper: `helpers` of the log or the account. A new code takes the place of the log's helpers.
+
 ## What this doesn't protect from
 
 - **Whoever serves the window can serve a false one.** It could show one thing and sign another. If you don't want to rely on one host, ask for [two keys](#two-keys). Several people
   can also agree, by a rule with `agree` about `bind` and `govern`: one proposes it, and the others say `voice(id, 'yes', { approved })`. There a passkey and a device of one account count as one.
 - **Files in Git are named by SHA-1.** Somebody who can write into a repository and make two files with one hash could show the harmless one. Nobody has done that to a chosen file, but pairs made on purpose exist.
+- **Whoever finds the code can ask for a passkey of theirs.** They have to wait, and you have to notice. An app should show a recovery that waits wherever its person is. After you stopped one, add a new code.
 - **The window knows keys by their numbers only.** When it shows a device's key, compare it with the one that device shows.
 - **A device of the owner can do all that the rule doesn't name.** Guard what matters by name.

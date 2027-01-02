@@ -73,6 +73,9 @@ jobs:
       - name: Approve in a window of its own in Chromium, Firefox and WebKit
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm test:approval-window
+      - name: A second way in, back in with it, and stopping that, in Chromium, Firefox and WebKit
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: pnpm test:approval-ways
       - name: The same from the built package
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         env:

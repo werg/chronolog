@@ -10,6 +10,8 @@ export { visible, type Shown, type ShownChange, type ShownWrite } from './approv
 export { checkedRows } from './approval-shown.js'
 export { readAuthority } from './approval-authority.js'
 export { readMerge } from './approval-merge.js'
+export type { WayAct, WayAsked, Ways, WaysAnswer, WaysAsked, WayKey, WayReader, WayShown, WaySigner } from './approval-ways.js'
+export type { SignersWayAnswer, SignersWayAsked } from './approval-signers.js'
 
 export interface ApprovalPageConfig extends Pick<ApprovalWindowConfig, 'root' | 'passkey'> {
   /** Writes of the host's own programs, before those every host can show. */

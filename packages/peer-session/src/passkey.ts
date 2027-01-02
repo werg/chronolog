@@ -53,13 +53,15 @@ export type PasskeyRegistration = CredentialJSON<{ readonly attestationObject: s
 export interface PasskeyAnswer<Answer> {
   /** For a service to check, as WebAuthn writes it in JSON. */
   readonly answer: Answer
-  /** Null where nobody asked for one (`PasskeyOptions.secret`). */
+  /** Null where nobody asked for one now (`PasskeyOptions.secret`). */
   readonly secret: PasskeySecret | null
+  /** Whether a copy is kept elsewhere, as the passkey says (WebAuthn's backup state). False also where it doesn't say: lost with its device, for all anybody knows. */
+  readonly synced: boolean
 }
 
 export interface PasskeyOptions {
-  /** Also get a secret. Without one the call rejects as `unsupported`. */
-  readonly secret?: boolean
+  /** Also get a secret. Without one the call rejects as `unsupported`. `'later'`, for `createPasskey`: only make sure that it gives one when it's asked, and ask it in a click of its own. */
+  readonly secret?: boolean | 'later'
 }
 
 type Bytes = Uint8Array<ArrayBuffer>
@@ -69,6 +71,9 @@ const utf8 = (text: string): Bytes => new TextEncoder().encode(text)
 /** Every passkey is asked for the same output; the purposes are told apart after it. */
 const PRF_INPUT = utf8('chronolog/passkey/v1')
 const IV_BYTES = 12
+
+/** The bit by which an authenticator says that the passkey is backed up now. */
+const BACKED_UP = 0x10, FLAGS_AT = 32
 
 const toBase64Url = (bytes: ArrayBuffer): string => btoa(Array.from(new Uint8Array(bytes), b => String.fromCharCode(b)).join('')).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '')
 const fromBase64Url = (text: string): Bytes => Uint8Array.from(atob(text.replace(/-/gu, '+').replace(/_/gu, '/')), c => c.charCodeAt(0))
@@ -97,7 +102,7 @@ export async function askPasskey(request: Partial<PublicKeyCredentialRequestOpti
     ...(allowCredentials === undefined ? {} : { allowCredentials: named(allowCredentials) }), ...prfOf(options),
   } as PublicKeyCredentialRequestOptions
   const credential = await prompted(() => navigator.credentials.get({ publicKey }))
-  return { answer: written(credential) as PasskeySignature, secret: options.secret === true ? await secretOf(prfAnswer(credential)?.results?.first) : null }
+  return { answer: written(credential) as PasskeySignature, secret: options.secret === true ? await secretOf(prfAnswer(credential)?.results?.first) : null, synced: syncedOf(credential) }
 }
 
 /**
@@ -113,12 +118,12 @@ export async function createPasskey(request: PublicKeyCredentialCreationOptionsJ
     challenge: challenge === undefined ? random() : fromBase64Url(challenge),
     ...(excludeCredentials === undefined ? {} : { excludeCredentials: named(excludeCredentials) }), ...prfOf(options),
   } as PublicKeyCredentialCreationOptions
-  const credential = await prompted(() => navigator.credentials.create({ publicKey })), answer = written(credential) as PasskeyRegistration
-  if (options.secret !== true) return { answer, secret: null }
-  const prf = prfAnswer(credential)
-  if (prf?.results?.first !== undefined || prf?.enabled !== true) return { answer, secret: await secretOf(prf?.results?.first) }
+  const credential = await prompted(() => navigator.credentials.create({ publicKey })), answer = written(credential) as PasskeyRegistration, synced = syncedOf(credential), prf = prfAnswer(credential)
+  if (options.secret === 'later' && prf?.enabled !== true && prf?.results?.first === undefined) throw noSecrets()
+  if (options.secret !== true) return { answer, secret: null, synced }
+  if (prf?.results?.first !== undefined || prf?.enabled !== true) return { answer, secret: await secretOf(prf?.results?.first), synced }
   const { secret } = await askPasskey({ ...(rest.rp.id === undefined ? {} : { rpId: rest.rp.id }), allowCredentials: [{ type: 'public-key', id: answer.id }] }, options)
-  return { answer, secret }
+  return { answer, secret, synced }
 }
 
 /**
@@ -147,9 +152,14 @@ export async function passkeySecret(bytes: Uint8Array<ArrayBuffer>): Promise<Pas
   }
 }
 
+const noSecrets = (): PasskeyError => new PasskeyError('unsupported', 'This passkey gives no secrets.')
+function syncedOf({ response }: PublicKeyCredential): boolean {
+  const { authenticatorData, getAuthenticatorData } = response as AuthenticatorAssertionResponse & Partial<AuthenticatorAttestationResponse>, data = authenticatorData ?? getAuthenticatorData?.call(response)
+  return data !== undefined && ((new Uint8Array(data)[FLAGS_AT] ?? 0) & BACKED_UP) !== 0
+}
 const random = (): Bytes => crypto.getRandomValues(new Uint8Array(32))
 const named = (credentials: readonly PublicKeyCredentialDescriptorJSON[]) => credentials.map(c => ({ ...c, id: fromBase64Url(c.id) }))
-const prfOf = (options: PasskeyOptions) => options.secret === true ? { extensions: { prf: { eval: { first: PRF_INPUT } } } } : {}
+const prfOf = (options: PasskeyOptions) => options.secret === true || options.secret === 'later' ? { extensions: { prf: { eval: { first: PRF_INPUT } } } } : {}
 const prfAnswer = (credential: PublicKeyCredential): Prf | undefined => (credential.getClientExtensionResults() as { prf?: Prf }).prf
 
 async function prompted(ask: () => Promise<Credential | null>): Promise<PublicKeyCredential> {
@@ -168,7 +178,7 @@ async function prompted(ask: () => Promise<Credential | null>): Promise<PublicKe
 }
 
 async function secretOf(output: BufferSource | undefined): Promise<PasskeySecret> {
-  if (output === undefined) throw new PasskeyError('unsupported', 'This passkey gives no secrets.')
+  if (output === undefined) throw noSecrets()
   const bytes = ArrayBuffer.isView(output) ? new Uint8Array(output.buffer, output.byteOffset, output.byteLength) : new Uint8Array(output)
   try { return await passkeySecret(bytes) } finally { bytes.fill(0) }
 }

@@ -1,5 +1,8 @@
 /** What the approval window shows, and how: plain elements with class names, so whoever serves the window styles them. */
 
+/** This can't be shown, so it can't be approved. The message is for the person. */
+export class NotShown extends Error {}
+
 /** One file, or one part, that would be different. */
 export interface ShownChange {
   readonly name: string
@@ -54,42 +57,118 @@ export function drawShown(root: HTMLElement, { origin, shown, settleMs, approve,
   readonly decline: () => void
   readonly failed: (error: unknown) => void
 }): { say(text: string): void; done(problem?: string): void } {
-  const status = el('p', 'approval-status'), buttons: HTMLButtonElement[] = []
-  status.setAttribute('role', 'status')
-  let over = false, busy = false, settled = false
-  const enable = (): void => { for (const b of buttons) b.disabled = over || busy || !settled }
-  const button = (text: string, className: string, run: () => void | Promise<void>): HTMLButtonElement => {
-    const node = el('button', className, text)
-    node.type = 'button'
-    node.onclick = () => {
-      busy = true
-      enable()
-      // Called in the click itself: a browser asks for a passkey only there
-      Promise.resolve(run()).catch(failed).finally(() => { busy = false; enable() })
-    }
-    buttons.push(node)
-    return node
-  }
+  const { status, button, place } = heldButtons(root, settleMs, failed)
   const all = [
     button(shown.yes, 'approval-yes', () => approve(false)),
     ...(shown.makes === true ? [button('Make a passkey for it', 'approval-make', () => approve(true))] : []),
-    button('Don\'t', 'approval-no', () => { over = true; decline() }),
+    button('Don\'t', 'approval-no', () => { place.over(); decline() }),
   ]
-  // Not before it has been there for a moment, in front
-  let timer: ReturnType<typeof setTimeout> | undefined
+  place.put([
+    asks(origin), ...shown.writes.map(drawWrite), el('div', 'approval-buttons', ...all),
+  ])
+  return { say: text => { status.textContent = text }, done: (problem = 'Approved. You can close this window.') => { place.over(); status.textContent = problem } }
+}
+
+const asks = (origin: string): HTMLElement => el('p', 'approval-from', el('strong', '', new URL(origin).host), ' asks:')
+
+/** Buttons that work only once they have been there for a moment, in front, and one at a time; and where the person is told what came of it. */
+function heldButtons(root: HTMLElement, settleMs: number, failed: (error: unknown) => void) {
+  const status = el('p', 'approval-status'), buttons: HTMLButtonElement[] = []
+  status.id = 'approval-status'
+  status.setAttribute('role', 'status')
+  let over = false, busy = false, settled = false, timer: ReturnType<typeof setTimeout> | undefined
+  const enable = (): void => { for (const b of buttons) b.disabled = over || busy || !settled }
   const settle = (): void => {
     clearTimeout(timer)
     settled = false
     if (document.visibilityState === 'visible') timer = setTimeout(() => { settled = true; enable() }, settleMs)
     enable()
   }
-  document.addEventListener('visibilitychange', settle)
-  settle()
-  root.replaceChildren(
-    el('p', 'approval-from', el('strong', '', new URL(origin).host), ' asks:'),
-    ...shown.writes.map(drawWrite), el('div', 'approval-buttons', ...all), status,
-  )
-  return { say: text => { status.textContent = text }, done: (problem = 'Approved. You can close this window.') => { over = true; enable(); status.textContent = problem } }
+  const seen = (): void => { if (status.isConnected) settle(); else document.removeEventListener('visibilitychange', seen) }
+  return {
+    status,
+    button: (text: string, className: string, run: () => void | Promise<void>): HTMLButtonElement => {
+      const node = el('button', className, text)
+      node.type = 'button'
+      node.onclick = () => {
+        busy = true
+        enable()
+        // Called in the click itself: a browser asks for a passkey only there
+        new Promise<void>(resolve => { resolve(run()) }).catch(failed).finally(() => { busy = false; enable() })
+      }
+      buttons.push(node)
+      return node
+    },
+    place: {
+      /** Put all of it there in place of what was, and take whoever reads with a keyboard or by ear to its heading. */
+      put(nodes: readonly Node[]): void {
+        root.replaceChildren(...nodes, status)
+        document.addEventListener('visibilitychange', seen)
+        settle()
+        const heading = root.querySelector('h1')
+        if (heading === null) return
+        heading.tabIndex = -1
+        heading.focus()
+      },
+      over(): void { over = true; enable() },
+    },
+  }
+}
+
+/** One step of several (`approval-ways.ts`). */
+export interface ShownStep {
+  readonly title: string
+  readonly text: readonly string[]
+  readonly warnings?: readonly string[]
+  /** Shown to be written down, in groups. */
+  readonly code?: readonly string[]
+  /** What they type, with its label. */
+  readonly field?: { readonly label: string; readonly hint: string }
+  /** The first one is also what the enter key in the field does. */
+  readonly buttons: readonly { readonly text: string; readonly className: string; readonly run: (typed: string) => void | Promise<void> }[]
+}
+
+/** Draws one step. What `run` rejects with goes to `failed`, and with a field there the person is taken back to it. */
+export function drawStep(root: HTMLElement, { origin, step, settleMs, failed }: { readonly origin: string; readonly step: ShownStep; readonly settleMs: number; readonly failed: (error: unknown) => void }): { say(text: string): void } {
+  const input = step.field === undefined ? null : el('input', 'approval-field')
+  const { status, button, place } = heldButtons(root, settleMs, error => {
+    failed(error)
+    if (input === null) return
+    input.setAttribute('aria-invalid', 'true')
+    input.focus()
+  })
+  const all = step.buttons.map(({ text, className, run }) => button(text, className, () => run(input?.value ?? '')))
+  const fields: Node[] = []
+  if (input !== null) {
+    const label = el('label', '', step.field!.label), hint = el('p', 'approval-hint', step.field!.hint)
+    label.htmlFor = input.id = 'approval-field'
+    hint.id = 'approval-hint'
+    // Nothing of it goes to a spelling service, a list of earlier entries or a password manager
+    Object.assign(input, { type: 'text', autocomplete: 'off', autocapitalize: 'characters', spellcheck: false })
+    for (const [name, value] of [['autocorrect', 'off'], ['aria-describedby', 'approval-hint approval-status'], ['translate', 'no']] as const) input.setAttribute(name, value)
+    input.oninput = () => { input.removeAttribute('aria-invalid') }
+    input.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); all[0]?.click() } }
+    fields.push(label, input, hint)
+  }
+  place.put([
+    asks(origin),
+    el('section', 'approval-step', el('h1', '', step.title), ...(step.warnings ?? []).map(text => el('p', 'approval-warning', text)), ...step.text.map(text => el('p', '', text)),
+      ...(step.code === undefined ? [] : [codeList(step.code)]), ...fields),
+    el('div', 'approval-buttons', ...all),
+  ])
+  return { say: text => { status.textContent = text } }
+}
+
+/** A code in its groups, in order. By ear each group comes letter by letter, and no translator takes it for words. */
+function codeList(groups: readonly string[]): HTMLElement {
+  const list = el('ol', 'approval-code', ...groups.map(group => {
+    const text = el('span', '', group)
+    text.setAttribute('role', 'img')
+    text.setAttribute('aria-label', [...group].join(', '))
+    return el('li', '', text)
+  }))
+  list.translate = false
+  return list
 }
 
 function drawWrite({ title, facts, words = [], warnings = [], changes = [] }: ShownWrite): HTMLElement {

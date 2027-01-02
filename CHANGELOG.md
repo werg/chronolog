@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A second way in** ([approvals](docs/APPROVALS.md#a-second-way-in)): the approval window makes a second passkey or a recovery code, gets somebody back in with it after a wait, and stops that (`request('ways', …)`, `ApprovalKind.ways`); passkeys say whether a copy is kept (`synced`). **Breaking:** an ordinary approval no longer changes a log's `proofs`.
 - **Breaking: one-shot runs always have POSIX processes, and packages' inodes always come from their paths.**
   `processes`, `packageInodes` and `pathInodes` are gone. Runs that use `chronolog_proc.spawn` are proved, under the
   runtime's own bounds on nesting, and so are runs that list `/` or look at `/proc` itself. Proofs and run names have
