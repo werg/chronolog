@@ -539,6 +539,7 @@ function givenJson({ of, root, by, rows, zk }: Given): JsonValue {
         mark: bytesToHex(zk.mark),
         scope: bytesToHex(zk.scope),
         cohortsMask: String(zk.cohortsMask),
+        forbiddenCohortsMask: String(zk.forbiddenCohortsMask),
         validAtMinute: zk.validAtMinute,
         secretBeforeMinute: zk.secretBeforeMinute,
         memberSinceMaxMinute: zk.memberSinceMaxMinute,

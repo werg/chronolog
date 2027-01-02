@@ -1,5 +1,5 @@
 //! What JavaScript calls: a statement as bytes in, a proof or a yes out. All numbers little-endian.
-//! statement: kind (0 seat, 1 message, 2 total, 3 seat with a lasting mark, 4 map-message, 5 balance) | depth | private (a seat: 0) | root 32 | mark 32 | context 32 | cohorts 8 | at 4 | before 4 | member 4 | least 12 | kind 4 | to 4 | purpose 32
+//! statement: kind (0 seat, 1 message, 2 total, 3 seat with a lasting mark, 4 map-message, 5 balance) | depth | private (a seat: 0) | root 32 | mark 32 | context 32 | cohorts 8 | forbidden 8 | at 4 | before 4 | member 4 | least 12 | kind 4 | to 4 | purpose 32
 //! to prove (0..=3): statement | held 32 | for each place: record 64 | number 8 | salt 32 if private | beside 32 × depth
 //!                   for a seat then: digest of its half shown by name 32 | the other half of its commitment 32 (`Secret::other`)
 //! to prove (4, MapMessage): statement | row_salt 32 | head_record 64 | head_salt 32 | row_count 1 | row_real_depth 1 | row_dirs 1 | row_beside 32×4 | id_place 32 | out_real_depth 1 | out_dirs 8 | out_beside 32×depth
@@ -9,7 +9,7 @@ use crate::circuit::{MapOpened, MapSecret, Opened, Secret};
 use crate::plan::{Public, ROW_MAP_DEPTH, Shape};
 use std::cell::RefCell;
 
-pub const STATEMENT: usize = 3 + 96 + 8 + 12 + 12 + 8 + 32;
+pub const STATEMENT: usize = 3 + 96 + 8 + 8 + 12 + 12 + 8 + 32;
 struct In<'a>(&'a [u8]);
 impl In<'_> {
     fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
@@ -34,7 +34,7 @@ fn statement(i: &mut In) -> Option<(Shape, Public)> {
         _ => return None,
     };
     let public = Public {
-        root: i.take()?, mark: i.take()?, context: i.take()?, cohorts: i.take().map(u64::from_le_bytes)?, at: i.u32()?, before: i.u32()?, member: i.u32()?,
+        root: i.take()?, mark: i.take()?, context: i.take()?, cohorts: i.u64()?, forbidden: i.u64()?, at: i.u32()?, before: i.u32()?, member: i.u32()?,
         least: { let mut b = [0; 16]; b[..12].copy_from_slice(&i.take::<12>()?); u128::from_le_bytes(b) },
         kind: i.u32()?, to: i.u32()?, purpose: i.take()?,
     };
@@ -137,6 +137,7 @@ pub fn shown_sample(kind: u32, depth: usize, private: u32) -> usize {
     let mut b = vec![kind as u8, depth as u8, shape.private() as u8];
     for d in [p.root, p.mark, p.context] { b.extend(d); }
     b.extend(p.cohorts.to_le_bytes());
+    b.extend(p.forbidden.to_le_bytes());
     for n in [p.at, p.before, p.member] { b.extend(n.to_le_bytes()); }
     b.extend(&p.least.to_le_bytes()[..12]);
     for n in [p.kind, p.to] { b.extend(n.to_le_bytes()); }

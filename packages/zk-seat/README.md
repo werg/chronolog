@@ -16,9 +16,9 @@ Runs in Node.js, browsers, and edge workers (such as Cloudflare Workers) over on
 
 ### Proving and verifying
 
-- `proveSeat(input, runtime?)` — generates a `ZkSeatProofBundle` proving seat membership, cohort eligibility, validity minute window, and unlinkable pseudonym `mark` for either `'changing'` or `'lasting'` mode.
+- `proveSeat(input, runtime?)` — generates a `ZkSeatProofBundle` proving seat membership, AND-required cohort eligibility, forbidden-cohort exclusion, validity minute window (enforced whenever any required cohort is timed), and unlinkable pseudonym `mark` for either `'changing'` or `'lasting'` mode.
 - `verifySeatProof(statementInput, proof, runtime?)` — verifies a Plonky3 BLAKE3 STARK proof against a checker-constructed `SeatStatementInput`.
-- `encodeSeatStatement(input)` — encodes the canonical 171-byte (`STATEMENT_BYTES`) public statement (`NOT_ASKED = 0xffff_ffff` for omitted optional minute bounds).
+- `encodeSeatStatement(input)` — encodes the canonical 179-byte (`STATEMENT_BYTES`) public statement (`cohortsMask` must be non-zero and disjoint from `forbiddenCohortsMask`, which defaults to `0n`; `NOT_ASKED = 0xffff_ffff` for omitted optional minute bounds).
 
 ### Witness, scope, purpose and UUIDv8 helpers
 

@@ -95,6 +95,7 @@ const shownOf = (shown: readonly Given[] | undefined): CborValue | undefined => 
     mark: s.zk.mark,
     scope: s.zk.scope,
     cohortsMask: s.zk.cohortsMask,
+    forbiddenCohortsMask: s.zk.forbiddenCohortsMask,
     validAtMinute: BigInt(s.zk.validAtMinute),
     secretBeforeMinute: BigInt(s.zk.secretBeforeMinute),
     memberSinceMaxMinute: BigInt(s.zk.memberSinceMaxMinute),

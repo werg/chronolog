@@ -13,7 +13,7 @@ import { memberLasting, memberTag } from '@chronolog/crypto'
 import { extractPrivatePathSalt, scopeOf, Tree } from '@chronolog/state-tree'
 import { extractAnchorSalt, extractMapMessageWitness, extractMapPathWitness, extractRecordListWitness, extractSeatsListWitness, seatsMerkleSummary, type MapMessageWitness, type MapPathWitness, type RecordListWitness, type SeatsListWitness } from '@chronolog/state-tree/witnesses'
 
-export const STATEMENT_BYTES = 171
+export const STATEMENT_BYTES = 179
 export const NOT_ASKED = 0xffff_ffff
 /** Fixed inner row-map depth for `Shape::MapMessage` (`rust/zk-seat/src/plan.rs::ROW_MAP_DEPTH`). */
 export const ROW_MAP_DEPTH = 4
@@ -32,6 +32,7 @@ export interface DecodedZkStatement {
   readonly mark: Uint8Array
   readonly scope: Uint8Array
   readonly cohortsMask: bigint
+  readonly forbiddenCohortsMask: bigint
   readonly validAtMinute: number
   readonly secretBeforeMinute: number
   readonly memberSinceMaxMinute: number
@@ -58,7 +59,7 @@ function readU96le(bytes: Uint8Array, offset: number): bigint {
   return out
 }
 
-/** Decode a 171-byte `zk-seat.wasm` statement buffer into structured fields. */
+/** Decode a 179-byte `zk-seat.wasm` statement buffer into structured fields. */
 export function decodeZkStatement(statement: Uint8Array): DecodedZkStatement {
   if (statement.length !== STATEMENT_BYTES) throw new Error(`ZK_SHOWN: statement must be ${STATEMENT_BYTES} bytes`)
   const shapeCode = statement[0]!
@@ -74,6 +75,8 @@ export function decodeZkStatement(statement: Uint8Array): DecodedZkStatement {
   const priv = statement[2]!
   const maxDepth = shape === 'seat' || shape === 'lasting' ? 32 : shape === 'message' || shape === 'total' ? 48 : shape === 'map_message' ? 52 : 55
   if (depth < 1 || depth > maxDepth || (priv !== 0 && priv !== 1)) throw new Error('ZK_SHOWN: invalid header')
+  if ((shape === 'seat' || shape === 'lasting') && priv !== 0) throw new Error('ZK_SHOWN: seat statement must be public')
+  if ((shape === 'message' || shape === 'map_message' || shape === 'balance') && priv !== 1) throw new Error('ZK_SHOWN: private statement must set priv=1')
   const view = new DataView(statement.buffer, statement.byteOffset, statement.byteLength)
   return {
     shape,
@@ -83,13 +86,14 @@ export function decodeZkStatement(statement: Uint8Array): DecodedZkStatement {
     mark: statement.slice(35, 67),
     scope: statement.slice(67, 99),
     cohortsMask: view.getBigUint64(99, true),
-    validAtMinute: view.getUint32(107, true),
-    secretBeforeMinute: view.getUint32(111, true),
-    memberSinceMaxMinute: view.getUint32(115, true),
-    least: readU96le(statement, 119),
-    msgKind: view.getUint32(131, true),
-    to: view.getUint32(135, true),
-    purpose: statement.slice(139, 171),
+    forbiddenCohortsMask: view.getBigUint64(107, true),
+    validAtMinute: view.getUint32(115, true),
+    secretBeforeMinute: view.getUint32(119, true),
+    memberSinceMaxMinute: view.getUint32(123, true),
+    least: readU96le(statement, 127),
+    msgKind: view.getUint32(139, true),
+    to: view.getUint32(143, true),
+    purpose: statement.slice(147, 179),
   }
 }
 
@@ -150,17 +154,18 @@ export interface MessageStatementInput {
   readonly purpose: Uint8Array
 }
 
-/** Encode a 171-byte `Message` (`kind=1, private=1`) statement matching `rust/zk-seat/src/plan.rs`. */
+/** Encode a 179-byte `Message` (`kind=1, private=1`) statement matching `rust/zk-seat/src/plan.rs`. */
 export function encodeMessageStatement(input: MessageStatementInput): Uint8Array {
   if (input.listRoot.length !== 32 || input.mark.length !== 32 || input.context.length !== 32 || input.purpose.length !== 32) {
     throw new Error('ZK_SHOWN: 32-byte digest required')
   }
-  if (input.depth < 1 || input.depth > 48) throw new Error('ZK_SHOWN: depth must be 1..48')
+  if (!Number.isInteger(input.depth) || input.depth < 1 || input.depth > 48) throw new Error('ZK_SHOWN: depth must be 1..48')
   return concatBytes(
     new Uint8Array([1, input.depth, 1]),
     input.listRoot,
     input.mark,
     input.context,
+    u64le(0n),
     u64le(0n),
     u32le(input.validAtMinute),
     u32le(0),
@@ -181,16 +186,17 @@ export interface TotalStatementInput {
   readonly purpose: Uint8Array
 }
 
-/** Encode a 171-byte `Total` (`kind=2`) statement matching `rust/zk-seat/src/plan.rs`. */
+/** Encode a 179-byte `Total` (`kind=2`) statement matching `rust/zk-seat/src/plan.rs`. */
 export function encodeTotalStatement(input: TotalStatementInput): Uint8Array {
   if (input.listRoot.length !== 32 || input.purpose.length !== 32) throw new Error('ZK_SHOWN: 32-byte digest required')
-  if (input.depth < 1 || input.depth > 48) throw new Error('ZK_SHOWN: depth must be 1..48')
+  if (!Number.isInteger(input.depth) || input.depth < 1 || input.depth > 48) throw new Error('ZK_SHOWN: depth must be 1..48')
   if (input.leastTotal <= 0n) throw new Error('ZK_SHOWN: leastTotal must be > 0')
   return concatBytes(
     new Uint8Array([2, input.depth, input.isPrivate ? 1 : 0]),
     input.listRoot,
     new Uint8Array(32),
     new Uint8Array(32),
+    u64le(0n),
     u64le(0n),
     u32le(input.sinceMinute),
     u32le(0),
@@ -228,8 +234,11 @@ function u32le(n: number): Uint8Array {
 }
 
 function u64le(n: bigint | number): Uint8Array {
+  if (typeof n === 'number' && !Number.isSafeInteger(n)) throw new Error(`ZK_SHOWN: u64 value out of range: ${n}`)
+  const v = typeof n === 'bigint' ? n : BigInt(n)
+  if (v < 0n || v > 0xffff_ffff_ffff_ffffn) throw new Error(`ZK_SHOWN: u64 value out of range: ${n}`)
   const b = new Uint8Array(8)
-  new DataView(b.buffer).setBigUint64(0, typeof n === 'bigint' ? n : BigInt(n), true)
+  new DataView(b.buffer).setBigUint64(0, v, true)
   return b
 }
 
@@ -285,6 +294,7 @@ export interface SeatStatementInput {
   readonly mark: Uint8Array
   readonly scope: Uint8Array
   readonly cohortsMask: bigint
+  readonly forbiddenCohortsMask?: bigint
   readonly validAtMinute: number
   readonly secretBeforeMinute?: number
   readonly memberSinceMaxMinute?: number
@@ -296,14 +306,20 @@ export function encodeSeatStatement(input: SeatStatementInput): Uint8Array {
   if (input.mark.length !== 32) throw new Error('ZK_SEAT: mark must be 32 bytes')
   if (input.scope.length !== 32) throw new Error('ZK_SEAT: scope must be 32 bytes')
   if (input.purpose.length !== 32) throw new Error('ZK_SEAT: purpose must be 32 bytes')
-  if (input.depth < 1 || input.depth > 32) throw new Error('ZK_SEAT: depth must be 1..32')
+  if (!Number.isInteger(input.depth) || input.depth < 1 || input.depth > 32) throw new Error('ZK_SEAT: depth must be 1..32')
+  const cohortsBytes = u64le(input.cohortsMask)
+  const forbidden = input.forbiddenCohortsMask ?? 0n
+  const forbiddenBytes = u64le(forbidden)
+  if (input.cohortsMask === 0n) throw new Error('ZK_SEAT: cohortsMask must be non-zero')
+  if ((input.cohortsMask & forbidden) !== 0n) throw new Error('ZK_SEAT: cohortsMask and forbiddenCohortsMask must not overlap')
   const kind = input.mode === 'lasting' ? 3 : 0
   return concatBytes(
     new Uint8Array([kind, input.depth, 0]),
     input.seatsRoot,
     input.mark,
     input.scope,
-    u64le(input.cohortsMask),
+    cohortsBytes,
+    forbiddenBytes,
     u32le(input.validAtMinute),
     u32le(input.secretBeforeMinute ?? NOT_ASKED),
     u32le(input.memberSinceMaxMinute ?? NOT_ASKED),
@@ -323,6 +339,7 @@ export interface ProveSeatInput {
   readonly lastingSecret: Uint8Array
   readonly scope: Uint8Array
   readonly cohortsMask: bigint
+  readonly forbiddenCohortsMask?: bigint
   readonly validAtMinute: number
   readonly secretBeforeMinute?: number
   readonly memberSinceMaxMinute?: number
@@ -336,6 +353,7 @@ export interface ZkSeatProofBundle {
   readonly mark: Uint8Array
   readonly scope: Uint8Array
   readonly cohortsMask: bigint
+  readonly forbiddenCohortsMask: bigint
   readonly validAtMinute: number
   readonly secretBeforeMinute: number
   readonly memberSinceMaxMinute: number
@@ -514,11 +532,19 @@ export async function loadZkSeat(source?: WebAssembly.Module | Uint8Array | Arra
 
 /** Generate a Plonky3 BLAKE3 STARK proof of seat membership and unlinkable mark. */
 export async function proveSeat(input: ProveSeatInput, runtime?: ZkSeatRuntime): Promise<ZkSeatProofBundle> {
+  if (!Number.isInteger(input.seat) || input.seat < 0 || input.seat > 0xffff_ffff) {
+    throw new Error(`ZK_SEAT: seat index out of range: ${input.seat}`)
+  }
+  if (input.changingSecret.length !== 32 || input.lastingSecret.length !== 32) {
+    throw new Error('ZK_SEAT: changingSecret and lastingSecret must be 32 bytes')
+  }
   const zk = runtime ?? await loadZkSeat()
   const held = input.mode === 'lasting' ? input.lastingSecret : input.changingSecret
   const other = input.mode === 'lasting' ? input.changingSecret : memberLasting(input.lastingSecret)
   const mark = memberTag(held, input.scope, input.seat)
   const unnamedBytes = input.unnamed instanceof Uint8Array ? input.unnamed : encodeUnnamed(input.unnamed)
+  if (unnamedBytes.length !== 64) throw new Error('ZK_SEAT: unnamed seat record must be 64 bytes')
+  const forbiddenCohortsMask = input.forbiddenCohortsMask ?? 0n
   const secretBeforeMinute = input.secretBeforeMinute ?? NOT_ASKED
   const memberSinceMaxMinute = input.memberSinceMaxMinute ?? NOT_ASKED
 
@@ -529,6 +555,7 @@ export async function proveSeat(input: ProveSeatInput, runtime?: ZkSeatRuntime):
     mark,
     scope: input.scope,
     cohortsMask: input.cohortsMask,
+    forbiddenCohortsMask,
     validAtMinute: input.validAtMinute,
     secretBeforeMinute,
     memberSinceMaxMinute,
@@ -552,6 +579,7 @@ export async function proveSeat(input: ProveSeatInput, runtime?: ZkSeatRuntime):
     mark,
     scope: input.scope,
     cohortsMask: input.cohortsMask,
+    forbiddenCohortsMask,
     validAtMinute: input.validAtMinute,
     secretBeforeMinute,
     memberSinceMaxMinute,
@@ -566,12 +594,16 @@ export async function verifySeatProof(
   proof: Uint8Array,
   runtime?: ZkSeatRuntime,
 ): Promise<boolean> {
+  const forbidden = statementInput.forbiddenCohortsMask ?? 0n
+  if (statementInput.cohortsMask <= 0n || statementInput.cohortsMask > 0xffff_ffff_ffff_ffffn) return false
+  if (forbidden < 0n || forbidden > 0xffff_ffff_ffff_ffffn) return false
+  if ((statementInput.cohortsMask & forbidden) !== 0n) return false
   const zk = runtime ?? await loadZkSeat()
   const statement = encodeSeatStatement(statementInput)
   return zk.checkRaw(statement, proof)
 }
 
-/** Verify any raw 171-byte Plonky3 BLAKE3 STARK statement (`Seat`, `Message`, `Total`, `Lasting`). */
+/** Verify any raw 179-byte Plonky3 BLAKE3 STARK statement (`Seat`, `Message`, `Total`, `Lasting`, `MapMessage`, `Balance`). */
 export async function verifyZkStatement(
   statement: Uint8Array,
   proof: Uint8Array,
@@ -769,17 +801,18 @@ export interface MapMessageStatementInput {
   readonly purpose: Uint8Array
 }
 
-/** Encode a 171-byte `Shape::MapMessage` (`kind=4, private=1`) statement matching `rust/zk-seat/src/ffi.rs`. */
+/** Encode a 179-byte `Shape::MapMessage` (`kind=4, private=1`) statement matching `rust/zk-seat/src/ffi.rs`. */
 export function encodeMapMessageStatement(input: MapMessageStatementInput): Uint8Array {
   if (input.mapRoot.length !== 32 || input.mark.length !== 32 || input.context.length !== 32 || input.purpose.length !== 32) {
     throw new Error('ZK_SHOWN: 32-byte digest required')
   }
-  if (input.depth < 1 || input.depth > 52) throw new Error('ZK_SHOWN: MapMessage depth must be 1..52')
+  if (!Number.isInteger(input.depth) || input.depth < 1 || input.depth > 52) throw new Error('ZK_SHOWN: MapMessage depth must be 1..52')
   return concatBytes(
     new Uint8Array([4, input.depth, 1]),
     input.mapRoot,
     input.mark,
     input.context,
+    u64le(0n),
     u64le(0n),
     u32le(input.validAtMinute),
     u32le(0),
@@ -887,18 +920,19 @@ export interface BalanceStatementInput {
   readonly purpose: Uint8Array
 }
 
-/** Encode a 171-byte `Shape::Balance` (`kind=5, private=1`) statement matching `rust/zk-seat/src/ffi.rs`. */
+/** Encode a 179-byte `Shape::Balance` (`kind=5, private=1`) statement matching `rust/zk-seat/src/ffi.rs`. */
 export function encodeBalanceStatement(input: BalanceStatementInput): Uint8Array {
   if (input.mapRoot.length !== 32 || input.purpose.length !== 32) {
     throw new Error('ZK_SHOWN: 32-byte digest required')
   }
-  if (input.depth < 1 || input.depth > 55) throw new Error('ZK_SHOWN: Balance depth must be 1..55')
+  if (!Number.isInteger(input.depth) || input.depth < 1 || input.depth > 55) throw new Error('ZK_SHOWN: Balance depth must be 1..55')
   if (input.leastBalance <= 0n) throw new Error('ZK_SHOWN: leastBalance must be > 0')
   return concatBytes(
     new Uint8Array([5, input.depth, 1]),
     input.mapRoot,
     new Uint8Array(32),
     new Uint8Array(32),
+    u64le(0n),
     u64le(0n),
     u32le(0),
     u32le(0),

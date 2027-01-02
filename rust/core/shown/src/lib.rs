@@ -38,7 +38,7 @@ pub struct SelfContext<'s> {
 const MAX_AHEAD_MS: u64 = 5 * 60_000;
 /// How long before the entry a statement about a time may have been so.
 const MAX_ZK_LAG_MS: u64 = 10 * 60_000;
-const ZK_STATEMENT_BYTES: usize = 171;
+const ZK_STATEMENT_BYTES: usize = 179;
 
 pub const MAX_ROWS: usize = 64;
 const KEY: usize = 1952;
@@ -116,6 +116,7 @@ pub struct GivenZk {
     pub mark: Id,
     pub scope: Id,
     pub cohorts_mask: u64,
+    pub forbidden_cohorts_mask: u64,
     /// When what it says was so, in minutes since 1970.
     pub valid_at_minute: u32,
     /// Of a seat: its secret counts since before this minute. `u32::MAX` where that was not asked, and 0 in all other shapes.
@@ -340,6 +341,9 @@ fn read_zk(
     if taker.is_some() && from.is_none() {
         return Err(Refused::Source.into());
     }
+    if zk.statement.len() != ZK_STATEMENT_BYTES {
+        return Err(Refused::Form.into());
+    }
     let shape = zk.statement[0];
     let depth = zk.statement[1];
     let priv_flag = zk.statement[2];
@@ -364,7 +368,7 @@ fn read_zk(
     if taker.is_some() && (matches!(shape, 2 | 5) || mark == [0; 32]) {
         return Err(Refused::Form.into());
     }
-    let valid_at_minute = number(107, 4) as u32;
+    let valid_at_minute = number(115, 4) as u32;
     let old = |at| u64::from(valid_at_minute) * 60_000 + MAX_ZK_LAG_MS < at;
     if !matches!(shape, 2 | 5) && at.is_some_and(old) {
         return Err(Refused::Old.into());
@@ -455,13 +459,14 @@ fn read_zk(
             mark,
             scope,
             cohorts_mask: number(99, 8) as u64,
+            forbidden_cohorts_mask: number(107, 8) as u64,
             valid_at_minute,
-            secret_before_minute: number(111, 4) as u32,
-            member_since_max_minute: number(115, 4) as u32,
-            least: number(119, 12),
-            msg_kind: number(131, 4) as u32,
-            to: number(135, 4) as u32,
-            purpose: zk.statement[139..171].try_into().map_err(|_| Refused::Form)?,
+            secret_before_minute: number(119, 4) as u32,
+            member_since_max_minute: number(123, 4) as u32,
+            least: number(127, 12),
+            msg_kind: number(139, 4) as u32,
+            to: number(143, 4) as u32,
+            purpose: zk.statement[147..179].try_into().map_err(|_| Refused::Form)?,
             taken: taker.map(|t| t.raw.into()),
         },
         zk_takes,
@@ -1150,7 +1155,7 @@ mod cross_domain_tests {
         stmt[1] = 8; // depth = 8
         stmt[2] = 1; // private
         stmt[3..35].copy_from_slice(&map_root);
-        stmt[119] = 1; // least = 1
+        stmt[127] = 1; // least = 1
 
         let anchor_cbor = list(alloc::vec![text("out"), text("recv")]);
         let zk_proof = list(alloc::vec![

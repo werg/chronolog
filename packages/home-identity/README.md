@@ -21,7 +21,7 @@ External consumers import it directly via `@chronolog/peer-session/home-identity
   - A change writes its one seat into the tree and signs one log entry. `latestPoint` signs when somebody asks for it. A revoked account keeps its empty seat and can't be admitted again.
   - Proofs & witnesses: `openNamedRight`, `exportPublicSeatsBundle`, `openZkSeatWitness`, `getMember`, `findMemberByAccount`.
 - `exportPublicSeatsBundle` gives a `PublicSeatsBundle`: the signed point and every seat, without account or device ids. It is the same for everybody, and a device takes its witness from it (`openZkSeatWitnessFromPublicSeats`, or `publicSeatsBundle` of `mintZkFacetCredential`), so fetching it tells nobody which seat is asking.
-- Standalone verification & witness helpers: `verifyRollLogEntry`, `verifyRollLog`, `verifyRollPoint`, `verifyNamedRight`, `openZkSeatWitnessFromPublicSeats`, `memberUnnamedSeat`, `audienceCohortMask`.
+- Standalone verification & witness helpers: `verifyRollLogEntry`, `verifyRollLog`, `verifyRollPoint`, `verifyNamedRight`, `openZkSeatWitnessFromPublicSeats`, `memberUnnamedSeat`, `audienceCohortMask`, `audienceForbiddenCohortMask`.
 - Built-in cohorts and audiences: `COHORT_VERIFIED_HUMAN`, `COHORT_CURRENT_MEMBER`, `COHORT_STANDING`, `COHORT_AGENT`; `AUDIENCE_ADMITTED`, `AUDIENCE_CURRENT_MEMBER`, `AUDIENCE_STANDING`; `MINUTE`, `NO_END`.
 
 ### Faceted Home identity & device delegation (`home-facets.ts`)

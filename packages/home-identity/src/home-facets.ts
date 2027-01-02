@@ -39,6 +39,7 @@ import {
 import {
   AUDIENCE_CURRENT_MEMBER,
   audienceCohortMask,
+  audienceForbiddenCohortMask,
   openZkSeatWitnessFromPublicSeats,
   type PublicSeatsBundle,
   type RollPoint,
@@ -775,6 +776,7 @@ export class HomeIdentity {
         lastingSecret: params.secrets.lastingSecret,
         scope,
         cohortsMask: audienceCohortMask(audience),
+        forbiddenCohortsMask: audienceForbiddenCohortMask(audience),
         validAtMinute,
         secretBeforeMinute: NOT_ASKED,
         memberSinceMaxMinute: NOT_ASKED,
@@ -902,6 +904,7 @@ export class HomeIdentity {
         lastingSecret: params.rotatedSecrets.lastingSecret,
         scope,
         cohortsMask: audienceCohortMask(audience),
+        forbiddenCohortsMask: audienceForbiddenCohortMask(audience),
         validAtMinute,
         secretBeforeMinute: NOT_ASKED,
         memberSinceMaxMinute: NOT_ASKED,

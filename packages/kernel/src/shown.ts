@@ -51,7 +51,7 @@ export const isZkShownProof = (v: unknown): v is ZkShownProof =>
   && v.length === 7
   && v[0] === 'zk'
   && typeof v[1] === 'string' && v[1].length > 0 && v[1].length <= 128
-  && v[2] instanceof Uint8Array && v[2].length === 171
+  && v[2] instanceof Uint8Array && v[2].length === 179
   && v[3] instanceof Uint8Array && v[3].length > 0
   && isPath(v[4])
   && v[5] instanceof Uint8Array && v[5].length > 0
@@ -142,6 +142,7 @@ export interface GivenZk {
   readonly mark: Uint8Array
   readonly scope: Uint8Array
   readonly cohortsMask: bigint
+  readonly forbiddenCohortsMask: bigint
   readonly validAtMinute: number
   /** Of a seat: its secret counts since before the first minute, and its member has been one since the second or longer. `0xffff_ffff` where that was not asked, and 0 in all other shapes. */
   readonly secretBeforeMinute: number

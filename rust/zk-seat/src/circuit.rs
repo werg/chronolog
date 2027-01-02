@@ -23,7 +23,8 @@ const SEAT_LO: usize = OTHER + 16; // low 16 bits of the seat number accumulated
 const SEAT_HI: usize = SEAT_LO + 1; // high 16 bits of the seat number accumulated from path turns
 const NOTE: usize = SEAT_HI + 1; // words of a record that the check needs: an end or a date, "since", and "member since"
 const TIMED: usize = NOTE + 6; // whether a cohort with an end is counted
-const INVERSE: usize = TIMED + 1; // of the number of cohorts that fit (or row_count in MapMessage)
+const ENDING_ACTIVE: usize = TIMED + 1; // 64 bits: ending[i] * TIMED, held across rows
+const INVERSE: usize = ENDING_ACTIVE + 64; // of the number of cohorts that fit (or row_count in MapMessage)
 const BORROW: usize = INVERSE + 1;
 const CARRY: usize = BORROW + 3; // 5 carries of 3 bits
 const FIT: usize = CARRY + 15; // cohorts that fit, counted so far
@@ -32,6 +33,18 @@ const MAP_SKIP: usize = SUM + 7; // 1 bit: 0 = active MAP_INNER hash, 1 = padded
 const CARRY_HASH: usize = MAP_SKIP + 1; // 16 limbs: running digest carried across padded MAP_INNER steps
 const ROW_COUNT: usize = CARRY_HASH + 16; // 4 bits: field count (1..=15) of an outbox row map (`MapMessage`)
 pub const WIDTH: usize = ROW_COUNT + 4;
+
+#[cfg(feature = "trial")]
+pub mod cols {
+    pub const M: usize = super::M;
+    pub const MB: usize = super::MB;
+    pub const NOTE: usize = super::NOTE;
+    pub const TIMED: usize = super::TIMED;
+    pub const ENDING_ACTIVE: usize = super::ENDING_ACTIVE;
+    pub const INVERSE: usize = super::INVERSE;
+    pub const BORROW: usize = super::BORROW;
+    pub const FIT: usize = super::FIT;
+}
 
 const fn r0(s: usize, i: usize) -> usize { s * ST + 2 * i }
 const fn r1(s: usize, i: usize) -> usize { s * ST + 8 + 32 * i }
@@ -284,6 +297,8 @@ impl<AB: AirBuilder> Air<AB> for ShownAir<AB::F> where AB::F: Field {
         // Words the check needs stand still from the first row to the last.
         for c in NOTE..FIT { b.when_transition().assert_eq(n[c], l[c]); }
         b.assert_bool(l[TIMED]);
+        b.assert_bools(bits(&l, ENDING_ACTIVE));
+        b.assert_bools(bits(&l, ENDING_ACTIVE + 32));
         for c in BORROW..FIT { b.assert_bool(l[c]); }
         for k in 0..2 {
             b.when(sel(Sel::Seat)).assert_eq(l[NOTE + k], word(12, k));
@@ -326,11 +341,36 @@ impl<AB: AirBuilder> Air<AB> for ShownAir<AB::F> where AB::F: Field {
         }
 
         // Cohorts: the bits of words 8 to 11 come by on rows 7, 5, 3 and 6 (the cycles of the word permutation).
-        let common = |from: usize, half: usize| -> AB::Expr {
-            (0..32).map(|i| l[from + i].into() * pv[at::COHORTS + 32 * half + i].clone()).sum()
+        // Forbidden cohorts (e.g. COHORT_AGENT) are rejected unconditionally in both untimed `cohorts` and timed `ending`,
+        // regardless of `TIMED`. Required cohorts use AND semantics (`FIT == sum(required_cohorts)`), where a timed bit
+        // counts only if `TIMED == 1` (forcing the `note >= at` expiry check).
+        let masked_sum = |from: usize, base: usize| -> AB::Expr {
+            (0..32).map(|i| l[from + i].into() * pv[base + i].clone()).sum()
         };
-        let more = sel(Sel::Seat7) * common(MB + 32, 0) + sel(Sel::Seat5) * common(MB, 1)
-            + sel(Sel::Seat3) * (common(MB, 0) * l[TIMED].into()) + sel(Sel::Seat6) * (common(MB, 1) * l[TIMED].into());
+        b.when(sel(Sel::Seat7)).assert_zero(masked_sum(MB + 32, at::FORBIDDEN));
+        b.when(sel(Sel::Seat5)).assert_zero(masked_sum(MB, at::FORBIDDEN + 32));
+        b.when(sel(Sel::Seat3)).assert_zero(masked_sum(MB, at::FORBIDDEN));
+        b.when(sel(Sel::Seat6)).assert_zero(masked_sum(MB, at::FORBIDDEN + 32));
+        {
+            let mut t3 = b.when(sel(Sel::Seat3));
+            for i in 0..32 {
+                t3.assert_eq(l[ENDING_ACTIVE + i], l[MB + i].into() * l[TIMED].into());
+            }
+        }
+        {
+            let mut t6 = b.when(sel(Sel::Seat6));
+            for i in 0..32 {
+                t6.assert_eq(l[ENDING_ACTIVE + 32 + i], l[MB + i].into() * l[TIMED].into());
+            }
+        }
+        let active_or = |from: usize, half: usize| -> AB::Expr {
+            (0..32).map(|i| {
+                let c: AB::Expr = l[from + i].into();
+                let e: AB::Expr = l[ENDING_ACTIVE + 32 * half + i].into();
+                (c.clone() + e.clone() - c * e) * pv[at::COHORTS + 32 * half + i].clone()
+            }).sum()
+        };
+        let more = sel(Sel::Seat7) * active_or(MB + 32, 0) + sel(Sel::Seat5) * active_or(MB, 1);
         b.when_first_row().assert_zero(l[FIT]);
         b.when_transition().assert_eq(n[FIT], l[FIT].into() + more);
 
@@ -373,7 +413,11 @@ impl<AB: AirBuilder> Air<AB> for ShownAir<AB::F> where AB::F: Field {
             }
         } else {
             let seat = self.shape.seat();
-            if seat { t.assert_one(l[FIT].into() * l[INVERSE].into()); }
+            if seat {
+                let required_count: AB::Expr = (0..64).map(|i| pv[at::COHORTS + i].clone()).sum();
+                t.assert_one(l[FIT].into() * l[INVERSE].into());
+                t.assert_eq(l[FIT], required_count);
+            }
             if self.shape.map_message() { t.assert_one(row_count_expr * l[INVERSE].into()); }
             // the end, if one is needed, or the date, is at least `at`: note = at + word 3
             let (c0, c1): (AB::Expr, AB::Expr) = (l[BORROW].into(), l[BORROW + 1].into());
@@ -479,7 +523,7 @@ pub fn trace_in<F: PrimeField64>(steps: usize, shape: Shape, public: &Public, se
     let field = |r: &[u8; 64], w: usize| u32::from_le_bytes(r[4 * w..4 * w + 4].try_into().unwrap());
     let wide = |r: &[u8; 64], w: usize| field(r, w) as i128 | (field(r, w + 1) as i128) << 32 | (field(r, w + 2) as i128) << 64;
     let limb = |x: i128, i: usize| ((x >> (16 * i)) & 0xffff) as i64;
-    let (mut note, mut timed, mut fits) = ([0u32; 3], false, 0u32);
+    let (mut note, mut timed, mut ending_active, mut fits) = ([0u32; 3], false, 0u64, 0u32);
     let mut sums = [0i64; 7];
     let mut check = [0u32; 16];
     let mut borrow = [false; 3];
@@ -489,11 +533,12 @@ pub fn trace_in<F: PrimeField64>(steps: usize, shape: Shape, public: &Public, se
     match shape {
         Shape::Seat { .. } | Shape::Lasting { .. } => {
             let r = &secret.places[0].record;
-            let cohorts = |w: usize| (field(r, w) as u64 | (field(r, w + 1) as u64) << 32) & public.cohorts;
+            let mask = |w: usize| field(r, w) as u64 | ((field(r, w + 1) as u64) << 32);
+            let (seat_cohorts, seat_ending) = (mask(8), mask(10));
             note = [field(r, 12), field(r, 13), field(r, 14)];
-            fits = cohorts(8).count_ones();
-            timed = fits == 0;
-            if timed { fits = cohorts(10).count_ones(); }
+            timed = (public.cohorts & !seat_cohorts) != 0;
+            ending_active = if timed { seat_ending } else { 0 };
+            fits = ((seat_cohorts | ending_active) & public.cohorts).count_ones();
         }
         Shape::Message { .. } | Shape::MapMessage { .. } => {
             let h = &secret.places[0].record;
@@ -737,6 +782,7 @@ pub fn trace_in<F: PrimeField64>(steps: usize, shape: Shape, public: &Public, se
         put32(row, NOTE + 2, note[1]);
         put32(row, NOTE + 4, note[2]);
         row[TIMED] = F::from_bool(timed);
+        for i in 0..64 { row[ENDING_ACTIVE + i] = F::from_bool(((ending_active >> i) & 1) == 1); }
         row[INVERSE] = F::from_u32(fits).try_inverse().unwrap_or(F::ZERO);
         for k in 0..3 { row[BORROW + k] = F::from_bool(borrow[k]); }
         for i in 0..5 {
@@ -746,12 +792,16 @@ pub fn trace_in<F: PrimeField64>(steps: usize, shape: Shape, public: &Public, se
         for k in 0..4 { row[ROW_COUNT + k] = F::from_bool((row_count >> k) & 1 == 1); }
         row[FIT] = fit;
         row[SUM..SUM + 7].copy_from_slice(&sum);
-        let count = |from: usize, h: usize, row: &[F]| (0..32).map(|i| row[from + i] * cohorts[32 * h + i]).sum::<F>();
+        let active_count = |from: usize, h: usize, row: &[F]| -> F {
+            (0..32).map(|i| {
+                let c = row[from + i];
+                let e = row[ENDING_ACTIVE + 32 * h + i];
+                (c + e - c * e) * cohorts[32 * h + i]
+            }).sum()
+        };
         match (step.is, r % 8) {
-            (Is::Seat, 7) => fit += count(MB + 32, 0, row),
-            (Is::Seat, 5) => fit += count(MB, 1, row),
-            (Is::Seat, 3) if timed => fit += count(MB, 0, row),
-            (Is::Seat, 6) if timed => fit += count(MB, 1, row),
+            (Is::Seat, 7) => fit += active_count(MB + 32, 0, row),
+            (Is::Seat, 5) => fit += active_count(MB, 1, row),
             (Is::Head, 0) => for i in 0..6 { sum[i] += row[M + 16 + i]; },
             (Is::First, 0) => for i in 0..6 { sum[i] += row[M + 16 + i] - row[M + 24 + i]; },
             (Is::Last, 0) => for i in 0..6 { sum[i] += row[M + 24 + i]; },
@@ -780,7 +830,7 @@ pub fn free(shape: Shape, step: usize, row: usize, col: usize, bit: bool) -> boo
         Shape::Seat { .. } => (OTHER..OTHER + 16).contains(&col) || col == SUM + 6 || (MAP_SKIP..WIDTH).contains(&col),
         Shape::Message { .. } => (OTHER..OTHER + 16).contains(&col) || (NOTE + 2..=INVERSE).contains(&col) || (BORROW + 1..BORROW + 3).contains(&col) || col == SUM + 6 || (MAP_SKIP..WIDTH).contains(&col),
         Shape::Total { .. } => (HELD..OTHER + 16).contains(&col) || (NOTE + 2..=INVERSE).contains(&col) || (BORROW + 1..BORROW + 3).contains(&col) || col == SUM + 6 || (MAP_SKIP..WIDTH).contains(&col),
-        Shape::MapMessage { .. } => (OTHER..OTHER + 16).contains(&col) || (NOTE + 2..TIMED + 1).contains(&col) || (BORROW + 1..BORROW + 3).contains(&col) || col == SUM + 6 || unused_map_cols,
+        Shape::MapMessage { .. } => (OTHER..OTHER + 16).contains(&col) || (NOTE + 2..INVERSE).contains(&col) || (BORROW + 1..BORROW + 3).contains(&col) || col == SUM + 6 || unused_map_cols,
         Shape::Balance { .. } => (HELD..FIT + 1).contains(&col) || (ROW_COUNT..WIDTH).contains(&col) || unused_map_cols,
     };
     row == 7 && (limb(2) || limb(3)) || idle

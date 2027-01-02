@@ -75,6 +75,7 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
       readonly mark: string
       readonly scope: string
       readonly cohortsMask: string
+      readonly forbiddenCohortsMask: string
       readonly validAtMinute: number
       /**
        * Of a `seat` or `lasting`: its secret counts since before the first minute, and its member has been one since the second or longer. So a program that wants

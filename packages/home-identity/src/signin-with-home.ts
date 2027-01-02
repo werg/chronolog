@@ -38,6 +38,7 @@ import {
 import {
   AUDIENCE_CURRENT_MEMBER,
   audienceCohortMask,
+  audienceForbiddenCohortMask,
   verifyNamedRight,
   verifyRollPoint,
   type NamedSeatProofPayload,
@@ -344,7 +345,7 @@ export function signAgentFacetSignIn(params: {
  * minute far ahead must never stand for one long ago.
  */
 function provenRecently(minute: number, nowMs: number, maxAgeMs: number): boolean {
-  if (!Number.isSafeInteger(minute) || minute < 0) return false
+  if (!Number.isSafeInteger(minute) || minute < 0 || minute > 0xffff_ffff) return false
   const age = nowMs - minute * MINUTE
   return age <= maxAgeMs + CLOCK_SKEW_MS && age >= -CLOCK_SKEW_MS
 }
@@ -372,8 +373,10 @@ export async function verifyZkFacetCredential(
   if (credential.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
   if (credential.audience !== expected.audience) return { ok: false, reason: 'audience_mismatch' }
   let cohortsMask: bigint
+  let forbiddenCohortsMask: bigint
   try {
     cohortsMask = audienceCohortMask(expected.audience)
+    forbiddenCohortsMask = audienceForbiddenCohortMask(expected.audience)
   } catch {
     return { ok: false, reason: 'unknown_audience' }
   }
@@ -403,6 +406,10 @@ export async function verifyZkFacetCredential(
     return { ok: false, reason: 'roll_point_stale' }
   }
   if (!provenRecently(credential.validAtMinute, nowMs, maxRollAgeMs)) return { ok: false, reason: 'membership_proof_stale' }
+  // A proof under a fresh RollPoint must not backdate `validAtMinute` before that RollPoint to revive an expired timed cohort
+  if (credential.validAtMinute < Math.floor((credential.rollPoint.atMs - CLOCK_SKEW_MS) / MINUTE)) {
+    return { ok: false, reason: 'membership_proof_stale' }
+  }
 
   const pubBytes = tryHexToBytes(credential.deviceFacetPublicKeyHex)
   if (!pubBytes) return { ok: false, reason: 'malformed_hex' }
@@ -441,6 +448,7 @@ export async function verifyZkFacetCredential(
         mark: markBytes,
         scope,
         cohortsMask,
+        forbiddenCohortsMask,
         validAtMinute: credential.validAtMinute,
         secretBeforeMinute: credential.secretBeforeMinute,
         memberSinceMaxMinute: credential.memberSinceMaxMinute,
@@ -478,8 +486,10 @@ export async function verifyZkDeviceRevocation(
   if (revocation.place !== expected.place) return { ok: false, reason: 'place_mismatch' }
   if (revocation.audience !== audience) return { ok: false, reason: 'audience_mismatch' }
   let cohortsMask: bigint
+  let forbiddenCohortsMask: bigint
   try {
     cohortsMask = audienceCohortMask(audience)
+    forbiddenCohortsMask = audienceForbiddenCohortMask(audience)
   } catch {
     return { ok: false, reason: 'unknown_audience' }
   }
@@ -505,6 +515,9 @@ export async function verifyZkDeviceRevocation(
     return { ok: false, reason: 'roll_point_stale' }
   }
   if (!provenRecently(revocation.validAtMinute, nowMs, maxRollAgeMs)) return { ok: false, reason: 'membership_proof_stale' }
+  if (revocation.validAtMinute < Math.floor((revocation.rollPoint.atMs - CLOCK_SKEW_MS) / MINUTE)) {
+    return { ok: false, reason: 'membership_proof_stale' }
+  }
   const seatsRootBytes = tryHexToBytes(revocation.rollPoint.seatsRootHex)
   const markBytes = tryHexToBytes(revocation.markHex)
   const proofBytes = tryHexToBytes(revocation.proofHex)
@@ -534,6 +547,7 @@ export async function verifyZkDeviceRevocation(
         mark: markBytes,
         scope,
         cohortsMask,
+        forbiddenCohortsMask,
         validAtMinute: revocation.validAtMinute,
         secretBeforeMinute: revocation.secretBeforeMinute,
         memberSinceMaxMinute: revocation.memberSinceMaxMinute,
@@ -725,8 +739,11 @@ async function verifyAssertion(
         agentKeyIdHex: null,
         spawnDepth: 0,
         caps: cred.caps,
-        // The proof shows a membership as of its roll: past that roll's age it has to be proven again
-        membershipValidUntilMs: Math.min(cred.seasonEndMs, cred.rollPoint.atMs + (challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS)),
+        // The proof shows membership as of both its roll and its proven minute: past maxRollAgeMs from the earlier of the two it has to be proven again
+        membershipValidUntilMs: Math.min(
+          cred.seasonEndMs,
+          Math.min(cred.rollPoint.atMs, cred.validAtMinute * MINUTE) + (challenge.maxRollAgeMs ?? DEFAULT_MAX_ROLL_AGE_MS),
+        ),
         rollEpoch: cred.rollPoint.epoch,
         rollRootHex: cred.rollPoint.seatsRootHex,
       },

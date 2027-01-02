@@ -486,6 +486,7 @@ function zkListPair(left: Uint8Array, right: Uint8Array): Uint8Array {
   return blake3Keyed(zkTreeKey('list-inner'), block)
 }
 function decodeZkStmt(statement: Uint8Array): Omit<GivenZk, 'verifier' | 'anchorPath' | 'taken'> & { readonly isPrivate: boolean } {
+  if (statement.length !== 179) throw new ShownError('shown:form', 'invalid zk statement length')
   const code = statement[0]!, depth = statement[1]!, priv = statement[2]!
   const shape = code === 0 ? 'seat'
     : code === 1 ? 'message'
@@ -499,7 +500,7 @@ function decodeZkStmt(statement: Uint8Array): Omit<GivenZk, 'verifier' | 'anchor
   if ((shape === 'map_message' || shape === 'balance') && priv !== 1) throw new ShownError('shown:form', 'padded map zk shape must be private')
   const view = new DataView(statement.buffer, statement.byteOffset, statement.byteLength)
   let least = 0n
-  for (let i = 11; i >= 0; i--) least = (least << 8n) | BigInt(statement[119 + i]!)
+  for (let i = 11; i >= 0; i--) least = (least << 8n) | BigInt(statement[127 + i]!)
   return {
     shape,
     depth,
@@ -508,13 +509,14 @@ function decodeZkStmt(statement: Uint8Array): Omit<GivenZk, 'verifier' | 'anchor
     mark: statement.slice(35, 67),
     scope: statement.slice(67, 99),
     cohortsMask: view.getBigUint64(99, true),
-    validAtMinute: view.getUint32(107, true),
-    secretBeforeMinute: view.getUint32(111, true),
-    memberSinceMaxMinute: view.getUint32(115, true),
+    forbiddenCohortsMask: view.getBigUint64(107, true),
+    validAtMinute: view.getUint32(115, true),
+    secretBeforeMinute: view.getUint32(119, true),
+    memberSinceMaxMinute: view.getUint32(123, true),
     least,
-    msgKind: view.getUint32(131, true),
-    to: view.getUint32(135, true),
-    purpose: statement.slice(139, 171),
+    msgKind: view.getUint32(139, true),
+    to: view.getUint32(143, true),
+    purpose: statement.slice(147, 179),
   }
 }
 

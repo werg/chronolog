@@ -1094,4 +1094,14 @@ export function audienceCohortMask(audience: string): bigint {
   throw new Error(`ROLL_AUDIENCE_UNKNOWN: unrecognized audience ${JSON.stringify(audience)}`)
 }
 
+/**
+ * Forbidden cohort bitmask for ZK seat verification of a Roll audience.
+ * Human Roll audiences forbid `COHORT_AGENT` in-circuit so an agent seat cannot authenticate
+ * as a human ZK pseudonym or forge a human pseudonym's device revocation.
+ */
+export function audienceForbiddenCohortMask(audience: string): bigint {
+  audienceCohortMask(audience)
+  return 1n << BigInt(COHORT_AGENT)
+}
+
 export { MINUTE, NO_END }

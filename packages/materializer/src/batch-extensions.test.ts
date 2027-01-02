@@ -165,6 +165,7 @@ describe('batch program extensions (C10 spends, C11 over, C5 laws & tested, Give
         mark: new Uint8Array(32).fill(3),
         scope: new Uint8Array(32).fill(4),
         cohortsMask: 7n,
+        forbiddenCohortsMask: 8n,
         validAtMinute: 42,
         secretBeforeMinute: 40,
         memberSinceMaxMinute: 0xffff_ffff,
@@ -185,6 +186,8 @@ describe('batch program extensions (C10 spends, C11 over, C5 laws & tested, Give
     expect(zk.get('verifier')).toBe('zk-shown')
     expect(zk.get('shape')).toBe('balance')
     expect(zk.get('least')).toBe(500n)
+    expect(zk.get('cohortsMask')).toBe(7n)
+    expect(zk.get('forbiddenCohortsMask')).toBe(8n)
     expect(zk.get('depth')).toBe(8n)
     expect([zk.get('validAtMinute'), zk.get('secretBeforeMinute'), zk.get('memberSinceMaxMinute')]).toEqual([42n, 40n, 0xffff_ffffn])
     expect(bytesToHex(zk.get('mark') as Uint8Array)).toBe('03'.repeat(32))

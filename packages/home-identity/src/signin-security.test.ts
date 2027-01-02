@@ -5,13 +5,20 @@ import {
   AUDIENCE_CURRENT_MEMBER,
   AUDIENCE_STANDING,
   audienceCohortMask,
+  audienceForbiddenCohortMask,
   bytesToHex,
+  COHORT_AGENT,
   createDeviceIdentity,
   createSignInChallenge,
+  DEFAULT_MAX_ROLL_AGE_MS,
   deriveFacetDeviceKey,
+  facetPurposeHash,
+  facetScopeHash,
   FULL_FACET_CAPS,
   HomeIdentity,
+  markToUuid,
   MembershipRoll,
+  proveSeat,
   READ_ONLY_FACET_CAPS,
   signAgentFacetSignIn,
   signBytes,
@@ -818,7 +825,7 @@ describe('Sign in with Home security regressions', () => {
     const facet = alice.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', atMs: now })
     alice.home.grantDeviceFacet({ deviceId: dev.deviceId, facetId: 'anon', role: 'prover', expiresAtMs: now + DAY, atMs: now })
     // A checker that believes every proof: what is refused here is refused before it
-    const runtime = { statementBytes: 171, proveRaw: () => new Uint8Array(1), checkRaw: () => true, memoryBytes: () => 0 }
+    const runtime = { statementBytes: 179, proveRaw: () => new Uint8Array(1), checkRaw: () => true, memoryBytes: () => 0 }
     const credential = await alice.home.mintZkFacetCredential({
       facetId: 'anon',
       targetDevice: { deviceId: dev.deviceId, facetKeyPair: deriveFacetDeviceKey(dev.masterSeed, { facetSalt: hexToBytes(facet.saltHex), place, season: 's' }) },
@@ -893,8 +900,13 @@ describe('Sign in with Home security regressions', () => {
     expect(audienceCohortMask(AUDIENCE_ADMITTED)).toBe(1n)
     expect(audienceCohortMask(AUDIENCE_CURRENT_MEMBER)).toBe(2n)
     expect(audienceCohortMask(AUDIENCE_STANDING)).toBe(4n)
+    expect(audienceForbiddenCohortMask(AUDIENCE_ADMITTED)).toBe(1n << BigInt(COHORT_AGENT))
+    expect(audienceForbiddenCohortMask(AUDIENCE_CURRENT_MEMBER)).toBe(1n << BigInt(COHORT_AGENT))
+    expect(audienceForbiddenCohortMask(AUDIENCE_STANDING)).toBe(1n << BigInt(COHORT_AGENT))
     expect(() => audienceCohortMask('vip_admin')).toThrow(/ROLL_AUDIENCE_UNKNOWN/)
     expect(() => audienceCohortMask('')).toThrow(/ROLL_AUDIENCE_UNKNOWN/)
+    expect(() => audienceForbiddenCohortMask('vip_admin')).toThrow(/ROLL_AUDIENCE_UNKNOWN/)
+    expect(() => audienceForbiddenCohortMask('')).toThrow(/ROLL_AUDIENCE_UNKNOWN/)
     expect(roll.openNamedRight(0, laptop.homeSigning.keyIdHex, 'vip_admin')).toBeNull()
 
     // 2. verifyRollPoint / verifyNamedRight require a non-empty trustedSignerPublicKeyHex
@@ -1077,4 +1089,310 @@ describe('Sign in with Home security regressions', () => {
 
     roll.release()
   })
+
+  it('forbids COHORT_AGENT in-circuit for human ZK sign-in/revocation and rejects validAtMinute backdated before RollPoint', async () => {
+    const now = Date.now()
+    const place = 'space:sec-agent-cohort'
+    const season = '2026-W52'
+    const seasonEndMs = now + 20 * DAY
+    const roll = MembershipRoll.create('roll-sec-agent-cohort')
+    const humanDev = createDeviceIdentity('HumanLaptop')
+    const agentSeatDev = createDeviceIdentity('AgentSeatLaptop')
+
+    const human = HomeIdentity.create({
+      homeLogId: 'home-human',
+      accountId: '10101010-1010-4010-8010-101010101010',
+      rollLogId: roll.rollLogId,
+      seat: 0,
+      primaryDevice: humanDev,
+      atMs: now,
+    })
+    const agentHome = HomeIdentity.create({
+      homeLogId: 'home-agent-seat',
+      accountId: '20202020-2020-4020-8020-202020202020',
+      rollLogId: roll.rollLogId,
+      seat: 1,
+      primaryDevice: agentSeatDev,
+      atMs: now,
+    })
+
+    roll.admitMember({
+      accountId: human.home.accountId,
+      homeLogId: human.home.homeLogId,
+      deviceKeyIdHex: humanDev.homeSigning.keyIdHex,
+      changingDigest: human.changingDigest,
+      lastingDigest: human.lastingDigest,
+      paidUntilMs: now + 30 * DAY,
+      standing: true,
+      atMs: now,
+    })
+    // Agent seat on the Roll: has active paidUntilMs (COHORT_CURRENT_MEMBER) AND standing (COHORT_STANDING), PLUS COHORT_AGENT!
+    roll.admitMember({
+      accountId: agentHome.home.accountId,
+      homeLogId: agentHome.home.homeLogId,
+      deviceKeyIdHex: agentSeatDev.homeSigning.keyIdHex,
+      changingDigest: agentHome.changingDigest,
+      lastingDigest: agentHome.lastingDigest,
+      paidUntilMs: now + 30 * DAY,
+      standing: true,
+      isAgent: true,
+      atMs: now,
+    })
+
+    const humanFacet = human.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', slot: 0, atMs: now })
+    human.home.grantDeviceFacet({ deviceId: humanDev.deviceId, facetId: 'anon', role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
+    const humanKey = deriveFacetDeviceKey(humanDev.masterSeed, { facetSalt: hexToBytes(humanFacet.saltHex), place, season })
+
+    const agentFacet = agentHome.home.createZkPseudonymFacet({ facetId: 'anon', label: 'Anon', slot: 0, atMs: now })
+    agentHome.home.grantDeviceFacet({ deviceId: agentSeatDev.deviceId, facetId: 'anon', role: 'prover', caps: FULL_FACET_CAPS, atMs: now })
+    const agentKey = deriveFacetDeviceKey(agentSeatDev.masterSeed, { facetSalt: hexToBytes(agentFacet.saltHex), place, season })
+
+    const humanWit = roll.openZkSeatWitness(0)
+    const agentWit = roll.openZkSeatWitness(1)
+
+    // 1. Verifier spy: verifyZkFacetCredential & verifyZkDeviceRevocation always bind verifier-chosen forbiddenCohortsMask = COHORT_AGENT
+    const seenStatements: Uint8Array[] = []
+    const spyRuntime = {
+      statementBytes: 179,
+      proveRaw: () => new Uint8Array(1),
+      checkRaw: (stmt: Uint8Array) => { seenStatements.push(stmt.slice()); return true },
+      memoryBytes: () => 0,
+    }
+    for (const audience of [AUDIENCE_ADMITTED, AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING]) {
+      const cred = await human.home.mintZkFacetCredential({
+        facetId: 'anon',
+        targetDevice: { deviceId: humanDev.deviceId, facetKeyPair: humanKey },
+        place,
+        season,
+        seasonEndMs,
+        audience,
+        rollPoint: humanWit.point,
+        unnamed: humanWit.unnamed,
+        listWitness: humanWit.listWitness,
+        secrets: human.secrets,
+        validAtMs: now,
+        runtime: spyRuntime,
+      })
+      expect(await verifyZkFacetCredential(cred, {
+        rollLogId: roll.rollLogId,
+        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        place,
+        audience,
+        maxPseudonymsPerHuman: 1,
+        nowMs: now,
+        runtime: spyRuntime,
+      })).toEqual({ ok: true })
+      const stmt = seenStatements.at(-1)!
+      const view = new DataView(stmt.buffer, stmt.byteOffset, stmt.byteLength)
+      expect(view.getBigUint64(99, true)).toBe(audienceCohortMask(audience))
+      expect(view.getBigUint64(107, true)).toBe(1n << BigInt(COHORT_AGENT))
+
+      const rev = await human.home.createZkDeviceRevocation({
+        facetId: 'anon',
+        place,
+        seasonEndMs,
+        audience,
+        targetDeviceKeyIdHex: humanKey.keyIdHex,
+        rollPoint: humanWit.point,
+        unnamed: humanWit.unnamed,
+        listWitness: humanWit.listWitness,
+        rotatedSecrets: human.secrets,
+        validAtMs: now,
+        runtime: spyRuntime,
+      })
+      expect(await verifyZkDeviceRevocation(rev, {
+        rollLogId: roll.rollLogId,
+        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        place,
+        audience,
+        nowMs: now,
+        runtime: spyRuntime,
+      })).toEqual({ ok: true })
+      const revStmt = seenStatements.at(-1)!
+      const revView = new DataView(revStmt.buffer, revStmt.byteOffset, revStmt.byteLength)
+      expect(revView.getBigUint64(99, true)).toBe(audienceCohortMask(audience))
+      expect(revView.getBigUint64(107, true)).toBe(1n << BigInt(COHORT_AGENT))
+
+      // 2. Backdating validAtMinute before rollPoint.atMs - CLOCK_SKEW_MS (even within maxRollAgeMs = 7d) is refused!
+      const backdatedMin = Math.floor((now - 2 * DAY) / 60_000)
+      expect(await verifyZkFacetCredential({ ...cred, validAtMinute: backdatedMin }, {
+        rollLogId: roll.rollLogId,
+        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        place,
+        audience,
+        maxPseudonymsPerHuman: 1,
+        nowMs: now,
+        runtime: spyRuntime,
+      })).toEqual({ ok: false, reason: 'membership_proof_stale' })
+      expect(await verifyZkDeviceRevocation({ ...rev, validAtMinute: backdatedMin }, {
+        rollLogId: roll.rollLogId,
+        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        place,
+        audience,
+        nowMs: now,
+        runtime: spyRuntime,
+      })).toEqual({ ok: false, reason: 'membership_proof_stale' })
+    }
+
+    // 2b. membershipValidUntilMs is bounded by the earlier of rollPoint.atMs and validAtMinute * MINUTE
+    const slightlyEarlierMin = Math.floor((now - 3 * 60_000) / 60_000)
+    const mockCred = await human.home.mintZkFacetCredential({
+      facetId: 'anon',
+      targetDevice: { deviceId: humanDev.deviceId, facetKeyPair: humanKey },
+      place,
+      season,
+      seasonEndMs,
+      audience: AUDIENCE_CURRENT_MEMBER,
+      rollPoint: humanWit.point,
+      unnamed: humanWit.unnamed,
+      listWitness: humanWit.listWitness,
+      secrets: human.secrets,
+      validAtMs: slightlyEarlierMin * 60_000,
+      runtime: spyRuntime,
+    })
+    const chBound = createSignInChallenge({
+      place,
+      audience: AUDIENCE_CURRENT_MEMBER,
+      rollLogId: roll.rollLogId,
+      trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+      nowMs: now,
+    })
+    const boundRes = await verifySignInWithHome(
+      chBound,
+      signZkPseudonymSignIn({ challenge: chBound, credential: mockCred, deviceFacetKey: humanKey }),
+      { nowMs: now, runtime: spyRuntime },
+    )
+    expect(boundRes.ok).toBe(true)
+    if (boundRes.ok) {
+      expect(boundRes.identity.membershipValidUntilMs).toBe(slightlyEarlierMin * 60_000 + DEFAULT_MAX_ROLL_AGE_MS)
+    }
+
+    // 3. Real Plonky3 STARK check: agent seat (holding active current_member & standing + COHORT_AGENT) MUST be rejected!
+    for (const audience of [AUDIENCE_CURRENT_MEMBER, AUDIENCE_STANDING]) {
+      const ch = createSignInChallenge({
+        place,
+        audience,
+        rollLogId: roll.rollLogId,
+        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        nowMs: now,
+      })
+
+      // Positive control: human seat 0 verifies
+      const humanCred = await human.home.mintZkFacetCredential({
+        facetId: 'anon',
+        targetDevice: { deviceId: humanDev.deviceId, facetKeyPair: humanKey },
+        place,
+        season,
+        seasonEndMs,
+        audience,
+        rollPoint: humanWit.point,
+        unnamed: humanWit.unnamed,
+        listWitness: humanWit.listWitness,
+        secrets: human.secrets,
+        validAtMs: now,
+      })
+      expect((await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: humanCred, deviceFacetKey: humanKey }), { nowMs: now })).ok).toBe(true)
+
+      // Attack A: agent seat via honest helper (circuit rejects COHORT_AGENT)
+      const agentCred = await agentHome.home.mintZkFacetCredential({
+        facetId: 'anon',
+        targetDevice: { deviceId: agentSeatDev.deviceId, facetKeyPair: agentKey },
+        place,
+        season,
+        seasonEndMs,
+        audience,
+        rollPoint: agentWit.point,
+        unnamed: agentWit.unnamed,
+        listWitness: agentWit.listWitness,
+        secrets: agentHome.secrets,
+        validAtMs: now,
+      })
+      const agentRes = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: agentCred, deviceFacetKey: agentKey }), { nowMs: now })
+      expect(agentRes).toEqual({ ok: false, reason: 'invalid_zk_proof' })
+
+      // Attack B: adversarial prover explicitly proves with forbiddenCohortsMask = 0n (STARK holds for 0n, but verifier enforces COHORT_AGENT!)
+      const scope = facetScopeHash(roll.rollLogId, place, agentFacet.slot)
+      const purpose = facetPurposeHash({
+        action: 'bind_device',
+        place,
+        facetSlot: agentFacet.slot,
+        devicePublicKeyHash: agentKey.keyIdHex,
+        capsHash: agentCred.capsHash,
+        seasonEndMs,
+      })
+      const validAtMinute = Math.floor(now / 60_000)
+      const forgedNoForbid = await proveSeat({
+        mode: 'lasting',
+        seat: 1,
+        unnamed: agentWit.unnamed,
+        listWitness: agentWit.listWitness,
+        changingSecret: agentHome.secrets.changingSecret,
+        lastingSecret: agentHome.secrets.lastingSecret,
+        scope,
+        cohortsMask: audienceCohortMask(audience),
+        forbiddenCohortsMask: 0n,
+        validAtMinute,
+        secretBeforeMinute: 0xffff_ffff,
+        memberSinceMaxMinute: 0xffff_ffff,
+        purpose,
+      })
+      const forgedCred = {
+        ...agentCred,
+        markHex: bytesToHex(forgedNoForbid.mark),
+        pseudonymUuid: markToUuid(forgedNoForbid.mark),
+        proofHex: bytesToHex(forgedNoForbid.proof),
+      }
+      const forgedRes = await verifySignInWithHome(ch, signZkPseudonymSignIn({ challenge: ch, credential: forgedCred, deviceFacetKey: agentKey }), { nowMs: now })
+      expect(forgedRes).toEqual({ ok: false, reason: 'invalid_zk_proof' })
+
+      // Attack C: agent seat forging a device revocation proof (with forbiddenCohortsMask = 0n) is also rejected
+      const revPurpose = facetPurposeHash({
+        action: 'revoke_device',
+        place,
+        facetSlot: agentFacet.slot,
+        devicePublicKeyHash: agentKey.keyIdHex,
+        capsHash: '0'.repeat(64),
+        seasonEndMs,
+        targetDeviceKeyHash: agentKey.keyIdHex,
+      })
+      const forgedRevBundle = await proveSeat({
+        mode: 'lasting',
+        seat: 1,
+        unnamed: agentWit.unnamed,
+        listWitness: agentWit.listWitness,
+        changingSecret: agentHome.secrets.changingSecret,
+        lastingSecret: agentHome.secrets.lastingSecret,
+        scope,
+        cohortsMask: audienceCohortMask(audience),
+        forbiddenCohortsMask: 0n,
+        validAtMinute,
+        secretBeforeMinute: 0xffff_ffff,
+        memberSinceMaxMinute: 0xffff_ffff,
+        purpose: revPurpose,
+      })
+      const forgedRevCheck = await verifyZkDeviceRevocation({
+        version: 1,
+        rollPoint: agentWit.point,
+        audience,
+        place,
+        facetSlot: agentFacet.slot,
+        seasonEndMs,
+        markHex: bytesToHex(forgedRevBundle.mark),
+        targetDeviceKeyIdHex: agentKey.keyIdHex,
+        validAtMinute,
+        secretBeforeMinute: 0xffff_ffff,
+        memberSinceMaxMinute: 0xffff_ffff,
+        proofHex: bytesToHex(forgedRevBundle.proof),
+      }, {
+        rollLogId: roll.rollLogId,
+        trustedRollSignerPublicKeyHex: roll.signerPublicKeyHex,
+        place,
+        audience,
+        nowMs: now,
+      })
+      expect(forgedRevCheck).toEqual({ ok: false, reason: 'invalid_zk_revocation_proof' })
+    }
+
+    roll.release()
+  }, 90_000)
 })

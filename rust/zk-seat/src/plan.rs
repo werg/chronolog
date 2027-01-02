@@ -34,7 +34,7 @@ pub struct Step { pub key: Words, pub len: u32, pub left: Half, pub right: Half,
 /// The statements of the prototype. `depth` is that of the list or padded map, `private` whether its items stand under blinds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shape {
-    /// "I have a seat in this list, in one of these cohorts, until at least T, with a secret from before T1, and am a member since T2 or longer. My mark is M."
+    /// "I have a seat in this list, with all of these cohorts and none of the forbidden ones, until at least T, with a secret from before T1, and am a member since T2 or longer. My mark is M."
     /// A seat in the list is two digests: that of the record this proof opens, and that of what is shown by name (home/seat.mjs).
     Seat { depth: usize },
     /// The same seat and the same words, but the mark comes from the person's secret that never changes. So the same bill or pseudonym has the same mark after a
@@ -162,8 +162,10 @@ pub struct Public {
     pub mark: [u8; 32],
     /// Hash of the log and the purpose.
     pub context: [u8; 32],
-    /// Which cohorts are enough.
+    /// Which cohorts are all required (every set bit must be held).
     pub cohorts: u64,
+    /// Which cohorts are forbidden (none of these bits may be held, timed or untimed).
+    pub forbidden: u64,
     /// Minutes: the right holds at least until then; or the entry is not from before.
     pub at: u32,
     /// Minutes: the secret counts since before then.
@@ -184,6 +186,7 @@ impl Public {
         w.extend([self.at, self.before, self.member, self.least as u32, (self.least >> 32) as u32, (self.least >> 64) as u32, self.kind, self.to]);
         let mut out: Vec<u32> = w.iter().flat_map(|w| [w & 0xffff, w >> 16]).collect();
         out.extend((0..64).map(|i| (self.cohorts >> i & 1) as u32));
+        out.extend((0..64).map(|i| (self.forbidden >> i & 1) as u32));
         out
     }
     /// A checker's first question: does this make sense for the shape?
@@ -196,8 +199,8 @@ impl Public {
             Shape::Balance { .. } => 55,
         };
         self.least < 1 << 96 && shape.depth() >= 1 && shape.depth() <= max_depth && match shape {
-            Shape::Seat { .. } | Shape::Lasting { .. } => self.cohorts != 0 && (self.least, self.kind, self.to) == (0, 0, 0),
-            Shape::Message { .. } | Shape::MapMessage { .. } => (self.cohorts, self.before, self.member) == (0, 0, 0),
+            Shape::Seat { .. } | Shape::Lasting { .. } => self.cohorts != 0 && (self.cohorts & self.forbidden) == 0 && (self.least, self.kind, self.to) == (0, 0, 0),
+            Shape::Message { .. } | Shape::MapMessage { .. } => (self.cohorts, self.forbidden, self.before, self.member) == (0, 0, 0, 0),
             // `least` of 0 would say nothing, and would allow a last entry before the first
             Shape::Total { .. } => self.least > 0 && *self == Public { root: self.root, at: self.at, least: self.least, purpose: self.purpose, ..none },
             Shape::Balance { .. } => self.least > 0 && *self == Public { root: self.root, least: self.least, purpose: self.purpose, ..none },
@@ -216,5 +219,6 @@ pub mod at {
     pub const KIND: usize = 60;
     pub const TO: usize = 62;
     pub const COHORTS: usize = 64;
-    pub const ALL: usize = 128;
+    pub const FORBIDDEN: usize = 128;
+    pub const ALL: usize = 192;
 }

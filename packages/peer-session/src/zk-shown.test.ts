@@ -21,6 +21,9 @@ const BALLOT_PROGRAM = `export default {
     const shown = tx.shown || []
     const proof = shown.find(s => s.zk && s.zk.verifier === 'zk-shown' && s.zk.shape === 'seat' && s.zk.taken)
     if (!proof) return { ok: false, code: 'zk_seat_required' }
+    if (proof.zk.cohortsMask !== '1' || proof.zk.forbiddenCohortsMask !== '8') {
+      return { ok: false, code: 'zk_cohort_policy_mismatch' }
+    }
     const choice = tx.payload.choice
     const tally = { ...(state.tally || {}) }
     tally[choice] = (tally[choice] || 0) + 1
@@ -140,10 +143,11 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     if ('found' in withSeats) throw new Error('expected Tree from bareTree.with')
     const seatsWitness = withSeats.prove(['seats', 0])
     const listWitness = extractSeatsListWitness(seatsWitness, 0)
+    const bobListWitness = extractSeatsListWitness(withSeats.prove(['seats', 1]), 1)
     withSeats.release()
     bareTree.release()
 
-    // Generate REAL Plonky3 BLAKE3 STARK proof for Alice's anonymous vote!
+    // Generate REAL Plonky3 BLAKE3 STARK proof for Alice's anonymous vote (forbidding agent bit 3 = 8n)!
     const scope = blake3Sync(utf8('ballot-2026-q4'))
     const purpose = blake3Sync(utf8('chronolog/ballot/v1'))
     const zkRuntime = await loadZkSeat()
@@ -156,6 +160,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
       lastingSecret: aliceLasting,
       scope,
       cohortsMask: 1n,
+      forbiddenCohortsMask: 8n,
       validAtMinute: Math.floor(Date.now() / 60_000),
       purpose,
     }, zkRuntime)
@@ -168,17 +173,18 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
       mark: bundle.mark,
       scope: bundle.scope,
       cohortsMask: bundle.cohortsMask,
+      forbiddenCohortsMask: bundle.forbiddenCohortsMask,
       validAtMinute: bundle.validAtMinute,
       secretBeforeMinute: bundle.secretBeforeMinute,
       memberSinceMaxMinute: bundle.memberSinceMaxMinute,
       purpose: bundle.purpose,
     })
 
-    const makeZkShown = (overrides: Partial<{ verifier: string; stark: Uint8Array; root: Uint8Array }> = {}) => {
+    const makeZkShown = (overrides: Partial<{ verifier: string; statement: Uint8Array; stark: Uint8Array; root: Uint8Array }> = {}) => {
       const zkProof: ZkShownProof = [
         'zk',
         overrides.verifier ?? ZK_SHOWN_VERIFIER_NAME,
-        statement,
+        overrides.statement ?? statement,
         overrides.stark ?? bundle.proof,
         [...anchorPath],
         openShown.rows[0]!.proof as Uint8Array,
@@ -228,6 +234,39 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
       shown: makeZkShown({ verifier: 'unlisted-zk' }),
     })
     expect((await opUnlisted.materialized()).rejectionCode).toBe('shown:kind')
+
+    // 4b. A valid STARK omitting the required forbiddenCohortsMask (0n instead of 8n) MUST be refused by the verifier reducer!
+    const bobWeakBundle = await proveSeat({
+      mode: 'changing',
+      seat: 1,
+      unnamed: bobUnnamed,
+      listWitness: bobListWitness,
+      changingSecret: bobChanging,
+      lastingSecret: bobLasting,
+      scope,
+      cohortsMask: 1n,
+      forbiddenCohortsMask: 0n,
+      validAtMinute: Math.floor(Date.now() / 60_000),
+      purpose,
+    }, zkRuntime)
+    const bobWeakStatement = encodeSeatStatement({
+      mode: bobWeakBundle.mode,
+      depth: bobWeakBundle.depth,
+      seatsRoot: bobWeakBundle.seatsRoot,
+      mark: bobWeakBundle.mark,
+      scope: bobWeakBundle.scope,
+      cohortsMask: bobWeakBundle.cohortsMask,
+      forbiddenCohortsMask: bobWeakBundle.forbiddenCohortsMask,
+      validAtMinute: bobWeakBundle.validAtMinute,
+      secretBeforeMinute: bobWeakBundle.secretBeforeMinute,
+      memberSinceMaxMinute: bobWeakBundle.memberSinceMaxMinute,
+      purpose: bobWeakBundle.purpose,
+    })
+    const opWeakMask = await app.submit({
+      updates: [{ topic: 'ballots', command: 'vote', input: { choice: 'no' } }],
+      shown: makeZkShown({ statement: bobWeakStatement, stark: bobWeakBundle.proof }),
+    })
+    expect((await opWeakMask.materialized()).rejectionCode).toBe('zk_cohort_policy_mismatch')
 
     // 5. Blind/public-only replica verifies the ZK ballot independently and matches state!
     await app.sync()
@@ -479,7 +518,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
 
     // Tampering `leastBalance` upward in the statement MUST be refused (`shown:proof`)!
     const inflatedStmt = balRef.zk!.statement.slice()
-    inflatedStmt[121] = (inflatedStmt[121]! ^ 0x04) // bump threshold above 250,000
+    inflatedStmt[129] = (inflatedStmt[129]! ^ 0x04) // bump threshold above 250,000
     const badBal = await app.write('tier', 'qualify', { label: 'platinum' }, {
       refs: [{
         domain: 'vault',

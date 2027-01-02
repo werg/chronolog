@@ -398,7 +398,7 @@ export interface LogRef {
 export interface ShowZkInput {
   /** Anchor path in the source domain whose container holds the proved list or map (e.g. `['export', 'seats', 'rows']` or `['out', receiverKey]`). */
   readonly anchorPath: Path
-  /** 171-byte encoded Plonky3 statement (`encodeSeatStatement`, `encodeMessageStatement`, `encodeTotalStatement`, `encodeMapMessageStatement`, `encodeBalanceStatement`). */
+  /** 179-byte encoded Plonky3 statement (`encodeSeatStatement`, `encodeMessageStatement`, `encodeTotalStatement`, `encodeMapMessageStatement`, `encodeBalanceStatement`). */
   readonly statement: Uint8Array
   /** Plonky3 BLAKE3 STARK proof bytes. */
   readonly stark: Uint8Array
