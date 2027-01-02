@@ -23,22 +23,28 @@ const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.
 
 const SLACK = 1_000
 
-const START_MS = 1_700_000_000_000
-
 /**
  * A service that anchors its logs only when told to (docs/FINALITY.md), on a clock it shares with
  * the test's devices: `settle` lets the open windows pass and closes them, so what the service
  * holds turns final, and syncs the given sessions.
  */
-function anchoringService() {
+function anchoringService(time = Date.now) {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
-  const now = () => START_MS + clock.offsetMs
+  const now = () => time() + clock.offsetMs
   const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
+  // Devices here share `host`'s clock: omit the service's clock hint so a slow `submitEntries`
+  // under load never teaches a session a positive clock lead (`noteVoterClock`).
+  const submit = host.submitEntries.bind(host)
+  host.submitEntries = async (...args) => (await submit(...args)).map(r => {
+    if (!r.ok || r.clock === undefined) return r
+    const { clock: _, ...rest } = r
+    return rest
+  })
   const settlement = notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 })
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
-    // A burst of writes on a static clock advances each author time by 1 ms: catch the service clock up before closing.
+    // A burst of writes faster than 1 ms each advances `#lastAuthored` ahead of `now()`: catch up before closing.
     let newest = now()
     for (const app of apps) {
       for (const domain of [AUTHORITY_DOMAIN, ...app.session.domains.map(d => d.domain)]) {
@@ -1255,8 +1261,9 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
   }, 60_000)
 
   it('a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does', async () => {
+    let listingTime: number | undefined
     // It lists in the vote that closes, so later than what that closes
-    const { host, now, settle, clock } = anchoringService(), settlement = notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: SLACK })
+    const { host, now, settle, clock } = anchoringService(() => listingTime ?? Date.now()), settlement = notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: SLACK })
     const { createPseudonym } = await import('./log-session-identity.js')
     const owner = createLogIdentity()
     const member = createLogIdentity()
@@ -1289,6 +1296,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     // closes past it a second later
     await app.write('counter', 'inc', { late: true })
     await app.caughtUp()
+    listingTime = Date.now()
     clock.offsetMs += 800
     await host.vote()
     clock.offsetMs += SLACK + CLOCK_NOISE_MS - 20
@@ -1298,6 +1306,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     clock.offsetMs += 20 // After both the command and admission author times.
     await app.caughtUp()
     await host.vote()
+    listingTime = undefined
     await app.caughtUp()
     await app.caughtUp()
     const published = app.session.finality().finalCount
