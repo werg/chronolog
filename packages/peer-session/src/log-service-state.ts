@@ -1,6 +1,8 @@
 import { holdsWithin } from './authority-rights.js'
 import { isSeatGroup } from './authority-seats.js'
-import { AuthorityRegisters, authorityStateOf, deviceSubjectOf } from './datalog-authority.js'
+import { AuthorityRegisters } from './authority-registers.js'
+import { authorityStateOf } from './authority-rights.js'
+import { deviceSubjectOf } from './authority-values.js'
 import { genesisBytes, isGenesisOf, readGenesis } from './genesis-parts.js'
 import { type LaneSegment, laneSegments } from './lane-records.js'
 import { DEFAULT_SETTLEMENT, type ResolvedSettlement, settlementOf } from './log-anchors.js'
@@ -47,7 +49,7 @@ export interface AuthorityFold {
   readonly times: readonly number[]
   readonly registers: readonly AuthorityRegisters[]
   readonly latestTimeMs: number
-  /** Keys known to hold (or not) a voting role at some authority state (`ServiceVoter.maySign_`). */
+  /** Whether a key may vote on a domain under a policy, as far as asked (`ServiceVoter.maySign_`). */
   readonly signers: Map<string, boolean>
 }
 

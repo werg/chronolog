@@ -30,7 +30,7 @@
 
 ## Authority, domains and identity
 
-- [One authority model](AUTHORITY_MODEL.md): principals, capabilities, roles, grants, dominance, handles and the one module that says who may do what (`can`, `capsOf`, `holdersOf`), including authority-gated cross-log `source` assertions.
+- [One authority model](AUTHORITY_MODEL.md): principals, words, roles, powers, rules, agents, handles and the one module that says who may do what (`can`, `capsOf`, `holdersOf`), including authority-gated cross-log `source` assertions.
 - [Sovereign domains](SOVEREIGN_DOMAINS.md): per-domain ordering, finality, privacy and jetted evaluation declared in the log's authority domain.
 - [Cross-domain and cross-log communication](CROSS_DOMAIN.md): shared-genesis multi-domain logs vs. separate logs, read-only cross-domain `query()`, state-tree `exports`, sibling `shown`, `outbox` auto-delivery, and ZK `shown` proofs.
 - [Independent owners](OWNER_SPACES.md): how logs separate authenticated application owners and how domains partition topics, privacy labels and finality lanes inside one log.

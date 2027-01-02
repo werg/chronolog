@@ -72,7 +72,7 @@ describe('asking the service for keys', () => {
     const genesis = await createLog(host, { creator: owner, finality: quickFinality(host) }), { logId } = genesis
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
-    await app.admitMember({ principalHex: member.id, role: 'writer' })
+    await app.admit({ key: member.id, gives: [{ may: ['role:writer'] }] })
     const ask = async (service: LogService, ids: readonly string[]) => (await service.keys(logId, ids)).map(([scheme, key]) => [scheme, idOf(key)])
     // Somebody admitted by their id alone has shown no key yet
     expect(await ask(host, [owner.id, member.id, stranger.id])).toEqual([[KEY_SCHEME, owner.id]])
@@ -111,7 +111,7 @@ describe('a device that lacks a key', () => {
       return app
     }
     const a = await open(owner)
-    for (const who of [member, late]) await a.admitMember({ principalHex: who.id, role: 'writer' })
+    for (const who of [member, late]) await a.admit({ key: who.id, gives: [{ may: ['role:writer'] }] })
     const asked = vi.fn((...args: Parameters<LogService['keys']>) => host.keys(...args))
     const api = new Proxy(host, { get: (target, name) => { const v: unknown = Reflect.get(target, name, target); return name === 'keys' ? asked : typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v } })
     const store = new MemoryBytesStore(), c = await open(late, store, api)

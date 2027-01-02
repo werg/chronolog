@@ -5,19 +5,21 @@
  *
  * One table does both ways, so that whatever is written can be read.
  */
-import { areSignerChanges, capabilityProblem, fromOf, isPlace, isRuntimeCapability, isSignersWord, isSomebody, readRule, ROLE_NAME, roleProblem, subjectKind, targetKind, type Place, type Rule, type Says } from '@chronolog/authority'
+import {
+  areSignerChanges, fromOf, GUEST, isFullName, isPlace, isSignersWord, isSomebody, MAX_LOANS, MAX_MADE, MAX_POWER_LAWS, MAX_POWER_WORDS, nameAt, powerProblem, readRule, ROLE_NAME, SOURCE_NAME,
+  subjectKind, wordsProblem, type EndRow, type May, type Place, type Power, type PowerIn, type RowId, type Rule, type Says,
+} from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type KeyHex, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, type GuestLimits, readSealing, readShownRequest, sealingValues } from '@chronolog/kernel'
-import { isCircle } from '@chronolog/protocol'
+import { isCircle, isWord, PROGRAM_WORD, type DeclaredWord, type DeclaredWords } from '@chronolog/protocol'
 import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
-import type { AudienceQuestion } from './authority-seats.js'
 import type { SeatShown } from './authority-sources.js'
 import {
-  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, MAX_BIND_TOPICS, readSignersRule, validDisplayName, validOrgGroups,
+  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseGuestLimits, parseHistoryRetention, MAX_BIND_TOPICS, readSignersRule, validDisplayName, validOrgGroups,
 } from './authority-values.js'
 import type {
-  AuthorityAssertion, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, ReleaseFile, SealedRecoveryShare, SignersRule,
-  KeyLimit, WithdrawnRequest, WithdrawnSealings,
+  AdmittedAs, AgentKey, AgentSignIn, AuthorityAssertion, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, ReleaseFile, SealedRecoveryShare, SignersRule,
+  Removed, WithdrawnRequest, WithdrawnSealings,
 } from './authority-statements.js'
 import { isLaw, lawId, MAX_BIND_LAWS, MAX_LAW_ASK_BYTES, MAX_LAW_CHECKERS, MAX_LAW_REASON_BYTES, type Law, type LawClaim, type LawPolicy } from './laws.js'
 import { readHosts, writeHosts } from './log-hosts.js'
@@ -29,25 +31,25 @@ import { DEFAULT_INTERPRETER, REGISTRY_NAME } from './program-registry.js'
 
 const MAX_PROPOSAL_ASSERTIONS = 32
 const MAX_GUARDIANS = 16
-/** Who confirms accounts at once: each is another one whose stolen key lets people in. */
-const MAX_ISSUERS = 8
 /** The longest delay a guardian set may impose before shares are accepted. */
 const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_RELEASE_FILES = 10_000
 /** Steps to a release in another log's state, the name of a form of the state, and why a release was taken back. */
 const MAX_LINE_PATH = 16, MAX_FORM = 128, MAX_REASON = 512
-/** Grants a key brings along that comes in to work for somebody. */
-export const MAX_LIMIT_GRANTS = 16
+/** Powers that one invitation, answer or sign-in of an agent names. */
+const MAX_GIVES = 16
+/** Words that one program declares. */
+const MAX_DECLARED = 64
 const MAX_PROFILE = 256
 /** Most entries one `withdraw` or `hide` names. */
 export const MAX_WITHDRAW_FACTS = 256
 /** Sealings of one withdrawn entry. */
 export const MAX_WITHDRAWN_SEALINGS = 16
-/** Seats one `refresh` writes anew, and capabilities one audience asks for together. */
+/** Seats one `refresh` writes anew, and words one audience asks for together. */
 export const MAX_REFRESH = 256
 /** What one `present` says of those asked, a bit for each device, and the numbers of some. */
 const MAX_THERE = 4_096, MAX_NUMBERS = 262_144
-const MAX_AUDIENCE_CAPS = 8
+const MAX_AUDIENCE_WORDS = 8
 /** People one entry shows the seats of: as many as rows go into it. */
 export const MAX_SEATED = 1024
 /** Two slots of a seat, opened: a salt, a place and at most 11 digests each. */
@@ -63,6 +65,8 @@ interface Field<T> extends Kind<T> { readonly name: string; readonly none?: 'lef
 
 type Relation = AuthorityAssertion['relation']
 type Of<R extends Relation> = Extract<AuthorityAssertion, { readonly relation: R }>
+/** What a relation says. Of one with several forms each by itself. */
+type FieldsOf<A> = A extends unknown ? Omit<A, 'relation'> : never
 /** Every field of a record: one that is forgotten doesn't compile. */
 type Fields<T> = { readonly [K in keyof T]-?: Field<NonNullable<T[K]>> }
 
@@ -87,9 +91,11 @@ const wholeKey: Kind<string> = {
   write: v => [KEY_SCHEME, hexToBytes(v)],
   read: v => (Array.isArray(v) && v.length === 2 && v[0] === KEY_SCHEME && v[1] instanceof Uint8Array && v[1].length === 1952 ? bytesToHex(v[1]) : undefined),
 }
+/** The same by its type. */
+const wholeKeyHex: Kind<KeyHex> = { write: wholeKey.write, read: v => wholeKey.read(v) as KeyHex | undefined }
 const key: Kind<string> = { write: v => hexToBytes(principalOf(v)), read: hash.read }
 const keyId: Kind<PrincipalId> = { write: hexToBytes, read: v => hash.read(v) as PrincipalId | undefined }
-/** Somebody a grant can name: a key as its id in bytes, all others as they are called. */
+/** Somebody a power can name: a key as its id in bytes, all others as they are called. */
 const subject = (is: (subject: string) => boolean = s => subjectKind(s) !== null): Kind<string> => ({
   write: v => (subjectKind(v) === 'device' ? hexToBytes(v.slice(4)) : v),
   read: v => {
@@ -97,8 +103,7 @@ const subject = (is: (subject: string) => boolean = s => subjectKind(s) !== null
     return is(s) ? s : undefined
   },
 })
-const isTarget = (v: unknown): v is string => targetKind(v) !== null
-const target = of(isTarget)
+const isTrue: Kind<true> = of((v): v is true => v === true)
 /** A set, in the order of its text, each value once. */
 const set = <T extends string>(kind: Kind<T>, most: number, least = 0): Kind<readonly T[]> => ({
   write: v => [...new Set(v)].sort().map(kind.write),
@@ -156,6 +161,18 @@ function record<T extends object>(fields: NoInfer<Fields<T>>, fits: (v: T) => bo
     },
   }
 }
+/** One of several forms, each told by a field that it alone has, by the same name in the statement and here. */
+function either<T extends object>(forms: Readonly<Record<string, { readonly write: (v: never) => unknown; readonly read: (v: unknown) => object | undefined }>>): Kind<T> {
+  const formOf = (v: unknown) => (v === null || typeof v !== 'object' ? undefined : Object.entries(forms).find(([name]) => Object.hasOwn(v, name))?.[1])
+  return {
+    write: v => {
+      const form = formOf(v)
+      if (form === undefined) throw new TypeError(`one of ${Object.keys(forms).join(', ')} is missing`)
+      return (form.write as (v: unknown) => unknown)(v)
+    },
+    read: v => formOf(v)?.read(v) as T | undefined,
+  }
+}
 const list = <T>(kind: Kind<T>, least: number, most: number): Kind<readonly T[]> => ({
   write: v => v.map(kind.write),
   read: v => {
@@ -202,7 +219,9 @@ const role = matching(v => ROLE_NAME.test(v))
 const name = text(256)
 /** A number of 32 bits: of a seat or a cohort, or minutes. */
 const minutes = count(0, 0xffff_ffff)
-const SOURCE_NAME = /^[A-Za-z0-9._-]{1,64}$/u, sourceName = matching(v => SOURCE_NAME.test(v))
+const sourceName = matching(v => SOURCE_NAME.test(v))
+/** What stands at a place, by its full name (`nameAt`). */
+const fullSource = matching(v => isFullName(v, SOURCE_NAME)), fullAudience = matching(v => isFullName(v, ROLE_NAME))
 const time = count()
 const wrapKey = bytes(1184)
 /** What one binding names. */
@@ -213,17 +232,27 @@ const names: Kind<Readonly<Record<string, string>>> = of(isStringRecord)
 /** The page a key is for, by its address: at most 255 bytes, and compared byte by byte. */
 const page = matching(v => { const length = utf8(v).length; return length > 0 && length <= 255 })
 const step = record<StepName>({ number: must('number', count()), hash: must('hash', hash) })
-/** What a key may do that comes in to work for somebody, and the page it is for. */
-export const keyLimit = record<KeyLimit>({
-  grants: must('grants', list(record<KeyLimit['grants'][number]>({ role: must('role', role), target: must('target', target), untilMs: may('until', time) }), 1, MAX_LIMIT_GRANTS)), page: may('page', page),
-})
+/** Words, or roles where they can stand: that is for `powerProblem` and `wordsProblem`. */
+const mays = set<May>(text(), MAX_POWER_WORDS)
+const from: Kind<RowId> = { write: v => (v === 'me' ? v : hexToBytes(v)), read: v => (v === 'me' ? v : hash.read(v)) }
+const powerFields: Fields<Power> = {
+  who: must('who', subject(who => who === GUEST || subjectKind(who) !== null)), may: must('may', mays), at: must('at', of(isPlace)), until: may('until', time), except: may('except', mays),
+  lends: may('lends', count(0, MAX_LOANS)), laws: may('laws', set(hash, MAX_POWER_LAWS)), endsWithPerson: may('endsWithPerson', isTrue), from: may('from', from), tied: may('tied', isTrue),
+}
+/** A power in the only form it has (`powerProblem`). */
+const power = (as: PowerIn): Kind<Power> => record<Power>(powerFields, p => powerProblem(p, as) === null)
+/** What is given to whoever comes, or lent. */
+const powers = (as: PowerIn): Kind<readonly Power[]> => list(power(as), 1, MAX_GIVES)
+/** What an agent's sign-in says (`AgentSignIn`). Also what the service signs of it. */
+export const agentSignIn = record<AgentSignIn>({ page: may('page', page), lends: must('lends', powers('lends')) })
+/** Who issued it is named by the whole key: the log has its id only. */
 const attestation = {
-  issuerHex: must('issuer', key), issuedAtMs: must('from', time), expiresAtMs: must('until', time), signatureHex: must('signature', bytes()),
+  issuerHex: must('issuer', wholeKey), issuedAtMs: must('from', time), expiresAtMs: must('until', time), signatureHex: must('signature', bytes()),
   groups: may('groups', own<readonly string[]>(canonicalOrgGroups, v => (Array.isArray(v) && v.length > 0 && validOrgGroups(v) ? v : null))), inviteId: may('invite', hash),
-  limit: may('limit', keyLimit),
+  agent: may('agent', agentSignIn),
 } satisfies Fields<JoinAttestation>
 /** A guest's sign-in credential and the name it writes under, which come with its entry and say nothing of the log. */
-export const credential = record<{ readonly accountId: string } & Omit<JoinAttestation, 'inviteId' | 'limit'>>({ accountId: must('account', account), issuerHex: attestation.issuerHex, issuedAtMs: attestation.issuedAtMs, expiresAtMs: attestation.expiresAtMs, signatureHex: attestation.signatureHex, groups: attestation.groups })
+export const credential = record<{ readonly accountId: string } & Omit<JoinAttestation, 'inviteId' | 'agent'>>({ accountId: must('account', account), issuerHex: attestation.issuerHex, issuedAtMs: attestation.issuedAtMs, expiresAtMs: attestation.expiresAtMs, signatureHex: attestation.signatureHex, groups: attestation.groups })
 export const guestName = record<{ readonly displayName: string }>({ displayName: must('name', matching(validDisplayName)) })
 const sealedShare = record<SealedRecoveryShare>({ encapsulatedKeyHex: must('key', bytes(1088)), ciphertextHex: must('sealed', bytes(48)) })
 const label = matching(validRecoveryLabel)
@@ -267,7 +296,7 @@ const program = {
 }
 /** Where something stands in another log's state. */
 const path = of((v): v is readonly (string | number)[] => Array.isArray(v) && v.length > 0 && v.length <= MAX_LINE_PATH && v.every(p => (typeof p === 'string' ? p.length > 0 && p.length <= 256 : Number.isSafeInteger(p) && p >= 0)))
-const follows = may('follows', record<Omit<FollowedLine, 'withdrawn'>>({ source: must('source', sourceName), path: must('path', path), seq: must('seq', count()), stateSchemaVersion: orNull('form', text(MAX_FORM)) }))
+const follows = may('follows', record<Omit<FollowedLine, 'withdrawn'>>({ source: must('source', fullSource), path: must('path', path), seq: must('seq', count()), stateSchemaVersion: orNull('form', text(MAX_FORM)) }))
 const forms = list(text(MAX_FORM), 0, 64)
 const release = record<SaidRelease>({
   seq: must('seq', count(1)), withdrawn: orNull('withdrawn', text(MAX_REASON, 0)), builtins: must('builtins', names), requiredInterpreter: orNull('interpreter', text(MAX_FORM)), stateSchemaVersion: orNull('form', text(MAX_FORM)),
@@ -277,10 +306,27 @@ const release = record<SaidRelease>({
     testPkgRef: may('test', module), fromSchemaVersions: must('from', forms), toSchemaVersion: must('to', text(MAX_FORM)),
   })),
 }, r => r.migrationProgram === null || r.migrationProgram.toSchemaVersion === r.stateSchemaVersion)
-const caps = (most: number, least = 0) => set(matching(v => capabilityProblem(v) === null), most, least)
 const domainOf = name
+/** The powers that an entry goes by (docs/POWERS.md §4.2), which comes with it as the note `by`: no others of its author count. */
+export const goesBy = record<{ readonly powers: readonly RowId[] }>({ powers: must('powers', set(hash, MAX_MADE, 1)) })
+const declaredWord = record<DeclaredWord>({ label: may('label', text(64)), lend: may('lend', one('never', 'once')) })
+/** The words of a program, by name. One without any leaves the field out. */
+const declared: Kind<DeclaredWords> = {
+  write: v => Object.fromEntries(Object.entries(v).map(([word, says]) => [word, declaredWord.write(says)])),
+  read: v => {
+    if (v === null || typeof v !== 'object' || Array.isArray(v) || v instanceof Uint8Array) return undefined
+    const out: Record<string, DeclaredWord> = {}, entries = Object.entries(v)
+    if (entries.length === 0 || entries.length > MAX_DECLARED) return undefined
+    for (const [word, raw] of entries) {
+      const says = PROGRAM_WORD.test(word) ? declaredWord.read(raw) : undefined
+      if (says === undefined) return undefined
+      setOwn(out, word, says)
+    }
+    return out
+  },
+}
 
-/** Where something holds that settings have a place for: `/`, a topic, or a name like `games/*`. */
+/** Where settings and names stand: `/`, a topic, or a name like `games/*`. */
 const place = of((v): v is Place => isPlace(v) && !v.includes(' '))
 /** A rule in the only form it has (`ruleProblem`), and the id of the one that it takes the place of. */
 const rule: Kind<Rule & { readonly instead?: string }> = {
@@ -292,38 +338,48 @@ const rule: Kind<Rule & { readonly instead?: string }> = {
   },
 }
 
-const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
+const TABLE: { readonly [R in Relation]: Kind<FieldsOf<Of<R>>> } = {
+  power: record<Power & { readonly instead?: RowId }>({ ...powerFields, instead: may('instead', hash) }, ({ instead: _, ...p }) => powerProblem(p) === null),
+  words: record({ at: must('at', place), name: must('name', role), may: orNull('may', mays) }, w => w.may === null || wordsProblem({ at: w.at, name: w.name, may: w.may }) === null),
   admit: record({
-    principalHex: must('key', key), accountId: may('account', account), keyringScope: may('keyring', matching(isKeyringScope)), hostHeld: may('hostHeld', of((v): v is false => v === false)), hostKeyHex: may('hostKey', wholeKey),
-    worksFor: may('worksFor', account), page: may('page', page),
-  }, a => [a.accountId, a.keyringScope, a.worksFor].filter(v => v !== undefined).length <= 1 && (a.hostHeld === undefined || a.keyringScope !== undefined) && (a.page === undefined || a.worksFor !== undefined)),
-  responsible: record({ job: must('job', account), person: may('person', account) }, a => a.job !== a.person),
-  accept: record({ job: must('job', account), keyHex: must('key', wholeKey), signatureHex: must('signature', bytes(3309)) }),
+    key: must('key', keyId), at: must('at', of(isPlace)), hostKeyHex: may('hostKey', wholeKey),
+    as: may('as', either<AdmittedAs>({
+      account: record<{ readonly account: string }>({ account: must('account', account) }),
+      keyring: record<{ readonly keyring: string; readonly hostHeld?: false }>({ keyring: must('keyring', matching(isKeyringScope)), hostHeld: may('hostHeld', of((v): v is false => v === false)) }),
+      device: record<{ readonly device: true }>({ device: must('device', isTrue) }),
+    })),
+  }, a => a.at === '/' || a.as === undefined || 'device' in a.as),
+  agent: record({ id: must('id', account), person: orNull('person', account), at: must('at', of(isPlace)), page: may('page', page) }, a => a.id !== a.person),
+  rekey: record({ id: must('id', account), key: orNull('key', record<AgentKey>({ keyHex: must('key', wholeKeyHex), signatureHex: must('signature', bytes(3309)) })) }),
   revoke_device: record({ principalHex: must('key', key) }),
   revoke_keyring: record({ principalHex: must('key', key), keeps: must('keeps', set(hash, MAX_KEYRING_KEEPS)) }),
-  grant: record({ subject: must('who', subject()), role: must('role', role), target: must('target', target), untilMs: may('until', time) }),
-  revoke_grant: record({ subject: must('who', subject()), role: must('role', role), target: must('target', target) }),
-  role: record({ name: must('name', role), label: must('label', text(Infinity, 0)), caps: orNull('caps', caps(Infinity)) }, r => r.caps === null || roleProblem(r) === null),
-  capability: record({
-    name: must('name', matching(v => !isRuntimeCapability(v) && capabilityProblem(v) === null)), label: must('label', text(64)), description: may('about', text(512)), defaultRoles: may('roles', set(role, Infinity, 1)),
-  }),
   group_member: record({
-    group: must('group', matching(v => subjectKind(v) === 'group' && fromOf(v) === null)), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))), untilMs: may('until', time), remove: may('remove', yes),
-  }, m => m.member !== m.group && m.remove !== false && (m.remove === undefined || m.untilMs === undefined)),
-  join: record({ accountId: must('account', account), ...attestation }, a => a.limit === undefined || a.inviteId === undefined),
-  open_join: record({}),
-  issuers: record({ issuers: must('issuers', set(wholeKey, MAX_ISSUERS)), outFromMs: may('outFrom', count()) }),
+    at: must('at', place), group: must('group', matching(v => subjectKind(v) === 'group' && fromOf(v) === null && !v.includes('@'))), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))),
+    until: may('until', time), remove: may('remove', isTrue),
+  }, m => m.member !== m.group && m.member !== nameAt(m.group, m.at) && (m.remove === undefined || m.until === undefined)),
+  join: record({ attestation: may('attestation', record<JoinAttestation & { readonly accountId: string }>({ accountId: must('account', account), ...attestation }, a => a.agent === undefined || a.inviteId === undefined)) }),
   hosts: record({ hosts: orNull('hosts', { write: writeHosts, read: v => readHosts(v, key.read) ?? undefined }) }),
   rule,
-  end: record({ id: must('rule', hash) }),
+  end: either<EndRow>({
+    id: record<{ readonly id: RowId }>({ id: must('id', hash) }),
+    madeBy: record<Extract<EndRow, { readonly since: number }>>({ madeBy: must('madeBy', hash), since: must('since', time) }),
+  }),
   signers_rule: record({ rule: orNull('rule', own<SignersRule>(v => v, readSignersRule)) }),
   history_retention: record({ at: must('at', place), retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
   ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),
-  remove_person: record({ accountId: may('account', account), seat: may('seat', of((v): v is readonly [string, number] => Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && SOURCE_NAME.test(v[0]) && Number.isSafeInteger(v[1]) && v[1] >= 0)) }, a => (a.accountId === undefined) !== (a.seat === undefined)),
-  audience: record({ name: must('name', role), question: orNull('question', record<AudienceQuestion>({ caps: must('caps', caps(MAX_AUDIENCE_CAPS, 1)), target: must('target', target) })) }),
-  source: record({ name: must('name', sourceName), domain: may('domain', domainOf), rule: orNull('rule', of((v): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array) && !Object.hasOwn(v, 'name'))) }),
+  remove_person: record({
+    at: must('at', of(isPlace)),
+    who: must('who', either<Removed>({
+      account: record<{ readonly account: string }>({ account: must('account', account) }),
+      seat: record<Extract<Removed, { readonly seat: unknown }>>({
+        seat: must('seat', of((v): v is readonly [string, number] => Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && isFullName(v[0], SOURCE_NAME) && Number.isSafeInteger(v[1]) && v[1] >= 0)),
+      }),
+    })),
+  }),
+  audience: record({ at: must('at', place), name: must('name', role), may: orNull('may', set<May>(matching(isWord), MAX_AUDIENCE_WORDS, 1)) }),
+  source: record({ at: must('at', place), name: must('name', sourceName), domain: may('domain', domainOf), rule: orNull('rule', of((v): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array) && !Object.hasOwn(v, 'name'))) }),
   seated: record({
-    source: must('source', sourceName), audience: must('audience', role),
+    source: must('source', fullSource), audience: must('audience', fullAudience),
     people: must('people', list(record<SeatShown>({ deviceHex: must('device', keyId), seat: must('seat', minutes), cohort: must('cohort', minutes), until: must('until', minutes), slots: must('slots', of((v): v is Uint8Array => v instanceof Uint8Array && v.length > 0 && v.length <= MAX_SLOT_BYTES)) }), 1, MAX_SEATED)),
   }),
   signers_ask: record({ changes: must('changes', of(areSignerChanges)), step: must('step', step) }),
@@ -336,38 +392,34 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   withdraw: record({ domain: must('domain', domainOf), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)), sealings: may('sealings', withdrawnSealings), requests: may('requests', withdrawnRequests) },
     ({ factIds, sealings = [], requests = [] }) => sealings.every(({ factId }, i) => factIds.includes(factId) && (i === 0 || sealings[i - 1]!.factId < factId)) && requests.every(({ factId, shown }, i) => factIds.includes(factId) && (i === 0 || requests[i - 1]!.factId < factId) && (!(shown instanceof Uint8Array) || readShownRequest(hexToBytes(factId), shown) !== null))),
   hide: record({ domain: must('domain', domainOf), height: must('height', count()), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)) }),
-  invite: record({ publicKeyHex: must('key', bytes(1952)), role: must('role', role), maxUses: must('uses', count(1)), expiresAtMs: must('until', time), accountDigest: may('account', hash) }),
-  revoke_invite: record({ inviteId: must('invite', hash) }),
+  invite: record({ publicKeyHex: must('key', bytes(1952)), people: must('people', count(1)), until: must('until', time), gives: must('gives', powers('gives')), accountDigest: may('account', hash) }),
   redeem: record({ inviteId: must('invite', hash), signatureHex: must('signature', bytes()) }),
   group_epoch: record({ group: must('group', name), epoch: must('epoch', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)), left: may('left', hash), pending: may('pending', set(key, Infinity, 1)), number: may('number', count(2)) }),
   group_pseudonyms: record({ group: must('group', name), epoch: must('epoch', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
   circle: record<Omit<CircleAssertion, 'relation'>>({
     circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
   }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
-  bind: record({ topics, ...program, initialState: orNull('state', any), follows, laws: may('laws', set(hash, MAX_BIND_LAWS, 1)) }),
+  bind: record({ topics, ...program, initialState: orNull('state', any), follows, laws: may('laws', set(hash, MAX_BIND_LAWS, 1)), words: may('words', declared) }),
   rebind: record({
     topics, ...program, initialState: may('state', any),
     from: must('from', record<{ readonly programHash: string; readonly revision: number }>({ programHash: must('program', hash), revision: must('revision', count()) })),
-    follows, release: may('release', release), laws: may('laws', set(hash, MAX_BIND_LAWS, 1)),
+    follows, release: may('release', release), laws: may('laws', set(hash, MAX_BIND_LAWS, 1)), words: may('words', declared),
   }, a => a.release === undefined || (a.follows === undefined && a.initialState === undefined)),
   wrap_key: record({ wrapKeyHex: must('wrapKey', wrapKey) }),
   member_wrap_key: record({ principalHex: must('key', key), wrapKeyHex: must('wrapKey', wrapKey) }),
   release: record({ branch: must('branch', branch), treeRoot: must('tree', module), entry: must('entry', matching(isReleasePath)), files: must('files', files), replaces: may('replaces', hash) }, r => Object.hasOwn(r.files, r.entry)),
   unrelease: record({ branch: must('branch', branch) }),
   route: record({ key: must('who', matching(v => ROUTE_KEY.test(v))), branch: orNull('branch', branch) }),
-  decline_join: record({ principalHex: must('key', key) }),
-  approve_join: record({ principalHex: must('key', key), role: may('role', role) }),
-  default_role: record({ role: orNull('role', role) }),
-  branch_policy: record({ branch: must('branch', branch), policy: orNull('policy', own<BranchPolicy>(p => parseBranchPolicy(policyByIds(p)), parseBranchPolicy)) }),
+  answer_join: record({ key: must('key', keyId), yes: must('yes', yes), gives: may('gives', powers('gives')) }, a => a.yes || a.gives === undefined),
   propose: record({ nonce: must('nonce', bytes(16)), expiresAtMs: must('until', time), assertions: must('statements', list<AuthorityAssertion>({
     write: writeStatement,
     read: v => { const a = Array.isArray(v) && v.length === 2 ? readStatement(v[0], v[1]) : null; return a !== null && isProposable(a) ? a : undefined },
-  }, 1, MAX_PROPOSAL_ASSERTIONS)), at: may('at', of(isPlace)), fallback: may('fallback', of((v): v is true => v === true)) }),
+  }, 1, MAX_PROPOSAL_ASSERTIONS)), at: may('at', of(isPlace)), fallback: may('fallback', isTrue) }),
   voice: record({ proposalId: must('proposal', hash), says: must('says', says) }),
   carry_out: record({ proposalId: must('proposal', hash) }),
   withdraw_proposal: record({ proposalId: must('proposal', hash) }),
   guardians: record({ guardians: orNull('guardians', guardians) }),
-  recovery_request: record({ wrapKeyHex: must('wrapKey', wrapKey), commitments: must('commitments', list(hash, MAX_GUARDIANS, MAX_GUARDIANS)), label: may('label', label), attestation: may('attestation', record<JoinAttestation>(attestation, a => a.inviteId === undefined && a.limit === undefined)) }),
+  recovery_request: record({ wrapKeyHex: must('wrapKey', wrapKey), commitments: must('commitments', list(hash, MAX_GUARDIANS, MAX_GUARDIANS)), label: may('label', label), attestation: may('attestation', record<JoinAttestation>(attestation, a => a.inviteId === undefined && a.agent === undefined)) }),
   recovery_number: record({ deviceHex: must('device', key), guardianHex: must('guardian', key), valueHex: must('value', hash) }),
   recovery_share: record({ principalHex: must('key', key), sealedShare: must('share', sealedShare) }),
   cancel_recovery: record({ principalHex: must('key', key) }),
@@ -395,7 +447,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     at: must('at', place),
     policy: orNull('policy', record<LawPolicy>({
       liars: must('liars', count(0, MAX_LAW_CHECKERS - 1)),
-      checkers: must('checkers', set<KeyHex>({ write: wholeKey.write, read: v => wholeKey.read(v) as KeyHex | undefined }, MAX_LAW_CHECKERS, 1)),
+      checkers: must('checkers', set(wholeKeyHex, MAX_LAW_CHECKERS, 1)),
     }, p => p.liars + 1 <= p.checkers.length)),
   }),
   law_commit: record({

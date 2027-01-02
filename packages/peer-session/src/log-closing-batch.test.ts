@@ -7,7 +7,6 @@ import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
 import { journalIn } from './committee-network.fixture.js'
-import { admitAs } from './authority-asked.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { createLog, createLogIdentity } from './log-session.js'
@@ -16,6 +15,7 @@ import { orderingKeyOf } from './ordering-key.fixture.js'
 import { joinCommittee } from './sequence-member.js'
 import { bftPolicy } from './settled-sequence.js'
 import { votedOn } from './entry-log.js'
+import { admitAs } from './authority-page.fixture.js'
 
 const LIST = `export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state } }`
 
@@ -30,7 +30,7 @@ it.for([
   const ids = Array.from({ length: 4 }, () => createLogIdentity()), members = [ids[1]!, ids[0]!, ids[2]!]
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
   const genesis = await createLog(host, {
-    creator: ids[0]!, finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
+    creator: ids[0]!, finality: { signers: { holders: ['govern'] }, quietMs: 200, intervalMs: 0 },
     settings: { '/': { order: bftPolicy(members.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 1_500, intervalMs: 0 }) } },
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })

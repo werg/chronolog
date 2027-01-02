@@ -9,7 +9,6 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, expect, it, onTestFinished, vi } from 'vitest'
 import { config, genesis as rows, pay } from '../../materializer/src/batch-program.test-support.js'
 import { journalIn } from './committee-network.fixture.js'
-import { admitAs } from './authority-asked.js'
 import { give, held } from './entries.fixture.js'
 import { votedOn } from './entry-log.js'
 import { TRIED } from './entry-trials.js'
@@ -20,6 +19,7 @@ import { LogApplicationSession } from './log-application.js'
 import { batchConfig, bftPolicy, createLog, createLogIdentity, groupEpoch, LogService, LogSession, putGenesis, reconcilePeerSessions, sequencerPolicy, type LogPrincipalIdentity } from './index.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from './authority-page.fixture.js'
 
 const TIMES = { windowMs: 1_000, intervalMs: 0 }
 const DOMAIN = '/', TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1', PEOPLE = Array.from({ length: 12 }, (_, i) => `p${i}`)
@@ -45,7 +45,7 @@ async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }:
   const clock = { ahead: 0 }, now = () => Date.now() + clock.ahead, owner = createLogIdentity(), orderer = orderingKeyOf(owner), store = new MemoryBytesStore(), device = new MemoryBytesStore()
   const host = new LogService({ identity: createLogIdentity(), store, now })
   const genesis = await createLog(host, {
-    creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 },
+    creator: owner, finality: { signers: { holders: ['govern'] }, quietMs: 100, intervalMs: 0 },
     settings: { '/': { limits: { fuel: factFuel }, order: members.length === 0 ? sequencerPolicy(orderer.publicKeyHex, TIMES) : bftPolicy([owner, ...members].map(m => orderingKeyOf(m).publicKeyHex), TIMES), ...(isPrivate ? { readers: { group: GROUP } } : {}) } },
     initialAuthority: [createLogIdentity(), ...members].flatMap(m => admitAs(m.id, 'writer')), ...(isPrivate ? { initialGroups: [groupEpoch(GROUP, KEY)] } : {}),
   })

@@ -15,7 +15,7 @@ const people: readonly Seated[] = [
 ]
 const unnamed = encodeUnnamed({ who: id(99), cohorts: 1n, ending: 0n, end: 0, secretSince: 0, memberSince: 1 })
 function log(): Tree {
-  const audience = (cohorts: Record<string, number>, lost: number): AudienceRow => parseAudience({ caps: ['write'], target: 'page', cohorts, bits: {}, lost, left: encodeLeft({ since: lost, seats: [] }) })
+  const audience = (cohorts: Record<string, number>, lost: number): AudienceRow => parseAudience({ may: ['write'], at: '/', cohorts, agents: [], bits: {}, lost, left: encodeLeft({ since: lost, seats: [] }) })
   const tree = Tree.of({ [AUDIENCE]: { writers: audience({ 7: NO_END, 9: NOW + 30 }, 5_000), empty: audience({}, 0) }, [SEATS]: people.map(() => 0) })
   const filled = tree.with(seatRecords(people.map(p => ({ ...p, unnamed }))).map((record, i) => ({ path: [SEATS, i], record })))
   tree.release()
@@ -80,7 +80,7 @@ describe('a right shown by name', () => {
       { fact: id(210), seat: 0, devices: [id(11)], cohorts: [[7, NO_END]], subject: aliceSubject, handle: aliceHandle },
       { fact: id(211), seat: 1, devices: [id(12)], cohorts: [[7, NO_END]], subject: bobSubject },
     ]
-    const audience = parseAudience({ caps: ['write'], target: 'page', cohorts: { 7: NO_END }, bits: {}, lost: 5_000, left: encodeLeft({ since: 5_000, seats: [] }) })
+    const audience = parseAudience({ may: ['write'], at: '/', cohorts: { 7: NO_END }, agents: [], bits: {}, lost: 5_000, left: encodeLeft({ since: 5_000, seats: [] }) })
     const base = Tree.of({ [AUDIENCE]: { writers: audience }, [SEATS]: boundPeople.map(() => 0) })
     const tree = base.with(seatRecords(boundPeople.map(p => ({ ...p, unnamed }))).map((record, i) => ({ path: [SEATS, i], record }))) as Tree
     base.release()

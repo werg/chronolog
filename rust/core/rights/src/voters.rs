@@ -5,11 +5,13 @@
 //! - A person counts once, whatever they are named by, and each of their keys speaks for them. So does a keyring that is kept for them, within limits
 //!   (`Poll::speaks`): a person has no voice by what their keyring alone was given.
 //! - Where a rule names a key, or a group that a key is in, it means that key and no other of its person's.
-//! - What works for somebody, and an agent that a host runs, is none of a crowd and has no voice by a word: only what names it, or a group that it is in,
-//!   counts it. Where a rule doesn't, it speaks for its person if they lent it their voice, or for itself beside them where agents count by the head.
-//! - By a word counts whoever was given it where they have a voice (`grants::has_voice`) and passes, by the same power, what is asked there.
+//! - An agent, whoever runs it, and a key that a loan let in are none of a crowd and have no voice by a word: only what names them, or a group that they are in,
+//!   counts them. Where a rule doesn't, an agent speaks for its person if they lent it their voice, or for itself beside them where agents count by the head.
+//! - By a word counts whoever was given it where they have a voice (`grants::has_voice`) and passes, by the same power, what is asked there. What is lent is
+//!   no voice, or somebody could lend ten keys a vote.
 use crate::index::{given, go_through, theirs};
-use crate::may::{lacks, Counting, Reach};
+use crate::lines::Sought;
+use crate::may::{lacks, latest, Counting, Reach};
 use crate::rows::*;
 use crate::state::Side;
 use alloc::{collections::{BTreeMap, BTreeSet}, vec::Vec};
@@ -34,14 +36,14 @@ impl Seen {
     pub fn known(side: &Side, who: &Who, flags: u16) -> Seen {
         let row = side.row(who);
         let voice = voice(side, who);
-        let mut reach = side.reach(who);
+        let mut reach = Reach::clone(&side.reach(who));
         if row.flags & KEYRING != 0 && voice != *who {
             let gone = reach.gone;
-            reach = side.reach(&voice);
+            reach = Reach::clone(&side.reach(&voice));
             reach.gone |= gone;
             reach.lacks |= lacks(row.flags & KEPT)
         }
-        let agent = reach.lent.is_some() || (reach.flags | flags) & HOSTED != 0;
+        let agent = reach.agent || flags & HOSTED != 0;
         // A keyring that is nobody's is no person
         let crowd = !agent && (voice != *who || row.flags & KEYRING == 0);
         let sets = if crowd { reach.sets.clone() } else { by_name(side, &side.row(&voice)) };
@@ -82,14 +84,15 @@ fn by_name(side: &Side, row: &Row) -> Vec<(u32, i64)> {
 /// Until when somebody has a voice by a word: they were given it where that gives one, and pass by the same power all that is asked at this place.
 fn voiced(side: &Side, r: &Reach, word: Word, place: &[u8]) -> i64 {
     let asked = side.asked(word, place);
-    let here = r.has.iter().filter(|h| h.power.limit == Limit::None && grants::has_voice(asked.own, depth(&h.power.place)));
-    here.map(|h| side.by(r, h, word, place, &asked, &Counting::Aside)).max().unwrap_or(NOT_HELD)
+    let mut lines = side.lines(r, &Sought::of(word, place));
+    lines.retain(|c| c.line.loans == 0 && grants::has_voice(asked.own, c.line.first));
+    latest(&lines, &asked, &Counting::Aside)
 }
-/// Whether whoever acts meets a rule by using the word that they have: it asks for one who has it, and no more (`Agree::is_use`). Nothing that works for
-/// somebody does, nor what a host has the secret of: it could speak with it.
+/// Whether whoever acts meets a rule by using the word that they have: it asks for one who has it, and no more (`Agree::is_use`). No agent does,
+/// nor what a host has the secret of: it could speak with it.
 pub fn uses(side: &Side, r: &Reach, place: &[u8], rule: &Rule, now: i64) -> bool {
     let has = |w: &Whom| matches!(w, Whom::Word(word) if voiced(side, r, *word, place) >= now);
-    !r.gone && r.lent.is_none() && r.flags & (HOSTED | KEPT) == 0 && rule.ways.iter().any(|way| matches!(way, Way::Agree(a) if a.is_use() && a.counted.iter().any(has)))
+    !r.gone && !r.agent && r.flags & KEPT == 0 && rule.ways.iter().any(|way| matches!(way, Way::Agree(a) if a.is_use() && a.counted.iter().any(has)))
 }
 
 /// Whose voice it is when this key or person speaks.
@@ -100,25 +103,25 @@ pub fn voice(side: &Side, who: &Who) -> Who {
         _ => who.clone(),
     }
 }
-/// For whom this works, if they are still here.
+/// Who answers for this agent, or for whom a loan let this key in, if they are still here.
 fn boss(side: &Side, who: &Who) -> Option<Who> {
     let row = side.row(who);
-    let person = Who::Person(row.whose.filter(|_| row.flags & LENT != 0)?);
+    let person = Who::Person(row.whose.filter(|_| row.flags & (AGENT | DEPUTY) != 0)?);
     (!out(side, &person)).then_some(person)
 }
 fn out(side: &Side, who: &Who) -> bool {
     side.row(who).flags & (GONE | BANNED) != 0
 }
-/// All that works for a person.
-fn workers(side: &Side, person: &Who) -> Vec<Who> {
+/// All agents that a person answers for, and with `DEPUTY` the keys that loans let in for them.
+fn workers(side: &Side, person: &Who, kinds: u16) -> Vec<Who> {
     let Who::Person(p) = person else { return Vec::new() };
-    theirs(side, p).into_iter().filter(|w| side.row(w).flags & LENT != 0).collect()
+    theirs(side, p).into_iter().filter(|w| side.row(w).flags & kinds != 0).collect()
 }
-/// Who counts as the author of what this key asks for: they, whom they work for, and all that works for that person.
+/// Who counts as the author of what this key asks for: they, who answers for them, and all that this person answers for.
 fn authors(side: &Side, key: &[u8; 32]) -> BTreeSet<Who> {
     let author = voice(side, &Who::Key(*key));
     let person = boss(side, &author).unwrap_or_else(|| author.clone());
-    workers(side, &person).into_iter().chain([author, person]).collect()
+    workers(side, &person, AGENT | DEPUTY).into_iter().chain([author, person]).collect()
 }
 
 /// An `agree` of a rule, at its place and at a time. The rule need not be in force: those whom it names have to be in its sets.
@@ -177,7 +180,7 @@ impl Poll<'_> {
             }
         }
         if self.agree.is(EACH_AGENT) {
-            let agents: Vec<Who> = all.iter().flat_map(|p| workers(side, p)).filter(|w| !out(side, w) && self.knows(w)).collect();
+            let agents: Vec<Who> = all.iter().flat_map(|p| workers(side, p, AGENT)).filter(|w| !out(side, w) && self.knows(w)).collect();
             all.extend(agents)
         }
         if let Some(key) = author.filter(|_| self.agree.is(NOT_AUTHOR)) {
@@ -217,19 +220,20 @@ impl Poll<'_> {
         if self.counts(&me) {
             return Some(me.voice);
         }
-        let person = boss(self.side, &me.voice)?;
+        // (a key that a loan let in is nobody's voice)
+        let person = boss(self.side, &me.voice).filter(|_| row.flags & DEPUTY == 0)?;
         let mut theirs = Seen::of(self.side, &person);
         theirs.reach.lacks |= me.reach.lacks;
         if !self.counts(&theirs) {
             return None;
         }
-        if self.agree.is(EACH_AGENT) { Some(me.voice) } else { self.lent(&me).then_some(person) }
+        if self.agree.is(EACH_AGENT) { Some(me.voice) } else { self.lent(&me, &person).then_some(person) }
     }
-    /// Whether an agent was lent its person's voice: it was given `govern` at the place or above it, or every word that the rule holds back.
-    fn lent(&self, agent: &Seen) -> bool {
+    /// Whether an agent was lent its person's voice: by a line on which they lent, it has `govern` there, or every word that the rule holds back.
+    fn lent(&self, agent: &Seen, person: &Who) -> bool {
         let has = |w: Word| {
-            let gives = |p: &Power| p.limit == Limit::None && p.gives(w) && p.until >= self.now && above(&p.place, self.place);
-            agent.reach.has.iter().any(|h| gives(&h.power) && (h.via == 0 || within(&agent.sets, h.via) >= self.now))
+            let lines = self.side.lines(&agent.reach, &Sought { through: Some(person), ..Sought::of(w, self.place) });
+            lines.iter().any(|c| c.lenders.contains(person) && grants::lives(c.line, self.now))
         };
         has(GOVERN) || matches!(&self.rule.apps, Apps::These(some) if (0..32).filter(|w| self.rule.names(*w)).chain(some.iter().copied()).all(has))
     }
@@ -268,12 +272,12 @@ impl Poll<'_> {
         })
     }
 }
-/// The keys by which somebody can speak, those of what works for them among them.
+/// The keys by which somebody can speak, those of their agents among them.
 fn keys(side: &Side, who: &Who) -> Vec<[u8; 32]> {
     let more = |p: &[u8; 32]| theirs(side, p).into_iter();
     let all: Vec<Who> = match who {
         Who::Person(p) => more(p).flat_map(|w| match &w {
-            Who::Person(job) => more(job).collect(),
+            Who::Person(agent) => more(agent).collect(),
             _ => Vec::from([w]),
         }).collect(),
         _ => Vec::from([who.clone()]),

@@ -157,7 +157,7 @@ it('a page on a log gets a release, a program, a route and a change of who signs
 
     // Who signs: with the passkey in the window beside this device, both halves of a step
     const laptop = createLogIdentity()
-    await app.admitMember({ principalHex: laptop.id, role: 'owner' })
+    await app.admit({ key: laptop.id, gives: [{ may: ['role:owner'] }] })
     const { step, ask } = await app.changeSigners([{ admit: laptop.id, lists: { roots: 1 } }], { with: [app.identity, approver] })
     expect(step).not.toBeNull()
     expect(last().title).toBe('Change who signs for this log?')
@@ -174,19 +174,20 @@ it('a page on a log gets a release, a program, a route and a change of who signs
     await second.close()
     await expect(app.voice(asked!.proposalId, 'yes', { approved: windowOf(async what => ('sha256' in what ? utf8('something else') : object(what))).approver })).rejects.toThrow(NotShown)
     expect(await app.voice(asked!.proposalId, 'yes', { approved: approver })).toMatchObject({ applied: true })
-    expect(last()).toMatchObject({ title: 'End these rules?', facts: expect.arrayContaining([['Ends this rule', id]]) as unknown })
-    expect(last().warnings).toHaveLength(2)
+    // An `end` names a row by its number alone, and that may be a power as well
+    expect(last()).toMatchObject({ title: 'End this?', facts: expect.arrayContaining([['Ends the rule, power or invitation', id]]) as unknown })
+    expect(last().warnings).toEqual([expect.stringContaining('What a rule asked for'), expect.stringContaining('If it is a power'), expect.stringContaining('More than one has to agree')])
     expect(app.rules('other')).not.toContainEqual(expect.objectContaining({ id }))
 
     // `decided` opens the window where the rule is met by it, and only then
     let windows = 0
     const how = { approved: () => { windows++; return approver } }
-    expect(await app.decided(() => app.grant({ subject: `pid:${laptop.id}`, role: 'reader', target: 'topic:notes' }), how)).toBeNull()
+    expect(await app.decided(() => app.give({ who: `pid:${laptop.id}`, may: ['role:reader'], at: 'notes' }), how)).toBeNull()
     expect(windows).toBe(0)
     expect(await app.askFirst(['branch main', 'notes'], null, how)).toBeNull()
     expect(windows).toBe(1)
-    expect(last().title).toBe('End these rules?')
-    expect(last().facts.filter(([name]) => name === 'Ends this rule').length).toBeGreaterThan(2)
+    expect(last().title).toBe('End this?')
+    expect(last().facts.filter(([name]) => name === 'Ends the rule, power or invitation').length).toBeGreaterThan(2)
     expect(app.rules('notes').every(rule => agreesOf(rule).every(({ from }) => from === undefined))).toBe(true)
   } finally { await app.close(); await setup.close() }
 }, 120_000)

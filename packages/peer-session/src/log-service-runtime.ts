@@ -1,5 +1,5 @@
 import { contentFrom } from './content-host.js'
-import type { SignedHostRequest } from './datalog-authority.js'
+import type { SignedHostRequest } from './authority-fold.js'
 import type { WholeKey } from './log-keys.js'
 import type { ServiceAuthorityChangesCalls } from './log-service-authority-changes.js'
 import type { ServiceCallersCalls } from './log-service-callers.js'

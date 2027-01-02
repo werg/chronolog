@@ -10,7 +10,7 @@ describe('a genesis and its parts', () => {
   it('reads back what a session made, with and without the fields a log may leave out', () => {
     const parentLogId = 'ab'.repeat(32), factId = 'cd'.repeat(32)
     for (const genesis of [
-      made(), made({ creatorAccountId: 'ada', ingressRateLimit: { maxPerWindow: 5 }, grants: [{ subject: `pid:${'0a'.repeat(32)}`, role: 'reader', target: 'page' }] }),
+      made(), made({ creatorAccountId: 'ada', ingressRateLimit: { maxPerWindow: 5 }, powers: [{ who: `pid:${'0a'.repeat(32)}`, may: ['role:reader'], at: '/' }] }),
       made({ origin: { parentLogId, parentThroughMs: 900, forkMode: 'clean-fork', base: { domain: 'public', finalThroughMs: null, tailThrough: { authorTimeMs: 900, factId }, tailCount: 1, tailDigest: factId } } }),
       // A name that looks like a key is still the same name
       made({ creatorAccountId: 'ef'.repeat(32) }),

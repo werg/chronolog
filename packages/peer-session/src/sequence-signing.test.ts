@@ -4,7 +4,6 @@ import { bytesToHex, NO_STEP, sha256Sync, utf8, AUTHORITY_DOMAIN } from '@chrono
 import type { DomainProgram } from '@chronolog/kernel'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
-import { admitAs } from './authority-asked.js'
 import { finalityBinding } from './domain-records.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -13,6 +12,7 @@ import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js
 import type { DomainLogGenesis } from './log-session-types.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { sequencerPolicy } from './settled-sequence.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * A sequencer whose host keeps a journal of what its key signed (`LogSessionOptions.signing`):
@@ -24,7 +24,7 @@ const LIST: DomainProgram = {
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
 const SLACK = 200
-const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 const TIMING = { windowMs: 1_000, intervalMs: 0, quietMs: 0 } as const
 type Identity = ReturnType<typeof createLogIdentity>
 interface Clock { t: number }

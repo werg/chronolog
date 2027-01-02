@@ -1,28 +1,30 @@
-//! What follows from the rows and is kept beside them, so that nobody has to look through all people: who is in a set, who was given something at a place,
-//! how many rows give a word there, which keys a person has, and where people are counted. Nobody writes these rows but `follow`.
+//! What follows from the rows and is kept beside them, so that nobody has to look through all people: who is in a set, which powers give a word at a place, and
+//! how many, what was lent by a power or by somebody, which keys a person has, and where people are counted. Nobody writes these rows but `follow`.
 use crate::gained::Why;
-use crate::may::{governs, Counting};
+use crate::lines::Sought;
+use crate::may::{governs, latest, Counting};
 use crate::rows::*;
 use crate::state::{Edits, Side, State};
 use crate::voters::{can_pass, moved, Seen};
-use alloc::{collections::BTreeSet, vec, vec::Vec};
+use alloc::{collections::{BTreeMap, BTreeSet}, format, vec, vec::Vec};
 use chronolog_grants as grants;
 
 /// Who is in a set directly: `IN`, set (4), the member's key without its table.
 pub const IN: u8 = 5;
-/// Who was given something at a place: `GIVEN`, place, 0, the key as above.
+/// The powers, given and lent, that say a word at a place: `GIVEN`, the place, a space and the number of the word in digits, 0, the id of the power (32). Those with
+/// `*` stand under `EVERY`, whatever they leave out, and besides under each word that they name.
 pub const GIVEN: u8 = 6;
 /// The keys of a person, and all that works for them: `KEYS`, person (32), the key of its row without its table.
 pub const KEYS: u8 = 7;
 
-/// Who was given `govern` at a place, apart from all others who were given something there: `GIVEN`, place, ` govern`, 0, the key as above. (A key group may
-/// have that name too. Whoever looks there reads the rows, which say what was given where.)
-const GOVERNORS: &[u8] = b" govern";
+/// What was lent by a power: `FROM`, its id (32), the id of the loan. And by somebody with all that they have: `FROM`, the key of their row without its table (33),
+/// the id of the loan.
+pub const FROM: u8 = 10;
 /// Where a voice is counted: `VOICES`, this, a set (4), and the place of a rule that counts who is in it.
 pub const IN_SET: u8 = 4;
 /// `VOICES`, this, a word (4), a place, 0, and the place of a rule that counts whoever was given the word at the first place. That is each place from the
 /// rule up to `/`, or the rule's alone if a rule there is about `govern`: then nobody further up has a voice in it. So whoever is given something high up
-/// finds the rules that this is a voice in, however many places below govern themselves.
+/// finds the rules that this is a voice in, however many places below govern themselves. A word of an app stands under `EVERY` too, for whoever is given `*`.
 const BY_WORD: u8 = 5;
 
 fn key(table: u8, group: &[u8], zero: bool, name: &[u8]) -> Vec<u8> {
@@ -37,11 +39,12 @@ fn key(table: u8, group: &[u8], zero: bool, name: &[u8]) -> Vec<u8> {
 pub fn held(place: &[u8], w: Word) -> Vec<u8> {
     key(HELD, place, true, &w.to_le_bytes())
 }
+fn given_as(place: &[u8], w: Word) -> Vec<u8> {
+    key(GIVEN, &[place, format!(" {w}").as_bytes()].concat(), true, &[])
+}
 fn sides(who: &Who, row: &Row) -> BTreeSet<Vec<u8>> {
     let name = &who.key()[1..];
     let mut all: BTreeSet<Vec<u8>> = row.sets.iter().map(|(s, _)| key(IN, &s.to_le_bytes(), false, name)).collect();
-    all.extend(row.may.iter().map(|p| key(GIVEN, &p.place, true, name)));
-    all.extend(row.may.iter().filter(|p| p.gives(GOVERN)).map(|p| key(GIVEN, &[&p.place[..], GOVERNORS].concat(), true, name)));
     // All organizations, and all invitations, for the rules about every one of them
     for (kind, set) in [(ORG, ORGS), (INVITATION, INVITED)] {
         if row.flags & kind != 0 {
@@ -53,6 +56,49 @@ fn sides(who: &Who, row: &Row) -> BTreeSet<Vec<u8>> {
     }
     all
 }
+/// The words that a power is found under.
+fn said(p: &Power) -> BTreeSet<Word> {
+    (0..EVERY).chain(p.apps.iter().copied()).filter(|w| p.names(*w)).chain(p.all.then_some(EVERY)).collect()
+}
+fn sides_of(id: &Id, p: &Power) -> BTreeSet<Vec<u8>> {
+    let mut all: BTreeSet<Vec<u8>> = said(p).into_iter().map(|w| [&given_as(&p.place, w)[..], id].concat()).collect();
+    if let Some(loan) = &p.loan {
+        all.insert(match &loan.from {
+            LentFrom::Row(from) => key(FROM, from, false, id),
+            LentFrom::Me => key(FROM, &loan.lender.key()[1..], false, id),
+        });
+    }
+    all
+}
+/// The words that are there at a place by whatever power.
+pub fn held_at(side: &Side, place: &[u8]) -> BTreeSet<Word> {
+    let group = key(HELD, place, true, &[]);
+    let mut all: BTreeSet<Word> = side.list(&group).iter().filter_map(|k| Some(u32::from_le_bytes(k[group.len()..].try_into().ok()?))).collect();
+    if all.contains(&EVERY) {
+        all.extend((0..EVERY).filter(|w| starred(*w) && *w != DEVICE))
+    }
+    all
+}
+pub fn is_held(side: &Side, place: &[u8], w: Word) -> bool {
+    side.get(&held(place, w)).is_some() || (starred(w) && side.get(&held(place, EVERY)).is_some())
+}
+/// Everybody whose row is another one, and whom a power names that is another one.
+pub fn touched(edits: &Edits, before: &Side, after: &Side) -> Vec<Who> {
+    let mut all: Vec<Who> = edits.keys().filter_map(|k| Who::read(k)).collect();
+    for id in edits.keys().filter_map(|k| power_of(k)) {
+        for p in [before, after].into_iter().filter_map(|s| s.power(&id)) {
+            if !all.contains(&p.who) {
+                all.push(p.who.clone())
+            }
+        }
+    }
+    all
+}
+/// The power whose row has this key.
+pub fn power_of(key: &[u8]) -> Option<Id> {
+    key.strip_prefix(&[POWER])?.try_into().ok()
+}
+
 /// Where to look for the rules of a place that count people or guard them.
 fn heard_at(place: &[u8], rules: &[Rule]) -> BTreeSet<Vec<u8>> {
     let from = if rules.iter().any(|r| r.about(GOVERN)) { vec![place.to_vec()] } else { way(place) };
@@ -62,7 +108,11 @@ fn heard_at(place: &[u8], rules: &[Rule]) -> BTreeSet<Vec<u8>> {
             Whom::Set(set) => {
                 all.insert([&in_set(*set)[..], place].concat());
             }
-            Whom::Word(word) => all.extend(from.iter().map(|p| [&by_word(*word, p)[..], place].concat())),
+            Whom::Word(word) => {
+                for w in [*word].into_iter().chain((*word >= FIRST_APP).then_some(EVERY)) {
+                    all.extend(from.iter().map(|p| [&by_word(w, p)[..], place].concat()))
+                }
+            }
         }
     }
     all
@@ -88,24 +138,28 @@ fn listed(side: &Side, group: &[u8]) -> Vec<Vec<u8>> {
 /// The changes of the kept rows that go with these, and by how much each count of `HELD` moves.
 pub fn follow(state: &dyn State, edits: &Edits) -> (Edits, Vec<(Vec<u8>, i64)>) {
     let (before, after) = (Side::new(state, None), Side::new(state, Some(edits)));
-    let (mut out, mut counts) = (Edits::new(), alloc::collections::BTreeMap::<Vec<u8>, i64>::new());
+    let (mut out, mut counts) = (Edits::new(), BTreeMap::<Vec<u8>, i64>::new());
+    let mut change = |a: BTreeSet<Vec<u8>>, b: BTreeSet<Vec<u8>>| {
+        out.extend(a.difference(&b).map(|k| (k.clone(), None)));
+        out.extend(b.difference(&a).map(|k| (k.clone(), Some(Vec::new()))))
+    };
     for k in edits.keys() {
         if let Some(who) = Who::read(k) {
-            let (old, new) = (before.row(&who), after.row(&who));
-            let (a, b) = (sides(&who, &old), sides(&who, &new));
-            out.extend(a.difference(&b).map(|k| (k.clone(), None)));
-            out.extend(b.difference(&a).map(|k| (k.clone(), Some(Vec::new()))));
-            for (row, by) in [(&old, -1), (&new, 1)] {
-                for p in &row.may {
-                    for w in p.each() {
+            change(sides(&who, &before.row(&who)), sides(&who, &after.row(&who)))
+        } else if k[0] == CONDITION {
+            let [a, b] = [&before, &after].map(|s| heard_at(&k[1..], &s.rules(&k[1..])));
+            change(a, b)
+        } else if let Some(id) = power_of(k) {
+            let [old, new] = [&before, &after].map(|s| s.power(&id));
+            let [a, b] = [&old, &new].map(|p| p.as_ref().map(|p| sides_of(&id, p)).unwrap_or_default());
+            change(a, b);
+            for (power, by) in [(old, -1), (new, 1)] {
+                for p in power.iter() {
+                    for w in said(p) {
                         *counts.entry(held(&p.place, w)).or_default() += by
                     }
                 }
             }
-        } else if k[0] == CONDITION {
-            let [a, b] = [&before, &after].map(|s| heard_at(&k[1..], &s.rules(&k[1..])));
-            out.extend(a.difference(&b).map(|k| (k.clone(), None)));
-            out.extend(b.difference(&a).map(|k| (k.clone(), Some(Vec::new()))));
         }
     }
     (out, counts.into_iter().filter(|c| c.1 != 0).collect())
@@ -142,42 +196,58 @@ pub fn go_through(side: &Side, mut sets: Vec<u32>, some: Vec<Who>, mut each: imp
 fn somebody(name: &[u8]) -> Who {
     Who::read(&[&[WHO], name].concat()).expect("somebody")
 }
-/// Whoever was given this word at one of these places.
-pub fn given(side: &Side, w: Word, places: &[Vec<u8>]) -> (Vec<u32>, Vec<Who>) {
-    let (mut sets, mut some) = (Vec::new(), Vec::new());
+/// The powers that may have a word and stand at one of these places.
+fn powers_at(side: &Side, w: Word, places: &[Vec<u8>]) -> Vec<(Id, alloc::rc::Rc<Power>)> {
+    let mut all = BTreeMap::new();
     for place in places {
-        let group = if w == GOVERN { key(GIVEN, &[&place[..], GOVERNORS].concat(), true, &[]) } else { key(GIVEN, place, true, &[]) };
-        for k in side.list(&group) {
-            let who = somebody(&k[group.len()..]);
-            if side.row(&who).may.iter().any(|p| p.place == *place && p.gives(w)) {
-                match who {
-                    Who::Set(n) if !sets.contains(&n) => sets.push(n),
-                    Who::Set(_) => {}
-                    who => some.push(who),
-                }
+        for w in [w].into_iter().chain((starred(w) && w != EVERY).then_some(EVERY)) {
+            let group = given_as(place, w);
+            for k in side.list(&group) {
+                let Ok(id) = <Id>::try_from(&k[group.len()..]) else { continue };
+                all.extend(side.power(&id).map(|p| (id, p)))
             }
+        }
+    }
+    all.into_iter().filter(|(_, p)| p.gives(w)).collect()
+}
+/// Whoever these powers name: sets, and people and keys.
+fn named_by(powers: &[(Id, alloc::rc::Rc<Power>)]) -> (Vec<u32>, Vec<Who>) {
+    let (mut sets, mut some) = (Vec::new(), Vec::new());
+    for (_, p) in powers {
+        match &p.who {
+            Who::Set(n) if !sets.contains(n) => sets.push(*n),
+            Who::Set(_) => {}
+            who => some.push(who.clone()),
         }
     }
     (sets, some)
 }
+/// Whoever was given this word at one of these places. To be lent it is another matter.
+pub fn given(side: &Side, w: Word, places: &[Vec<u8>]) -> (Vec<u32>, Vec<Who>) {
+    let mut all = powers_at(side, w, places);
+    all.retain(|(_, p)| p.given());
+    named_by(&all)
+}
 
-/// What was given on the way to a place, and still holds: each power once, whoever has it. It looks at every row that was given something there, so only
-/// somebody who hasn't got a word themselves makes a change of rules ask.
-pub fn on_the_way(side: &Side, place: &[u8], now: i64) -> Vec<Power> {
-    let mut all: Vec<Power> = Vec::new();
-    for at in way(place) {
-        let group = key(GIVEN, &at, true, &[]);
-        for k in side.list(&group) {
-            for p in side.row(&somebody(&k[group.len()..])).may.iter().filter(|p| p.place == at && p.until >= now && p.limit == Limit::None) {
-                if !all.contains(p) {
-                    all.push(p.clone())
-                }
-            }
+/// By what somebody may have a word that was given on the way to a place, and still holds: where that was, whether each power on the line gives `govern` too, and until
+/// when. Each once, whoever it is. It looks at every power there, so only somebody who hasn't got a word themselves makes a change of rules ask.
+pub fn on_the_way(side: &Side, w: Word, place: &[u8], now: i64) -> BTreeSet<(Depth, bool, i64)> {
+    let mut all = BTreeSet::new();
+    for (id, p) in powers_at(side, w, &way(place)) {
+        if p.given() {
+            all.insert((depth(&p.place), p.gives(GOVERN), p.until));
+        } else {
+            all.extend(side.lines_of(&id, &Sought::of(w, place)).iter().map(|c| (c.line.first, c.line.governs, c.line.until)))
         }
     }
+    all.retain(|p| p.2 >= now);
     all
 }
 
+/// Whether a set takes in whoever fits, and nobody lists them.
+pub fn is_open(set: u32) -> bool {
+    matches!(set, ANYONE | SIGNED_IN | VISITORS | JOINED_HERE | OWNERS)
+}
 /// Whether nobody is in a set, nor may come into it by showing something.
 pub fn empty(side: &Side, set: u32) -> bool {
     let mut any = false;
@@ -185,7 +255,7 @@ pub fn empty(side: &Side, set: u32) -> bool {
         any = true;
         true
     });
-    !any && !sets.iter().any(|n| matches!(*n, ANYONE | SIGNED_IN | VISITORS) || side.row(&Who::Set(*n)).flags & (ORG | INVITATION) != 0)
+    !any && !sets.iter().any(|n| is_open(*n) || side.row(&Who::Set(*n)).flags & (ORG | INVITATION) != 0)
 }
 
 /// Whether these are nobody but keys that a set names one by one. Who says whose a key is makes nobody one of them. By a word or a person, a group, an
@@ -211,12 +281,13 @@ pub fn untaken(side: &Side, set: u32) -> bool {
     !any && side.row(&Who::Set(set)).flags & INVITATION != 0
 }
 
-/// Who may do something at a place, and until when: people, keys that act for nobody or work for somebody, and sets that nobody lists.
-/// Each key of a person is theirs (`theirs`), as far as `may` says so.
+/// Who may do something at a place, and until when, by powers that were given or lent: people, keys that act for nobody, agents, and sets that nobody lists. Each
+/// key of a person is theirs (`theirs`), as far as `may` says so.
 pub fn holders(side: &Side, w: Word, at: &[u8], now: i64) -> Vec<(Who, i64)> {
     let (asked, mut all) = (side.asked(w, at), Vec::new());
-    let until = |who: &Who| side.under(&side.reach(who), w, at, &asked, &Counting::Aside);
-    let (sets, some) = given(side, w, &way(at));
+    let until = |who: &Who| latest(&side.lines(&side.reach(who), &Sought::of(w, at)), &asked, &Counting::Aside);
+    let (sets, mut some) = named_by(&powers_at(side, w, &way(at)));
+    some.extend(side.owner(at).filter(|_| sets.contains(&OWNERS)));
     let sets = go_through(side, sets, some, |who| {
         let until = until(&who);
         if until >= now {
@@ -224,7 +295,7 @@ pub fn holders(side: &Side, w: Word, at: &[u8], now: i64) -> Vec<(Who, i64)> {
         }
         false
     });
-    for n in sets.into_iter().filter(|n| matches!(*n, ANYONE | SIGNED_IN | VISITORS) || side.row(&Who::Set(*n)).flags & ORG != 0) {
+    for n in sets.into_iter().filter(|n| (is_open(*n) && *n != OWNERS) || side.row(&Who::Set(*n)).flags & ORG != 0) {
         let until = until(&Who::Set(n));
         if until >= now {
             all.push((Who::Set(n), until))
@@ -232,7 +303,7 @@ pub fn holders(side: &Side, w: Word, at: &[u8], now: i64) -> Vec<(Who, i64)> {
     }
     all
 }
-/// A person's keys and keyrings, and the keys and jobs that work for them.
+/// A person's keys and keyrings, and the agents that they answer for. Of an agent: its key.
 pub fn theirs(side: &Side, person: &[u8; 32]) -> Vec<Who> {
     let group = key(KEYS, person, false, &[]);
     side.list(&group).iter().map(|k| somebody(&k[group.len()..])).collect()
@@ -258,23 +329,19 @@ pub fn signs_in(side: &Side) -> bool {
 }
 /// Whether a change shuts everybody out: nobody governs the page for good any more, or nobody could ever meet the rule that says who governs it.
 /// It is no question of the author's rights: nobody could take it back. Anywhere else those above name others.
-pub fn shuts_out(state: &dyn State, edits: &Edits, now: i64) -> Option<(Why, Vec<u8>)> {
-    let mut all = follow(state, edits).0;
-    all.extend(edits.iter().map(|(k, v)| (k.clone(), v.clone())));
-    let (before, after) = (Side::new(state, None), Side::new(state, Some(&all)));
-    let who: Vec<Who> = edits.keys().filter_map(|k| Who::read(k)).collect();
-    if who.iter().any(|w| governs(&after.reach(w)) < governs(&before.reach(w))) && governed(&before) && !governed(&after) {
+pub fn shuts_out(before: &Side, after: &Side, who: &[Who], now: i64) -> Option<(Why, Vec<u8>)> {
+    if who.iter().any(|w| governs(&after.reach(w)) < governs(&before.reach(w))) && governed(before) && !governed(after) {
         return Some((Why::Nobody, ROOT.to_vec()));
     }
     let (old, rules) = (before.rules(ROOT), after.rules(ROOT));
-    let seen: Vec<(Seen, Seen)> = who.iter().map(|w| (Seen::of(&before, w), Seen::of(&after, w))).collect();
+    let seen: Vec<(Seen, Seen)> = who.iter().map(|w| (Seen::of(before, w), Seen::of(after, w))).collect();
     // With a key that was here goes what it could say, whoever counts
     let keys = who.iter().any(|w| matches!(w, Who::Key(_)) && before.row(w).flags & JOINED != 0);
     for rule in rules.iter().filter(|r| r.counts() && grants::must_keep_enough(depth(ROOT), r.about(GOVERN))) {
         // (where nobody could before, it shuts nobody out)
         let new = !old.contains(rule);
-        let other = old != rules || keys || seen.iter().any(|(was, is)| moved(rule, ROOT, now, [(&before, was), (&after, is)]));
-        if other && !can_pass(&after, ROOT, rule, now) && (new || can_pass(&before, ROOT, rule, now)) {
+        let other = old != rules || keys || seen.iter().any(|(was, is)| moved(rule, ROOT, now, [(before, was), (after, is)]));
+        if other && !can_pass(after, ROOT, rule, now) && (new || can_pass(before, ROOT, rule, now)) {
             return Some((Why::Few, ROOT.to_vec()));
         }
     }

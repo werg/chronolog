@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
-import { admitAs } from './authority-asked.js'
 import { finalityBinding } from './domain-records.js'
 import { handIn, give } from './entries.fixture.js'
 import { handedOver, saidBy } from './checkpoint-state-fixture.js'
@@ -17,6 +16,7 @@ import { finalTexts, LIST, orderedLog, TIMES } from './ordered-log.fixture.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, stepFacts, withPasskey } from './ordering-step.fixture.js'
 import { sequencerPolicy } from './settled-sequence.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** A device whose log goes on from before what was final here: when it follows by itself, when it asks, and what it tells. */
 

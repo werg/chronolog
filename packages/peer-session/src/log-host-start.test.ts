@@ -30,8 +30,8 @@ async function page(copies: readonly string[] = [], checkpoints: OpenLogApplicat
   const adas = new MemoryBytesStore(), bens = new MemoryBytesStore()
   const ada = await open(p.owner, adas)
   await ada.caughtUp()
-  await ada.admitMember({ principalHex: ben.id, role: 'owner' })
-  for (const who of [cy, dan, late]) await ada.admitMember({ principalHex: who.id, role: 'writer' })
+  await ada.admit({ key: ben.id, gives: [{ may: ['role:owner'] }] })
+  for (const who of [cy, dan, late]) await ada.admit({ key: who.id, gives: [{ may: ['role:writer'] }] })
   const third = await open(dan)
   for (const n of [1, 2, 3]) { await ada.write('a', 'add', `open ${n}`); await ada.write('b', 'add', `secret ${n}`); p.clock.t++ }
   // Somebody who reads up to here, and then is away

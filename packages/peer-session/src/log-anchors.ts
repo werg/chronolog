@@ -6,9 +6,9 @@
  * What accepts a fact and what refuses it weigh more than `W + 3e` together (`voteWeights`), with `W` the
  * weight of all and `e` what may lie. So no fact is both on two devices.
  */
+import { isWord } from '@chronolog/protocol'
 import { assertKnownOptions, isPrincipalId, optionKeys, perfCount, principalOf, type PrincipalId } from '@chronolog/canonical'
 
-export type SettlementSignerRole = 'owner' | 'admin'
 export type SettlementQuorum = number | 'majority' | 'all' | 'any'
 
 /**
@@ -26,23 +26,29 @@ export interface WeightedSigner {
 
 /**
  * The most the keys of one policy may weigh together. Weights are JSON numbers in the genesis and
- * the authority registers, so sums stay exact integers below 2^53 with room for the role holders
- * (at most `MAX_ROLE_WEIGHT` each); the verifier's byte ABI carries them as u64.
+ * the authority registers, so sums stay exact integers below 2^53 with room for the holders
+ * (at most `MAX_HOLDER_WEIGHT` each); the verifier's byte ABI carries them as u64.
  */
 export const MAX_SETTLEMENT_WEIGHT = 2 ** 52
-export const MAX_ROLE_WEIGHT = 2 ** 16
+export const MAX_HOLDER_WEIGHT = 2 ** 16
+/** Words that one policy asks of its holders. */
+const MAX_HOLDER_WORDS = 8
 
 /** Who votes on a log or domain, and when they vote (genesis `settlement`, `DomainRecord.settlement`). */
 export type SettlementPolicy =
   | 'none'
   | {
       readonly signers: {
-        readonly roles?: readonly SettlementSignerRole[]
-        /** What each role holder weighs whom `keys` doesn't name (an integer of at least 2; absent: 1). */
-        readonly roleWeight?: number
+        /**
+         * Everybody who has `anchor` and each of these words at the topic that began the domain (`/` for the authority): 1 to 8, in ascending order. `['anchor']` is whoever
+         * may sign at all, `['govern']` whoever may and governs there. Without it nobody signs for what they may do, only `keys`.
+         */
+        readonly holders?: readonly string[]
+        /** What each of the holders weighs whom `keys` doesn't name (an integer of at least 2; absent: 1). */
+        readonly weight?: number
         readonly keys?: readonly SettlementKey[]
         /**
-         * Whoever holds `anchor` on the page and says that they would validate votes while they are there, one key a person, if they are drawn. `keys` are those who vote until that is settled for
+         * Whoever has `anchor` at the topic that began the domain and says that they would validate votes while they are there, one key a person, if they are drawn. `keys` are those who vote until that is settled for
          * the first time (docs/FINALITY.md#members-who-validate-while-present). One in `oneLiarIn` of those who would may lie. `groups` of those drawn share the topics out among
          * themselves (absent: one decides all). The authority's policy has the same.
          */
@@ -74,7 +80,7 @@ export type SettlementPolicy =
 
 type SettlementPolicyBag = Exclude<SettlementPolicy, 'none'>
 const SETTLEMENT_POLICY_OPTIONS = optionKeys<SettlementPolicyBag>()(['signers', 'quorum', 'quietMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])
-const SETTLEMENT_SIGNER_OPTIONS = optionKeys<SettlementPolicyBag['signers']>()(['roles', 'roleWeight', 'keys', 'present'])
+const SETTLEMENT_SIGNER_OPTIONS = optionKeys<SettlementPolicyBag['signers']>()(['holders', 'weight', 'keys', 'present'])
 
 /** Refuse a finality policy given as an option with a key it does not know (`OPTION_UNKNOWN:<key>`), its signers included. */
 export function assertSettlementOptions(policy: SettlementPolicy | undefined, where: string): void {
@@ -84,13 +90,14 @@ export function assertSettlementOptions(policy: SettlementPolicy | undefined, wh
 }
 
 export interface ResolvedSettlement {
-  readonly roles: readonly SettlementSignerRole[]
+  /** The words that whoever signs without being named has; none: only who is named signs. */
+  readonly holders: readonly string[]
   /** The ids of the keys the policy names. */
   readonly keys: readonly PrincipalId[]
   /** Each named key's weight, by its id. */
   readonly weights: ReadonlyMap<string, number>
-  /** The weight of a role holder no key names. */
-  readonly roleWeight: number
+  /** The weight of a holder whom no key names. */
+  readonly weight: number
   /** Members vote while they are there, and one in so many may lie; null: whoever is named votes. */
   readonly oneLiarIn: number | null
   /** How many groups of those share the topics out, at most. */
@@ -106,7 +113,7 @@ export interface ResolvedSettlement {
 }
 
 export const DEFAULT_SETTLEMENT = Object.freeze({
-  signers: Object.freeze({ roles: Object.freeze(['owner', 'admin'] as const) }),
+  signers: Object.freeze({ holders: Object.freeze(['anchor'] as const) }),
   quorum: 'majority',
   quietMs: 500,
   intervalMs: 10_000,
@@ -131,7 +138,7 @@ export function notaryPolicy(keyOrId: string, options: SettlementTimingOptions =
 }
 
 /**
- * The log's owners and administrators sign, and `service` (a service's `voterId`) breaks
+ * Whoever has `anchor` signs (the log's owners and administrators), and `service` (a service's `voterId`) breaks
  * their ties: each of them weighs 2, the service 1, and more than half of the total decides. The
  * service never decides against most of them, nor alone, and is needed only where they are split
  * evenly: with two administrators the log goes on when one of them is gone. In exchange, a service
@@ -139,7 +146,7 @@ export function notaryPolicy(keyOrId: string, options: SettlementTimingOptions =
  */
 export function sharedPolicy(service: string, options: SettlementTimingOptions = {}): SettlementPolicy {
   assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'sharedPolicy')
-  return { ...options, signers: { roles: [...DEFAULT_SETTLEMENT.signers.roles], roleWeight: 2, keys: [principalOf(service)] }, quorum: 'majority' }
+  return { ...options, signers: { holders: [...DEFAULT_SETTLEMENT.signers.holders], weight: 2, keys: [principalOf(service)] }, quorum: 'majority' }
 }
 
 /**
@@ -170,24 +177,24 @@ export function settlementPolicyProblem(policy: SettlementPolicy): string | null
   perfCount('anchor.policy.checked')
   if (policy === 'none') return null
   if (typeof policy !== 'object' || policy === null || typeof policy.signers !== 'object' || policy.signers === null) return 'signers required'
-  const roles = policy.signers.roles ?? []
-  const keys = policy.signers.keys ?? []
-  if (!Array.isArray(roles) || !roles.every(r => r === 'owner' || r === 'admin')) return 'roles must be owner or admin'
-  const { roleWeight } = policy.signers
-  if (roleWeight !== undefined && (roles.length === 0 || !Number.isSafeInteger(roleWeight) || roleWeight < 2 || roleWeight > MAX_ROLE_WEIGHT)) {
-    return `roleWeight must be an integer from 2 to ${MAX_ROLE_WEIGHT}, with roles`
+  const { holders, weight, keys = [] } = policy.signers
+  if (holders !== undefined && !(Array.isArray(holders) && holders.length > 0 && holders.length <= MAX_HOLDER_WORDS && (holders as readonly unknown[]).every((w, i, all) => typeof w === 'string' && isWord(w) && (i === 0 || (all[i - 1] as string) < w)))) {
+    return `holders must be 1 to ${MAX_HOLDER_WORDS} words, in ascending order`
+  }
+  if (weight !== undefined && (holders === undefined || !Number.isSafeInteger(weight) || weight < 2 || weight > MAX_HOLDER_WEIGHT)) {
+    return `weight must be an integer from 2 to ${MAX_HOLDER_WEIGHT}, with holders`
   }
   if (!Array.isArray(keys)) return 'keys must be a list'
   const named = keys.map(settlementKeyOf)
   if (!named.every(k => k !== null)) return 'keys must be the ids of keys, or { key, weight } with an integer weight of at least 2'
   if (new Set(named.map(k => k.key)).size !== keys.length) return 'keys must be distinct'
   if (named.reduce((w, k) => w + k.weight, 0) > MAX_SETTLEMENT_WEIGHT) return `keys may weigh at most ${MAX_SETTLEMENT_WEIGHT} together`
-  if (roles.length === 0 && keys.length === 0) return 'at least one signer role or key'
+  if (holders === undefined && keys.length === 0) return 'signers are holders of words, or keys'
   const { present } = policy.signers
   if (present !== undefined) {
     if (typeof present !== 'object' || present === null || Object.keys(present).some(k => k !== 'oneLiarIn' && k !== 'groups') || !Number.isSafeInteger(present.oneLiarIn) || present.oneLiarIn < 4) return 'present is { oneLiarIn, groups }, with oneLiarIn an integer of at least 4: fewer than a third may lie'
     if (present.groups !== undefined && (!Number.isSafeInteger(present.groups) || present.groups < 1 || present.groups > MAX_GROUPS)) return `groups must be an integer from 1 to ${MAX_GROUPS}`
-    if (roles.length > 0 || named.some(k => k.weight !== 1)) return 'with present, every person has one vote, and keys are the first of them'
+    if (holders !== undefined || named.some(k => k.weight !== 1)) return 'with present, every person has one vote, and keys are the first of them'
     if (policy.equivocators !== undefined) return 'with present, oneLiarIn says how many may lie'
     if (policy.quietMs !== undefined && policy.quietMs > MAX_PRESENCE_QUIET_MS) return `with present, quietMs is at most ${MAX_PRESENCE_QUIET_MS}`
   }
@@ -212,10 +219,10 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
   if (problem !== null) throw new Error(`SETTLEMENT_POLICY_INVALID: ${problem}`)
   const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!), byTopic = p.settles === 'topics', { present } = p.signers, usual = { ...DEFAULT_SETTLEMENT, ...present === undefined ? {} : BY_PRESENCE, ...byTopic ? BY_TOPIC : {} }
   return {
-    roles: [...(p.signers.roles ?? [])],
+    holders: [...(p.signers.holders ?? [])],
     keys: named.map(k => k.key),
     weights: new Map(named.map(k => [k.key, k.weight])),
-    roleWeight: p.signers.roleWeight ?? 1,
+    weight: p.signers.weight ?? 1,
     oneLiarIn: present?.oneLiarIn ?? null,
     groups: present?.groups ?? 1,
     quorum: p.quorum ?? 'majority',
@@ -242,7 +249,7 @@ export function settlementOf(binding: { readonly policy: SettlementPolicy | { re
   if (policy === 'none' || 'kind' in policy) return null
   let settlement = SETTLEMENTS.get(policy)
   if (settlement === undefined) {
-    for (const part of [policy, policy.signers, policy.signers?.roles, policy.signers?.keys, policy.signers?.present, ...policy.signers?.keys ?? []]) Object.freeze(part)
+    for (const part of [policy, policy.signers, policy.signers?.holders, policy.signers?.keys, policy.signers?.present, ...policy.signers?.keys ?? []]) Object.freeze(part)
     settlement = resolveSettlement(policy)!
     SETTLEMENTS.set(policy, Object.freeze(settlement))
   }
@@ -302,8 +309,8 @@ export function withStops<Id extends string>(segments: readonly SignerSegment<Id
 }
 
 /** A segment of `signers` (sorted), weighed as `policy` says. */
-export function withWeights(from: number, signers: readonly PrincipalId[], policy: Pick<ResolvedSettlement, 'weights' | 'roleWeight'>): SignerSegment {
-  const w = signers.map(s => policy.weights.get(s) ?? policy.roleWeight)
+export function withWeights(from: number, signers: readonly PrincipalId[], policy: Pick<ResolvedSettlement, 'weights' | 'weight'>): SignerSegment {
+  const w = signers.map(s => policy.weights.get(s) ?? policy.weight)
   return w.every(x => x === 1) ? { from, signers } : { from, signers, weights: w }
 }
 
@@ -311,7 +318,7 @@ export function withWeights(from: number, signers: readonly PrincipalId[], polic
 /** Where a step has a domain go on because too few of its voters were left: they decide up to `throughMs`, and after it those who vote after the step of `atMs`. */
 export interface NamedEnd { readonly throughMs: number; readonly atMs: number }
 
-export function staticSignerSegments(policy: Pick<ResolvedSettlement, 'keys' | 'weights' | 'roleWeight'>): SignerSegment[] {
+export function staticSignerSegments(policy: Pick<ResolvedSettlement, 'keys' | 'weights' | 'weight'>): SignerSegment[] {
   return [withWeights(Number.NEGATIVE_INFINITY, [...policy.keys].sort(), policy)]
 }
 

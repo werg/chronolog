@@ -1,7 +1,6 @@
 import { bytesToHex, concatBytes, hexToBytes, utf8, type PrincipalId } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
-import { admitAs } from './authority-asked.js'
 import { LogApplicationSession } from './log-application.js'
 import { committeePolicy } from './log-anchors.js'
 import { createLog, createLogIdentity, LogSession } from './log-session.js'
@@ -10,6 +9,7 @@ import type { RelayedSignal } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
 import { decodeTagMail, encodeTagMail, isTagMail, ONE_TAG, openTagMail, packTagMail, sortTagMail, TagMailer, type TagMail } from './tag-mail.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from './authority-page.fixture.js'
 
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 

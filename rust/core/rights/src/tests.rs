@@ -1,6 +1,7 @@
 //! The detours by which somebody could get what nobody may give them, each with the nearest change that is allowed.
-use crate::{gained::*, index, may::{Counting, Given}, rows::*, state::*, voters::{Poll, Seen}};
-use std::{cell::Cell, collections::BTreeMap};
+use crate::{gained::{self, Change, Fact, Verdict, Why}, index, lines::{Chain, Sought, MAX_LINES}, may::{Counting, Given, Use}, rows::*, state::*, voters::{Poll, Seen}};
+use chronolog_grants::{self as grants, Lend, Line, Link, ANY, MAX_LOANS};
+use std::{cell::{Cell, RefCell}, collections::{hash_map::DefaultHasher, BTreeMap}, hash::{Hash, Hasher}};
 
 #[derive(Default, Clone)]
 struct Map(BTreeMap<Vec<u8>, Vec<u8>>);
@@ -14,6 +15,7 @@ impl State for Map {
 }
 impl Map {
     fn put(&mut self, edits: Edits) {
+        let edits = full(self, &edits);
         let (more, counts) = index::follow(self, &edits);
         for (k, v) in edits.into_iter().chain(more) {
             match v {
@@ -40,13 +42,53 @@ impl Map {
         let (until, asks) = side.may(&side.reach(&who), w, at.as_bytes(), &Given { met: &met, from: from.map(str::as_bytes), proposed: false }, NOW);
         (until, asks.iter().map(|id| id[0]).collect())
     }
+    /// The change goes by these powers and no others.
+    fn change_by(&self, by: u8, goes_by: &[u8], edits: Edits) -> Verdict {
+        gained(self, &Change { by: goes_by.iter().map(|n| [*n; 32]).collect(), ..asked(by, &[], edits) })
+    }
+    fn via(&self, who: Who, w: Word, at: &str) -> Vec<Chain> {
+        let s = Side::new(self, None);
+        s.via(&s.reach(&who), w, at.as_bytes(), NOW)
+    }
     fn until(&self, who: Who, w: Word, at: &str) -> i64 {
         let s = Side::new(self, None);
         s.until(&s.reach(&who), w, at.as_bytes(), &Counting::Aside)
     }
 }
 fn asked(by: u8, met: &[u8], edits: Edits) -> Change {
-    Change { author: [by; 32], at: NOW, along: vec![], facts: vec![], edits, met: met.iter().map(|n| [*n; 32]).collect(), from: None, proposed: false }
+    Change { author: [by; 32], by: vec![], at: NOW, along: vec![], facts: vec![], edits, met: met.iter().map(|n| [*n; 32]).collect(), from: None, proposed: false }
+}
+thread_local! {
+    /// Powers as tests say them, by what they say: whom they name and which id they have follows from the row that they stand in (`to`).
+    static SAID: RefCell<BTreeMap<Id, Power>> = const { RefCell::new(BTreeMap::new()) };
+}
+fn id_of(what: &[u8]) -> Id {
+    let mut h = DefaultHasher::new();
+    what.hash(&mut h);
+    let mut id = [0xee; 32];
+    id[..8].copy_from_slice(&h.finish().to_be_bytes());
+    id
+}
+/// With each power that a row names no more goes its own row, as the fold writes it.
+fn full(state: &dyn State, edits: &Edits) -> Edits {
+    let mut all = edits.clone();
+    for (k, v) in edits.iter().filter(|(k, _)| k[0] == WHO) {
+        let may = |b: &[u8]| Row::read(b).expect("a row").may;
+        let now = v.as_deref().map(may).unwrap_or_default();
+        for id in state.get(k).as_deref().map(may).unwrap_or_default().iter().filter(|id| !now.contains(id)) {
+            all.entry(Power::key(id)).or_insert(None);
+        }
+    }
+    all
+}
+fn whole(state: &dyn State, c: &Change) -> Change {
+    Change { edits: full(state, &c.edits), ..c.clone() }
+}
+fn gained(state: &dyn State, c: &Change) -> Verdict {
+    gained::gained(state, &whole(state, c))
+}
+fn walked(state: &dyn State, c: &Change) -> Verdict {
+    gained::walked(state, &whole(state, c))
 }
 fn said(v: Verdict) -> Result<Vec<u8>, Why> {
     match v.refused {
@@ -63,7 +105,8 @@ const OWNER: u8 = 1;
 const ADMIN: u8 = 2;
 const ANN: u8 = 3;
 const BEN: u8 = 4;
-const ALL: u32 = 0x7ff;
+/// All that `*` has of the runtime's words. Nobody is given `device`.
+const ALL: u32 = 0xfff & !(1 << DEVICE);
 const EDIT: u32 = 1 << READ | 1 << WRITE;
 const LETS: u32 = EDIT | 1 << ADMIT;
 
@@ -74,19 +117,70 @@ fn person(n: u8) -> Who {
     Who::Person([100 + n; 32])
 }
 fn gives(words: u32, place: &str, until: i64) -> Power {
-    Power { words, app: 0, until, limit: Limit::None, place: place.into() }
+    Power { who: Who::Set(0), all: false, words, apps: vec![], but: 0, but_apps: vec![], until, lends: ANY, ends: false, role: false, place: place.into(), laws: vec![], loan: None }
 }
-fn tries(n: u32, all: bool) -> Power {
-    Power { limit: Limit::Tries { n, per: 60, all }, ..gives(EDIT, "/", NEVER) }
+/// The same, lent by this one: by all that they have, or by the power with this number.
+fn lends(lender: Who, from: Option<u8>, p: Power) -> Power {
+    Power { loan: Some(Loan { lender, from: from.map_or(LentFrom::Me, |n| LentFrom::Row([n; 32])), tied: false }), ..p }
+}
+fn tied(p: Power) -> Power {
+    Power { loan: p.loan.map(|l| Loan { tied: true, ..l }), ..p }
 }
 fn has(sets: &[(u32, i64)], may: Vec<Power>) -> Row {
-    Row { sets: sets.to_vec(), may, ..Row::default() }
+    let may = may.into_iter().map(|p| {
+        let id = id_of(&p.write());
+        SAID.with(|all| all.borrow_mut().insert(id, p));
+        id
+    });
+    Row { sets: sets.to_vec(), may: may.collect(), ..Row::default() }
+}
+/// What a row of `has` says that somebody may.
+fn may_of(row: &Row) -> Vec<Power> {
+    row.may.iter().map(|id| SAID.with(|all| all.borrow()[id].clone())).collect()
+}
+/// Their row with one power more, which has this number.
+fn with(m: &Map, n: u8, who: Who, p: Power) -> Edits {
+    let mut row = m.get(&who.key()).map(|b| Row::read(&b).expect("a row")).unwrap_or_default();
+    if !row.may.contains(&[n; 32]) {
+        row.may.push([n; 32])
+    }
+    Edits::from([(who.key(), Some(row.write())), (Power::key(&[n; 32]), Some(Power { who, ..p }.write()))])
+}
+/// Their row without that one.
+fn without(m: &Map, n: u8, who: Who) -> Edits {
+    let mut row = Row::read(&m.get(&who.key()).expect("somebody")).expect("a row");
+    row.may.retain(|id| *id != [n; 32]);
+    Edits::from([(who.key(), Some(row.write()))])
+}
+fn topic(name: &str, t: Option<Topic>) -> Edits {
+    Edits::from([([&[TOPIC], name.as_bytes()].concat(), t.map(|t| t.write()))])
 }
 fn acts(n: u8) -> Row {
     Row { flags: ACTS | JOINED, whose: Some([100 + n; 32]), ..Row::default() }
 }
+/// The account of an agent, for whom person `boss` answers, and its key with the same number. It was let in at `/`.
+fn agent(n: u8, boss: u8, what: Row) -> Vec<(Who, Row)> {
+    vec![(person(n), Row { flags: AGENT, whose: Some([100 + boss; 32]), inside: vec![(ROOT.to_vec(), NO_TIE)], ..what }), (key(n), acts(n))]
+}
+/// The same power once more in a row is another one.
 fn to(rows: Vec<(Who, Row)>) -> Edits {
-    rows.into_iter().map(|(w, r)| (w.key(), Some(r.write()))).collect()
+    let mut all = Edits::new();
+    for (who, mut row) in rows {
+        let mut ids: Vec<Id> = Vec::new();
+        for id in &row.may {
+            let Some(p) = SAID.with(|all| all.borrow().get(id).cloned()) else {
+                ids.push(*id);
+                continue;
+            };
+            let p = Power { who: who.clone(), ..p };
+            let id = (0u8..).map(|n| id_of(&[&p.write()[..], &[n]].concat())).find(|id| !ids.contains(id)).expect("an id");
+            all.insert(Power::key(&id), Some(p.write()));
+            ids.push(id)
+        }
+        row.may = ids;
+        all.insert(who.key(), Some(row.write()));
+    }
+    all
 }
 fn rule(place: &str, mut rules: Vec<Rule>) -> Edits {
     rules.sort_by_key(|r| r.id);
@@ -218,34 +312,21 @@ fn a_topic_that_begins_takes_no_cut_away() {
 #[test]
 fn a_topic_ends_with_the_word_of_all_who_vote_in_it() {
     let mut m = page();
-    let topic = |name: &str, t: Option<Topic>| Edits::from([([&[TOPIC], name.as_bytes()].concat(), t.map(|t| t.write()))]);
-    let (empty, runs) = (Topic { program: None, own: false, sets: false }, Topic { program: Some([7; 32]), own: false, sets: false });
+    let (empty, runs) = (Topic::default(), Topic { program: Some([7; 32]), ..Topic::default() });
     m.put(to(vec![(person(ANN), has(&[], vec![gives(EDIT | 1 << INTRODUCE, "/", NEVER)]))]));
-    assert_eq!(m.change(ANN, vec![], topic("bank", Some(empty))), OK);
-    assert_eq!(m.change(BEN, vec![], topic("bank", Some(empty))), Err(Why::Door));
-    assert_eq!(m.change(ANN, vec![], topic("bank", Some(runs))), Err(Why::Door));
-    assert_eq!(m.change(OWNER, vec![], topic("bank", Some(runs))), OK);
-    m.put(topic("bank", Some(runs)));
-    assert_eq!(m.change(OWNER, vec![], topic("bank", Some(Topic { own: true, ..runs }))), Err(Why::Rule));
+    assert_eq!(m.change(ANN, vec![], topic("bank", Some(empty.clone()))), OK);
+    assert_eq!(m.change(BEN, vec![], topic("bank", Some(empty.clone()))), Err(Why::Door));
+    assert_eq!(m.change(ANN, vec![], topic("bank", Some(runs.clone()))), Err(Why::Door));
+    assert_eq!(m.change(OWNER, vec![], topic("bank", Some(runs.clone()))), OK);
+    m.put(topic("bank", Some(runs.clone())));
+    // What was only bound begins later, and no history goes back into the one above
+    let own = Topic { own: true, ..runs.clone() };
+    assert_eq!(m.change(OWNER, vec![], topic("bank", Some(own.clone()))), OK);
+    m.put(topic("bank", Some(own)));
+    assert_eq!(m.change(OWNER, vec![], topic("bank", Some(runs.clone()))), Err(Why::Rule));
     m.put(rule("bank/vault", vec![plain(7, 1 << WRITE, vec![agree(VOTERS, 2)])]));
     assert_eq!(m.change(OWNER, vec![], topic("bank", None)), Ok(vec![7]));
     assert_eq!(m.agreed(OWNER, &[7], topic("bank", None)), OK);
-}
-
-#[test]
-fn a_share_is_passed_on_once() {
-    let mut m = page();
-    m.put(to(vec![(person(ADMIN), has(&[], vec![gives(1 << ADMIT, "/", NEVER), tries(10, false)]))]));
-    let split = |keeps: u32, ann: u32, ben: u32| to(vec![
-        (person(ADMIN), has(&[], vec![gives(1 << ADMIT, "/", NEVER), tries(keeps, false)])),
-        (person(ANN), has(&[], vec![gives(EDIT, "/", NEVER), tries(ann, false)])),
-        (person(BEN), has(&[], vec![gives(1, "/", NEVER), tries(ben, false)])),
-    ]);
-    assert_eq!(m.change(ADMIN, vec![], split(4, 3, 3)), OK);
-    assert_eq!(m.change(ADMIN, vec![], split(4, 6, 6)), Err(Why::Limit));
-    assert_eq!(m.change(ADMIN, vec![], split(10, 1, 1)), Err(Why::Limit));
-    // To a set it would be as many as there are people
-    assert_eq!(m.change(ADMIN, vec![], to(vec![(person(ADMIN), has(&[], vec![gives(1 << ADMIT, "/", NEVER)])), (Who::Set(GUESTS), has(&[], vec![tries(10, false)]))])), Err(Why::Limit));
 }
 
 #[test]
@@ -272,7 +353,11 @@ fn the_kept_rows_say_who_reads() {
     let mut m = page();
     m.put(to(vec![(Who::Set(GUESTS), has(&[], vec![gives(1, "shop", NEVER)])), (person(5), has(&[(GUESTS, 2000)], vec![])), (key(5), acts(5))]));
     m.put(rule("shop/till", vec![plain(1, ALL, vec![Way::Here, Way::Above])]));
-    let who = |m: &Map, at: &str| index::holders(&Side::new(m, None), READ, at.as_bytes(), NOW);
+    let who = |m: &Map, at: &str| {
+        let mut all = index::holders(&Side::new(m, None), READ, at.as_bytes(), NOW);
+        all.sort();
+        all
+    };
     assert_eq!(who(&m, "shop"), vec![(person(OWNER), NEVER), (person(ADMIN), NEVER), (person(ANN), NEVER), (person(BEN), NEVER), (person(5), 2000)]);
     assert_eq!(who(&m, "shop/till"), vec![(person(OWNER), NEVER)]);
 }
@@ -395,7 +480,7 @@ fn comes_in(ways: Vec<Way>) -> Edits {
 fn who_approves_a_key_has_what_its_person_has() {
     let admits = holders(ADMIT, 2);
     let mut m = page();
-    m.put(to(vec![(person(ADMIN), has(&[], vec![gives(ALL & !OWN | 1 << ADMIT, "/", NEVER)]))]));
+    m.put(to(vec![(person(ADMIN), has(&[], vec![gives(ALL & !UNCONFIRMED_LACKS | 1 << ADMIT, "/", NEVER)]))]));
     m.put(comes_in(vec![admits.clone()]));
     let new = to(vec![(key(30), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) })]);
     assert_eq!(m.change(ADMIN, asks(30, OWNER), new.clone()), Err(Why::Gives));
@@ -403,7 +488,25 @@ fn who_approves_a_key_has_what_its_person_has() {
     assert_eq!(said(gained(&m, &Change { facts: asks(30, OWNER), ..asked(OWNER, &[7], new.clone()) })), OK);
     // Where a sign-in is enough the page has the service's word, and the key still governs nothing
     m.put(comes_in(vec![Way::Named, admits]));
+    assert_eq!(m.change(ADMIN, asks(30, OWNER), new.clone()), OK);
+    // Also where its person has all there is, words of apps too, which who lets it in hasn't
+    m.put(to(vec![(person(OWNER), has(&[], vec![Power { all: true, ..gives(0, "/", NEVER) }]))]));
     assert_eq!(m.change(ADMIN, asks(30, OWNER), new), OK);
+}
+
+/// Whoever is put into a group gets what it has further down, and that takes the same vote as if it were given to them.
+#[test]
+fn who_comes_into_a_group_gets_what_it_has_below() {
+    let mut m = page();
+    m.put(rule("/", vec![only(7, 1 << MODERATE, vec![holders(GOVERN, 2)])]));
+    let ben = |sets: &[(u32, i64)]| to(vec![(person(BEN), has(sets, vec![gives(1, "/", NEVER)]))]);
+    let has_there = |words: u32| to(vec![(Who::Set(GUESTS), has(&[], vec![gives(words, "g", NEVER)]))]);
+    m.put(has_there(EDIT));
+    assert_eq!(m.change(OWNER, vec![], ben(&[(GUESTS, NEVER)])), OK);
+    m.put(has_there(1 << READ | 1 << MODERATE));
+    assert_eq!(m.change(OWNER, vec![], ben(&[(GUESTS, NEVER)])), Ok(vec![7]));
+    m.put(ben(&[(GUESTS, NEVER)]));
+    assert_eq!(m.change(OWNER, vec![], ben(&[])), Ok(vec![7]));
 }
 
 /// The way back of somebody else, taken by an end on the set that gives it.
@@ -527,18 +630,26 @@ fn who_vouches_is_asked_for_where_people_count_and_not_where_keys_do() {
     }
 }
 
-/// A job for somebody who is banned would work as soon as they are back.
+/// Whoever answers for an agent says so themselves, and nobody does who is banned.
 #[test]
-fn nobody_who_is_out_gets_a_job() {
+fn nobody_answers_for_an_agent_but_who_says_so() {
     let mut m = page();
-    let job = |n: u8| to(vec![(person(50), Row { flags: LENT, whose: Some([100 + n; 32]), ..Row::default() })]);
-    assert_eq!(m.change(OWNER, vec![], job(ANN)), OK);
-    m.put(job(ANN));
-    m.put(to(vec![(person(ANN), Row { flags: BANNED, ..has(&[], vec![gives(EDIT, "/", NEVER)]) })]));
-    assert_eq!(m.change(OWNER, vec![], job(ANN)), OK);
-    assert_eq!(m.change(OWNER, vec![], to(vec![(key(30), acts(50))])), Err(Why::Door));
-    m.0.remove(&person(50).key());
-    assert_eq!(m.change(OWNER, vec![], job(ANN)), Err(Why::Door));
+    let new = |boss: u8| to(agent(50, boss, has(&[], vec![])));
+    assert_eq!([m.change(ANN, vec![], new(ANN)), m.change(OWNER, vec![], new(ANN)), m.change(ANN, vec![], new(OWNER))], [OK, Err(Why::Theirs), Err(Why::Theirs)]);
+    let mut out = m.clone();
+    out.put(to(vec![(person(ANN), Row { flags: BANNED, ..has(&[], vec![gives(EDIT, "/", NEVER)]) })]));
+    assert_eq!(out.change(ANN, vec![], new(ANN)), Err(Why::Theirs));
+    // Another person takes it over only where they were asked to
+    m.put(new(ANN));
+    let over = || to(vec![(person(50), Row { flags: AGENT, whose: Some([100 + ADMIN; 32]), inside: vec![(ROOT.to_vec(), NO_TIE)], ..Row::default() })]);
+    let yes = |n: u8| vec![Fact::Answers { agent: [150; 32], person: [100 + n; 32] }];
+    assert_eq!([m.change(ADMIN, vec![], over()), m.change(ANN, vec![], over()), m.change(OWNER, yes(ADMIN), over())], [Err(Why::Theirs), Err(Why::Theirs), Err(Why::Theirs)]);
+    assert_eq!(m.change(ADMIN, yes(ADMIN), over()), OK);
+    // Nobody makes another key that agent's, but for whoever answers for it and its own key
+    let rekeyed = || to(vec![(key(50), Row { flags: GONE, ..Row::default() }), (key(51), acts(50))]);
+    assert_eq!([m.change(ANN, vec![], rekeyed()), m.change(50, vec![], rekeyed()), m.change(OWNER, vec![], rekeyed())], [OK, OK, Err(Why::Theirs)]);
+    // The agent's key gets nobody else's rights by becoming theirs
+    assert_eq!(m.change(50, vec![], to(vec![(key(50), acts(OWNER))])), Err(Why::Theirs));
 }
 
 /// Whoever begins one of many topics goes by what is said for all of them; to say who orders it is the owner's.
@@ -546,7 +657,7 @@ fn nobody_who_is_out_gets_a_job() {
 fn a_topic_that_says_things_itself_is_begun_by_who_governs() {
     let mut m = page();
     m.put(to(vec![(person(ANN), has(&[], vec![gives(EDIT | 1 << INTRODUCE, "/", NEVER)]))]));
-    let begins = |sets: bool| Edits::from([([&[TOPIC], &b"game/8"[..]].concat(), Some(Topic { program: None, own: true, sets }.write()))]);
+    let begins = |sets: bool| Edits::from([([&[TOPIC], &b"game/8"[..]].concat(), Some(Topic { own: true, sets, ..Topic::default() }.write()))]);
     let governed = || begins(false).into_iter().chain(rule("game/8", vec![cut(1)])).collect();
     assert_eq!(m.change(ANN, vec![], begins(false)), OK);
     assert_eq!([m.change(ANN, vec![], begins(true)), m.change(ANN, vec![], governed())], [Err(Why::Door), Err(Why::Door)]);
@@ -650,18 +761,21 @@ fn nobody_gives_a_spare_of_what_they_have_not() {
     assert_eq!(m.change(ADMIN, vec![], to(vec![(person(ANN), has(&[], vec![gives(1 << GOVERN | EDIT, "/", NEVER)]))])), OK);
 }
 
-/// Somebody whose own rights end lends them without saying so: they end with theirs. To anybody else it would be longer than they have it.
+/// Somebody whose own rights end lends them without saying so: they end with theirs. To give them for longer than they have them is no one's.
 #[test]
 fn what_is_lent_ends_with_what_its_person_has() {
     let mut m = page();
-    m.put(to(vec![(person(ADMIN), has(&[], vec![gives(LETS, "/", 5000)])), (person(90), Row { flags: LENT, whose: Some([100 + ADMIN; 32]), ..has(&[], vec![gives(LETS, "/", NEVER)]) })]));
-    let more = |whose| Row { flags: LENT, whose: Some([100 + whose; 32]), ..has(&[], vec![gives(LETS, "/", NEVER), gives(1, "shop", NEVER)]) };
-    assert_eq!(m.change(ADMIN, vec![], to(vec![(person(90), more(ADMIN))])), OK);
+    m.put(to(vec![(person(ADMIN), has(&[], vec![gives(LETS, "/", 5000)]))]));
+    m.put(to(agent(50, ADMIN, has(&[], vec![]))));
+    let loan = |p: Power| with(&m, 9, person(50), p);
+    assert_eq!(m.change(ADMIN, vec![], loan(lends(person(ADMIN), None, gives(LETS, "/", NEVER)))), OK);
+    assert_eq!(m.change(ADMIN, vec![], loan(gives(EDIT, "/", NEVER))), Err(Why::Gives));
     let mut after = m.clone();
-    after.put(to(vec![(person(90), more(ADMIN))]));
-    assert_eq!(after.until(person(90), READ, "shop"), 5000);
-    m.put(to(vec![(person(90), Row { flags: LENT, whose: Some([100 + ANN; 32]), ..has(&[], vec![gives(LETS, "/", NEVER)]) })]));
-    assert_eq!(m.change(ADMIN, vec![], to(vec![(person(90), more(ANN))])), Err(Why::Gives));
+    after.put(loan(lends(person(ADMIN), None, gives(LETS, "/", NEVER))));
+    assert_eq!([after.until(key(50), READ, "shop"), after.until(key(50), GOVERN, "/")], [5000, NOT_HELD]);
+    // Nobody lends for somebody else, nor what they haven't got
+    assert_eq!(m.change(OWNER, vec![], loan(lends(person(ADMIN), None, gives(EDIT, "/", NEVER)))), Err(Why::Theirs));
+    assert_eq!(m.change(ADMIN, vec![], loan(lends(person(ADMIN), None, gives(EDIT | 1 << GOVERN, "/", NEVER)))), Err(Why::Gives));
 }
 
 /// Whoever was let in has a voice where a rule names them, whatever they may read.
@@ -708,16 +822,30 @@ fn a_topic_is_shared_with_a_team_by_whoever_lets_in_there() {
     assert_eq!(m.change(ANN, vec![], to(vec![(person(BEN), has(&[(GUESTS, NEVER)], vec![gives(1, "/", NEVER)]))])), Err(Why::Door));
 }
 
-/// A key that works for somebody is theirs to let in, or anybody's who has all that they have.
+/// A device that an agent makes is its person's by name alone, and for that it has to have been lent `device` for good.
 #[test]
-fn nobody_makes_a_key_that_works_for_somebody_else() {
+fn a_device_made_by_a_loan_has_what_the_loan_gives() {
     let mut m = page();
-    let works = |n: u8| to(vec![(key(30), Row { flags: LENT | JOINED, whose: Some([100 + n; 32]), ..has(&[], vec![gives(1, "/", NEVER)]) })]);
-    assert_eq!(m.change(ADMIN, vec![], works(OWNER)), Err(Why::Theirs));
-    assert_eq!(m.change(ADMIN, vec![], works(ADMIN)), OK);
-    assert_eq!(m.change(OWNER, vec![], works(ADMIN)), OK);
-    m.put(works(ADMIN));
-    assert_eq!(m.change(ADMIN, vec![], works(OWNER)), Err(Why::Theirs));
+    m.put(to(agent(50, ANN, has(&[], vec![]))));
+    let device = |n: u8| to(vec![(key(60), Row { flags: DEPUTY | JOINED, whose: Some([100 + n; 32]), ..Row::default() })]);
+    assert_eq!(m.change(50, vec![], device(ANN)), Err(Why::Theirs));
+    let lent = || lends(person(ANN), None, gives(1 << READ | 1 << DEVICE, "/", NEVER));
+    for less in [tied(lent()), Power { lends: 0, ..lent() }] {
+        let mut m = m.clone();
+        m.put(with(&m, 9, person(50), less));
+        assert_eq!(m.change(50, vec![], device(ANN)), Err(Why::Theirs));
+    }
+    m.put(with(&m, 9, person(50), lent()));
+    assert_eq!([m.change(50, vec![], device(ANN)), m.change(50, vec![], device(OWNER)), m.change(ADMIN, vec![], device(ANN))], [OK, Err(Why::Theirs), Err(Why::Theirs)]);
+    m.put(device(ANN));
+    assert_eq!(m.until(key(60), READ, "/"), NOT_HELD);
+    m.put(with(&m, 8, key(60), lends(person(50), None, gives(1 << READ, "/", NEVER))));
+    assert_eq!([m.until(key(60), READ, "/"), m.until(key(60), WRITE, "/"), m.until(key(60), DEVICE, "/")], [NEVER, NOT_HELD, NOT_HELD]);
+    // Of a vote it is nobody
+    assert_eq!(speaks(&m, "/", &governs_by(of_word(1, READ)), 60, false), None);
+    // The person, and the agent that made it, take it away
+    let gone = || to(vec![(key(60), Row { flags: GONE, ..Row::default() })]);
+    assert_eq!([m.change(ANN, vec![], gone()), m.change(50, vec![], gone()), m.change(BEN, vec![], gone())], [OK, OK, Err(Why::Door)]);
 }
 
 /// Somebody has a right twice, and one of them goes: it takes who could take it from them.
@@ -921,10 +1049,18 @@ fn who_is_removed_loses_what_they_had_in_the_vault() {
 /// Somebody who isn't there yet is judged by the same rules as whoever is, and what they have is told with the row it comes from.
 #[test]
 fn whoever_is_about_to_come_in_is_judged_as_if_they_were_there() {
-    use crate::may::{by_what, given, named, words, Subject};
-    let s = page();
+    use crate::may::{given, named, words, Subject};
+    let mut s = page();
+    // (as the row of a power that isn't anybody's stands beside those that are)
+    let mut lay = |p: Power| -> Id {
+        let id = id_of(&p.write());
+        s.0.insert(Power::key(&id), p.write());
+        id
+    };
+    let shop = lay(gives(EDIT, "shop", 7000));
+    let (now, writes) = (lay(gives(EDIT, "shop", NOW)), lay(gives(1 << WRITE, "/", NEVER)));
     let side = Side::new(&s, None);
-    let row = |sets: Vec<(u32, i64)>, may: Vec<Power>| Row { sets, may, ..Row::default() };
+    let row = |sets: Vec<(u32, i64)>, may: Vec<Id>| Row { sets, may, ..Row::default() };
     // A stranger who shows a seat in the team until 5000, against the same person with nothing
     let shown = side.reach_of(&Subject::As(person(90), row(vec![(TEAM, 5000)], vec![])));
     let bare = side.reach_of(&Subject::Of(person(90)));
@@ -933,20 +1069,21 @@ fn whoever_is_about_to_come_in_is_judged_as_if_they_were_there() {
     assert!(!team.is_empty());
     for (w, _) in &team {
         assert!(side.until(&shown, *w, place, &Counting::Aside) >= 5000.min(side.until(&bare, *w, place, &Counting::Aside)));
-        assert!(by_what(&side, &shown, *w, place).iter().any(|(set, _, until)| *set == TEAM && *until == 5000));
+        assert!(side.via(&shown, *w, place, NOW).iter().any(|c| c.via == TEAM && c.line.until == 5000));
     }
-    // One role alone, whoever has it: only what it gives, and only where
-    let role = side.reach_of(&Subject::As(person(90), row(vec![], vec![gives(EDIT, "shop", 7000)])));
+    // One power alone, whoever has it: only what it gives, and only where
+    let role = side.reach_of(&Subject::As(person(90), row(vec![], vec![shop])));
     assert_eq!(side.until(&role, WRITE, b"shop/7", &Counting::Aside), 7000);
-    assert_eq!(by_what(&side, &role, WRITE, b"shop/7"), vec![(0, &b"shop"[..], 7000)]);
+    let lines: Vec<_> = side.via(&role, WRITE, b"shop/7", NOW).into_iter().map(|c| (c.via, c.first, c.line.until)).collect();
+    assert_eq!(lines, vec![(0, b"shop".to_vec(), 7000)]);
     assert_eq!(side.until(&role, WRITE, b"market", &Counting::Aside), side.until(&bare, WRITE, b"market", &Counting::Aside));
-    assert_eq!(given(&side, &role, WRITE), vec![(0, &b"shop"[..], 7000)]);
-    let only = side.reach_of(&Subject::As(Who::Set(0), row(vec![], vec![gives(EDIT, "shop", 7000)])));
+    assert_eq!(given(&side, &role, WRITE), vec![(b"shop".to_vec(), 7000, b"shop".to_vec())]);
+    let only = side.reach_of(&Subject::As(Who::Set(0), row(vec![], vec![shop])));
     assert!(only.sets.is_empty() && only.has.len() == 1);
-    // The log names whoever has a role or is in the team, for as long as they are, and nobody for being signed in
+    // The log names whoever has a power to read or is in the team, for as long as they are, and nobody for being signed in
     let is = |sets, may| named(&side, &row(sets, may), NOW);
-    assert!(is(vec![(TEAM, NOW)], vec![]) && is(vec![], vec![gives(EDIT, "shop", NOW)]));
-    assert!(!is(vec![(TEAM, NOW - 1)], vec![]) && !is(vec![(SIGNED_IN, NEVER)], vec![]) && !is(vec![], vec![gives(1 << WRITE, "/", NEVER)]));
+    assert!(is(vec![(TEAM, NOW)], vec![]) && is(vec![], vec![now]));
+    assert!(!is(vec![(TEAM, NOW - 1)], vec![]) && !is(vec![(SIGNED_IN, NEVER)], vec![]) && !is(vec![], vec![writes]));
 }
 
 /// Two govern and both have to agree. `locked`: also to put a keyring in the place of another.
@@ -1001,10 +1138,10 @@ fn what_is_no_renewal_takes_the_quorum() {
     let is = |m: &Map, new: Row| m.change(OWNER, vec![], renews(30, &old, 31, &new));
     // More than the old one: a word, for longer, a set it wasn't in (another scope is another set), at another place
     assert_eq!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5000)], vec![gives(ALL, "/", NEVER), gives(1 << MODERATE | 1 << VOUCH, "/", NEVER)]))), Ok(vec![7]));
-    assert_ne!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5001)], old.may.clone()))), OK);
-    assert_ne!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5000), (VOTERS, NEVER)], old.may.clone()))), OK);
+    assert_ne!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5001)], may_of(&old)))), OK);
+    assert_ne!(is(&m, ring_of(OWNER, &has(&[(TEAM, 5000), (VOTERS, NEVER)], may_of(&old)))), OK);
     // A keyring that acts for its person besides, or that made the page
-    for flag in [ACTS, FOUNDER, LENT] {
+    for flag in [ACTS, FOUNDER, DEPUTY] {
         assert_ne!(is(&m, Row { flags: old.flags | flag, ..old.clone() }), OK, "{flag}");
     }
     // Somebody else's, and nobody's
@@ -1020,10 +1157,10 @@ fn what_is_no_renewal_takes_the_quorum() {
     assert_ne!(m.change(OWNER, vec![], narrowed.clone()), OK);
     narrowed.remove(&key(31).key());
     assert_eq!(m.change(OWNER, vec![], narrowed), OK);
-    // An unconfirmed device of theirs, a key that works for them, another person, another keyring of theirs
+    // An unconfirmed device of theirs, a key that a loan let in, another person, another keyring of theirs
     m.put(to(vec![
         (key(40), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(OWNER) }),
-        (key(41), Row { flags: LENT | JOINED, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(ALL, "/", NEVER)]) }),
+        (key(41), Row { flags: DEPUTY | JOINED, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(ALL, "/", NEVER)]) }),
         (key(42), ring_of(OWNER, &has(&[], vec![gives(LETS, "/", NEVER)]))),
     ]));
     for by in [40, 41, ANN, 42] {
@@ -1144,10 +1281,6 @@ fn of_word(need: u16, word: Word) -> Agree {
 fn of_set(need: u16, set: u32) -> Agree {
     Agree { need, counted: vec![Whom::Set(set)], ..Agree::default() }
 }
-fn lent(n: u8, sets: &[(u32, i64)], may: Vec<Power>) -> Row {
-    Row { flags: LENT | JOINED, whose: Some([100 + n; 32]), ..has(sets, may) }
-}
-
 /// A word that is held back to whoever governs above is no voice by a `govern` that somebody has besides: one power has to give both.
 #[test]
 fn a_voice_comes_from_one_power() {
@@ -1180,10 +1313,12 @@ fn whoever_uses_a_word_meets_the_rule_that_asks_for_it() {
         m.put(rule("/", vec![only(7, 1 << MODERATE, vec![Way::Agree(more.clone())])]));
         assert_eq!(m.change(OWNER, vec![], moderates()), Ok(vec![7]), "{more:?}");
     }
-    // Nobody lends the meeting of a rule, and a keyring that a host has too doesn't do it either
-    for flags in [LENT | JOINED, KEYRING | JOINED | KEPT] {
-        m.put(to(vec![(key(30), Row { flags, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(ALL, "/", NEVER)]) })]));
-        assert_ne!(m.may(key(30), MODERATE, "/", &[], None).0, NEVER);
+    // No agent meets a rule by what it has, and a keyring that a host has too doesn't do it either
+    m.put(to(agent(30, OWNER, has(&[], vec![gives(ALL, "/", NEVER)]))));
+    m.put(to(vec![(key(31), Row { flags: KEYRING | JOINED | KEPT, whose: Some([100 + OWNER; 32]), ..has(&[], vec![gives(ALL, "/", NEVER)]) })]));
+    for n in [30, 31] {
+        assert_eq!(m.may(key(n), ADMIT, "/", &[], None).0, NEVER);
+        assert_ne!(m.may(key(n), MODERATE, "/", &[], None).0, NEVER);
     }
 }
 
@@ -1218,32 +1353,36 @@ fn nobody_locks_the_page_by_what_a_rule_asks_besides() {
 #[test]
 fn agents_count_by_the_head_where_a_rule_says_so() {
     let mut m = page();
-    m.put(to(vec![(key(30), lent(OWNER, &[], vec![])), (key(31), lent(OWNER, &[], vec![]))]));
+    m.put(to([30, 31].into_iter().flat_map(|n| agent(n, OWNER, has(&[], vec![]))).collect()));
     let heads = |need: u16, says: u8| governs_by(Agree { says, ..of_word(need, GOVERN) });
     let writes = |r: Rule| m.change(OWNER, vec![], rule("/", vec![r]));
     assert_eq!([writes(heads(3, EACH_AGENT)), writes(heads(4, EACH_AGENT)), writes(heads(3, 0))], [OK, Err(Why::Few), Err(Why::Few)]);
-    assert_eq!(voters(&m, "/", &heads(3, EACH_AGENT), None), vec![person(OWNER), key(30), key(31)]);
+    assert_eq!(voters(&m, "/", &heads(3, EACH_AGENT), None), vec![person(OWNER), person(30), person(31)]);
     assert_eq!(voters(&m, "/", &heads(3, EACH_AGENT | NOT_AUTHOR), Some(30)), vec![]);
-    assert_eq!([speaks(&m, "/", &heads(3, EACH_AGENT), 30, false), speaks(&m, "/", &heads(3, 0), 30, false)], [Some(key(30)), None]);
+    assert_eq!([speaks(&m, "/", &heads(3, EACH_AGENT), 30, false), speaks(&m, "/", &heads(3, 0), 30, false)], [Some(person(30)), None]);
 }
 
-/// What works for somebody, and an agent that a host runs, is none of a crowd and has no voice by a word.
+/// An agent, also one that a host runs, is none of a crowd and has no voice by a word.
 #[test]
 fn an_agent_counts_where_it_is_named() {
     let mut m = page();
+    m.put(to(agent(30, ANN, has(&[(VOTERS, NEVER)], vec![gives(ALL, "/", NEVER)]))));
     m.put(to(vec![
-        (key(30), lent(ANN, &[(VOTERS, NEVER)], vec![gives(ALL, "/", NEVER)])), (key(31), acts(50)),
+        (key(31), acts(50)),
         (person(50), Row { flags: HOSTED, ..has(&[], vec![gives(ALL, "/", NEVER)]) }),
     ]));
-    for (set, all) in [(ANYONE, vec![person(OWNER), person(ADMIN), person(ANN), person(BEN)]), (VOTERS, vec![key(30)])] {
+    for (set, all) in [(ANYONE, vec![person(OWNER), person(ADMIN), person(ANN), person(BEN)]), (VOTERS, vec![person(30)])] {
         assert_eq!(voters(&m, "/", &governs_by(of_set(1, set)), None), all);
     }
     assert_eq!(voters(&m, "/", &governs_by(of_word(1, GOVERN)), None), vec![person(OWNER)]);
     assert_eq!(speaks(&m, "/", &governs_by(of_word(1, GOVERN)), 31, false), None);
-    // It was lent the voice of its person with `govern`, and speaks for them where they count
-    assert_eq!(speaks(&m, "/", &governs_by(of_word(1, WRITE)), 30, false), Some(person(ANN)));
+    // Who was lent every word that a rule holds back speaks for their person where that one counts, and by what it was given for nobody
+    let writing = only(7, 1 << WRITE, vec![Way::Agree(of_word(1, WRITE))]);
+    assert_eq!(speaks(&m, "/", &writing, 30, false), None);
+    m.put(with(&m, 9, person(30), lends(person(ANN), None, gives(EDIT, "/", NEVER))));
+    assert_eq!([speaks(&m, "/", &writing, 30, false), speaks(&m, "/", &governs_by(of_word(1, WRITE)), 30, false)], [Some(person(ANN)), None]);
     m.put(to(vec![(person(50), Row { flags: HOSTED, ..has(&[(VOTERS, NEVER)], vec![]) })]));
-    assert_eq!(voters(&m, "/", &governs_by(of_set(1, VOTERS)), None), vec![person(50), key(30)]);
+    assert_eq!(voters(&m, "/", &governs_by(of_set(1, VOTERS)), None), vec![person(30), person(50)]);
 }
 
 /// A key that a rule names is that key: no other of its person's speaks in its place, and it goes with the vote that it has.
@@ -1480,7 +1619,7 @@ fn an_act_has_rules_of_its_own() {
         let side = Side::new(m, None);
         side.may_act(&side.reach(&key(n)), GOVERN, &[act], b"g", &Given { met: &[], from: None, proposed: false }, NOW)
     };
-    m.put(to(vec![(person(BEN), has(&[], vec![Power { app: act, ..gives(0, "/", NEVER) }]))]));
+    m.put(to(vec![(person(BEN), has(&[], vec![Power { apps: vec![act], ..gives(0, "/", NEVER) }]))]));
     assert_eq!([may(&m, OWNER), may(&m, BEN), may(&m, ADMIN)], [(NEVER, vec![]), (NEVER, vec![]), (NOT_HELD, vec![])]);
     assert_eq!(m.may(key(BEN), GOVERN, "g", &[], None), (NOT_HELD, vec![]));
     m.put(rule("/", vec![Rule { apps: Apps::These(vec![act]), ..plain(5, 0, vec![holders(GOVERN, 2)]) }]));
@@ -1520,10 +1659,10 @@ fn a_rule_has_one_form() {
     let all = Rule { id: [8; 32], ..plain(8, 1 << ENTER, vec![]) };
     let mut bytes = vec![2];
     bytes.extend([7; 32]);
-    bytes.extend([1, 64, 0, 0, 0, 5, 0, 0, 0, 1, 40, 0, 0, 0, 4, 0]);
-    bytes.extend([2, 2, 0, 3, 0, 1, 0, 4, 0, 5, 34, 2, 0, 18, 0, 0, 0, 1, 6, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 4]);
+    bytes.extend([1, 128, 0, 0, 0, 5, 0, 0, 0, 1, 40, 0, 0, 0, 4, 0]);
+    bytes.extend([2, 2, 0, 3, 0, 1, 0, 4, 0, 5, 34, 2, 0, 18, 0, 0, 0, 1, 7, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 4]);
     bytes.extend([8; 32]);
-    bytes.extend([2, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.extend([2, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(write_rules(&[one.clone(), all.clone()]), bytes);
     assert_eq!(read_rules(&bytes), Some(vec![one.clone(), all.clone()]));
     // Out of order, twice, cut short, with something behind it, or with a way that isn't known
@@ -1586,6 +1725,9 @@ fn some_change(d: &mut Dice) -> Edits {
             _ => to(vec![(person(d.one(&[OWNER, ANN, BEN])), some_row(d))]),
         })
     }
+    // (a second row of somebody is instead of the first, and so are its powers)
+    let named: Vec<Id> = edits.iter().filter(|(k, _)| k[0] == WHO).flat_map(|(_, v)| Row::read(v.as_ref().expect("a row")).expect("a row").may).collect();
+    edits.retain(|k, _| k[0] != POWER || named.iter().any(|id| Power::key(id) == *k));
     edits
 }
 
@@ -1617,7 +1759,7 @@ fn the_short_way_finds_what_the_long_one_does() {
         asked_for += 1;
         let all = Change { met: c.met.iter().chain(&short.asks).copied().collect(), edits: c.edits.clone(), ..asked(0, &[], Edits::new()) };
         let then = gained(&m, &Change { author: c.author, ..all });
-        assert_eq!(then, Verdict { refused: None, asks: vec![] }, "round {round}, after {:?}", short.asks);
+        assert_eq!((then.refused, then.asks), (None, vec![]), "round {round}, after {:?}", short.asks);
     }
     assert!(allowed > 100 && asked_for > 100 && refused > 100, "{allowed}, {asked_for}, {refused}");
 }
@@ -1656,4 +1798,683 @@ fn places_that_govern_themselves_cost_a_grant_and_a_join_nothing() {
     let ((few, _), (many, walk)) = (reads(10), reads(10_000));
     assert_eq!(few, many);
     assert!(walk > 10_000);
+}
+
+// Lines
+
+/// What is lent goes as soon as its lender has it no more, by whatever way they had it.
+#[test]
+fn a_loan_goes_with_the_group_that_its_lender_is_in() {
+    let mut m = page();
+    m.put(to(vec![(person(ANN), has(&[(TEAM, NEVER)], vec![])), (person(BEN), has(&[], vec![]))]));
+    m.put(with(&m, 9, person(BEN), lends(person(ANN), None, gives(EDIT, "g", NEVER))));
+    assert_eq!([m.until(key(BEN), WRITE, "g/x"), m.until(key(BEN), WRITE, "/")], [NEVER, NOT_HELD]);
+    let line = &m.via(key(BEN), WRITE, "g")[0];
+    assert_eq!((&line.first[..], line.line.loans, &line.lenders[..], line.links.len()), (ROOT, 1, &[person(ANN)][..], 2));
+    m.put(to(vec![(person(ANN), has(&[], vec![]))]));
+    assert_eq!(m.until(key(BEN), WRITE, "g/x"), NOT_HELD);
+}
+
+/// People who lend each other in a ring have nothing by it, and with one of them who was given it each has it over the fewest loans.
+#[test]
+fn a_ring_of_loans_holds_up_nobody() {
+    for n in [2, 9] {
+        let mut m = Map::default();
+        for i in 0..n {
+            m.put(with(&m, 1 + i, person(50 + (i + 1) % n), lends(person(50 + i), None, gives(EDIT, "/", NEVER))));
+        }
+        assert!((0..n).all(|i| m.until(person(50 + i), WRITE, "/") == NOT_HELD));
+        m.put(with(&m, 100, person(50), gives(EDIT, "/", 5000)));
+        for i in 0..n {
+            let lines = m.via(person(50 + i), WRITE, "/");
+            assert_eq!((lines[0].line.loans, lines[0].line.until), (i, 5000), "{i} of {n}");
+            // (round the ring it comes back once to whoever has it, and then no more)
+            assert_eq!(lines.len(), if i == 0 && n == 2 { 2 } else { 1 }, "{i} of {n}");
+        }
+    }
+}
+
+/// The rules look at where the first power was given and at every link: none is passed by a loan that its first power doesn't pass.
+#[test]
+fn rules_look_at_where_a_line_begins() {
+    let mut m = page();
+    m.put(to(vec![(person(BEN), has(&[], vec![]))]));
+    m.put(rule("g", vec![only(1, 1 << WRITE, vec![Way::Here])]));
+    let to_ben = |m: &Map, lender: u8, words: u32| {
+        let mut m = m.clone();
+        m.put(with(&m, 9, person(BEN), lends(person(lender), None, gives(words, "g", NEVER))));
+        m.until(key(BEN), WRITE, "g")
+    };
+    // `here`: the loan stands at `g`, and what it comes from above it
+    assert_eq!(to_ben(&m, ANN, EDIT), NOT_HELD);
+    let mut at_g = m.clone();
+    at_g.put(with(&m, 8, person(ANN), gives(EDIT, "g", NEVER)));
+    assert_eq!(to_ben(&at_g, ANN, EDIT), NEVER);
+    // `above`: `govern` in every link
+    m.put(rule("g", vec![only(1, 1 << WRITE, vec![Way::Above])]));
+    assert_eq!([to_ben(&m, OWNER, EDIT), to_ben(&m, OWNER, EDIT | 1 << GOVERN)], [NOT_HELD, NEVER]);
+    // A rule where one link stands is asked there and not below another place
+    m.put(rule("g", vec![only(1, 1 << WRITE, vec![])]));
+    m.put(with(&m, 9, person(BEN), lends(person(OWNER), None, gives(EDIT, "/", NEVER))));
+    assert_eq!([m.until(key(BEN), WRITE, "g"), m.until(key(BEN), WRITE, "h")], [NOT_HELD, NEVER]);
+    // The soonest end counts, wherever on the line it is
+    let mut ends = page();
+    for (n, lender, who, until) in [(7, OWNER, 50, NEVER), (8, 50, 51, 5000), (9, 51, 52, NEVER)] {
+        ends.put(with(&ends, n, person(who), lends(person(lender), None, gives(EDIT, "/", until))))
+    }
+    assert_eq!([50, 51, 52].map(|n| ends.until(person(n), WRITE, "/")), [NEVER, 5000, 5000]);
+}
+
+/// What was lent can only be lent on, and so can nothing that may not be passed on: by a gift, by an invitation, or by a loan.
+#[test]
+fn a_loan_is_no_way_to_give() {
+    let mut m = page();
+    m.put(with(&m, 9, person(BEN), lends(person(OWNER), None, gives(LETS, "/", NEVER))));
+    m.put(to(vec![(person(ANN), has(&[], vec![Power { lends: 0, ..gives(LETS, "/", NEVER) }]))]));
+    let invites = || to(vec![(Who::Set(41), Row { flags: INVITATION, ..has(&[], vec![gives(EDIT, "/", NEVER)]) })]);
+    for by in [BEN, ANN] {
+        assert_eq!([m.change(by, vec![], dan(EDIT, "/")), m.change(by, vec![], invites())], [Err(Why::Lent), Err(Why::Lent)], "{by}");
+    }
+    let on = |lender: u8, from| with(&m, 8, person(33), lends(person(lender), from, gives(EDIT, "/", NEVER)));
+    assert_eq!([m.change(BEN, vec![], on(BEN, None)), m.change(ANN, vec![], on(ANN, None))], [OK, Err(Why::Lent)]);
+    // By the one that is named, and no other
+    assert_eq!([m.change(BEN, vec![], on(BEN, Some(9))), m.change(BEN, vec![], on(BEN, Some(99)))], [OK, Err(Why::Lent)]);
+}
+
+/// Laws go along with what is given. Of two lines the one without is enough.
+#[test]
+fn a_gift_keeps_the_laws_of_what_it_comes_from() {
+    let mut m = page();
+    let law = |p: Power| Power { laws: vec![[200; 32]], ..p };
+    m.put(to(vec![(person(ANN), has(&[], vec![law(gives(LETS, "/", NEVER))]))]));
+    let gift = |p: Power| to(vec![(person(33), has(&[], vec![p]))]);
+    assert_eq!([m.change(ANN, vec![], gift(gives(EDIT, "/", NEVER))), m.change(ANN, vec![], gift(law(gives(EDIT, "/", NEVER))))], [Err(Why::Laws), OK]);
+    // A loan carries them by itself
+    m.put(with(&m, 9, person(BEN), lends(person(ANN), None, gives(EDIT, "/", NEVER))));
+    assert!(m.via(key(BEN), WRITE, "/").iter().all(|c| c.laws == vec![[200; 32]]));
+    m.put(with(&m, 8, person(ANN), gives(LETS, "g", NEVER)));
+    assert_eq!(m.change(ANN, vec![], gift(gives(EDIT, "g", NEVER))), OK);
+}
+
+/// All lines of somebody by a search that leaves nothing out, each with the last power. `once`: none that names a power twice.
+fn searched(all: &[(Id, Power)], who: &Who, w: Word, at: &[u8], loans: u8, once: Option<&[Id]>) -> Vec<(Id, Line)> {
+    let mut out = Vec::new();
+    for (id, p) in all.iter().filter(|(id, p)| p.who == *who && p.gives(w) && above(&p.place, at) && once.is_none_or(|ids| !ids.contains(id))) {
+        let link = Link { until: p.until, lends: p.lends, governs: p.gives(GOVERN), tied: p.loan.as_ref().is_some_and(|l| l.tied) };
+        let Some(loan) = &p.loan else {
+            out.push((*id, grants::given(depth(&p.place), link)));
+            continue;
+        };
+        if loans == 0 {
+            continue;
+        }
+        let passed = once.map(|ids| [ids, &[*id]].concat());
+        for (last, line) in searched(all, &loan.lender, w, at, loans - 1, passed.as_deref()) {
+            if loan.from == LentFrom::Me || loan.from == LentFrom::Row(last) {
+                out.extend(grants::lent(line, link).map(|line| (*id, line)))
+            }
+        }
+    }
+    out
+}
+#[test]
+fn lines_are_those_that_a_search_finds() {
+    let mut d = Dice(0x1234_5678_9abc_def1);
+    let mut found = 0;
+    for round in 0..1_000 {
+        let mut m = Map::default();
+        let mut all: Vec<(Id, Power)> = Vec::new();
+        for n in 1..=3 + d.below(5) as u8 {
+            let p = Power { lends: d.one(&[ANY, ANY, 2, 1, 0]), ..gives(d.one(&[EDIT, EDIT | 1 << GOVERN]), d.one(&PLACES), d.one(&[NEVER, 5000, 6000])) };
+            let p = if d.below(3) == 0 { p } else { lends(person(50 + d.below(4) as u8), (d.below(3) == 0).then(|| 1 + d.below(8) as u8), p) };
+            let p = if p.loan.is_some() && d.below(4) == 0 { tied(p) } else { p };
+            let who = person(50 + d.below(4) as u8);
+            m.put(with(&m, n, who.clone(), p.clone()));
+            all.push(([n; 32], Power { who, ..p }));
+        }
+        let side = Side::new(&m, None);
+        for who in (50..54).map(person) {
+            for at in PLACES {
+                let lines = side.lines(&side.reach(&who), &Sought::of(WRITE, at.as_bytes()));
+                let (every, once) = (searched(&all, &who, WRITE, at.as_bytes(), MAX_LOANS, None), searched(&all, &who, WRITE, at.as_bytes(), MAX_LOANS, Some(&[])));
+                found += lines.len();
+                // Each line that there is has one that does all that it does, and nothing is made up
+                let finds = |some: &[(Id, Line)]| some.iter().all(|(id, line)| lines.iter().any(|c| c.last() == *id && grants::at_least(c.line, *line)));
+                assert!(finds(&every) && finds(&once), "round {round}, {who:?} at {at}: {lines:?}, {every:?}");
+                assert!(lines.iter().all(|c| once.contains(&(c.last(), c.line))), "round {round}, {who:?} at {at}: {lines:?}, {once:?}");
+            }
+        }
+    }
+    assert!(found > 1_000);
+}
+
+/// Of very many lines that differ by their laws the same are kept in whatever order the rows name them, and whether somebody may doesn't rest on it.
+#[test]
+fn so_many_lines_are_kept_whatever_order_they_come_in() {
+    let many = |back: bool| {
+        let mut m = Map::default();
+        let n = MAX_LINES as u8 + 6;
+        let mut order: Vec<u8> = (1..=n).collect();
+        if back {
+            order.reverse()
+        }
+        for i in order {
+            m.put(with(&m, i, person(ANN), Power { laws: vec![[i; 32]], ..gives(EDIT, "/", if i == n { NEVER } else { 5000 }) }));
+        }
+        m.put(with(&m, 200, person(BEN), lends(person(ANN), None, gives(EDIT, "/", NEVER))));
+        m
+    };
+    let (a, b) = (many(false), many(true));
+    assert_eq!(a.via(person(BEN), WRITE, "/").len(), MAX_LINES);
+    assert_eq!(a.via(person(BEN), WRITE, "/"), b.via(person(BEN), WRITE, "/"));
+    assert_eq!([a.until(person(BEN), WRITE, "/"), b.until(person(BEN), WRITE, "/")], [NEVER, NEVER]);
+}
+
+/// How far a program lets its word be lent is looked at whenever it is used: also for what was lent before.
+#[test]
+fn a_program_says_how_far_its_word_is_lent() {
+    let mut m = page();
+    let pay = 40;
+    let word = |p: Power| Power { apps: vec![pay], ..p };
+    let says = |lend: Lend| topic("g", Some(Topic { program: Some([7; 32]), own: true, words: vec![(pay, lend)], ..Topic::default() }));
+    m.put(with(&m, 1, person(ANN), word(gives(0, "g", NEVER))));
+    m.put(with(&m, 2, person(BEN), lends(person(ANN), None, word(gives(0, "g", NEVER)))));
+    m.put(with(&m, 3, person(33), lends(person(BEN), None, word(gives(0, "g", NEVER)))));
+    m.put(with(&m, 4, person(34), Power { all: true, ..gives(0, "/", NEVER) }));
+    let have = |m: &Map| [ANN, BEN, 33, 34].map(|n| m.until(person(n), pay, "g") == NEVER);
+    assert_eq!(have(&m), [true; 4]);
+    for (lend, who) in [(Lend::Any, [true; 4]), (Lend::Once, [true, true, false, true]), (Lend::Never, [true, false, false, false])] {
+        m.put(says(lend));
+        assert_eq!(have(&m), who, "{lend:?}");
+    }
+    let lent = |m: &Map, by: u8| m.change(by, vec![], with(m, 9, person(35), lends(person(by), None, word(gives(0, "g", NEVER)))));
+    m.put(with(&m, 5, person(ANN), gives(1 << ADMIT, "g", NEVER)));
+    m.put(with(&m, 6, person(BEN), gives(1 << ADMIT, "g", NEVER)));
+    assert_eq!(lent(&m, ANN), Err(Why::Lent));
+    m.put(says(Lend::Once));
+    assert_eq!([lent(&m, ANN), lent(&m, BEN)], [OK, Err(Why::Lent)]);
+    // To an agent it isn't even given
+    m.put(says(Lend::Never));
+    m.put(to(agent(50, ANN, has(&[], vec![]))));
+    m.put(with(&m, 7, person(50), word(gives(0, "g", NEVER))));
+    assert_eq!(m.until(key(50), pay, "g"), NOT_HELD);
+}
+
+// Agents, and who is in
+
+/// What an agent was given counts only while whoever answers for it is in there, and while it has a key. What it lent goes with it.
+#[test]
+fn what_an_agent_was_given_rests_without_its_person() {
+    let mut m = page();
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(EDIT, "g", NEVER)]))]));
+    m.put(to(agent(50, ANN, has(&[(TEAM, NEVER)], vec![gives(EDIT, "g", NEVER)]))));
+    m.put(with(&m, 9, person(33), lends(person(50), None, gives(EDIT, "g", NEVER))));
+    let have = |m: &Map| [(key(50), "g"), (key(50), "/"), (person(33), "g")].map(|(who, at)| m.until(who, WRITE, at) == NEVER);
+    // (the team writes on the page, where Ann isn't)
+    assert_eq!(have(&m), [true, false, true]);
+    let mut away = m.clone();
+    away.put(to(vec![(person(ANN), has(&[], vec![gives(EDIT, "h", NEVER)]))]));
+    assert_eq!(have(&away), [false; 3]);
+    away.put(to(vec![(person(ANN), Row { inside: vec![(ROOT.to_vec(), NO_TIE)], ..Row::default() })]));
+    assert_eq!(have(&away), [true; 3]);
+    for gone in [to(vec![(key(50), Row { flags: GONE, ..Row::default() })]), to(vec![(person(ANN), Row { flags: GONE, ..Row::default() })])] {
+        let mut m = m.clone();
+        m.put(gone);
+        assert_eq!(have(&m), [false; 3]);
+    }
+}
+
+/// An agent is another user: its person gives it nothing by making it, and lends it what they have.
+#[test]
+fn an_agent_gets_nothing_by_being_made() {
+    let m = page();
+    let with_it = |what: Row| m.change(ANN, vec![], to(agent(50, ANN, what)));
+    assert_eq!(with_it(has(&[], vec![lends(person(ANN), None, Power { all: true, ..gives(0, "/", NEVER) })])), OK);
+    assert_eq!([with_it(has(&[], vec![gives(EDIT, "/", NEVER)])), with_it(has(&[(TEAM, NEVER)], vec![]))], [Err(Why::Door), Err(Why::Door)]);
+    assert_eq!(with_it(has(&[], vec![lends(person(OWNER), None, gives(1 << GOVERN, "/", NEVER))])), Err(Why::Theirs));
+}
+
+/// A sign-in makes an agent and lends it what an unconfirmed device has: no service makes itself somebody's governor.
+#[test]
+fn an_agent_made_by_a_sign_in_has_what_such_a_device_has() {
+    let m = page();
+    let made = |words: u32| to(agent(50, OWNER, has(&[], vec![lends(person(OWNER), None, gives(words, "/", NEVER))])));
+    let says = || vec![Fact::Vouched { key: [50; 32], person: [100 + OWNER; 32] }];
+    assert_eq!([m.change(50, says(), made(EDIT)), m.change(50, says(), made(EDIT | 1 << GOVERN)), m.change(50, vec![], made(EDIT))], [OK, Err(Why::Gives), Err(Why::Theirs)]);
+    // Where somebody lets it in, they need no more than that
+    let waits = || vec![Fact::Asked { key: [50; 32], person: [100 + OWNER; 32] }];
+    assert_eq!([m.change(ADMIN, waits(), made(EDIT)), m.change(ANN, waits(), made(EDIT))], [OK, Err(Why::Door)]);
+}
+
+/// Where a sign-in is enough to come in, it is enough to give one's agent another key, which is then as unsure.
+#[test]
+fn a_device_that_only_signed_in_answers_for_an_agent() {
+    let mut m = page();
+    m.put(to(agent(50, ANN, has(&[], vec![]))));
+    m.put(to(vec![(key(40), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(ANN) })]));
+    let rekeyed = |unsure: u16| to(vec![(key(50), Row { flags: GONE, ..Row::default() }), (key(51), Row { flags: ACTS | JOINED | unsure, ..acts(50) })]);
+    assert_eq!([m.change(40, vec![], rekeyed(UNCONFIRMED)), m.change(40, vec![], rekeyed(0))], [OK, Err(Why::Theirs)]);
+    // Nor does it confirm the one that there is
+    let mut unsure = m.clone();
+    unsure.put(rekeyed(UNCONFIRMED));
+    assert_ne!(unsure.change(40, vec![], to(vec![(key(51), acts(50))])), OK);
+    assert_eq!(unsure.change(ANN, vec![], to(vec![(key(51), acts(50))])), OK);
+    // Where somebody has to let each device in, its word is none
+    m.put(rule("/", vec![only(7, 1 << ENTER, vec![holders(ADMIT, 1)])]));
+    assert_ne!(m.change(40, vec![], rekeyed(UNCONFIRMED)), OK);
+}
+
+/// An agent is let rest by whoever lets people in and could give it all that it was given, and by nobody who couldn't.
+#[test]
+fn who_could_give_it_all_lets_an_agent_rest() {
+    for (words, admin) in [(EDIT, OK), (EDIT | 1 << GOVERN, Err(Why::Theirs))] {
+        let mut m = page();
+        let given = || has(&[], vec![gives(words, "/", NEVER)]);
+        m.put(to(agent(50, ANN, given())));
+        let rests = || to(vec![(person(50), Row { flags: AGENT, inside: vec![(ROOT.to_vec(), NO_TIE)], ..given() })]);
+        assert_eq!([OWNER, ADMIN, BEN].map(|by| m.change(by, vec![], rests())), [OK, admin, Err(Why::Theirs)]);
+    }
+}
+
+/// Whoever was removed and comes back by an invitation has what it gives, and what everybody has by signing in.
+#[test]
+fn whoever_comes_back_has_what_all_have_who_sign_in() {
+    let mut m = page();
+    m.put(to(vec![(Who::Set(SIGNED_IN), has(&[], vec![gives(EDIT, "/", NEVER)])), (Who::Set(41), Row { flags: INVITATION, ..has(&[], vec![gives(1, "/", NEVER)]) })]));
+    m.put(to(vec![(person(33), Row { flags: GONE, ..Row::default() })]));
+    let back = || to(vec![(key(60), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(33) }), (person(33), has(&[], vec![gives(1, "/", NEVER)]))]);
+    let (signs_in, shows) = (Fact::Vouched { key: [60; 32], person: [133; 32] }, Fact::Shown { who: person(33), set: 41 });
+    assert_eq!(m.change(60, vec![signs_in.clone(), shows], back()), OK);
+    assert_ne!(m.change(60, vec![signs_in], back()), OK);
+}
+
+/// The last of several powers that stood in one place ends, and what was lent from them names the first again, which is gone too: nobody lends that anew.
+#[test]
+fn a_loan_from_what_is_gone_is_no_new_one() {
+    let mut m = page();
+    m.put(with(&m, 2, person(ANN), gives(LETS, "g", NEVER)));
+    m.put(with(&m, 9, person(BEN), lends(person(ANN), Some(2), gives(1 << WRITE, "g", NEVER))));
+    let mut ends = without(&m, 2, person(ANN));
+    ends.extend(with(&m, 9, person(BEN), lends(person(ANN), Some(1), gives(1 << WRITE, "g", NEVER))));
+    assert_eq!(m.change(OWNER, vec![], ends.clone()), OK);
+    m.put(ends);
+    assert_eq!(m.until(key(BEN), WRITE, "g"), NOT_HELD);
+}
+
+/// By a loan somebody says how people come in, as its person would. A vote gets no word by it.
+#[test]
+fn a_loan_is_enough_to_say_who_comes_in() {
+    let mut m = page();
+    m.put(to(agent(50, OWNER, has(&[], vec![]))));
+    m.put(with(&m, 9, person(50), lends(person(OWNER), None, gives(ALL, "/", NEVER))));
+    let asks = |word: Word| rule("/", vec![only(7, 1 << word, vec![holders(ADMIT, 1)])]);
+    assert_eq!([m.change(50, vec![], asks(ENTER)), m.change(50, vec![], asks(WRITE))], [OK, Err(Why::Lent)]);
+}
+
+/// Whoever is let in by a tied loan is in for as long as it has a line, and two that hold up only each other are in nowhere.
+#[test]
+fn a_tied_admission_ends_with_its_loan() {
+    let mut m = page();
+    m.put(to(vec![(Who::Set(JOINED_HERE), has(&[], vec![gives(1 << WRITE, "g", NEVER)]))]));
+    m.put(to(agent(50, ADMIN, has(&[], vec![]))));
+    m.put(with(&m, 9, person(50), tied(lends(person(ADMIN), None, gives(LETS, "/", NEVER)))));
+    let into = |tie: Id| to(vec![(key(60), Row { flags: JOINED, inside: vec![(b"g".to_vec(), tie)], ..Row::default() })]);
+    assert_eq!([m.change(50, vec![], into([9; 32])), m.change(50, vec![], into(NO_TIE)), m.change(50, vec![], into([8; 32]))], [OK, Err(Why::Tied), Err(Why::Door)]);
+    m.put(into([9; 32]));
+    assert_eq!([m.until(key(60), WRITE, "g"), m.until(key(60), WRITE, "h")], [NEVER, NOT_HELD]);
+    m.put(without(&m, 9, person(50)));
+    assert_eq!(m.until(key(60), WRITE, "g"), NOT_HELD);
+    // Each was let in by what the other lent, and has `admit` only by being in
+    let mut ring = page();
+    ring.put(to(vec![(Who::Set(JOINED_HERE), has(&[], vec![gives(1 << ADMIT, "g", NEVER)]))]));
+    for (a, b) in [(60, 61), (61, 60)] {
+        ring.put(to(vec![(key(a), Row { flags: JOINED, inside: vec![(b"g".to_vec(), [a; 32])], ..Row::default() })]));
+        ring.put(with(&ring, a, key(a), tied(lends(key(b), None, gives(1 << ADMIT, "g", NEVER)))))
+    }
+    assert_eq!([60, 61].map(|n| ring.until(key(n), ADMIT, "g")), [NOT_HELD, NOT_HELD]);
+}
+
+/// Nobody who decides is named by a tied loan.
+#[test]
+fn a_tied_loan_says_nothing_that_stays() {
+    let mut m = page();
+    m.put(to(agent(50, OWNER, has(&[], vec![]))));
+    let lent = || lends(person(OWNER), None, gives(ALL, "/", NEVER));
+    let writes = || rule("g", vec![only(3, 1 << WRITE, vec![Way::Here, Way::Above])]);
+    m.put(with(&m, 9, person(50), tied(lent())));
+    assert_eq!([m.change(50, vec![], writes()), m.change(50, vec![], with(&m, 8, person(33), lends(person(50), None, gives(EDIT, "/", NEVER))))], [Err(Why::Tied), OK]);
+    // What it begins is its person's
+    let begins = |who: Who| topic("g", Some(Topic { own: true, owner: Some(who), ..Topic::default() }));
+    assert_eq!([m.change(50, vec![], begins(person(OWNER))), m.change(50, vec![], begins(person(50)))], [OK, Err(Why::Tied)]);
+    // Who reads it may be said by it too: of a topic's settings only its order names who decides, and that the fold looks at
+    assert_eq!(m.change(50, vec![], topic("g", Some(Topic { own: true, sets: true, owner: Some(person(OWNER)), ..Topic::default() }))), OK);
+    m.put(with(&m, 9, person(50), lent()));
+    assert_eq!([m.change(50, vec![], writes()), m.change(50, vec![], begins(person(50)))], [OK, OK]);
+}
+
+/// What everybody has whose topic it is, they have there and below it, and nowhere else.
+#[test]
+fn whose_a_topic_is_has_what_the_owner_has() {
+    let mut m = page();
+    m.put(to(vec![(Who::Set(OWNERS), has(&[], vec![gives(ALL, "*", NEVER)]))]));
+    m.put(topic("g", Some(Topic { own: true, owner: Some(person(BEN)), ..Topic::default() })));
+    m.put(topic("g/a", Some(Topic { own: true, owner: Some(person(ANN)), ..Topic::default() })));
+    assert_eq!(["g", "g/x", "g/a", "h"].map(|at| m.until(key(BEN), GOVERN, at)), [NEVER, NEVER, NOT_HELD, NOT_HELD]);
+    assert_eq!(index::holders(&Side::new(&m, None), GOVERN, b"g/a/b", NOW).iter().filter(|h| h.0 == person(ANN)).count(), 1);
+}
+
+/// The verdict says by which powers, each with its whole line; and whoever names some goes by no other.
+#[test]
+fn a_change_goes_by_the_powers_that_it_names() {
+    let mut m = page();
+    m.put(with(&m, 1, person(ANN), gives(LETS, "g", NEVER)));
+    m.put(with(&m, 2, person(ANN), gives(1 << READ, "/", NEVER)));
+    let used = |v: Verdict| (v.refused.map(|no| no.why), v.used.iter().map(|id| id[0]).collect::<Vec<_>>());
+    assert_eq!(used(m.change_by(ANN, &[1], dan(EDIT, "g"))), (None, vec![1]));
+    assert_eq!(used(m.change_by(ANN, &[2], dan(EDIT, "g"))), (Some(Why::Door), vec![]));
+    // A loan with what it comes from
+    m.put(with(&m, 3, person(BEN), lends(person(ANN), Some(1), gives(LETS, "g", NEVER))));
+    let on = with(&m, 4, person(33), lends(person(BEN), None, gives(1 << WRITE, "g", NEVER)));
+    assert_eq!(used(m.change_by(BEN, &[], on)), (None, vec![1, 3]));
+    // What is decided goes by no power of whoever brings it
+    m.put(rule("h", vec![only(7, 1 << WRITE | 1 << ADMIT, vec![holders(GOVERN, 2)])]));
+    let decided = gained(&m, &asked(BEN, &[7], dan(1 << WRITE, "h")));
+    assert_eq!(used(decided), (None, vec![]));
+    // Also where they have it themselves
+    m.put(with(&m, 5, person(ANN), gives(LETS, "h", NEVER)));
+    let own = gained(&m, &asked(ANN, &[7], dan(1 << WRITE, "h")));
+    assert_eq!(used(own), (None, vec![]));
+}
+
+/// Each device numbers sets by itself. So a verdict is the same whichever of two sets has the lower number.
+#[test]
+fn a_verdict_says_nothing_of_the_numbers_of_sets() {
+    let verdicts = |m: &Map, by: u8, one: (u32, &str), two: (u32, &str)| {
+        [(GUESTS, VOTERS), (VOTERS, GUESTS)].map(|(a, b)| {
+            let set = |n: u8, set: u32, (words, at): (u32, &str)| with(m, n, Who::Set(set), gives(words, at, NEVER));
+            let v = gained(m, &asked(by, &[], set(8, a, one).into_iter().chain(set(9, b, two)).collect()));
+            (v.refused.map(|no| no.why), v.asks.iter().map(|id| id[0]).collect::<Vec<_>>(), v.used)
+        })
+    };
+    // By two powers under one agreement: whichever comes first asks for it, and would be all that used a power
+    let mut m = page();
+    m.put(rule("h", vec![only(7, 1 << WRITE | 1 << ADMIT, vec![holders(GOVERN, 2)])]));
+    m.put(with(&m, 5, person(ANN), gives(LETS, "h/a", NEVER)));
+    m.put(with(&m, 6, person(ANN), gives(LETS, "h/b", NEVER)));
+    let [low, high] = verdicts(&m, ANN, (1 << WRITE, "h/a"), (1 << WRITE, "h/b"));
+    assert_eq!((low.0, &low.1), (None, &vec![7]));
+    assert_eq!(low, high);
+    // `write` at `g` is for who decides there or above, and `bind` for those above alone: so these are enough, whoever was asked first
+    let mut m = page();
+    m.put(to(vec![(key(50), acts(50)), (person(50), has(&[], vec![gives(1 << ADMIT, "/", NEVER)]))]));
+    m.put(rule("/", vec![only(2, 1 << WRITE | 1 << BIND | 1 << GOVERN, vec![holders(GOVERN, 2)])]));
+    m.put(rule("g", vec![only(1, 1 << WRITE, vec![Way::Above, holders(GOVERN, 2)]), only(3, 1 << GOVERN, vec![Way::Here, Way::Above])]));
+    let [low, high] = verdicts(&m, 50, (1 << WRITE, "g"), (1 << BIND, "g"));
+    assert_eq!((low.0, &low.1), (None, &vec![2]));
+    assert_eq!(low, high);
+}
+
+/// What somebody may do by one line of theirs says nothing of another one, also where both end in the same loan.
+#[test]
+fn a_line_is_asked_by_itself() {
+    let mut m = page();
+    // (who governs from above asks nobody here: by the first power they do, by the second they don't)
+    m.put(with(&m, 1, person(34), gives(1 << BIND | 1 << GOVERN, "/", NEVER)));
+    m.put(with(&m, 2, person(34), gives(1 << BIND, "g", NEVER)));
+    m.put(with(&m, 3, person(35), lends(person(34), None, gives(1 << BIND | 1 << GOVERN, "/", NEVER))));
+    m.put(to(vec![(key(34), acts(34)), (key(35), acts(35))]));
+    m.put(rule("g", vec![only(7, 1 << BIND, vec![Way::Above, holders(GOVERN, 2)])]));
+    let side = Side::new(&m, None);
+    let may = |n: u8, line: Option<&[u8]>| {
+        let links: Option<Vec<Id>> = line.map(|l| l.iter().map(|n| [*n; 32]).collect());
+        let by = links.as_ref().map_or(Use::Act, |links| Use::Line(links));
+        m_id_of(side.may_by(&side.reach(&key(n)), BIND, &[], b"g", &Given { met: &[], from: None, proposed: false }, NOW, by))
+    };
+    let (free, asks) = ((NEVER, vec![]), (NOT_HELD, vec![7]));
+    assert_eq!([may(34, None), may(34, Some(&[1])), may(34, Some(&[2]))], [free.clone(), free.clone(), asks.clone()]);
+    assert_eq!([may(35, None), may(35, Some(&[1, 3])), may(35, Some(&[2, 3]))], [free.clone(), free, asks]);
+}
+fn m_id_of((until, asks): (i64, Vec<Id>)) -> (i64, Vec<u8>) {
+    (until, asks.iter().map(|id| id[0]).collect())
+}
+
+/// A power ends by whom it names, by who stands above it on its line, by who governs there, and by who could give it. Nobody else ends it.
+#[test]
+fn who_may_end_a_power() {
+    let mut m = page();
+    m.put(with(&m, 1, person(ANN), gives(EDIT, "g", NEVER)));
+    m.put(with(&m, 2, person(BEN), lends(person(ANN), Some(1), gives(EDIT, "g", NEVER))));
+    m.put(with(&m, 3, person(33), lends(person(BEN), None, gives(EDIT, "g", NEVER))));
+    m.put(to(vec![(key(33), acts(33)), (key(34), acts(34)), (person(34), has(&[], vec![gives(EDIT, "/", NEVER)]))]));
+    let ends = |by: u8, n: u8, who: u8| m.change(by, vec![], without(&m, n, person(who)));
+    assert_eq!([33, BEN, ANN, OWNER].map(|by| ends(by, 3, 33)), [OK, OK, OK, OK]);
+    // (who lets in there could give no loan of somebody else's)
+    assert_eq!([ADMIN, 34].map(|by| ends(by, 3, 33)), [Err(Why::Takes), Err(Why::Takes)]);
+    // What was given, an administrator takes back who could give it, and nobody below it does
+    assert_eq!([ANN, ADMIN, OWNER].map(|by| ends(by, 1, ANN)), [OK, OK, OK]);
+    assert_eq!([BEN, 34].map(|by| ends(by, 1, ANN)), [Err(Why::Door), Err(Why::Door)]);
+    // `@joined` names nobody: no newcomer ends it for all
+    m.put(with(&m, 5, Who::Set(JOINED_HERE), gives(EDIT, "/", NEVER)));
+    assert_ne!(m.change(ANN, vec![], without(&m, 5, Who::Set(JOINED_HERE))), OK);
+    // Where a seal stands on what is given, nobody ends anything, their own neither
+    m.put(rule("g", vec![only(7, 1 << ADMIT, vec![])]));
+    for (by, n, who) in [(ANN, 1, ANN), (33, 3, 33), (OWNER, 1, ANN)] {
+        assert_ne!(m.change(by, vec![], without(&m, n, person(who))), OK, "{by}");
+    }
+}
+
+// What somebody shows, and what it is no word for
+
+/// Whoever shows that they are in a set, or were invited, is believed that and nothing else: the rest of what the entry says of them takes what it takes from anybody.
+#[test]
+fn what_is_shown_stands_for_itself_alone() {
+    let mut m = page();
+    let mine = || gives(1, "/", NEVER);
+    m.put(to(vec![
+        (Who::Set(41), Row { flags: INVITATION, ..has(&[], vec![gives(1, "g", NEVER)]) }), (Who::Set(40), Row { flags: ELSEWHERE, ..has(&[], vec![gives(1 << MODERATE, "h", NEVER)]) }),
+        (Who::Set(VOTERS), has(&[], vec![])), (person(OWNER), has(&[(VOTERS, NEVER)], vec![gives(ALL, "/", NEVER)])), (person(ANN), has(&[(40, NEVER)], vec![gives(EDIT, "/", NEVER)])),
+    ]));
+    m.put(rule("/", vec![plain(7, 1 << MODERATE, vec![agree(VOTERS, 1)])]));
+    let shown = |who: Who, set: u32| vec![Fact::Shown { who, set }];
+    // An invitation gives once what it gives, and puts nobody among those who vote
+    let ben = |sets: &[(u32, i64)], times: usize| to(vec![(person(BEN), has(sets, [vec![mine()], vec![gives(1, "g", NEVER); times]].concat()))]);
+    let takes = |by: u8, sets: &[(u32, i64)], times: usize| m.change(by, shown(person(BEN), 41), ben(sets, times));
+    assert_eq!([takes(BEN, &[], 1), takes(BEN, &[], 2), takes(BEN, &[(VOTERS, NEVER)], 1)], [OK, Err(Why::Door), Err(Why::Door)]);
+    // (by whoever lets people in neither, without a word of those who vote)
+    let votes = takes(ADMIN, &[(VOTERS, NEVER)], 1);
+    assert!(votes != OK && votes == m.change(ADMIN, vec![], ben(&[(VOTERS, NEVER)], 1)), "{votes:?}");
+    // Who shows what another log says now takes somebody out of its set, and nothing else from them
+    let ann = |sets: &[(u32, i64)], may: Vec<Power>| to(vec![(person(ANN), has(sets, may))]);
+    let out = |facts: Vec<Fact>, sets: &[(u32, i64)], may: Vec<Power>| m.change(BEN, facts, ann(sets, may));
+    assert_eq!([out(shown(person(ANN), 40), &[], vec![gives(EDIT, "/", NEVER)]), out(vec![], &[], vec![gives(EDIT, "/", NEVER)])], [OK, Err(Why::Door)]);
+    assert_eq!([out(shown(person(ANN), 40), &[], vec![]), out(shown(person(ANN), 40), &[(40, NEVER)], vec![])], [Err(Why::Door), Err(Why::Door)]);
+    // Nor does whoever confirms a device of theirs put themselves anywhere by it
+    m.put(to(vec![(key(30), Row { flags: ACTS | JOINED | UNCONFIRMED, ..acts(ANN) })]));
+    let confirms = |sets: &[(u32, i64)]| {
+        let mut edits = to(vec![(key(30), acts(ANN))]);
+        edits.extend(ann(sets, vec![gives(EDIT, "/", NEVER)]));
+        m.change(ANN, vec![Fact::Vouched { key: [30; 32], person: [100 + ANN; 32] }], edits)
+    };
+    assert_eq!([confirms(&[(40, NEVER)]), confirms(&[(40, NEVER), (VOTERS, NEVER)])], [OK, Err(Why::Door)]);
+}
+
+/// What a key had that was nobody's goes along to whoever signs in with it, its groups too.
+#[test]
+fn what_a_key_had_goes_to_who_signs_in_with_it() {
+    let mut m = page();
+    m.put(to(vec![(key(30), Row { flags: JOINED, inside: vec![(b"g".to_vec(), NO_TIE)], sets: vec![(TEAM, NEVER)], ..Row::default() })]));
+    m.put(with(&m, 9, key(30), gives(1 << READ, "h", NEVER)));
+    let signs_in = |sets: &[(u32, i64)]| {
+        let mut edits = to(vec![(key(30), acts(33))]);
+        edits.insert(person(33).key(), Some(Row { inside: vec![(ROOT.to_vec(), NO_TIE), (b"g".to_vec(), NO_TIE)], sets: sets.to_vec(), may: vec![[9; 32]], ..Row::default() }.write()));
+        edits.insert(Power::key(&[9; 32]), Some(Power { who: person(33), ..gives(1 << READ, "h", NEVER) }.write()));
+        m.change(30, vec![Fact::Vouched { key: [30; 32], person: [133; 32] }], edits)
+    };
+    assert_eq!([signs_in(&[(TEAM, NEVER)]), signs_in(&[(TEAM, NEVER), (GUESTS, NEVER)])], [OK, Err(Why::Door)]);
+}
+
+/// Whoever lets in a device that only signed in says by it that it is its person's only if they have what that person has. Where a sign-in is enough they let it in all the same.
+#[test]
+fn letting_in_a_device_confirms_it_by_who_has_what_its_person_has() {
+    let mut m = page();
+    m.put(comes_in(vec![Way::Named, holders(ADMIT, 2)]));
+    let new = |unsure: u16| to(vec![(key(30), Row { flags: ACTS | JOINED | unsure, ..acts(OWNER) })]);
+    assert_eq!([m.change(ADMIN, asks(30, OWNER), new(UNCONFIRMED)), m.change(ADMIN, asks(30, OWNER), new(0))], [OK, Err(Why::Gives)]);
+    assert_eq!(m.change(OWNER, asks(30, OWNER), new(0)), OK);
+}
+
+/// A power that says the same as one that ends is another one: who may do neither does not do both.
+#[test]
+fn a_power_is_not_put_in_the_place_of_its_like_by_anybody() {
+    let mut m = page();
+    m.put(with(&m, 1, person(ANN), gives(EDIT, "g", NEVER)));
+    let again = |by: u8| {
+        let mut row = Row::read(&m.get(&person(ANN).key()).unwrap()).unwrap();
+        row.may.iter_mut().filter(|id| **id == [1; 32]).for_each(|id| *id = [7; 32]);
+        let power = Power { who: person(ANN), ..gives(EDIT, "g", NEVER) };
+        m.change(by, vec![], Edits::from([(person(ANN).key(), Some(row.write())), (Power::key(&[7; 32]), Some(power.write()))]))
+    };
+    assert_eq!([BEN, ADMIN, OWNER].map(again), [Err(Why::Door), OK, OK]);
+}
+
+/// A ban holds whoever it is about: they don't lift it from a key or an agent of theirs, and who lets people in does.
+#[test]
+fn nobody_lifts_a_ban_from_their_own() {
+    let mut m = page();
+    let device = |ban: u16| to(vec![(key(30), Row { flags: ACTS | JOINED | ban, ..acts(ANN) })]);
+    m.put(device(BANNED));
+    assert_eq!([m.change(ANN, vec![], device(0)), m.change(ADMIN, vec![], device(0))], [Err(Why::Door), OK]);
+    m.put(device(0));
+    assert_eq!(m.change(ANN, vec![], device(BANNED)), OK);
+    let robot = |ban: u16| to(vec![(person(50), Row { flags: AGENT | ban, whose: Some([100 + ANN; 32]), inside: vec![(ROOT.to_vec(), NO_TIE)], ..Row::default() })]);
+    m.put(to(agent(50, ANN, has(&[], vec![]))));
+    m.put(robot(BANNED));
+    assert_eq!([m.change(ANN, vec![], robot(0)), m.change(ADMIN, vec![], robot(0))], [Err(Why::Door), OK]);
+}
+
+/// Who was removed was removed from the whole log: to be given something at a place brings back nobody, unless who gives it lets people in at `/`.
+#[test]
+fn a_place_brings_back_nobody_who_was_removed() {
+    let mut m = page();
+    m.put(to(vec![(person(ANN), has(&[], vec![gives(LETS, "g", NEVER)]))]));
+    let given = || to(vec![(person(33), has(&[], vec![gives(EDIT, "g", NEVER)]))]);
+    assert_eq!(m.change(ANN, vec![], given()), OK);
+    m.put(to(vec![(person(33), Row { flags: GONE, ..Row::default() })]));
+    assert_eq!([ANN, ADMIN].map(|by| m.change(by, vec![], given())), [Err(Why::Door), OK]);
+}
+
+/// Who stands above a loan by a power ends it while that power holds, and while they go by it.
+#[test]
+fn what_is_over_stands_above_no_loan() {
+    for (until, by, ends) in [(NEVER, 1, OK), (NEVER, 8, Err(Why::Takes)), (NOW - 1, 1, Err(Why::Takes))] {
+        let mut m = page();
+        m.put(with(&m, 1, person(ANN), gives(EDIT, "g", until)));
+        m.put(with(&m, 8, person(ANN), gives(EDIT, "h", NEVER)));
+        m.put(with(&m, 2, person(BEN), lends(person(ANN), Some(1), gives(EDIT, "g", NEVER))));
+        m.put(with(&m, 5, person(BEN), gives(EDIT, "/", NEVER)));
+        m.put(with(&m, 3, person(33), lends(person(BEN), None, gives(EDIT, "g", NEVER))));
+        assert_eq!(said(m.change_by(ANN, &[by], without(&m, 3, person(33)))), ends, "{until} by {by}");
+    }
+}
+
+/// Whoever is in by a tied loan alone has what those have who are in, and leaves nothing behind by it: no gift, and nobody let in for longer than they are.
+#[test]
+fn a_guest_by_a_tied_loan_leaves_nothing() {
+    let mut m = page();
+    m.put(to(vec![(Who::Set(JOINED_HERE), has(&[], vec![gives(LETS | 1 << INTRODUCE, "g", NEVER)]))]));
+    m.put(to(agent(50, ADMIN, has(&[], vec![]))));
+    m.put(with(&m, 9, person(50), tied(lends(person(ADMIN), None, gives(LETS, "/", NEVER)))));
+    let into = |n: u8, tie: Id| to(vec![(key(n), Row { flags: JOINED, inside: vec![(b"g".to_vec(), tie)], ..Row::default() })]);
+    let gift = || to(vec![(person(33), has(&[], vec![gives(EDIT, "g", NEVER)]))]);
+    let mut lasting = m.clone();
+    lasting.put(into(60, NO_TIE));
+    assert_eq!([lasting.change(60, vec![], gift()), lasting.change(60, vec![], into(61, NO_TIE))], [OK, OK]);
+    m.put(into(60, [9; 32]));
+    assert_eq!([m.until(key(60), WRITE, "g"), m.until(key(60), ADMIT, "g")], [NEVER, NEVER]);
+    assert_eq!([m.change(60, vec![], gift()), m.change(60, vec![], into(61, NO_TIE))], [Err(Why::Tied), Err(Why::Tied)]);
+    // They lend it, and let in others for as long as they are in themselves
+    let loan = || with(&m, 8, person(33), lends(key(60), None, gives(EDIT, "g", NEVER)));
+    assert_eq!([m.change(60, vec![], loan()), m.change(60, vec![], into(61, [9; 32]))], [OK, OK]);
+    // What they begin is of whom that loan came from
+    let begins = |who: Who| m.change(60, vec![], topic("g/t", Some(Topic { owner: Some(who), ..Topic::default() })));
+    assert_eq!([begins(person(ADMIN)), begins(key(60))], [OK, Err(Why::Door)]);
+    let mut after = m.clone();
+    after.put(loan());
+    after.put(into(61, [9; 32]));
+    let have = |m: &Map| [key(60), key(61), person(33)].map(|who| m.until(who, WRITE, "g"));
+    assert_eq!(have(&after), [NEVER; 3]);
+    after.put(without(&after, 9, person(50)));
+    assert_eq!(have(&after), [NOT_HELD; 3]);
+}
+
+/// How many lines are made longer by a loan, and how often lines are worked out, for this.
+fn work_of(ask: impl FnOnce()) -> (usize, usize) {
+    crate::lines::WORK.with(|w| w.set((0, 0)));
+    ask();
+    crate::lines::WORK.with(|w| w.get())
+}
+
+/// Somebody with many powers lends many times by all that they have: each loan follows the lines that say something, and not every power.
+#[test]
+fn loans_by_all_that_somebody_has_cost_no_square() {
+    let n = 80;
+    let mut m = Map::default();
+    for i in 1..=n {
+        m.put(with(&m, i, person(50), gives(EDIT, "/", 5000 + i as i64)));
+        m.put(with(&m, 100 + i, person(51), lends(person(50), None, gives(EDIT, "/", NEVER))));
+    }
+    let (longer, _) = work_of(|| assert_eq!(m.until(person(51), WRITE, "/"), 5000 + n as i64));
+    assert!(longer <= 4 * n as usize, "{longer}");
+}
+
+/// Many who each let in the next by a tied loan: each is worked out a few times, however long the row is.
+#[test]
+fn a_row_of_tied_admissions_costs_no_square() {
+    let n = 160;
+    let mut m = page();
+    m.put(to(vec![(Who::Set(JOINED_HERE), has(&[], vec![gives(1 << ADMIT, "g", NEVER)]))]));
+    for i in 0..n {
+        // (the first has the highest id: whoever goes through them by their ids meets each before the one that it hangs on)
+        let (who, tie) = (key(60 + i), 255 - i);
+        m.put(to(vec![(who.clone(), Row { flags: JOINED, inside: vec![(b"g".to_vec(), [tie; 32])], ..Row::default() })]));
+        m.put(with(&m, tie, who, tied(lends(if i == 0 { person(ADMIN) } else { key(59 + i) }, None, gives(1 << ADMIT, "g", NEVER)))));
+    }
+    let last = || m.until(key(59 + n), ADMIT, "g");
+    let (_, worked) = work_of(|| assert_eq!(last(), NEVER));
+    assert!(worked <= 12 * n as usize, "{worked}");
+}
+
+// The bytes that `packages/authority/src/rights.ts` writes (its tests have the same)
+
+#[test]
+fn rows_have_one_form() {
+    let ids = |all: &[u8]| -> Vec<u8> { [all.len() as u8, 0].into_iter().chain(all.iter().flat_map(|n| [*n; 32])).collect() };
+    let one = Row {
+        flags: JOINED | ACTS, whose: Some([5; 32]), came: None, inside: vec![(b"/".to_vec(), [6; 32]), (b"games".to_vec(), NO_TIE)],
+        sets: vec![(18, NEVER), (20, 7)], may: vec![[3; 32], [9; 32]],
+    };
+    let bytes = [
+        &[8u8, 2, 1][..], &[5; 32], &[2, 0, 1, 0, 47], &[6; 32], &[5, 0], b"games", &[0; 32], &[2, 0, 18, 0, 0, 0], &NEVER.to_le_bytes(),
+        &[20, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0], &ids(&[3, 9]),
+    ].concat();
+    assert_eq!((one.write(), Row::read(&bytes)), (bytes.clone(), Some(one)));
+    assert_eq!(Row::read(&bytes[..bytes.len() - 1]), None);
+
+    let given = Power {
+        who: Who::Set(18), all: true, role: true, apps: vec![40, 41], but: 1 << WRITE, but_apps: vec![50], lends: 0, laws: vec![[7; 32], [8; 32]], ..gives(1 << READ, "/", 9)
+    };
+    let bytes = [&[1u8, 18, 0, 0, 0, 33, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 40, 0, 0, 0, 41, 0, 0, 0, 2, 0, 0, 0, 1, 0, 50, 0, 0, 0, 1, 0, 47][..], &ids(&[7, 8])].concat();
+    assert_eq!((given.write(), Power::read(&bytes)), (bytes, Some(given)));
+    let words = [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 97];
+    let lent = Power { who: key(1), lends: 3, ..tied(lends(key(2), Some(4), gives(1 << WRITE, "a", 9))) };
+    let bytes = [&[3u8][..], &[1; 32], &[12, 3, 9, 0, 0, 0, 0, 0, 0, 0], &words, &[3], &[2; 32], &[4; 32], &[0, 0]].concat();
+    assert_eq!((lent.write(), Power::read(&bytes)), (bytes, Some(lent.clone())));
+    let mine = Power { loan: lent.loan.clone().map(|l| Loan { from: LentFrom::Me, ..l }), ..lent };
+    let bytes = [&[3u8][..], &[1; 32], &[10, 3, 9, 0, 0, 0, 0, 0, 0, 0], &words, &[3], &[2; 32], &[0, 0]].concat();
+    assert_eq!((mine.write(), Power::read(&bytes)), (bytes, Some(mine)));
+
+    let owned = Topic { own: true, owner: Some(key(1)), words: vec![(40, Lend::Any), (41, Lend::Never)], ..Topic::default() };
+    let bytes = [&[9u8, 3][..], &[1; 32], &[2, 0, 40, 0, 0, 0, 0, 41, 0, 0, 0, 2]].concat();
+    assert_eq!((owned.write(), Topic::read(&bytes)), (bytes, Some(owned)));
+    assert_eq!(Topic { sets: true, ..Topic::default() }.write(), vec![2, 0, 0]);
 }

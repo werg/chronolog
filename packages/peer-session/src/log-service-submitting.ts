@@ -1,5 +1,5 @@
-import type { AuthorityRegisters } from './datalog-authority.js';
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { votedOn } from './entry-log.js'
 import type { ServiceAdmission } from './log-service-admission.js'
 import type { ServiceAuthorityChanges } from './log-service-authority-changes.js'

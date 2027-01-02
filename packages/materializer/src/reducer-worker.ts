@@ -6,7 +6,7 @@
  * host-read replies are handled as they arrive. The same code serves the host's in-process endpoint (`inProcessReducerEndpoint`).
  */
 import { perfCount, perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { detectEnvironment, kernelComputeTasks, lazyRecord, runComputeTask, type ComputeTask, type WhoMay } from '@chronolog/kernel'
+import { detectEnvironment, kernelComputeTasks, lazyRecord, runComputeTask, type ByPower, type ComputeTask, type WhoMay } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, isLogWord, type JsonValue } from '@chronolog/protocol'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, DEFAULT_CAS_CACHE_BYTES, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
@@ -256,6 +256,8 @@ function callRights({ rest, authorWords: own }: WireInvocation, host: HostReads)
     },
     holders,
     inCircle: (who, circle) => ask({ kind: 'inCircle', payload: { who, circle } }) as boolean,
+    // What the author lacks where it runs came with the call: they have it by nothing
+    via: (who, word, at) => who === author && at === here && isLogWord(word) && !own.includes(word) ? null : ask({ kind: 'via', payload: { who, word, at } }) as ByPower | null,
     // No program can ask for them
     words: () => { throw new Error('REDUCER_WORDS_NOT_HERE') },
   }

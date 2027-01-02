@@ -2,11 +2,12 @@
 //!
 //! | Table | Key | Value |
 //! |---|---|---|
-//! | `WHO` | a kind (1) and a set's number (4), or the 32 bytes of a person or a key | [`Row`]: what they are, the sets they are in, what they were given themselves |
+//! | `WHO` | a kind (1) and a set's number (4), or the 32 bytes of a person or a key | [`Row`]: what they are, where they were let in, the sets they are in, the ids of the powers that name them |
+//! | `POWER` | an id (32) | [`Power`]: who may do what where, given or lent |
 //! | `CONDITION` | a place | [`Rule`]s: for these words, one of these ways has to be met (docs/POWERS.md §2.3) |
 //! | `VOICES` | whose voice, and the place of the rule that counts it (`index.rs`) | nothing |
-//! | `TOPIC` | a topic's name | [`Topic`]: that it began, and the program that runs it and all below it |
-//! | `HELD` | a place, 0, a word (4) | how many rows give this word there |
+//! | `TOPIC` | a topic's name | [`Topic`]: that it began, the program that runs it and all below it, whose it is, and the words that it declares |
+//! | `HELD` | a place, 0, a word (4) | how many powers have this word there |
 //!
 //! What a place is says `chronolog_places`.
 use alloc::vec::Vec;
@@ -18,8 +19,9 @@ pub const WHO: u8 = 1;
 pub const CONDITION: u8 = 2;
 pub const VOICES: u8 = 3;
 pub const HELD: u8 = 4;
-/// (5 to 7 are the module's own lists, `index.rs`.)
+/// (5 to 7 and 10 are the module's own lists, `index.rs`.)
 pub const TOPIC: u8 = 8;
+pub const POWER: u8 = 9;
 
 /// No end.
 pub const NEVER: i64 = 9_007_199_254_740_991;
@@ -29,34 +31,51 @@ pub const NOT_HELD: i64 = -1;
 /// Sets that every log has.
 pub const ANYONE: u32 = 1;
 pub const SIGNED_IN: u32 = 2;
-/// Whoever is signed in and was given nothing on the page (`/`) themselves, now or before.
+/// `@unnamed`: whoever is signed in, or in, and was given nothing by name at the place of the power or above it, now or before. A rule means those at `/`.
 pub const VISITORS: u32 = 3;
-/// Every organization, and whoever takes an invitation: only conditions name them.
+/// Every organization, and whoever takes an invitation: only rules name them.
 pub const ORGS: u32 = 4;
 pub const INVITED: u32 = 5;
 /// Who signs for the log, by their keys. A rule that names them names whoever is here of them, and nobody one by one.
 pub const SIGNERS: u32 = 6;
+/// `@joined`: whoever was let in at the place of the power or above it. A rule means those at `/`.
+pub const JOINED_HERE: u32 = 7;
+/// `@owner`: whose the topic is that is asked about (`Topic::owner`).
+pub const OWNERS: u32 = 8;
+/// From here on a number stands for one of the log's own sets.
+pub const FIRST_SET: u32 = 16;
 
-/// A number: below 32 one of the words that the runtime knows (a bit in `Power::words`), from 32 on an app's, or the name of an act (`settings.order`).
+/// A number: below 32 one of the words that the runtime knows (a bit in `Power::words`, by its place in `LOG_WORDS` of `standard-constants.ts`), from 32 on an app's,
+/// or the name of an act (`settings.order`).
 pub type Word = u32;
 pub const READ: Word = 0;
 pub const WRITE: Word = 1;
 pub const INTRODUCE: Word = 2;
 pub const ADMIT: Word = 3;
-pub const COURIER: Word = 4;
-pub const BIND: Word = 5;
-pub const GOVERN: Word = 6;
-pub const SEAL: Word = 7;
-pub const ANCHOR: Word = 8;
-pub const DECIDE: Word = 9;
-pub const MODERATE: Word = 10;
+/// Make a device of one's own person. Everybody has it for themselves (`lines.rs`), and lends it.
+pub const DEVICE: Word = 4;
+pub const COURIER: Word = 5;
+pub const BIND: Word = 6;
+pub const GOVERN: Word = 7;
+pub const SEAL: Word = 8;
+pub const ANCHOR: Word = 9;
+pub const DECIDE: Word = 10;
+pub const MODERATE: Word = 11;
 /// Say who somebody is (a sign-in service).
-pub const VOUCH: Word = 11;
+pub const VOUCH: Word = 12;
 /// Come in by oneself.
-pub const ENTER: Word = 12;
+pub const ENTER: Word = 13;
+/// Keep the log.
+pub const HOST: Word = 14;
 /// Put a keyring of one's own in the place of another, like for like. Everybody may: only a rule at `/` about it is asked.
-pub const RENEW: Word = 13;
+pub const RENEW: Word = 15;
+/// No word but what `*` has of apps: every word of theirs, also those that nobody has named yet. In `Power::words` it is never a bit.
+pub const EVERY: Word = 31;
 pub const FIRST_APP: Word = 32;
+/// Whether `*` has this word. What holds for the whole log is given by its name.
+pub fn starred(w: Word) -> bool {
+    !(VOUCH..EVERY).contains(&w)
+}
 const fn bits(words: &[Word]) -> u32 {
     let (mut m, mut i) = (0, 0);
     while i < words.len() {
@@ -65,12 +84,10 @@ const fn bits(words: &[Word]) -> u32 {
     }
     m
 }
-/// What nobody lends to a key or a job that works for them.
-pub const OWN: u32 = bits(&[ADMIT, COURIER, BIND, GOVERN, SEAL, ANCHOR, VOUCH]);
-/// What a key hasn't got while only a sign-in service says whose it is.
-pub const UNCONFIRMED_LACKS: u32 = OWN | bits(&[MODERATE]);
+/// What a key hasn't got while only a sign-in service says whose it is (`CONFIRMED_CAPABILITIES` of `model.ts`).
+pub const UNCONFIRMED_LACKS: u32 = bits(&[ADMIT, DEVICE, COURIER, BIND, GOVERN, SEAL, ANCHOR, VOUCH, MODERATE]);
 /// The same for a keyring that a host has too: it lets devices in, or it would be there for nothing.
-pub const KEPT_LACKS: u32 = UNCONFIRMED_LACKS & !bits(&[ADMIT, COURIER]);
+pub const KEPT_LACKS: u32 = UNCONFIRMED_LACKS & !bits(&[ADMIT, DEVICE, COURIER]);
 
 // What a key or a person is
 /// Removed.
@@ -78,8 +95,8 @@ pub const GONE: u16 = 1;
 pub const BANNED: u16 = 2;
 /// A key of a person: `whose` has all that it may.
 pub const ACTS: u16 = 8;
-/// Works for `whose`, or for nobody now: it has what it was given itself, as far as they have it too.
-pub const LENT: u16 = 16;
+/// An account that is an agent's, and `whose` is who answers for it. It has what names it, as somebody by itself.
+pub const AGENT: u16 = 16;
 pub const UNCONFIRMED: u16 = 32;
 /// A keyring that a host has too.
 pub const KEPT: u16 = 64;
@@ -101,38 +118,84 @@ pub const ELSEWHERE: u16 = 4096;
 pub const PASSKEY: u16 = 4;
 /// A code of the owner's that is no keyring.
 pub const CODE: u16 = 8192;
-/// The account of an agent that a host runs. Like what works for somebody it is none of a crowd, and counts only where it is named.
+/// The account of an agent that a host runs. Like every agent it is none of a crowd, and counts only where it is named.
 pub const HOSTED: u16 = 16384;
+/// A key that a loan of `device` let in for `whose`: for the names of people it is theirs, and for nothing else. What it has names the key.
+pub const DEPUTY: u16 = 32768;
 pub const KINDS: u16 = PASSKEY | CODE | HOSTED;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Limit {
-    None,
-    /// So many tries in so long. `all`: for everybody who has the row together, else for each person.
-    Tries { n: u32, per: u64, all: bool },
-    /// So many times in all.
-    Times { n: u32, all: bool },
+/// What a loan hangs on.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum LentFrom {
+    /// All that the lender has.
+    Me,
+    /// What the lender has by this power.
+    Row(Id),
 }
-
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Loan {
+    /// A person, or a key that isn't one of a person's confirmed devices.
+    pub lender: Who,
+    pub from: LentFrom,
+    /// Nothing stays that is made by it.
+    pub tied: bool,
+}
+/// Somebody may do something at a place and below it. Without `loan` it was given.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Power {
-    /// Bits of the runtime's words, or
+    pub who: Who,
+    /// `*`: every word that `starred` says, but what `but` and `but_apps` leave out.
+    pub all: bool,
+    /// Bits of the runtime's words, and the words of apps, that it names itself. Beside `all` the bits of what `all` has anyway mean nothing.
     pub words: u32,
-    /// one word of an app (0: none). Beside it `words` has `GOVERN` where the same role gives that too.
-    pub app: Word,
+    pub apps: Vec<Word>,
+    pub but: u32,
+    pub but_apps: Vec<Word>,
     pub until: i64,
-    pub limit: Limit,
+    /// So many loans may follow.
+    pub lends: u8,
+    /// It goes when who answers for the agent is removed. That is for whoever writes the rows.
+    pub ends: bool,
+    /// Its words came by the name of a role, and change with that.
+    pub role: bool,
     pub place: Vec<u8>,
+    pub laws: Vec<Id>,
+    pub loan: Option<Loan>,
 }
 impl Power {
+    fn leaves_out(&self, w: Word) -> bool {
+        if w < 32 { self.but >> w & 1 == 1 } else { self.but_apps.contains(&w) }
+    }
+    /// Everybody has `device` for themselves: it is lent, and never given.
+    fn can(&self, w: Word) -> bool {
+        !self.leaves_out(w) && (w != DEVICE || self.loan.is_some())
+    }
+    /// It says the word itself, and not only by `*`.
+    pub fn names(&self, w: Word) -> bool {
+        self.can(w) && if w < 32 { self.words >> w & 1 == 1 } else { self.apps.contains(&w) }
+    }
     pub fn gives(&self, w: Word) -> bool {
-        if w < 32 { self.words >> w & 1 == 1 } else { self.app == w }
+        self.names(w) || (self.all && starred(w) && self.can(w))
     }
+    /// The words that it has, each once. All those of apps by `*` are one, `EVERY`.
     pub fn each(&self) -> impl Iterator<Item = Word> + '_ {
-        (0..32).filter(|w| self.words >> w & 1 == 1).chain((self.app != 0).then_some(self.app))
+        (0..32).filter(move |w| self.gives(*w)).chain(self.apps.iter().copied().filter(move |w| !self.leaves_out(*w)))
     }
-    pub fn same_but_end(&self, o: &Power) -> bool {
-        self.words == o.words && self.app == o.app && self.limit == o.limit && self.place == o.place
+    pub fn given(&self) -> bool {
+        self.loan.is_none()
+    }
+    /// Whether this is no more than `o` is, but for its end: nothing that `o` hasn't, nowhere else, not passed on further, and under all laws of `o`.
+    pub fn within(&self, o: &Power) -> bool {
+        self.loan == o.loan
+            && above(&o.place, &self.place)
+            && self.lends <= o.lends
+            && o.laws.iter().all(|l| self.laws.contains(l))
+            && self.each().all(|w| o.gives(w))
+            && (!self.all || o.but_apps.iter().all(|w| self.but_apps.contains(w)))
+    }
+    /// What it says, whomever it names.
+    pub fn same(&self, o: &Power) -> bool {
+        *self == Power { who: self.who.clone(), ..o.clone() }
     }
 }
 
@@ -143,9 +206,14 @@ pub struct Row {
     /// The keyring by which this key came in, and when its person came back with it (`NOT_HELD`: they never lost the others). Whoever comes back stands
     /// above the keys that were there before, or whoever holds a lost one could shut them out.
     pub came: Option<([u8; 32], i64)>,
+    /// Where they were let in, each with the tied loan that it hangs on, or zeros. Of a set: where its name stands, and there its members are for whoever lets in.
+    pub inside: Vec<(Vec<u8>, Id)>,
     pub sets: Vec<(u32, i64)>,
-    pub may: Vec<Power>,
+    /// The powers that name them, by their ids.
+    pub may: Vec<Id>,
 }
+/// Of an admission that hangs on nothing.
+pub const NO_TIE: Id = [0; 32];
 
 /// Somebody whom an `agree` names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -256,7 +324,7 @@ pub struct Rule {
 }
 impl Rule {
     pub fn names(&self, w: Word) -> bool {
-        if w < 32 {
+        if w < EVERY {
             return self.words >> w & 1 == 1;
         }
         match &self.apps {
@@ -289,24 +357,45 @@ impl Rule {
 }
 
 /// A topic that began. One without a program of its own is run by the topic above it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Topic {
     pub program: Option<[u8; 32]>,
     /// It has a history of its own, which it can only get when it begins.
     pub own: bool,
     /// It says itself who orders and who reads it, and doesn't go by what is said for all that begins beside it.
     pub sets: bool,
+    /// Whose it is, and all below it that is nobody else's.
+    pub owner: Option<Who>,
+    /// The words that its program declares, by their numbers.
+    pub words: Vec<(Word, grants::Lend)>,
 }
 impl Topic {
     pub fn read(b: &[u8]) -> Option<Topic> {
         let mut r = Reader::new(b);
         let has = r.u8();
-        let t = Topic { own: has & 1 != 0, sets: has & 2 != 0, program: (!r.0.is_empty()).then(|| r.id()) };
-        r.done().then_some(t)
+        let program = (has & 4 != 0).then(|| r.id());
+        let owner = if has & 8 != 0 { Some(r.who()) } else { None };
+        let mut known = has < 16 && !matches!(owner, Some(Who::Set(_)));
+        let words = (0..r.u16())
+            .map_while(|_| {
+                let (w, lend) = (r.u32(), r.u8());
+                known &= w >= FIRST_APP && lend < 3;
+                r.1.then_some((w, match lend { 0 => grants::Lend::Any, 1 => grants::Lend::Once, _ => grants::Lend::Never }))
+            })
+            .collect();
+        (r.done() && known).then_some(Topic { program, own: has & 1 != 0, sets: has & 2 != 0, owner, words })
     }
     pub fn write(&self) -> Vec<u8> {
-        let mut o = alloc::vec![self.own as u8 | (self.sets as u8) << 1];
+        let mut o = alloc::vec![self.own as u8 | (self.sets as u8) << 1 | (self.program.is_some() as u8) << 2 | (self.owner.is_some() as u8) << 3];
         o.extend(self.program.iter().flatten());
+        if let Some(who) = &self.owner {
+            o.extend(&who.key()[1..])
+        }
+        o.extend((self.words.len() as u16).to_le_bytes());
+        for (w, lend) in &self.words {
+            o.extend(w.to_le_bytes());
+            o.push(match lend { grants::Lend::Any => 0, grants::Lend::Once => 1, grants::Lend::Never => 2 })
+        }
         o
     }
 }
@@ -383,6 +472,24 @@ impl<'a> Reader<'a> {
     pub fn id(&mut self) -> [u8; 32] {
         self.n()
     }
+    /// Somebody, as a key of `WHO` has them without its table.
+    pub fn who(&mut self) -> Who {
+        match self.u8() {
+            1 => Who::Set(self.u32()),
+            2 => Who::Person(self.id()),
+            kind => {
+                self.1 &= kind == 3;
+                Who::Key(self.id())
+            }
+        }
+    }
+    /// Ids: how many (u16), and each (32).
+    pub fn ids(&mut self) -> Vec<Id> {
+        (0..self.u16()).map_while(|_| self.1.then(|| self.id())).collect()
+    }
+    fn words(&mut self) -> Vec<Word> {
+        (0..self.u16()).map_while(|_| self.1.then(|| self.u32())).collect()
+    }
     pub fn bytes(&mut self) -> &'a [u8] {
         let n = self.u16() as usize;
         self.take(n)
@@ -395,7 +502,37 @@ fn put(out: &mut Vec<u8>, b: &[u8]) {
     out.extend((b.len() as u16).to_le_bytes());
     out.extend(b)
 }
+pub fn put_ids(out: &mut Vec<u8>, ids: &[Id]) {
+    out.extend((ids.len() as u16).to_le_bytes());
+    out.extend(ids.iter().flatten())
+}
+fn put_words(out: &mut Vec<u8>, words: &[Word]) {
+    out.extend((words.len() as u16).to_le_bytes());
+    for w in words {
+        out.extend(w.to_le_bytes())
+    }
+}
 
+/// ```text
+/// who   = flags u16, has u8 (1: whose, 2: came), whose 32?, came (32, i64)?,
+///         n u16, n of (place, id 32)      where they were let in, each with the tied loan that it hangs on, or zeros
+///         n u16, n of (set u32, until i64)
+///         n u16, n ids (32 each)          the powers that name them
+/// power = party                           whom it names
+///         flags u8    1: `*`, 2: lent from `me`, 4: lent from a power, 8: tied, 16: ends with its person, 32: its words came by a role's name
+///         lends u8    how many loans may follow, 8 where it doesn't say
+///         until i64   `NEVER` without one
+///         words u32, n u16, n words of apps (u32 each)
+///         except: words u32, n u16, n words of apps (u32 each)     both nothing without `*`
+///         place
+///         lender party                    with flag 2 or 4
+///         from 32                         with flag 4
+///         n u16, n laws (32 each)
+/// topic = has u8 (1: a history of its own, 2: says itself who orders it, 4: program, 8: owner), program 32?, owner party?,
+///         n u16, n of (word u32, lend u8: 0 any, 1 once, 2 never)
+/// place = size u16, name
+/// party = 1, set u32 | 2, person 32 | 3, key 32
+/// ```
 impl Row {
     pub fn read(b: &[u8]) -> Option<Row> {
         let mut r = Reader::new(b);
@@ -403,23 +540,10 @@ impl Row {
         let has = r.u8();
         let whose = (has & 1 != 0).then(|| r.id());
         let came = (has & 2 != 0).then(|| (r.id(), r.i64()));
+        let inside = (0..r.u16()).map_while(|_| r.1.then(|| (r.bytes().to_vec(), r.id()))).collect();
         let sets = (0..r.u16()).map_while(|_| r.1.then(|| (r.u32(), r.i64()))).collect();
-        let may = (0..r.u16())
-            .map_while(|_| {
-                r.1.then(|| Power {
-                    words: r.u32(),
-                    app: r.u32(),
-                    until: r.i64(),
-                    limit: match r.u8() {
-                        1 => Limit::Tries { n: r.u32(), per: r.u64(), all: r.u8() == 1 },
-                        2 => Limit::Times { n: r.u32(), all: r.u8() == 1 },
-                        _ => Limit::None,
-                    },
-                    place: r.bytes().to_vec(),
-                })
-            })
-            .collect();
-        (r.done() && has < 4).then_some(Row { flags, whose, came, sets, may })
+        let may = r.ids();
+        (r.done() && has < 4).then_some(Row { flags, whose, came, inside, sets, may })
     }
     pub fn write(&self) -> Vec<u8> {
         let mut o = Vec::new();
@@ -430,32 +554,69 @@ impl Row {
             o.extend(through);
             o.extend(at.to_le_bytes())
         }
+        o.extend((self.inside.len() as u16).to_le_bytes());
+        for (place, tie) in &self.inside {
+            put(&mut o, place);
+            o.extend(tie)
+        }
         o.extend((self.sets.len() as u16).to_le_bytes());
         for (s, u) in &self.sets {
             o.extend(s.to_le_bytes());
             o.extend(u.to_le_bytes())
         }
-        o.extend((self.may.len() as u16).to_le_bytes());
-        for p in &self.may {
-            o.extend(p.words.to_le_bytes());
-            o.extend(p.app.to_le_bytes());
-            o.extend(p.until.to_le_bytes());
-            match p.limit {
-                Limit::None => o.push(0),
-                Limit::Tries { n, per, all } => {
-                    o.push(1);
-                    o.extend(n.to_le_bytes());
-                    o.extend(per.to_le_bytes());
-                    o.push(all as u8)
-                }
-                Limit::Times { n, all } => {
-                    o.push(2);
-                    o.extend(n.to_le_bytes());
-                    o.push(all as u8)
-                }
+        put_ids(&mut o, &self.may);
+        o
+    }
+}
+impl Power {
+    pub fn key(id: &Id) -> Vec<u8> {
+        [&[POWER][..], id].concat()
+    }
+    pub fn read(b: &[u8]) -> Option<Power> {
+        let mut r = Reader::new(b);
+        let who = r.who();
+        let (flags, lends, until) = (r.u8(), r.u8(), r.i64());
+        let (words, apps) = (r.u32(), r.words());
+        let (but, but_apps) = (r.u32(), r.words());
+        let place = r.bytes().to_vec();
+        let all = flags & 1 != 0;
+        let loan = match flags & 6 {
+            0 => None,
+            from => {
+                let lender = r.who();
+                r.1 &= from != 6 && !matches!(lender, Who::Set(_));
+                Some(Loan { lender, from: if from == 2 { LentFrom::Me } else { LentFrom::Row(r.id()) }, tied: flags & 8 != 0 })
             }
-            put(&mut o, &p.place)
+        };
+        let laws = r.ids();
+        let known = flags < 64
+            && (loan.is_some() || flags & 8 == 0)
+            && (all || (but == 0 && but_apps.is_empty()))
+            && (words | but) >> EVERY == 0
+            && apps.iter().chain(&but_apps).all(|w| *w >= FIRST_APP);
+        (r.done() && known).then_some(Power { who, all, words, apps, but, but_apps, until, lends, ends: flags & 16 != 0, role: flags & 32 != 0, place, laws, loan })
+    }
+    pub fn write(&self) -> Vec<u8> {
+        let mut o = Vec::from(&self.who.key()[1..]);
+        let (from, tied) = match &self.loan {
+            None => (0, false),
+            Some(loan) => (if loan.from == LentFrom::Me { 2 } else { 4 }, loan.tied),
+        };
+        o.push(self.all as u8 | from | (tied as u8) << 3 | (self.ends as u8) << 4 | (self.role as u8) << 5);
+        o.push(self.lends);
+        o.extend(self.until.to_le_bytes());
+        o.extend(self.words.to_le_bytes());
+        put_words(&mut o, &self.apps);
+        o.extend(self.but.to_le_bytes());
+        put_words(&mut o, &self.but_apps);
+        put(&mut o, &self.place);
+        if let Some(loan) = &self.loan {
+            o.extend(&loan.lender.key()[1..]);
+            if let LentFrom::Row(id) = &loan.from {
+                o.extend(id)
+            }
         }
+        put_ids(&mut o, &self.laws);
         o
     }
 }
@@ -465,8 +626,8 @@ impl Row {
 /// rules = n u8, then n rules by their ids in ascending order, each id once
 /// rule  = id      32 bytes
 ///         flags   u8     1: fixed, 2: every word of an app and every act
-///         words   u32    bits of the runtime's words: `read` 0 … `moderate` 10, `vouch` 11, `enter` 12, `renew` 13. `*` has those of all words that can be
-///                        given, and neither `enter` nor `renew`
+///         words   u32    bits of the runtime's words: `read` 0 … `moderate` 11, `vouch` 12, `enter` 13, `host` 14, `renew` 15. `*` has those of all words that
+///                        can be given, and neither `enter` nor `renew`
 ///         to      u32    the number of a set: whom giving is held back to. 0: the rule isn't about giving
 ///         n u8, n words  u32 each, from 32 on: words of apps, and acts. None with flag 2
 ///         n u8, n ways

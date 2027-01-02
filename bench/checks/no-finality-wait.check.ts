@@ -67,7 +67,7 @@ describe('no normal flow waits for finality', () => {
       // The secret group is the writers' (1 and 2): a rule keeps page readers out of its keys
       initialAuthority: [
         ruleStatement(onlyHere(`keys ${SECRET}`)),
-        ...[1, 2].map(i => ({ relation: 'grant' as const, subject: deviceSubjectOf(identities[i]!.publicKeyHex), role: 'writer', target: `keys:${SECRET}` })),
+        ...[1, 2].map(i => ({ relation: 'power' as const, who: deviceSubjectOf(identities[i]!.publicKeyHex), may: ['role:writer'], at: `keys ${SECRET}` })),
       ],
       initialGroups: [groupEpoch(SECRET, secretKey)],
     })
@@ -139,9 +139,9 @@ describe('no normal flow waits for finality', () => {
 
       // Admission: a new writer joins and should read the private domain
       const newcomer = createLogIdentity()
-      await a.admitMember({ principalHex: newcomer.publicKeyHex, role: 'writer' })
+      await a.admit({ key: newcomer.publicKeyHex, gives: [{ may: ['role:writer'] }] })
       // The secret group's keys sit under a cut: a writer reads them only through its grant there, as writers 1 and 2 do
-      await a.grant({ subject: newcomer.publicKeyHex, role: 'writer', target: `keys:${SECRET}` })
+      await a.give({ who: newcomer.publicKeyHex, may: ['role:writer'], at: `keys ${SECRET}` })
       const n = await LogApplicationSession.open({ genesis, identity: newcomer, host: meteredHost(service, watchers, meters[3]!), store: stores[3]!, syncIntervalMs: 0 })
       apps.push(n)
       await n.sync()

@@ -3,9 +3,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import {
-  admitAs, AUTHORITY_DOMAIN, buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, notaryPolicy, reconcilePeerSessions,
-} from './index.js'
+import { AUTHORITY_DOMAIN, buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, notaryPolicy, reconcilePeerSessions } from './index.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * What an entry costs does not grow with the closings the signers made before it: counted, not timed.

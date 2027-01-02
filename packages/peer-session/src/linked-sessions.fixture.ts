@@ -1,7 +1,6 @@
 import { bytesToHex, sha256Sync, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { decodeAnyEntry, decodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { admitAs } from './authority-asked.js'
 import { give } from './entries.fixture.js'
 import { votedOn } from './entry-log.js'
 import { committeePolicy } from './log-anchors.js'
@@ -10,6 +9,7 @@ import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js
 import type { LogSessionOptions } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
 import { steppedClock } from './stepped-clock.fixture.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** Sessions of the voters of one log, and of others, on links that stay, as a mesh keeps them. What each message costs is counted. */
 const LIST: DomainProgram = {

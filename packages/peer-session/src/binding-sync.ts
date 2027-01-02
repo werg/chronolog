@@ -1,10 +1,13 @@
-import { isTemplate } from '@chronolog/canonical'
+import { isTemplate, type PrincipalId } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import type { BindRegister } from './authority-registers.js'
 import type { LogProgram, ModulePrograms } from './log-programs.js'
 import { BATCH_INTERPRETER_REF } from './program-registry.js'
 import type * as BindingMigration from './binding-migration.js'
+
+/** Whose a binding is and how it came about, where no statement of the log made it: a topic's own program, or one that is only tried. */
+export const NOT_SAID: Pick<BindRegister, 'owner' | 'made'> = { owner: '', made: { key: '' as PrincipalId, atMs: 0, by: [] } }
 
 /** A program that converts a topic's state for the program a binding goes over to: its state in, `{ passed: true, state }` out. */
 export interface MigrationProgramSpec {

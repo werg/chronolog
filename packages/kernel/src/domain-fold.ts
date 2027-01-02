@@ -2,7 +2,7 @@ import { SharedMap, SharedSet } from './shared-map.js'
 import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './own-topics.js'
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
 import { askReason } from './log-rules.js'
-import type { Ballot, GuestStanding, Lacks, LawStands, LogRules, Standing, WhoMay } from './log-rules.js'
+import type { Ballot, BoundWords, ByPower, GuestStanding, Lacks, LawStands, LogRules, ProgramWords, Standing, WhoMay } from './log-rules.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView } from './topic-view.js'
@@ -233,12 +233,49 @@ function mayOf({ rules }: FoldRow, { of, proof }: ShownRows): ShownMay | undefin
   return { early: false, barred: [], ...(own ? { selfSigners: rules.signers?.() ?? null } : {}), ...(hidden && rules.proven !== undefined ? { verifyZk: rules.proven.bind(rules) } : {}) }
 }
 
-/** The log's rights. Of an author whose key hasn't joined, those of the sign-in that its entry carries (`Standing.may`). */
+/** The log's rights. Of an author whose key hasn't joined, or whose entry names the powers that it goes by, those that `Standing.may` says. */
 const rightsFor = (rules: LogRules, author: string, may: Standing['may']): WhoMay => may === undefined ? rules : {
   can: (who, word, at) => (who === author ? may : rules).can(who, word, at),
   words: (who, at) => (who === author ? may : rules).words(who, at),
   holders: (word, at) => [...rules.holders(word, at).filter(who => who !== author), ...(may.can(author, word, at) === true ? [author] : [])].sort(),
   inCircle: (who, circle) => rules.inCircle(who, circle),
+  via: (who, word, at) => (who === author ? may : rules).via(who, word, at),
+}
+/** `rights`, which remembers by which power somebody has a word: what is asked before a command runs costs no second question when its program wants to know. */
+function rememberingVia(rights: WhoMay): WhoMay {
+  const known = new Map<string, ByPower | null>()
+  return {
+    can: (who, word, at) => rights.can(who, word, at),
+    words: (who, at) => rights.words(who, at),
+    holders: (word, at) => rights.holders(word, at),
+    inCircle: (who, circle) => rights.inCircle(who, circle),
+    via: (who, word, at) => {
+      const key = `${who}\0${word}\0${at}`
+      let found = known.get(key)
+      if (found === undefined) known.set(key, found = rights.via(who, word, at))
+      return found
+    },
+  }
+}
+/** What the log lets an author introduce, who may do no more in this entry than `may` says. */
+const introducingBy = (rules: LogRules, may: Standing['may']): LogRules => may === undefined || rules.introduces === undefined ? rules : {
+  ...rules,
+  introduces: (author, account, topic) => {
+    const said = rules.introduces!(author, account, topic), at = `topic:${topic}`
+    return { ...said, holds: said.holds && may.can(author, 'introduce', at) === true, binds: said.binds && may.can(author, 'bind', at) === true }
+  },
+}
+/**
+ * Whether the log's rules know the words of a program as it declares them itself (docs/POWERS.md §4): they go by what its binding says, since they run no
+ * program. A topic may run another program than the one that is bound there now, as it does where its template was bound again, or where somebody introduced
+ * it. Then only how far a word can be lent has to be the same.
+ */
+function declaredAlike(said: ProgramWords, hash: string, bound: BoundWords | null): boolean {
+  const its = bound?.programHash === hash, there: ProgramWords = bound?.words ?? {}
+  return Object.entries(said).every(([word, { label, lend }]) => {
+    const known = Object.hasOwn(there, word) ? there[word] : undefined
+    return known?.lend === lend && (!its || (known !== undefined && known.label === label))
+  }) && (!its || Object.keys(there).length === Object.keys(said).length)
 }
 /** What an outcome says where a right was missing. */
 const refusedFor = (lacks: Lacks): Pick<CommandOutcomeRecord, 'lacks'> & { readonly reason: string } => ({ reason: askReason(lacks), lacks })
@@ -467,6 +504,8 @@ export interface DomainProgram {
    * cost to the entry. A program that doesn't declare them readably refuses (`ProgramRejectedError`).
    */
   needsOf?(command: string, input: unknown, label: string): MaybePromise<readonly string[]>
+  /** The words that the program declares (`describe().words`), read and refused as its needs are. Where the log is told others, it answers nothing (`COMMAND_WORDS_NOT_AS_BOUND`). */
+  wordsOf?(label: string): MaybePromise<ProgramWords>
   /** `state`, and what `ctx` reads of other topics, are the fold's own objects and never change: a new state shares with the old one whatever stayed as it was. */
   reduce(
     state: unknown,
@@ -603,7 +642,7 @@ export interface DomainFoldContext {
   readonly meter: SovereignFuelMeter
   /** Every topic this command may read under the flow rule, by name (states are copies). */
   readableTopics(): Readonly<Record<string, unknown>>
-  /** Rights at the entry's place in the log. About the author it goes by the entry's own sign-in where the key hasn't joined. */
+  /** Rights at the entry's place in the log. About the author it goes by what the entry says: its own sign-in where the key hasn't joined, and the powers that it names. */
   readonly whoMay: WhoMay
   /** The program hash each topic of this domain runs, for nested reads of other topics. */
   topicPrograms(): ReadonlyMap<string, string>
@@ -620,6 +659,8 @@ export interface DomainFoldContext {
   readonly account?: string
   /** Its account is an agent's (`Standing.agent`). */
   readonly agent?: true
+  /** Who answers for that agent, by account (`Standing.answers`). */
+  readonly answers?: string
   /** More than a sign-in says whose the key is (`Standing.confirmed`). */
   readonly confirmed?: true
   /** Where some of what the topic holds changes only with an approval: whether this entry has one that counts (`Standing.approved`). Absent elsewhere. */
@@ -2300,7 +2341,8 @@ export class DomainFoldEngine {
             const taken = this.#shown.take(shown, this.#sourceFor(row, shown, held), clockOf(row), mayOf(row, shown))
             const refused = 'refused' in taken ? taken.refused : taken.ended && writing.commands.length > 0 ? 'shown:ended' : null
             // Without a command nothing else asks whether its author may write here
-            const mayNot = writing.commands.length > 0 || topic === null || rules.can(authorHex, 'write', `topic:${topic}`) === true ? null : toWrite(topic)
+            const mayWrite = (rights: Pick<WhoMay, 'can'> | undefined): boolean => rights === undefined || rights.can(authorHex, 'write', `topic:${topic}`) === true
+            const mayNot = writing.commands.length > 0 || topic === null || (mayWrite(rules) && mayWrite(rules.standsAs(writing).may)) ? null : toWrite(topic)
             if (refused !== null) { refuseShown(i, topic ?? '', refused); return }
             if (mayNot !== null) { refuseShown(i, topic ?? '', askReason(mayNot), mayNot); return }
             if ('refused' in taken) return
@@ -2341,7 +2383,7 @@ export class DomainFoldEngine {
 
         const getOwn = (topic: string): OwnTopic | undefined => { note(ownKey(topic)); return stagedOwn.get(topic) ?? this.#at.own.get(topic) }
         /** Gives `topic` the reducer that is asked for, or says why not. It reads what stands beside the topic and those above it, and writes that of the topic alone. */
-        const setReducer = async (topic: string, input: unknown, author: string, account: string | null): Promise<string | null> => {
+        const setReducer = async (topic: string, input: unknown, author: string, { account, may }: Standing): Promise<string | null> => {
           if (this.#introducer === undefined) return `TOPIC_NOT_INTRODUCED:${topic}`
           note(topic)
           let above: OwnTopic | undefined
@@ -2349,7 +2391,7 @@ export class DomainFoldEngine {
           const was = getOwn(topic)
           note(belowKey(topic))
           const over = this.#at.programs.keysWith(`${topic}/`).next().done !== true || [...stagedBindings.keys()].some(name => name.startsWith(`${topic}/`))
-          const decided = await this.#introducer.decide({ topic, domain: this.domain, input, author, account, rules, there: there(topic), has: name => { note(name); return there(name) }, over, was, above })
+          const decided = await this.#introducer.decide({ topic, domain: this.domain, input, author, account: account ?? null, rules: introducingBy(rules, may), there: there(topic), has: name => { note(name); return there(name) }, over, was, above })
           if ('refused' in decided) return `${decided.refused}:${topic}`
           const { own, state } = decided
           await this.#programOf(own.programHash, own)
@@ -2363,10 +2405,24 @@ export class DomainFoldEngine {
           return null
         }
 
+        /** Rights as this entry has them, the same ones for all that is asked while it is folded. */
+        const rightsBy = new Map<Standing['may'], WhoMay>()
+        const rightsOf = (may: Standing['may']): WhoMay => {
+          let rights = rightsBy.get(may)
+          if (rights === undefined) rightsBy.set(may, rights = rememberingVia(rightsFor(rules, authorHex, may)))
+          return rights
+        }
+        /** Why `program` answers nothing in `topic`, or null: the log is told other words of it than it declares. Every device comes to the same, by the rules at the entry's place. */
+        const misdeclared = async (program: DomainProgram, topic: string): Promise<string | null> => {
+          if (program.wordsOf === undefined || rules.declares === undefined) return null
+          return declaredAlike(await program.wordsOf(this.label), program.hash, rules.declares(topic)) ? null : `COMMAND_WORDS_NOT_AS_BOUND:${topic}`
+        }
         /** What of `needs` the author lacks at `topic`, as a refusal, or null. */
         const unmet = (needs: readonly string[], topic: string, { may }: Standing): ProgramRejectedError | null => {
-          const rights = rightsFor(rules, authorHex, may), at = `topic:${topic}`
+          const rights = rightsOf(may), at = `topic:${topic}`
           for (const word of needs) {
+            // By which power says that they have it, too. Only where there is none does it matter whether the log knows the word
+            if (rights.via(authorHex, word, at) !== null) continue
             const held = rights.can(authorHex, word, at)
             if (held === null) return new ProgramRejectedError(`COMMAND_NEED_UNKNOWN:${word}`, topic)
             if (!held) return lacking({ word, at })
@@ -2374,7 +2430,7 @@ export class DomainFoldEngine {
           return null
         }
         /** What the program of `topic` is told, whoever's turn it is: a command of the entry, or what another topic sent it. */
-        const contextOf = (topic: string, { guest, account, may, agent, confirmed, approved, ballot }: Standing, part: Pick<DomainFoldContext, 'opId' | 'from' | 'updates' | 'updateIndex' | 'resultOf' | 'clockMs' | 'meter'>): DomainFoldContext => ({
+        const contextOf = (topic: string, { guest, account, may, agent, answers, confirmed, approved, ballot }: Standing, part: Pick<DomainFoldContext, 'opId' | 'from' | 'updates' | 'updateIndex' | 'resultOf' | 'clockMs' | 'meter'>): DomainFoldContext => ({
           ...part,
           beforeWork,
           authorHex,
@@ -2388,7 +2444,7 @@ export class DomainFoldEngine {
           domain: this.domain,
           label: this.label,
           topic,
-          whoMay: rightsFor(rules, authorHex, may),
+          whoMay: rightsOf(may),
           lawShown: (program, law) => rules.lawShown?.(program, law, topic) ?? null,
           // Each of these is of the moment it is asked for, whatever commits while the program runs
           foldHeads: () => {
@@ -2417,6 +2473,7 @@ export class DomainFoldEngine {
           ...(guest !== undefined ? { guest } : {}),
           ...(account !== undefined ? { account } : {}),
           ...(agent === true ? { agent } : {}),
+          ...(answers !== undefined ? { answers } : {}),
           ...(confirmed === true ? { confirmed } : {}),
           ...(approved !== undefined ? { approved } : {}),
           ...(ballot !== undefined ? { ballot } : {}),
@@ -2452,6 +2509,8 @@ export class DomainFoldEngine {
               if (unshown !== null) { no ??= why(unshown); continue }
               note(topic)
               try {
+                const unlike = await misdeclared(program, topic)
+                if (unlike !== null) throw new ProgramRejectedError(unlike)
                 meter.charge('jsTicks', 5)
                 const asks = below.filter(b => phase === 'admit' || !stagedOutcomes.some(o => o.index === b.index && o.status !== 'accepted'))
                 const ctx = contextOf(topic, rules.admit(writing, topic) ?? rules.standsAs(writing), {
@@ -2521,7 +2580,7 @@ export class DomainFoldEngine {
           }
 
           if (command === SET_REDUCER) {
-            const reason = await setReducer(topic, input, authorHex, standing.account ?? null)
+            const reason = await setReducer(topic, input, authorHex, standing)
             stagedOutcomes.push({ factId, index, topic, status: reason === null ? 'accepted' : 'rejected', ...(reason === null ? {} : { reason }), usage: ZERO_USAGE, totalFuel: 0 })
             if (reason !== null) factFailed = true
             continue
@@ -2567,6 +2626,8 @@ export class DomainFoldEngine {
             if (prog.phases?.includes(command as Phase) === true) throw new ProgramRejectedError(`PHASE_ONLY_BY_FOLD:${topic}`)
             // What the program declares is asked before it runs, and costs the entry nothing: whether this device has looked already must not show
             if (command !== ACK_OUTBOX) {
+              const unlike = await misdeclared(prog, topic)
+              if (unlike !== null) throw new ProgramRejectedError(unlike)
               const unmetHere = unmet(await prog.needsOf?.(command, input, this.label) ?? [], topic, standing)
               if (unmetHere !== null) throw unmetHere
             }
@@ -2630,6 +2691,8 @@ export class DomainFoldEngine {
               const ownSender = getOwn(topic), ofFamily = ownSender === undefined || rules.introduces?.(authorHex, standing.account ?? null, topic).owner === ownSender.owner
               if (taken?.includes(topic) !== true && (!ofFamily || sender === undefined || taken?.includes(sender) !== true)) throw new ProgramRejectedError(`APPLY_NOT_TAKEN:${target}`, `from ${topic}`)
               if (commands.some(c => targetProg.phases?.includes(c.command as Phase) === true)) throw new ProgramRejectedError(`PHASE_ONLY_BY_FOLD:${target}`)
+              const unlikeThere = await misdeclared(targetProg, target)
+              if (unlikeThere !== null) throw new ProgramRejectedError(unlikeThere)
               // Taking them in is a command of its own, and each of them is one
               for (const c of [{ command: APPLY, arguments: null }, ...commands]) {
                 const unmetThere = unmet(await targetProg.needsOf?.(c.command, c.arguments, this.label) ?? [], target, targetStanding)

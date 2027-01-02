@@ -1,4 +1,5 @@
 /** What changes nobody's rights now, and may later: who may say it (docs/POWERS.md). */
+import { GUEST } from '@chronolog/authority'
 import { describe, expect, it } from 'vitest'
 import { grant, member, MIN, page, pid } from './authority-page.fixture.js'
 import { createLogIdentity } from './log-session.js'
@@ -11,7 +12,7 @@ describe('a statement that gives and takes nothing', () => {
   const [stranger, writer] = [createLogIdentity(), createLogIdentity()]
   const open = () => {
     const p = page({ settings: { authority: { order }, '/': { order }, journal: { readers: 'public' } } })
-    p.ok(p.owner, [{ relation: 'admit', principalHex: writer.id }, grant(pid(writer), 'writer'), { relation: 'role', name: 'guest-of-honour', label: 'Guest', caps: [] }])
+    p.ok(p.owner, [{ relation: 'admit', key: writer.id, at: '/' }, grant(pid(writer), 'writer'), { relation: 'words', at: '/', name: 'guest-of-honour', may: [] }])
     return p
   }
   const code = (r: { ok: boolean; code?: string }): string => (r.ok ? 'ok' : r.code!)
@@ -27,15 +28,20 @@ describe('a statement that gives and takes nothing', () => {
     expect(code(p.submit(p.owner, [says(pid(writer))]))).toBe('ok')
   })
   it('what is so already is said again by a member, and by no stranger', () => {
-    const p = open()
-    const same = grant(pid(writer), 'writer')
+    const p = open(), same = member('grp:board', pid(writer))
+    p.ok(p.owner, [same])
+    const was = [...p.regs().groupMembers.values()].map(({ made }) => made)
     expect(code(p.submit(stranger, [same]))).toBe('AUTHORITY_UNAUTHORIZED')
     expect(code(p.submit(writer, [same]))).toBe('ok')
+    // It is as the owner made it
+    expect([...p.regs().groupMembers.values()].map(({ made }) => made)).toEqual(was)
+    // A power with the same words is a second one, and no repetition: that takes who may give it
+    expect(code(p.submit(writer, [grant(pid(writer), 'writer')]))).toBe('AUTHORITY_UNAUTHORIZED')
   })
   it('what the clock changed since the last entry is not the next author\'s doing: a topic under a rule of its own that is private from now on, an invitation that is over', () => {
     const p = open(), admin = createLogIdentity(), secret = createLogIdentity()
-    p.ok(p.owner, [{ relation: 'admit', principalHex: admin.id }, grant(pid(admin), 'admin'), { relation: 'invite', publicKeyHex: secret.publicKeyHex, role: 'writer', maxUses: 1, expiresAtMs: p.now() + 2.5 * MIN }])
+    p.ok(p.owner, [{ relation: 'admit', key: admin.id, at: '/' }, grant(pid(admin), 'admin'), { relation: 'invite', publicKeyHex: secret.publicKeyHex, people: 1, until: p.now() + 2.5 * MIN, gives: [{ who: GUEST, may: ['role:writer'], at: '/' }] }])
     p.ok(p.owner, [ruleStatement(onlyHere('journal')), { relation: 'settings', topic: 'journal', readers: { group: 'a'.repeat(64) } }])
-    p.ok(admin, [{ relation: 'admit', principalHex: stranger.id }])
+    p.ok(admin, [{ relation: 'admit', key: stranger.id, at: '/' }])
   })
 })

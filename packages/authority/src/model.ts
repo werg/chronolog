@@ -1,41 +1,31 @@
 /**
  * The authority model's vocabulary (docs/AUTHORITY_MODEL.md §2): principals and subjects, targets,
- * capabilities, roles, and the standard role set and rule set every page starts under.
+ * words, and the standard roles that every page starts with.
  *
  * Pure data and checks: no Node or DOM imports, so it runs in browsers, Workers, Node and the
  * kernel worker alike.
  */
-import { encodeCanonicalCbor } from '@chronolog/canonical'
-import { isLogWord, LOG_WORDS, PROGRAM_WORD, type LogWord } from '@chronolog/protocol'
+import { encodeCanonicalCbor, isBindName } from '@chronolog/canonical'
+import { isLogWord, LOG_WORDS, type LogWord } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash } from '@chronolog/records'
 
-/** The eleven capabilities the runtime enforces (§2.3), which are the words that programs ask for. Runtime names have no dot. */
+/** The words that the runtime itself judges by, which are those that programs ask for. They have no dot. */
 export const RUNTIME_CAPABILITIES = LOG_WORDS
 export type RuntimeCapability = LogWord
 export const isRuntimeCapability = isLogWord
 
-/** A program capability: `<ns>.<name>` (`os.login`, `escrow.arbiter`), declared by a `capability` fact. */
-export const PROGRAM_CAPABILITY = PROGRAM_WORD
-
-/** Why `cap` is not a capability name (runtime or program), or null. */
-export function capabilityProblem(cap: unknown): string | null {
-  if (typeof cap !== 'string') return 'a capability is a string'
-  if (isRuntimeCapability(cap) || PROGRAM_CAPABILITY.test(cap)) return null
-  return `unknown capability ${cap}: runtime names are ${RUNTIME_CAPABILITIES.join(', ')}; program names are <ns>.<name>`
-}
-
-/** What nobody lends to a key or a job that works for them: a say over who is in, over the rules, and over what is final. */
-export const OWN_CAPABILITIES: ReadonlySet<string> = new Set(['admit', 'courier', 'bind', 'govern', 'seal', 'anchor'])
+/** Words that hold for the whole log and are given at `/` alone: to come in by oneself, to keep the log, and to say whose a key is. `*` has none of them, so each is given by its name. */
+export const PAGE_WORDS: ReadonlySet<string> = new Set(['enter', 'host', 'vouch'])
 
 /**
- * What a device doesn't have while only a sign-in service says whose it is, whatever that person may do: the same, and hiding what others wrote.
- * It reads and writes as they do, and has what programs define (docs/AUTHORITY_MODEL.md §2.15).
+ * What a device doesn't have while only a sign-in service says whose it is, whatever that person may do: a say over who is in, over the rules, and over what is
+ * final, and hiding what others wrote. It reads and writes as they do, and has what programs define (docs/AUTHORITY_MODEL.md §2.15).
  */
-export const CONFIRMED_CAPABILITIES: ReadonlySet<string> = new Set([...OWN_CAPABILITIES, 'moderate'])
+export const CONFIRMED_CAPABILITIES: ReadonlySet<string> = new Set(['admit', 'device', 'courier', 'bind', 'govern', 'seal', 'anchor', 'moderate', 'vouch'])
 /** The same for a keyring whose secret a host has, or had. It lets devices in and gives them keys, or it would be there for nothing. */
-export const KEPT_CAPABILITIES: ReadonlySet<string> = new Set([...CONFIRMED_CAPABILITIES].filter(cap => cap !== 'admit' && cap !== 'courier'))
+export const KEPT_CAPABILITIES: ReadonlySet<string> = new Set([...CONFIRMED_CAPABILITIES].filter(cap => cap !== 'admit' && cap !== 'device' && cap !== 'courier'))
 
-/** Expiry never reached: a grant or membership without `until`. */
+/** An end that never comes: of a power or membership without `until`. */
 export const NEVER = Number.MAX_SAFE_INTEGER
 
 // ---------------------------------------------------------------------------------------------
@@ -45,32 +35,57 @@ export const NEVER = Number.MAX_SAFE_INTEGER
 export const ANYONE = '@anyone'
 /** Any device signed in as an attested account. */
 export const SIGNED_IN = '@signed-in'
-/**
- * The cohort of accounts that the page does not name: what `@signed-in` is granted on the page is
- * theirs only. No fact can name it.
- */
+/** Whoever is in or signed in and was given nothing by name at the place of the row or above. It is nobody's any more once they are given something. */
 export const UNNAMED = '@unnamed'
+/** Whoever was let in at the place of the row or above. */
+export const ALL_JOINED = '@joined'
+/** Whoever introduced the topic where it is asked, or the nearest one above it, or has it from them. */
+export const OWNER = '@owner'
+/**
+ * Whoever an invitation or an answer lets in, and the key that an agent's sign-in is for: only within these it is somebody (`PowerIn` in `power.ts`), since their
+ * name isn't known yet. So it is no subject, and the log puts the account or the key in its place.
+ */
+export const GUEST = '@guest'
 
-export type SubjectKind = 'device' | 'account' | 'pseudonym' | 'group' | 'anyone' | 'signed-in' | 'org' | 'keyring'
+export type SubjectKind = 'device' | 'account' | 'pseudonym' | 'group' | 'anyone' | 'signed-in' | 'joined' | 'unnamed' | 'owner' | 'link' | 'org' | 'keyring'
 
 const HEX32 = /^[0-9a-f]{64}$/u
 const ACCOUNT = /^acct:[^\s\0]{1,256}$/u
 const GROUP = /^grp:[a-z0-9][a-z0-9._-]{0,63}$/u
-/** Who is in an audience of another log that this one goes by. Nobody is put into it by name. */
-const FROM = /^from:[A-Za-z0-9._-]{1,64}\/[a-z][a-z0-9-]{0,31}$/u
+/** Whoever has a link of a page, which only a host can tell. */
+const LINK = /^link:[^\s\0]{1,256}$/u
+/** A role, or an audience. */
+export const ROLE_NAME = /^[a-z][a-z0-9-]{0,31}$/u
+/** Another log, as this one names it. */
+export const SOURCE_NAME = /^[A-Za-z0-9._-]{1,64}$/u
 const ORG = /^org:[a-z][a-z0-9-]*:[^\s\0,]{1,200}$/u
 const KEYRING = /^keyring:[a-z0-9][a-z0-9._:-]{0,127}$/u
+
+/** Where a name can stand but at `/`: at a topic, or for all that begins right below one (`games/*`) or at all (`*`). Never at a key group or a branch, so no name has a space. */
+export const isPlaceOfNames = (at: string): boolean => at === '*' || (isBindName(at) && !at.includes('/*/'))
+/** Whether `v` is a name in full (`nameAt` in `power.ts`): `<name>` of one that stands at `/`, else `<name>@<place>`. `is`: what the name alone has to be. */
+export function isFullName(v: string, is: RegExp): boolean {
+  const at = v.indexOf('@')
+  return at < 0 ? is.test(v) : is.test(v.slice(0, at)) && isPlaceOfNames(v.slice(at + 1))
+}
 
 /** The subject a device key acts as: `pid:<principal id>` (`principalIdSync`). */
 export const deviceSubject = (principalIdHex: string): string => `pid:${principalIdHex}`
 export const accountSubject = (accountId: string): string => `acct:${accountId}`
 export const groupSubject = (name: string): string => `grp:${name}`
-/** Everybody in `audience` of the log that this one names `source` (docs/SHOWN.md §1). */
-export const fromSubject = (source: string, audience: string): string => `from:${source}/${audience}`
-/** The source and the audience of such a group, or null. */
+/**
+ * Everybody in `audience` of the log that this one names `source` (docs/SHOWN.md §1), both by their full names: `from:home/admins`. A source that stands at a place
+ * below `/` is parted from the audience by a space (`from:home@games/duel admins`), for a place has slashes. Nobody is put into such a group by name. Only this
+ * and `fromOf` know how it is written: what follows its first `@` is not where the group stands.
+ */
+export const fromSubject = (source: string, audience: string): string => `from:${source}${source.includes('@') ? ' ' : '/'}${audience}`
+/** The source and the audience of such a group by their full names, the one here and the other in its own log, or null. */
 export function fromOf(group: string): { readonly source: string; readonly audience: string } | null {
-  const at = group.indexOf('/')
-  return FROM.test(group) ? { source: group.slice(5, at), audience: group.slice(at + 1) } : null
+  if (!group.startsWith('from:')) return null
+  const said = group.slice(5), first = said.search(/[/@]/u), at = said[first] === '@' ? said.indexOf(' ') : first
+  if (at < 0) return null
+  const source = said.slice(0, at), audience = said.slice(at + 1)
+  return isFullName(source, SOURCE_NAME) && isFullName(audience, ROLE_NAME) ? { source, audience } : null
 }
 /** An organization group an issuer attested at join (`github-org:acme`). */
 export const orgSubject = (group: string): string => `org:${group}`
@@ -82,46 +97,29 @@ export function subjectKind(subject: unknown): SubjectKind | null {
   if (typeof subject !== 'string') return null
   if (subject === ANYONE) return 'anyone'
   if (subject === SIGNED_IN) return 'signed-in'
+  if (subject === ALL_JOINED) return 'joined'
+  if (subject === UNNAMED) return 'unnamed'
+  if (subject === OWNER) return 'owner'
   if (subject.startsWith('pid:')) return HEX32.test(subject.slice(4)) ? 'device' : null
   if (subject.startsWith('pn:')) return HEX32.test(subject.slice(3)) ? 'pseudonym' : null
   if (ACCOUNT.test(subject)) return 'account'
-  if (GROUP.test(subject) || FROM.test(subject)) return 'group'
+  if (subject.startsWith('grp:') ? isFullName(subject, GROUP) : fromOf(subject) !== null) return 'group'
+  if (LINK.test(subject)) return 'link'
   if (ORG.test(subject)) return 'org'
   if (KEYRING.test(subject)) return 'keyring'
   return null
 }
 
 /**
- * A subject whose holders no one enumerates: any key, any sign-in, an organization's members.
+ * A subject whose holders no one enumerates: any key, any sign-in, whoever joins, an organization's members, whoever has a link. `@owner` is one person at each topic.
  * `anchor` never goes to one, so a finality committee stays a list (`AUTHORITY_ANCHOR_UNBOUNDED`).
  */
 export function isUnboundedSubject(subject: string): boolean {
   const kind = subjectKind(subject)
-  return kind === 'anyone' || kind === 'signed-in' || kind === 'org'
+  return kind === 'anyone' || kind === 'signed-in' || kind === 'joined' || kind === 'unnamed' || kind === 'org' || kind === 'link'
 }
 
-/**
- * The cohort of everybody who was granted `role` on `target` directly: a person or key with a grant
- * of its own is a member of it, until the grant ends. So rights are held by cohorts only (sets, groups
- * and these), and a change of a role, a cut or a group is no change of its members. No subject: no
- * fact can name one.
- */
-export const directCohort = (role: string, target: string): string => `direct:${role}@${target}`
-/** The role and target of a direct cohort, or null when `cohort` is none. */
-export function directGrant(cohort: string): { readonly role: string; readonly target: string } | null {
-  const at = cohort.indexOf('@')
-  return cohort.startsWith('direct:') && at > 0 ? { role: cohort.slice(7, at), target: cohort.slice(at + 1) } : null
-}
-/** Whether people are in `cohort` by a grant of their own (`directCohort`), not in a set that facts name. */
-export const isOwnCohort = (cohort: string): boolean => cohort.startsWith('direct:')
-/**
- * The one cohort of a job, whose account this is. Until when it leads somewhere is worked out from what the job was granted and from what the
- * person who answers for it may do (`cohortUntil`), so whoever asks needs to know nothing about jobs.
- */
-export const jobCohort = (accountId: string): string => `job:${accountId}`
-/** The account of the job whose cohort this is, or null. */
-export const jobOf = (cohort: string): string | null => (cohort.startsWith('job:') ? cohort.slice(4) : null)
-/** Whether grants to `subject` are to somebody, and not to a set of people: a device's key, or an account. */
+/** Whether what is given to `subject` is given to somebody, and not to a set of people: a device's key, or an account. */
 export function isSomebody(subject: string): boolean {
   const kind = subjectKind(subject)
   return kind === 'device' || kind === 'account' || kind === 'pseudonym'
@@ -166,65 +164,33 @@ export const targetName = (target: string): string => (target === PAGE ? PAGE : 
 // ---------------------------------------------------------------------------------------------
 // Roles
 
-export const ROLE_NAME = /^[a-z][a-z0-9-]{0,31}$/u
-export const MAX_ROLE_LABEL = 64
-/** The most capabilities one role names. */
-export const MAX_ROLE_CAPS = 64
-
-export interface RoleDefinition {
+/** A name for a list of words (`words`). Who may say what stands in `may` says `wordsProblem` of `power.ts`. */
+export interface WordsDefinition {
   readonly name: string
-  readonly label: string
-  /** Sorted, distinct capability names. */
-  readonly caps: readonly string[]
+  /** Words, sorted and distinct, or `*`. */
+  readonly may: readonly string[]
 }
+const words = (name: string, may: readonly string[]): WordsDefinition => Object.freeze({ name, may: Object.freeze([...may].sort()) })
 
-/** Why `role` is not a role definition, or null. */
-export function roleProblem(role: unknown): string | null {
-  if (role === null || typeof role !== 'object') return 'a role is { name, label, caps }'
-  const r = role as Record<string, unknown>
-  if (typeof r['name'] !== 'string' || !ROLE_NAME.test(r['name'])) return `role name ${String(r['name'])}`
-  if (typeof r['label'] !== 'string' || r['label'].length === 0 || r['label'].length > MAX_ROLE_LABEL) return `label of role ${r['name']}`
-  const raw: unknown = r['caps']
-  if (!Array.isArray(raw) || raw.length > MAX_ROLE_CAPS) return `caps of role ${r['name']}`
-  const caps = raw as unknown[]
-  for (const cap of caps) {
-    const problem = capabilityProblem(cap)
-    if (problem !== null) return problem
-  }
-  const names = caps as string[]
-  if (new Set(names).size !== names.length || [...names].sort().join('\0') !== names.join('\0')) return `caps of role ${r['name']} are sorted and distinct`
-  return null
-}
-
-/** `a` dominates `b` when it holds every capability `b` does (no rank, no inheritance). */
-export const roleDominates = (a: Pick<RoleDefinition, 'caps'>, b: Pick<RoleDefinition, 'caps'>): boolean =>
-  b.caps.every(c => a.caps.includes(c))
-
-const role = (name: string, label: string, caps: readonly string[]): RoleDefinition =>
-  Object.freeze({ name, label, caps: Object.freeze([...caps].sort()) })
-
-/**
- * The standard role set (`chronolog-standard-roles/v1`, §2.4). Every page starts with these five;
- * a page edits them with `role` facts afterwards.
- */
-export const STANDARD_ROLES: readonly RoleDefinition[] = Object.freeze([
-  role('owner', 'Owner', RUNTIME_CAPABILITIES),
-  role('admin', 'Administrator', ['read', 'write', 'introduce', 'decide', 'courier', 'admit', 'bind', 'anchor']),
-  role('courier', 'Key courier', ['read', 'courier']),
-  role('writer', 'Can edit', ['read', 'write', 'introduce', 'decide']),
-  role('reader', 'Can read', ['read']),
+/** The roles that every page has at `/` from its start. It changes them with `words` like any other. */
+export const STANDARD_WORDS: readonly WordsDefinition[] = Object.freeze([
+  words('owner', ['*']),
+  words('admin', ['read', 'write', 'introduce', 'decide', 'courier', 'admit', 'bind', 'anchor']),
+  words('courier', ['read', 'courier']),
+  words('writer', ['read', 'write', 'introduce', 'decide']),
+  words('reader', ['read']),
 ])
 
-export const STANDARD_ROLES_TAG = 'chronolog-standard-roles/v1'
+export const STANDARD_WORDS_TAG = 'chronolog-standard-words/v1'
 
-/** The canonical bytes of a role set: `[tag, [[name, label, [caps...]], ...]]`, roles by name. */
-export function roleSetBytes(roles: readonly RoleDefinition[], tag = STANDARD_ROLES_TAG): Uint8Array {
-  const sorted = [...roles].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-  return encodeCanonicalCbor([tag, sorted.map(r => [r.name, r.label, [...r.caps]])])
+/** The canonical bytes of such a list: `[tag, [[name, [word...]], ...]]`, by name. */
+export function wordSetBytes(all: readonly WordsDefinition[], tag = STANDARD_WORDS_TAG): Uint8Array {
+  const sorted = [...all].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  return encodeCanonicalCbor([tag, sorted.map(w => [w.name, [...w.may]])])
 }
 
-/** The content address of the standard role set, which a genesis names. */
-export const STANDARD_ROLES_REF: string = casRef(computeBlobDagHash(roleSetBytes(STANDARD_ROLES)))
+/** The content address of the standard roles, which a genesis names. */
+export const STANDARD_WORDS_REF: string = casRef(computeBlobDagHash(wordSetBytes(STANDARD_WORDS)))
 
 /** The end of what nobody holds: before every time. */
 export const NOT_HELD = -1

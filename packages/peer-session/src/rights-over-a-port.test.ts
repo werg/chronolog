@@ -2,13 +2,13 @@ import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { bindApplicationSession } from './application-binding.js'
-import { admitAs } from './authority-asked.js'
 import { defineApplication, defineCommand } from './definition.js'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { LogService } from './log-service-runtime.js'
 import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { createScopedApplicationTools } from './tools.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** Counts its commands. `retire` needs `bind`, `sign` asks for it as it runs, and a query may ask for it too. */
 const SHOP = `export default {
@@ -83,7 +83,7 @@ describe('a client of a session in another tab', () => {
       expect(() => asked.can('bind', ann.id as never)).toThrow('capability:asking')
       expect(() => asked.can('bind', { topic: 'crm' } as never)).toThrow('capability:asking')
     }
-    await owners.session.submitAuthority([{ relation: 'capability', name: 'crm.sales', label: 'Sales', defaultRoles: ['owner'] }])
+    await owners.session.submitAuthority([{ relation: 'words', at: '/', name: 'seller', may: ['crm.sales'] }])
     await owners.sync()
     await expect.poll(() => { try { return [ownersTab.can('crm.sales'), ownersTab.can('crm.sales', { who: ann.id })] } catch { return null } }).toEqual([true, false])
   }, 120_000)
@@ -91,7 +91,7 @@ describe('a client of a session in another tab', () => {
   it('hears of a right that came at one topic, and a view goes on as it was', async () => {
     const { ann, owners, anns, annsTab } = await page(), before = await annsTab.readView()
     onTestFinished(() => { before.release() })
-    await owners.grant({ subject: ann.id, role: 'admin', target: 'topic:notes' })
+    await owners.give({ who: ann.id, may: ['role:admin'], at: 'notes' })
     await anns.sync()
     await expect.poll(() => annsTab.can('bind', { at: 'notes' })).toBe(true)
     expect([annsTab.can('bind'), before.can('bind', { at: 'notes' })]).toEqual([false, false])

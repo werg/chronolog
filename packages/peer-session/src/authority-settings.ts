@@ -2,6 +2,7 @@
  * How the rules change what a topic sets (docs/ONE_TREE.md, docs/SOVEREIGN_DOMAINS.md §1). `settings` holds what each topic says itself. What it
  * leaves out follows the nearest topic above, so one change can reach several domains, and each of them gets a new segment of what changed there.
  */
+import type { Made } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, isTemplate, ROOT_TOPIC } from '@chronolog/canonical'
 import { keepsSetting } from './authority-acts.js'
 import { orderProblem, orderingNow } from './authority-signers.js'
@@ -54,9 +55,9 @@ export function followSettings(regs: AuthorityRegisters, before: Before, from: n
 
 /**
  * Whoever governs says something else for a topic: what it doesn't name stays as it was. Who orders changes by a step of the log's signers, and where a place
- * below `/` governs itself also by what that place decided: `decided` is the entry that says so, and null where the log's signers alone change that.
+ * below `/` governs itself also by what that place decided: `decided` is the entry that says so, and null where the log's signers alone change that. `made`: how it came about.
  */
-export function changeSettings(regs: AuthorityRegisters, { relation: _, topic, limits, rulesMs, ...given }: SettingsAssertion, from: number, decided: string | null): { readonly changed: readonly string[] } | SettingsRefusal {
+export function changeSettings(regs: AuthorityRegisters, { relation: _, topic, limits, rulesMs, ...given }: SettingsAssertion, from: number, decided: string | null, made: Made): { readonly changed: readonly string[] } | SettingsRefusal {
   const own = regs.settings.get(topic)!
   if (topic === AUTHORITY_DOMAIN && (limits !== undefined || rulesMs !== undefined || Object.keys(given).some(name => name !== 'order'))) return { code: 'AUTHORITY_MALFORMED', reason: 'the rules have an order and nothing else' }
   const last = regs.domainFinality.get(topic)?.at(-1), reorders = given.order !== undefined && last !== undefined && whoOrders(given.order) !== whoOrders(last.verifier)
@@ -71,7 +72,7 @@ export function changeSettings(regs: AuthorityRegisters, { relation: _, topic, l
   }
   const before = standing(regs, topic)
   const ordering = orderingNow(regs)
-  regs.setSettings(topic, next)
+  regs.setSettings(topic, { ...next, made })
   const was = new Map(before.map(([domain]) => [domain, regs.domainFinality.get(domain)!])), by = decided === null ? { step: regs.signers.step } : { decided }
   const out = followSettings(regs, before, from, by)
   if ('code' in out) return out
@@ -88,9 +89,9 @@ export function changeSettings(regs: AuthorityRegisters, { relation: _, topic, l
 
 /**
  * The topic `topic` begins a domain, from `from` on and for good, with the settings it says itself; `by`: whoever began it, whose the topic of that
- * name is. Or `topic` is a name like `game/*`, whose settings each domain that begins right below goes on from.
+ * name is, and `made`: how. Or `topic` is a name like `game/*`, whose settings each domain that begins right below goes on from.
  */
-export function beginDomain(regs: AuthorityRegisters, { relation: _, topic, limits, rulesMs, ...given }: SettingsAssertion, by: string, from: number): { readonly changed: readonly string[] } | SettingsRefusal {
+export function beginDomain(regs: AuthorityRegisters, { relation: _, topic, limits, rulesMs, ...given }: SettingsAssertion, by: string, from: number, made: Made): { readonly changed: readonly string[] } | SettingsRefusal {
   const malformed = (reason: string): SettingsRefusal => ({ code: 'AUTHORITY_MALFORMED', reason: `${topic}: ${reason}` })
   if (!isSettingsName(topic)) return malformed('no topic can have this name')
   const { fuel = null, guests = null, proposals = null } = limits ?? {}
@@ -105,7 +106,7 @@ export function beginDomain(regs: AuthorityRegisters, { relation: _, topic, limi
   if (readers === 'public' && !regs.began.open) return malformed('nobody but its members reads this log')
   // Domains that begin right below it later go by a pattern, and so do those that did already
   const before = standing(regs, topic).filter(([name]) => name !== topic)
-  regs.setSettings(topic, { ...own, by })
+  regs.setSettings(topic, { ...own, by, made })
   const record = regs.domains.get(topic)!, problem = limitsTogetherProblem(record)
   if (problem !== null) return malformed(problem)
   if (!record.uses.includes(record.finality.verifier)) return { code: 'REGISTRY_NAME_UNLISTED', reason: `${topic} does not list ${record.finality.verifier}` }

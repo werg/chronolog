@@ -21,7 +21,7 @@ export interface LogGuardians {
   readonly delayMs: number
   /** The account a recovered device joins (the setter's): it holds what the account holds. */
   readonly accountId?: string
-  /** The key-only setter whose grants a recovered device takes (no account). */
+  /** The key-only setter whose powers a recovered device takes (no account). */
   readonly principalHex?: string
   readonly setAtMs: number
   readonly guardians: readonly { readonly principalHex: string; readonly shareIndex: number; readonly label?: string }[]
@@ -93,7 +93,7 @@ export class LogRecoveryDesk {
 
   /**
    * Name the guardians who can together recover this device's identity onto a new device (its
-   * account, which then holds what the account holds; a key without one hands its grants on),
+   * account, which then holds what the account holds; a key without one hands its powers on),
    * replacing any earlier set (whose keyring is removed and whose key groups rotate), or clear them
    * (`null`). Needs `govern`; where a rule asks others it is proposed (resolves the proposal).
    * A fresh recovery secret derives a keyring member that is sealed every epoch's keys from now on;

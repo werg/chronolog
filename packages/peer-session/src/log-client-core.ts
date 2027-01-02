@@ -21,11 +21,12 @@ export {
   sha1Bytes,
   type GitIdentity,
 } from '@chronolog/records'
-export { admitKeyringAs, pageRoleOf } from './authority-asked.js'
+export { pageRoleOf } from './authority-asked.js'
 export { assertionOf } from './authority-fold.js'
 export { authorityStateOf } from './authority-rights.js'
 export { cameInThrough } from './authority-registers.js'
-export { inviteIdOf } from './authority-credentials.js'
+export { lettingIn, type Gift } from './authority-lets-in.js'
+export { agentKeyOf } from './authority-credentials.js'
 export type { Approver } from './log-approver.js'
 export {
   createTopicGroup,
@@ -85,8 +86,8 @@ export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY
 export { agree, approvedFirst, onlyHere, ruleStatement, ruleWarnings, type DecidingWay, type PeopleThere, type RuleParams, type WhoDecides } from './log-session-rules.js'
 export type { AskedFirst } from './session-approvals.js'
 export { capable, membersOf, isMember, opensWrites, groupAdmits, guestLimitsOf, historyRetentionOf } from './authority-asked.js'
-export { deviceSubjectOf, parseBranchPolicy, DEFAULT_GUEST_LIMITS, parseGuestLimits, parseHistoryRetention } from './authority-values.js'
-export { type BranchPolicy, type AuthorityAssertion, DEFAULT_HISTORY_RETENTION, type HistoryRetention } from './authority-statements.js'
+export { deviceSubjectOf, DEFAULT_GUEST_LIMITS, parseGuestLimits, parseHistoryRetention } from './authority-values.js'
+export { type AuthorityAssertion, DEFAULT_HISTORY_RETENTION, type HistoryRetention } from './authority-statements.js'
 export { canDecideDerivation, credentialOf, guestStanding } from './authority-credentials.js'
 export { signHostRequest, type SignedHostRequest, createAuthorityEntry } from './authority-fold.js'
 export { domainsOf } from './domain-records.js'

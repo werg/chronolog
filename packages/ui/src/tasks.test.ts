@@ -1,7 +1,7 @@
 import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { MessageChannel } from 'node:worker_threads'
-import { admitAs, committeePolicy, createLogIdentity } from '@chronolog/peer-session'
+import { committeePolicy, createLogIdentity } from '@chronolog/peer-session'
 import { MemoryBytesStore } from '@chronolog/peer-session/kernel'
 import { connectLogApplication, createLog, LogApplicationSession, LogService, type LogOwnerPort } from '@chronolog/peer-session/log-service'
 import { afterEach, beforeAll, expect, it } from 'vitest'
@@ -13,6 +13,7 @@ import { besideOwner, type Members } from './owner.js'
 import { serveApp } from './serve.js'
 import { find, labelled, readOf, textsOf, type Which } from './testing.js'
 import { madeText } from './made.fixture.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /** `lean/Tasks.lean`: the board, with its owner's acts under it. */
 let made: AppMade, lean: AppModule

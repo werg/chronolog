@@ -1,4 +1,4 @@
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { votesTogether } from './entry-log.js'
 import { isLogHost } from './log-hosts.js'
 import type { WholeKey } from './log-keys.js'

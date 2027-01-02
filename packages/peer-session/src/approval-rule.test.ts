@@ -2,8 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { principalIdSync, utf8 } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import { sealChecks } from '@chronolog/kernel'
-import { agreesOf, PAGE, SIGNERS, type Place } from '@chronolog/authority'
-import { admitAs, admitKeyringAs } from './authority-asked.js'
+import { agreesOf, SIGNERS, type Place, UNNAMED } from '@chronolog/authority'
 import { applyAuthorityEntry, createAuthorityEntry } from './authority-fold.js'
 import { AuthorityRegisters } from './authority-registers.js'
 import type { AuthorityAssertion } from './authority-statements.js'
@@ -18,7 +17,7 @@ import { programRef } from './program-bodies.js'
 import { outerEntry } from './entry-log.js'
 import { sourceValue } from '@chronolog/state-tree/shown'
 import { metByEntry } from './authority-decides.js'
-import { grant, page, wholeCheck } from './authority-page.fixture.js'
+import { admitAs, admitKeyringAs, grant, page, wholeCheck } from './authority-page.fixture.js'
 import { genesisSigners } from './authority-signers.js'
 
 const T0 = 1_000_000, HOME = 'https://home.example'
@@ -79,7 +78,7 @@ describe('what a log lets change only with an approval', () => {
   const onlyApproved = async ({ log, owner, admin, passkey, yes }: Awaited<ReturnType<typeof owned>>, change: AuthorityAssertion) => {
     for (const who of [owner, admin, passkey, approvedBy(owner, HOME), approvedBy(passkey, 'https://other.example')]) {
       expect(await log.say(who, change)).toBe('AUTHORITY_RULE_ASKS')
-      expect(await log.say(who, { relation: 'default_role', role: 'reader' }, change)).toBe('AUTHORITY_RULE_ASKS')
+      expect(await log.say(who, { relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/' }, change)).toBe('AUTHORITY_RULE_ASKS')
     }
     expect(await log.say(yes, change)).toBe('ok')
   }
@@ -141,7 +140,7 @@ describe('what a log lets change only with an approval', () => {
   /** The name `desk` stands for the log with this number. */
   const goesBy = (log: number, name = 'desk'): AuthorityAssertion => {
     const { name: _, ...rule } = sourceValue(name, { of: [id(log), 'release'], at: [['topic', 'releases']], need: null, who: null, sample: null, old: null, age: null, stronger: 'follow', from: null })
-    return { relation: 'source', name, rule }
+    return { relation: 'source', at: '/', name, rule }
   }
   /** The guarded program runs what comes out there. */
   const follow = (p: { readonly log: Log }, source: string): AuthorityAssertion => ({
@@ -156,7 +155,7 @@ describe('what a log lets change only with an approval', () => {
     await onlyApproved(p, follow(p, 'desk'))
     await onlyApproved(p, goesBy(6))
     await onlyApproved(p, follow(p, 'other'))
-    await onlyApproved(p, { relation: 'source', name: 'other', rule: null })
+    await onlyApproved(p, { relation: 'source', at: '/', name: 'other', rule: null })
   })
 
   it('takes two of the owner\'s keys where they want it so, the passkey and one that no window has', async () => {
@@ -190,7 +189,7 @@ describe('what a log lets change only with an approval', () => {
   const shared = async () => {
     const [ann, ben, cem, passkey, other] = keys(5) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const log = new Log(ann, { devices: [ann.id, ben.id, cem.id], need: 3 })
-    for (const [who, account] of [[ben, 'ben'], [cem, 'cem']] as const) expect(await log.say(ann, ...admitAs(who.publicKeyHex, null, account), { relation: 'grant', subject: `acct:${account}`, role: 'owner', target: PAGE })).toBe('ok')
+    for (const [who, account] of [[ben, 'ben'], [cem, 'cem']] as const) expect(await log.say(ann, ...admitAs(who.publicKeyHex, null, account), { relation: 'power', who: `acct:${account}`, may: ['role:owner'], at: '/' })).toBe('ok')
     for (const key of [passkey, other]) expect(await log.say(ann, ...admitKeyringAs(key.id, 'owner', 'approval', false))).toBe('ok')
     expect(await log.say(ann, { relation: 'bind', topics: ['source'], ...program('one') })).toBe('ok')
     let nonce = 0
@@ -218,7 +217,7 @@ describe('what a log lets change only with an approval', () => {
 
     expect(await log.say(ann, rebind('two'))).toBe('AUTHORITY_RULE_ASKS')
     expect(await log.say(yes, rebind('two'))).toBe('ok')
-    expect(await log.say(ann, propose({ relation: 'default_role', role: 'reader' }))).toBe('ok')
+    expect(await log.say(ann, propose({ relation: 'words', at: '/', name: 'guest', may: ['read'] }))).toBe('ok')
     expect(await log.say(ben, yesTo())).toBe('ok')
     expect(await log.say(cem, yesTo(), rebind('three'))).toBe('AUTHORITY_MALFORMED')
     expect(await log.say(cem, yesTo())).toBe('ok')
@@ -275,7 +274,7 @@ describe('what a log lets change only with an approval', () => {
     expect(await log.say(p.yes, follow(p, 'desk'))).toBe('ok')
     const before = log.regs.sources.get('desk')
     let nonce = 0
-    for (const change of [[goesBy(8)], [{ relation: 'source', name: 'desk', rule: null } as const], [follow(p, 'other')], log.asks(['source'], null)]) {
+    for (const change of [[goesBy(8)], [{ relation: 'source', at: '/', name: 'desk', rule: null } as const], [follow(p, 'other')], log.asks(['source'], null)]) {
       await log.say(owner, { relation: 'propose', nonce: (++nonce).toString(16).padStart(32, '0'), expiresAtMs: log.time + 100_000, assertions: change })
     }
     expect([log.regs.sources.get('desk'), log.regs.bindingOf('source')?.follows?.source, log.asking()]).toEqual([before, 'desk', ['/', 'source']])
@@ -294,7 +293,7 @@ it('an approver in another realm signs the same, and says no with its reason', a
     expect([first.topic, ...rest]).toEqual(['source', null, 3])
     return first.approved
   }
-  const params = { logId: id(1), creator: owner.id, now: () => T0, assertions: [{ relation: 'default_role', role: 'reader' }] as const }
+  const params = { logId: id(1), creator: owner.id, now: () => T0, assertions: [{ relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/' }] as const }
   const { said } = await createApprovedAuthorityEntry({ ...params, approver: await over(approvedBy(passkey, HOME)) })
   expect(said).toMatchObject({ by: passkey.id, approved: true, askedFrom: HOME })
   const two = await createApprovedAuthorityEntry({ ...params, approver: await over(alsoApproved(approvedBy(passkey, HOME), signsAlso(owner))) })

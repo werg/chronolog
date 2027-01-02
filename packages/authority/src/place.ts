@@ -20,6 +20,8 @@ export const placeOfName = (name: string): Place => { const at = name.indexOf('/
 export function isPlace(v: unknown): v is Place {
   if (typeof v !== 'string') return false
   if (v === '/' || v === '*') return true
+  // A target (`topic:crm`) taken for a place would give something at a topic of that name, which nobody means
+  if (/^(topic|branch|keys):/u.test(v)) return false
   const parts = v.split(' ')
   if (parts.length === 1) return isBindName(v) && placeOfName(v) === v
   const [name, kind] = [parts.pop()!, parts.pop()!]

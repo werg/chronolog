@@ -134,7 +134,7 @@ describe('log-owner MessagePort IPC optimizations', () => {
     const bob = createLogIdentity()
     expect(remote.can('read', { who: bob.id })).toBe(false)
     serverSpy.posts.length = 0
-    await app.admitMember({ principalHex: bob.id, role: 'reader' })
+    await app.admit({ key: bob.id, gives: [{ may: ['role:reader'] }] })
     await app.sync()
     await new Promise(resolve => setTimeout(resolve, 20))
     const framesWithRights = serverSpy.posts
@@ -175,7 +175,7 @@ describe('log-owner MessagePort IPC optimizations', () => {
     const { id } = await app.write('alpha', 'set', { key: 'k', value: 1 })
     expect(await reader.queryFinal('alpha')).toEqual(await app.queryFinal('alpha'))
     expect(await reader.leftOut(id, 'alpha')).toEqual(app.leftOut(id, 'alpha'))
-    for (const change of [reader.setDisplayName('x'), reader.createInvite({ role: 'writer' })]) await expect(change).rejects.toMatchObject({ code: 'LOG_OWNER_METHOD_REFUSED' })
+    for (const change of [reader.setDisplayName('x'), reader.createInvite({ gives: [{ may: ['role:writer'], at: '/' }] })]) await expect(change).rejects.toMatchObject({ code: 'LOG_OWNER_METHOD_REFUSED' })
     expect(app.invites()).toEqual([])
   })
 

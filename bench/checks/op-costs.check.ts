@@ -80,7 +80,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
     // The secret group is the writer's (1): a rule keeps page readers out of its keys
     initialAuthority: [
       ruleStatement(onlyHere(`keys ${SECRET}`)),
-      { relation: 'grant', subject: deviceSubjectOf(identities[1]!.publicKeyHex), role: 'writer', target: `keys:${SECRET}` },
+      { relation: 'power', who: deviceSubjectOf(identities[1]!.publicKeyHex), may: ['role:writer'], at: `keys ${SECRET}` },
     ],
     initialGroups: [groupEpoch(SECRET, secretKey)],
   })
@@ -264,13 +264,13 @@ describe('signatures and bytes per page-log operation', () => {
 
       // Admission of a new reader (the owner's authority fact; lockboxes go out once final)
       record('admitMember', await page.measure(REPS, async () => {
-        await owner.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+        await owner.admit({ key: createLogIdentity().publicKeyHex, gives: [{ may: ['role:reader'] }] })
       }))
       // The same admission on a log of 40 more members: an O(1) admission costs the same
       for (let i = 0; i < 40; i++) await admitPrincipal(page.service, page.genesis.logId, { admitter: page.identities[0]!, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
       await owner.sync()
       record('admitMemberAt50', await page.measure(REPS, async () => {
-        await owner.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+        await owner.admit({ key: createLogIdentity().publicKeyHex, gives: [{ may: ['role:reader'] }] })
       }))
       for (const name of ['admitMemberAt50', 'authorPublic', 'uploadPublic', 'receivePublicViaService', 'authorPrivate', 'uploadPrivate', 'receivePrivateViaService', 'presenceUpdate', 'signalFrame', 'signalFrameAddressed', 'admitMember']) gate(name)
     } finally {

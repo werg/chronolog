@@ -13,14 +13,14 @@ in [One authority model](AUTHORITY_MODEL.md).
 | to know who is in a circle | `ctx.inCircle(id)`, `chronolog_in_circle(id)` |
 | a button that works when it is pressed | `app.can('write', { at: 'crm' })`, `await app.needOf('crm', 'retire')` |
 | to say why something was refused | `lacks` of the outcome |
-| a right of your own | declare `crm.sales` and give it in a role |
+| a right of your own | declare `crm.sales` in the program, and give it |
 
 ## What works without doing anything
 
 - **Whoever may write may send every command.** A program that says nothing about rights is open to all of them. The log refuses everybody else before the program runs.
 - **A right on the page counts in every topic,** and one on a topic in all topics below its name. So an owner and an admin can do their work in a topic that is made tomorrow.
-- **Nobody has to be told of a right.** `ctx.can` answers about any place and any person, and what it says changes with the log: a grant counts for every entry after it, and one that ended no longer does.
-- **Agents are people here.** An agent's device holds the words that it was given, like anybody's.
+- **Nobody has to be told of a right.** `ctx.can` answers about any place and any person, and what it says changes with the log: a power counts for every entry after it, and one that ended no longer does.
+- **An agent is a user of its own.** It holds the words that it was given and lent, like anybody ([agents](AUTHORITY_MODEL.md#213-agents-and-loans)).
 
 ## The words
 
@@ -28,7 +28,7 @@ in [One authority model](AUTHORITY_MODEL.md).
 |---|---|
 | `read`, `write` | read; send commands |
 | `introduce`, `bind` | give a new topic a program; put another program where one is |
-| `admit`, `moderate` | let people in and give them what one has; remove and hide |
+| `admit`, `moderate` | let people in and give or lend them what one has; remove and hide |
 | `govern`, `seal` | change roles and rules; freeze one for good |
 | `decide`, `anchor`, `courier` | say what a run came to; vote on order and states; carry messages |
 | `<ns>.<name>`, such as `crm.sales` | what a program makes of it. The log has to declare it |
@@ -39,13 +39,25 @@ know is an error (`capability:unknown`), and no silent no, so a slip of the pen 
 
 `do:<command>` can't be given by itself yet.
 
-**A word of your own** is declared once, by whoever has `govern`, and comes into the roles that it names:
+**A word of your own** is declared by the program that asks for it, in `describe().words`. Binding the program declares it in the log. Whoever governs there can give it, by itself or in a role:
+
+```js
+describe() { return { words: { 'crm.sales': { label: 'Sales' } } } }   // with defineReducer: `words` beside `commands`
+```
 
 ```ts
-await app.session.submitAuthority([{ relation: 'capability', name: 'crm.sales', label: 'Sales', defaultRoles: ['owner'] }])
-await app.defineRole('seller', { label: 'Seller', caps: ['read', 'write', 'crm.sales'] })
-await app.grant({ subject: ann.id, role: 'seller', target: 'topic:crm' })
+await app.defineWords('seller', ['crm.sales', 'read', 'write'])
+await app.give({ who: ann.id, may: ['role:seller'], at: 'crm' })
 ```
+
+`lend: 'never'` keeps a word to those who were given it by its name: no agent has it and `*` doesn't stand for it. `lend: 'once'` lets it be lent, and what is lent of it goes no further.
+
+## Which power did it, and who answers
+
+- **`ctx.via(word, { at, who })`** says by which power somebody has a word: `{ power, head }`, or null where they haven't got it. `power` is the id of the first one that applies, and `head` the principal
+  id of who was given the power that its line begins with, or null where that is a set or a group. A program that counts per power, such as a budget, counts by it. `chronolog_via_head(word, who, at)`
+  gives the head in SQL, where the arguments after the word may be left out.
+- **`tx.answers`** is the principal id of who answers for the author's agent.
 
 ## Places
 
@@ -158,7 +170,7 @@ if (said.outcome === 'rejected' && said.lacks) {
 | | |
 |---|---|
 | a person | say what is missing, and whom to ask: `app.members()` has who may `admit` |
-| an agent | ask its person for the word at that place, and no more than that. `at` goes into `grant({ target: at })` as it is |
+| an agent | ask its person to lend the word at that place, and no more than that: `app.lend({ to: agent, may: [lacks.word], at: lacks.at })`. `give` and `lend` take `at` as `lacks` names it (`topic:crm`, `branch:main`) or as a place (`crm`, `/`); a statement written by hand has the place |
 | a screen | `app.can(word, { at })` turns true once it was given. Send the command again then |
 
 `lacks.by` is the topic whose program asked (`ctx.need`). Without it the log did: for `write`, or for what the command `needs`. `lacks.who` is there only if the right of somebody else was missing. The same `lacks` is on
@@ -177,7 +189,7 @@ Nothing here is needed for a program to work. Each is one line.
 | keep agents out, or let only them in | `tx.agent` |
 | ask for more than a sign-in | `if (tx.confirmed !== true) ctx.reject('confirm_first')` |
 | keep what was given on the page out of a topic | `await app.rule({ at: 'salaries', may: ['*'], ways: ['here', 'above'] })` |
-| let only those who may bind give new topics a program | take `introduce` out of the `writer` role |
+| let only those who may bind give new topics a program | take `introduce` out of the `writer` role (`app.defineWords`) |
 | let several decide | a [rule](AUTHORITY_MODEL.md#27-rules) with `agree` |
 | freeze it for good | a [rule](AUTHORITY_MODEL.md#27-rules) without ways |
 

@@ -1,5 +1,5 @@
 import type { ContentHost } from './content-host.js'
-import type { SignedHostRequest } from './datalog-authority.js'
+import type { SignedHostRequest } from './authority-fold.js'
 import type { ServiceCallers } from './log-service-callers.js'
 import type { ServiceCallQueue } from './log-service-calls.js'
 import { CONTENT_DROP_PARALLEL, heldWhole, lostIn } from './log-service-content-marks.js'

@@ -10,21 +10,24 @@ import { staticSignerSegments, withStops, withWeights, type NamedEnd, type Resol
 import { FoldInterruptedError, type Ballot, type LawStands, type LogEntry, type LogRules, type Standing, type WhoMay } from '@chronolog/kernel'
 import { bytesToHex, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { COMMAND_WORD, isLogWord, isWord, PROGRAM_WORD } from '@chronolog/protocol'
+import { isInWith } from './asked-right.js'
 import { shownId } from './laws.js'
-import { agreesOf, isSomebody, NOT_HELD, PAGE, placeOfName, targetKind, topicTarget, type Place } from '@chronolog/authority'
-import { can as canOn, capsOf, holdsWithin, isBindSealed, rulesAsked, withinUntil, type AuthorityState, authorityStateOf } from './authority-rights.js'
+import { agreesOf, isSomebody, NOT_HELD, PAGE, placeOfName, targetKind, topicTarget, wayTo, type Place, type RowId } from '@chronolog/authority'
+import { can as canOn, capsOf, goingBy, holdsWithin, isBindSealed, rulesAsked, viaOf, withinUntil, wordsKnown, type AuthorityState, authorityStateOf } from './authority-rights.js'
+import { goesBy } from './authority-relations.js'
+import { nameOf } from './authority-rows.js'
 import {
   domainFactKey, factsNamedIn, lawShownAt, shownAt, AuthorityRegisters, withheldFrom, domainFinalityAt, domainPrivacyAt, memberIndex, type RulesOrder,
-  type BindRegister, domainSourceKey,
+  admissionOf, type BindRegister, domainSourceKey, sameValue,
 } from './authority-registers.js'
-import { signedInAs, trusting, introducing, canDecideDerivation, guestStanding, visitorOf, type GuestEntry } from './authority-credentials.js'
+import { signedInAs, introducing, canDecideDerivation, guestStanding, visitorOf, type GuestEntry } from './authority-credentials.js'
 import { applyAuthorityEntry, assertionOf } from './authority-fold.js'
-import { voterName, authorityPrincipals, endsOf, capable, guestLimitsOf, isJoined, signsAs, stopsVoting, votersFrom } from './authority-asked.js'
+import { voterName, authorityPrincipals, endsOf, capable, guestLimitsOf, isAgentAccount, isJoined, signsAs, stopsVoting, votersFrom } from './authority-asked.js'
 import { interpreterRefusal, registryAt } from './authority-names.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { signersOf } from './signed-root.js'
-import { placeOfDomain, targetOfName } from './authority-acts.js'
+import { placeOfDomain, targetOfDomain, targetOfName } from './authority-acts.js'
 import { decisionTopic } from './votes-binding.js'
 import { kindsOf, deviceSubjectOf } from './authority-values.js'
 import { laneOfPolicy, settlesTopics } from './domain-records.js'
@@ -47,23 +50,44 @@ export function resourceTarget(logId: string, resource: string): string {
   return /^(?:keys|branch|topic):/u.test(resource) && targetKind(resource) !== null ? resource : targetOfName(resource)
 }
 
+/** Whether a question can be asked of a word: one of the log, and a program's only where the log has heard of it. */
+const isAsked = (regs: AuthorityRegisters, word: string): boolean => isWord(word) && (!PROGRAM_WORD.test(word) || wordsKnown(regs).has(word))
+
+/** What a question about somebody gives (`WhoMay`). */
+type Asked = Pick<WhoMay, 'can' | 'words' | 'via'>
 /**
- * What those whom `knows` takes in may do by `state` at `timeMs`, by their ids. A command's word goes with `write`; a word that a program declares is one
- * only where the log says so. What is asked and what is listed rest on the same rights, so whoever goes by a list comes to the same answer.
+ * What those whom `knows` takes in may do by `state` at `timeMs`, by their ids. A command's word goes with `write`; a program's word is one only where the log has
+ * heard of it (`wordsKnown`). What is asked and what is listed rest on the same rights, so whoever goes by a list comes to the same answer.
  */
-const rightsIn = (regs: AuthorityRegisters, state: AuthorityState, timeMs: number, knows: (who: string) => boolean): Pick<WhoMay, 'can' | 'words'> => ({
+const rightsIn = (regs: AuthorityRegisters, state: AuthorityState, timeMs: number, knows: (who: string) => boolean): Asked => ({
   can: (who, word, at) => {
-    if (!isWord(word) || (PROGRAM_WORD.test(word) && !regs.capabilities.has(word))) return null
+    if (!isAsked(regs, word)) return null
     return knows(who) && canOn(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs)
   },
-  words: (who, at) => knows(who) ? capsOf(state, deviceSubjectOf(who), at, timeMs).filter(word => isLogWord(word) || regs.capabilities.has(word)) : [],
+  words: (who, at) => knows(who) ? capsOf(state, deviceSubjectOf(who), at, timeMs).filter(word => isLogWord(word) || PROGRAM_WORD.test(word)) : [],
+  via: (who, word, at) => {
+    const line = isAsked(regs, word) && knows(who) ? viaOf(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs)[0] : undefined
+    return line === undefined ? null : { power: line.id, head: line.head === null ? null : nameOf(line.head) }
+  },
 })
 
-/** What an account says of whoever acts as it: an agent's is named `agent:…` by its issuer. */
-const ofAccount = (account: string | null | undefined): Pick<Standing, 'account' | 'agent'> =>
-  account == null ? {} : { account, ...(/^agent:./u.test(account) ? { agent: true } : {}) }
+/** What an account says of whoever acts as it: whether it is an agent's, and who answers for that. */
+function ofAccount(regs: AuthorityRegisters, account: string | null | undefined): Pick<Standing, 'account' | 'agent' | 'answers'> {
+  if (account == null) return {}
+  const person = regs.agents.get(account)?.person
+  return { account, ...(isAgentAccount(regs, account) ? { agent: true } : {}), ...(person == null ? {} : { answers: person }) }
+}
 
-/** What a fact may change without changing who holds what on the page under the standard rules. Anything not named here counts as if it might. */
+/** The powers that an entry says its author goes by (the note `by`), and no others: none named, all that they have. Null: what it says can't be read, so it goes by nothing. */
+function powersSaid({ notes }: Pick<LogEntry, 'notes'>): readonly RowId[] | null {
+  const said = notes.filter(note => note.relation === 'by')
+  return said.length === 0 ? [] : said.length > 1 ? null : goesBy.read(said[0]!.value)?.powers ?? null
+}
+
+/**
+ * What a fact may change without changing who holds what on the page under the standard rules. Anything not named here counts as if it might. Bindings say whose a
+ * topic is and how far its program's words are lent: nobody signs by that.
+ */
 const NO_SAY: ReadonlySet<string> = new Set(['bindings', 'timeMs', 'history', 'seals', 'withdrawn', 'withdrawnCopies', 'withdrawnRequests', 'hidden', 'displayNames', 'wrapKeys', 'releases'])
 const SAME_SIGNERS = new WeakMap<AuthorityRegisters, { readonly before: AuthorityRegisters; readonly same: boolean }>()
 /**
@@ -88,19 +112,24 @@ function sameSigners(before: AuthorityRegisters, beforeMs: number, next: Authori
  * place, which its entry needn't name. Whoever came since is nobody that it was told of, like a circle or a role that is new, and only what an entry says changes this: what ran out by the clock doesn't.
  */
 export function rightsChanged(before: AuthorityRegisters, next: AuthorityRegisters): boolean {
-  const moved = <V>(was: ReadonlyMap<string, V>, is: ReadonlyMap<string, V>, same: (a: V, b: V) => boolean, came: (v: V) => boolean = () => false): boolean => {
+  const moved = <K extends string, V>(was: ReadonlyMap<K, V>, is: ReadonlyMap<K, V>, same: (a: V, b: V) => boolean, came: (v: V, key: K) => boolean = () => false): boolean => {
     for (const key of keysChanged(was, is)) {
       const [a, b] = [was.get(key), is.get(key)]
-      if (a === undefined ? b !== undefined && !came(b) : b === undefined || (a !== b && !same(a, b))) return true
+      if (a === undefined ? b !== undefined && !came(b, key) : b === undefined || (a !== b && !same(a, b))) return true
     }
     return false
   }
-  const index = memberIndex(before), isNew = (subject: string): boolean => isSomebody(subject) && !index.memberOf.has(subject) &&
-    !(subject.startsWith('acct:') ? index.devices.has(subject.slice(5)) : before.devices.has(subject.slice(4) as PrincipalId))
+  const index = memberIndex(before), isNew = (subject: string): boolean => isSomebody(subject) && !index.memberOf.has(subject) && !before.powerOf.has(subject) &&
+    !(subject.startsWith('acct:') ? index.devices.has(subject) || before.agents.has(subject.slice(5)) : before.devices.has(subject.slice(4) as PrincipalId))
   const listed = (was: ReadonlySet<string>, is: ReadonlySet<string>): boolean => [...keysChanged(was, is)].some(key => was.has(key) !== is.has(key))
-  const until = (a: { readonly untilMs?: number }, b: { readonly untilMs?: number }): boolean => a.untilMs === b.untilMs
-  return moved(before.grants, next.grants, until, grant => isNew(grant.subject)) || moved(before.groupMembers, next.groupMembers, until, m => isNew(m.member)) ||
-    moved(before.rules, next.rules, () => false) || moved(before.roleDefs, next.roleDefs, (a, b) => a.caps.join() === b.caps.join(), () => true) || moved(before.capabilities, next.capabilities, () => true) ||
+  const until = (a: { readonly until?: number }, b: { readonly until?: number }): boolean => a.until === b.until
+  // (by what they say: the rows of the genesis are other objects wherever they were made anew)
+  return moved(before.powers, next.powers, sameValue, power => isNew(power.who)) || moved(before.groupMembers, next.groupMembers, until, m => isNew(m.member)) ||
+    moved(before.rules, next.rules, sameValue) || moved(before.words, next.words, (a, b) => sameValue(a.may, b.may), () => true) ||
+    moved(before.bindings, next.bindings, (a, b) => a.owner === b.owner && sameValue(a.words, b.words), b => b.words === undefined) ||
+    moved(before.admissions, next.admissions, (a, b) => a.tie === b.tie, (_, key) => isNew(admissionOf(key).who)) ||
+    moved(before.agents, next.agents, (a, b) => a.person === b.person && a.key === b.key, (_, account) => isNew(`acct:${account}`)) ||
+    moved(before.deputies, next.deputies, (a, b) => a.loan === b.loan, (_, key) => !before.devices.has(key)) ||
     moved(before.circles, next.circles, () => false, () => true) || moved(before.revoked, next.revoked, () => true) || moved(before.removedPeople, next.removedPeople, () => true) || listed(before.banned, next.banned)
 }
 
@@ -486,29 +515,30 @@ export class LogAuthorityView {
   }
 
   /**
-   * The signers of a settlement policy per author time: its keys and every principal holding one of
-   * its roles in the state before that time, each with its weight (a named key's, else 1). Segments
+   * The signers of the settlement policy of a domain per author time: its keys and every principal with `anchor` and
+   * all of its `holders` words on the topic that began the domain (`signsAs`) in the state before that time, each with its weight (a named key's, else 1). Segments
    * start where the set changes. `from`: the earliest author time the caller decides; the first
    * segment holds for every earlier one, which says nothing about a time before this view starts. `ends`: where steps went on because
    * too few voters were left (`FinalitySegment.goesOn`). From there on those sign who do after the step.
    */
-  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight' | 'oneLiarIn'>, from: number, ends: readonly NamedEnd[] = []): SignerSegment[] {
-    const { roles, keys } = policy
-    if (policy.oneLiarIn !== null) return this.#presentSegments(policy, from)
-    if (roles.length === 0) return staticSignerSegments(policy)
+  signerSegments(domain: string, policy: Pick<ResolvedSettlement, 'holders' | 'keys' | 'weights' | 'weight' | 'oneLiarIn'>, from: number, ends: readonly NamedEnd[] = []): SignerSegment[] {
+    const { holders, keys } = policy, target = targetOfDomain(domain), way = wayTo(placeOfDomain(domain))
+    if (policy.oneLiarIn !== null) return this.#presentSegments(target, policy, from)
+    if (holders.length === 0) return staticSignerSegments(policy)
     // Who signs for a time is decided by the state before it
     if (this.startsAtMs !== Number.NEGATIVE_INFINITY && from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
     const genesis = authorityGenesisOf(this.#genesis)
-    // A role names the anchor holders whose capabilities on the page include all of it (`signsAs`)
     const setOf = (regs: AuthorityRegisters, at: number): SignerSegment => {
       const out = new Set(keys)
-      for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, PAGE, at)) out.add(p)
+      for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, holders, target, at)) out.add(p)
       return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy)
     }
     const start = this.#startRegisters(), segments: SignerSegment[] = [setOf(start, Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0)]
     let before = [Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0, start] as const
     for (const [ms, regs] of this.snapshots()) {
-      const same = sameSigners(before[1], before[0], regs, ms)
+      // (a binding on the way to the domain says whose it is and how far its words are lent, which counts there)
+      const held = before[1], sameThere = (name: string): boolean => { const was = held.bindingOf(name), is = regs.bindingOf(name); return was === is || (was?.owner === is?.owner && sameValue(was?.words, is?.words)) }
+      const same = way.every(sameThere) && sameSigners(held, before[0], regs, ms)
       before = [ms, regs]
       if (same) continue
       const { signers, weights } = setOf(regs, ms)
@@ -529,7 +559,7 @@ export class LogAuthorityView {
    * Those who decide the authority because they are there, period after period: the first of the groups drawn. One who may vote no more is stopped at once and is among them until the period ends: their votes count
    * for nothing, and what a decision takes stays the same. So nobody comes to decide alone by stopping others.
    */
-  #presentSegments(policy: Pick<ResolvedSettlement, 'keys' | 'oneLiarIn'>, from: number): SignerSegment[] {
+  #presentSegments(target: string, policy: Pick<ResolvedSettlement, 'keys' | 'oneLiarIn'>, from: number): SignerSegment[] {
     if (this.startsAtMs !== Number.NEGATIVE_INFINITY && from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
     const genesis = authorityGenesisOf(this.#genesis), start = this.#startRegisters(), startMs = Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0
     const voters = [votersFrom(start, policy, startMs), ...start.validators.voters.filter(v => v.from > startMs)], stops: { signer: string; fromMs: number; untilMs?: number }[] = []
@@ -539,7 +569,7 @@ export class LogAuthorityView {
         else if (v.from === voters.at(-1)!.from) voters[voters.length - 1] = v
       }
       for (const signer of new Set(voters.flatMap(v => v.groups[0]!))) {
-        const open = stops.find(s => s.signer === signer && s.untilMs === undefined), may = !stopsVoting(genesis, regs, signer, PAGE, atMs)
+        const open = stops.find(s => s.signer === signer && s.untilMs === undefined), may = !stopsVoting(genesis, regs, signer, target, atMs)
         if (may && open !== undefined) open.untilMs = atMs + 1
         else if (!may && open === undefined) stops.push({ signer, fromMs: atMs + 1 })
       }
@@ -549,11 +579,11 @@ export class LogAuthorityView {
     return withStops([{ ...first!, from: Number.NEGATIVE_INFINITY }, ...rest], stops)
   }
 
-  /** Who votes from `ms` on where members do while they are there, in their groups, as far as the authority says it at `asOfMs`. */
-  presentVoters(policy: Pick<ResolvedSettlement, 'keys' | 'oneLiarIn'>, ms: number, asOfMs: number): Omit<VotersThen, 'policy'> {
-    const regs = this.registersAt(asOfMs), genesis = authorityGenesisOf(this.#genesis), { groups, liars, seed } = votersFrom(regs, policy, ms)
+  /** Who votes on a domain from `ms` on where members do while they are there, in their groups, as far as the authority says it at `asOfMs`. */
+  presentVoters(domain: string, policy: Pick<ResolvedSettlement, 'keys' | 'oneLiarIn'>, ms: number, asOfMs: number): Omit<VotersThen, 'policy'> {
+    const regs = this.registersAt(asOfMs), target = targetOfDomain(domain), genesis = authorityGenesisOf(this.#genesis), { groups, liars, seed } = votersFrom(regs, policy, ms)
     return { seed, groups: groups.map(signers => {
-      const stopped = signers.filter(key => stopsVoting(genesis, regs, key, PAGE, asOfMs))
+      const stopped = signers.filter(key => stopsVoting(genesis, regs, key, target, asOfMs))
       return { signers, liars, ...stopped.length === 0 ? {} : { stopped } }
     }) }
   }
@@ -619,37 +649,45 @@ export class LogAuthorityView {
 
   /** By what right the author of `entry` writes `topic`, a topic of `domain`: a member's, a guest's, or none. */
   standing(entry: LogEntry, topic: string, domain: string, { position, placeMs, dateMs }: RulesPlace): Standing | null {
-    const { registers: regs, state, timeMs } = this.atTime(position, placeMs)
+    const { registers: regs, state, timeMs } = this.atTime(position, placeMs), powers = powersSaid(entry), target = topicTarget(topic)
+    if (powers === null) return null
     if (isJoined(regs, entry.by)) {
-      if (!canOn(state, deviceSubjectOf(entry.by), 'write', topicTarget(topic), timeMs)) return null
-      return this.#member(regs, entry.by)
+      const key = deviceSubjectOf(entry.by)
+      return canOn(goingBy(state, key, powers), key, 'write', target, timeMs) ? this.#member(state, entry, powers, timeMs) : null
     }
     const found = guestStanding(authorityGenesisOf(this.#genesis), regs, entry, topic, dateMs)
     if (found === undefined) return null
-    const { joins, ...guest } = found, who = { ...ofAccount(guest.account), may: this.#visits(regs, entry, dateMs) }
+    const { joins, ...guest } = found, who = { ...ofAccount(regs, guest.account), may: this.#visits(regs, entry, powers, dateMs) }
+    if (powers.length > 0 && who.may.can(entry.by, 'write', target) !== true) return null
     return joins === true ? { ...who, joins } : { ...who, guest: { ...guest, limits: guestLimitsOf(regs, domain) } }
   }
 
-  #member(regs: AuthorityRegisters, id: PrincipalId): Pick<Standing, 'account' | 'agent' | 'confirmed'> {
-    return { ...ofAccount(regs.accountOf(id)), ...(withheldFrom(regs, deviceSubjectOf(id)) === null ? { confirmed: true } : {}) }
+  /** Who the author of `entry` is, whose key has joined. `may` is said only where the entry names the powers they go by: else it is what the log says of their key. */
+  #member(state: AuthorityState, { by }: LogEntry, powers: readonly RowId[] | null, timeMs: number): Pick<Standing, 'account' | 'agent' | 'answers' | 'confirmed' | 'may'> {
+    const { regs } = state, key = deviceSubjectOf(by)
+    return {
+      ...ofAccount(regs, regs.accountOf(by)), ...(withheldFrom(regs, key) === null ? { confirmed: true } : {}),
+      ...(powers?.length === 0 ? {} : { may: rightsIn(regs, goingBy(state, key, powers ?? []), timeMs, who => powers !== null && who === by) }),
+    }
   }
 
   /** What the author of `entry`, whose key hasn't joined, may do by the sign-in in it: worked out once somebody asks. */
-  #visits(regs: AuthorityRegisters, entry: LogEntry, dateMs: number): Pick<WhoMay, 'can' | 'words'> {
+  #visits(regs: AuthorityRegisters, entry: LogEntry, powers: readonly RowId[] | null, dateMs: number): Asked {
     const genesis = authorityGenesisOf(this.#genesis)
-    let made: Pick<WhoMay, 'can' | 'words'> | undefined
+    let made: Asked | undefined
     const rights = () => {
       if (made !== undefined) return made
-      const visitor = visitorOf(genesis, regs, entry, dateMs)
-      return made = rightsIn(regs, visitor?.state ?? authorityStateOf(genesis, regs), dateMs, who => visitor !== undefined && who === entry.by)
+      const visitor = powers === null ? undefined : visitorOf(genesis, regs, entry, dateMs)
+      return made = rightsIn(regs, goingBy(visitor?.state ?? authorityStateOf(genesis, regs), deviceSubjectOf(entry.by), powers ?? []), dateMs, who => visitor !== undefined && who === entry.by)
     }
-    return { can: (who, word, at) => rights().can(who, word, at), words: (who, at) => rights().words(who, at) }
+    return { can: (who, word, at) => rights().can(who, word, at), words: (who, at) => rights().words(who, at), via: (who, word, at) => rights().via(who, word, at) }
   }
 
   /** Who the author of `entry` is by the authority at a place, whether or not they may write anything (`LogRules.standsAs`). */
-  #standsAs(entry: LogEntry, regs: AuthorityRegisters, dateMs: number): ReturnType<LogRules['standsAs']> {
-    if (isJoined(regs, entry.by)) return this.#member(regs, entry.by)
-    return { ...ofAccount(regs.accountOf(entry.by) ?? signedInAs(trusting(authorityGenesisOf(this.#genesis), regs), entry, dateMs)), may: this.#visits(regs, entry, dateMs) }
+  #standsAs(entry: LogEntry, { registers: regs, state, timeMs }: AuthorityAt, dateMs: number): ReturnType<LogRules['standsAs']> {
+    const powers = powersSaid(entry)
+    if (isJoined(regs, entry.by)) return this.#member(state, entry, powers, timeMs)
+    return { ...ofAccount(regs, regs.accountOf(entry.by) ?? signedInAs(state, entry, dateMs)), may: this.#visits(regs, entry, powers, dateMs) }
   }
 
   /**
@@ -669,7 +707,7 @@ export class LogAuthorityView {
         const approved = this.#approved(entry, topic, at.state), ballot = this.#ballot(entry.by, topic, at)
         return { ...standing, ...(approved === undefined ? {} : { approved }), ...(ballot === undefined ? {} : { ballot }) }
       },
-      standsAs: entry => this.#standsAs(entry, regs, dateMs),
+      standsAs: entry => this.#standsAs(entry, at, dateMs),
       domainOf: name => this.domainOf(name, placeMs ?? position),
       reserved: (name, binds = false) => { const own = regs.settings.get(name); return regs.bindingOf(name) !== undefined || (!binds && own !== undefined && own.by === undefined) },
       introduces: (author, account, topic) => introducing(genesis, regs, author, account, topic, domain, timeMs),
@@ -678,6 +716,10 @@ export class LogAuthorityView {
       signers: () => ({ log: hexToBytes(logId), signers: signersOf(logId, regs) }),
       lawShown: (program, law, topic) => this.lawShown(program, law, placeOfName(topic), place),
       unshown: (topic, programHash) => this.unshown(topic, programHash, place),
+      declares: topic => {
+        const family = regs.templateOf(topic), bound = regs.bindingOf(topic) ?? (family === undefined ? undefined : regs.bindingOf(family))
+        return bound === undefined ? null : { programHash: bound.programHash, words: bound.words ?? {} }
+      },
     }
   }
 
@@ -725,7 +767,7 @@ export class LogAuthorityView {
   }
 
   /**
-   * Whether `principalHex` could write in `domain`, and that has ended by the clock before `atMs`: by a grant, a membership or a seat in another log. By
+   * Whether `principalHex` could write in `domain`, and that has ended by the clock before `atMs`: by a power, a membership or a seat in another log. By
    * the authority at `atMs`, or with `known` by the newest. No: they still may, never could, or somebody took it from them.
    */
   writeEnded(principalHex: string, domain: string, atMs: number, known = false): boolean {
@@ -753,10 +795,10 @@ export class LogAuthorityView {
     }
   }
 
-  /** Who holds any word on the page at `cutTimeMs`, sorted. */
+  /** Who is in: who holds any word on the page besides `device` (`isInWith`) at `cutTimeMs`, sorted. */
   members(cutTimeMs: number, placeMs?: number): readonly PrincipalId[] {
     const { words } = this.whoMay(cutTimeMs, placeMs)
-    return [...authorityPrincipals(this.atTime(cutTimeMs, placeMs).registers)].filter(who => words(who, PAGE).length > 0).sort()
+    return [...authorityPrincipals(this.atTime(cutTimeMs, placeMs).registers)].filter(who => isInWith(words(who, PAGE))).sort()
   }
 
   /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its entry carries). */

@@ -19,7 +19,7 @@ const ROOT: Place = '/', ALL_BELOW = '/*'
 export const inPlaces = (rules: RuleRegisters['rules'], ids: Iterable<RowId>): readonly RowId[] =>
   [...new Set(ids)].map(id => ({ id, at: rules.get(id)?.at ?? ROOT })).map(r => ({ ...r, depth: depthOf(r.at) }))
     .sort((a, b) => a.depth - b.depth || (a.at === b.at ? 0 : a.at < b.at ? -1 : 1) || (a.id < b.id ? -1 : 1)).map(r => r.id)
-/** What a place is called where a grant names it. Null: `<topic> keys <group>`, which no grant names. */
+/** What a question about rights calls a place. Null: `<topic> keys <group>`, which none names. */
 export function targetOf(at: Place): string | null {
   if (at === ROOT) return PAGE
   const words = at.split(' ')
@@ -96,15 +96,13 @@ const atPlace = (word: string, at: Place, ...acts: Parameters<typeof take>[2][])
 /** Another program for these names: at every place whose rules are asked. */
 const binding = (topics: readonly string[], regs: AuthorityRegisters, ...acts: readonly Act[]): readonly Taken[] =>
   topics.flatMap(name => placesOfName(regs, name)).map(at => take('bind', topicTarget(at), ...acts))
-/** What a grant calls the topic that began a domain. */
+/** What a question about rights calls the topic that began a domain. */
 export const targetOfDomain = (domain: string): string => targetOf(placeOfDomain(domain))!
 
 const GIVING = 'who gets what by it, the rights module judges (`gained`)'
 const ONESELF = 'for oneself: the fold looks at who signs it'
 export const TAKES: { readonly [R in AuthorityAssertion['relation']]: Line<R> } = {
-  role: a => [take('govern', PAGE, 'words', `words:${a.name}`)],
-  capability: a => [a.name, ...a.defaultRoles ?? []].map(name => take('govern', PAGE, 'words', `words:${name}`)),
-  default_role: () => [take('govern', PAGE, 'words')],
+  words: a => atPlace('govern', a.at, 'words', `words:${a.name}`),
   settings: (a, regs) => {
     // Where the name above says all of it, beginning a domain takes no more than making a topic there
     const parts = [...new Set(Object.entries(a).flatMap(([name, value]): SettingName[] => (value !== undefined && Object.hasOwn(PART_OF, name) ? [PART_OF[name]!] : [])))].sort()
@@ -115,7 +113,6 @@ export const TAKES: { readonly [R in AuthorityAssertion['relation']]: Line<R> } 
   release: a => [take('bind', `branch:${a.branch}`, 'release')],
   unrelease: a => [take('bind', `branch:${a.branch}`, 'release')],
   route: () => [take('govern', PAGE, 'route')],
-  issuers: () => [take('govern', PAGE, 'issuers')],
   hosts: () => [take('govern', PAGE, 'hosts')],
   history_retention: a => atPlace('govern', a.at, 'retention'),
   registry_entry: a => atPlace('govern', a.at, 'registry', `registry:${a.name}`),
@@ -124,22 +121,18 @@ export const TAKES: { readonly [R in AuthorityAssertion['relation']]: Line<R> } 
   withdraw: a => [take('moderate', targetOfDomain(a.domain), 'withdraw')],
   hide: a => [take('moderate', targetOfDomain(a.domain), 'withdraw')],
   guardians: () => [take('govern', PAGE, 'guardians')],
-  audience: (a, regs) => {
-    const was = regs.audiences.get(a.name)?.target
-    return [...new Set([...(was === undefined ? [] : [was]), ...(a.question === null ? [] : [a.question.target])])].map(target => take('govern', target))
-  },
-  source: a => (a.domain === undefined ? [take('govern', PAGE, 'sources')] : [take('bind', targetOfDomain(a.domain), 'sources')]),
+  audience: a => atPlace('govern', a.at, 'audiences'),
+  source: a => (a.domain === undefined ? atPlace('govern', a.at, 'sources') : [take('bind', targetOfDomain(a.domain), 'sources')]),
   signers_ask: () => [take('govern', PAGE, 'signers')],
   signers_rule: () => [take('govern', PAGE, 'signers')],
-  approve_join: () => [take('admit', PAGE)],
-  decline_join: () => [take('admit', PAGE)],
-  branch_policy: a => [take('bind', `branch:${a.branch}`)],
+  answer_join: () => [take('admit', PAGE)],
 
+  power: GIVING,
   rule: 'the rights module judges who may write it (`gained`)',
   end: 'the rights module judges who may end it (`gained`)',
-  admit: GIVING, responsible: GIVING, revoke_device: GIVING, revoke_keyring: GIVING, grant: GIVING, revoke_grant: GIVING, group_member: GIVING, ban: GIVING,
-  remove_person: GIVING, invite: GIVING, revoke_invite: GIVING, new_seat: GIVING,
-  join: ONESELF, open_join: ONESELF, redeem: ONESELF, accept: ONESELF, wrap_key: ONESELF, display_name: ONESELF, seat_secret: ONESELF, stands: ONESELF, refresh: ONESELF,
+  admit: GIVING, agent: GIVING, revoke_device: GIVING, revoke_keyring: GIVING, group_member: GIVING, ban: GIVING, remove_person: GIVING, invite: GIVING, new_seat: GIVING,
+  rekey: 'of the agent, or of who answers for it: the fold looks at who signs it',
+  join: ONESELF, redeem: ONESELF, wrap_key: ONESELF, display_name: ONESELF, seat_secret: ONESELF, stands: ONESELF, refresh: ONESELF,
   recovery_request: ONESELF, recovery_number: ONESELF, recover: ONESELF,
   present: 'of who votes now, for the period that comes',
   seated: 'another log says it, and the source here says what that counts',

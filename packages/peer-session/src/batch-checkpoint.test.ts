@@ -23,7 +23,7 @@ const balance = async (s: LogSession, name: string): Promise<number> => {
 it('a device that starts from a checkpoint does without what the domain began with, and one with no checkpoint waits for it', async () => {
   const clock = { t: 1_800_000_000_000 }, now = () => clock.t, owner = createLogIdentity()
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(service, { creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 } })
+  const genesis = await createLog(service, { creator: owner, finality: { signers: { holders: ['govern'] }, quietMs: 100, intervalMs: 0 } })
   const device = (identity: typeof owner, host: LogService | null) => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const s = new LogSession({ logId: genesis.logId, genesis, identity, host, modules: { cas, sandbox }, now })

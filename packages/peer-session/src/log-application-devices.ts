@@ -1,5 +1,7 @@
 import type { ApprovalObject } from './approval.js'
 import { capable } from './authority-asked.js'
+import type { Gift } from './authority-lets-in.js'
+import { workerOf } from './authority-members.js'
 import { oldestFirst, type JoinRequest } from './authority-registers.js'
 import type { DeviceActsDesk } from './device-acts.js'
 import { takenOver, type ConfirmNeeds, type TakenOver } from './device-confirm.js'
@@ -19,7 +21,7 @@ import type { LogApplicationSession } from './log-application.js'
 import type { Approver } from './log-approver.js'
 import type { LogPrincipalIdentity, LogSession } from './log-session.js'
 import { askedFor, letIn, signersWaiting, type OwnersKey, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns } from './signer-steps.js'
-import { PAGE, standsAlone, type SignerChange } from '@chronolog/authority'
+import { PAGE, standsAlone, type May, type Place, type RowId, type SignerChange } from '@chronolog/authority'
 import { principalOf, type PrincipalId, type StepName } from '@chronolog/canonical'
 import type { BytesStore } from '@chronolog/records'
 
@@ -45,12 +47,14 @@ export interface KeyringEnrollment {
 
 /** An invitation as an admitter made it: share `token` (its secret) with whoever should join. */
 export interface LogInvitation {
-  readonly inviteId: string
-  /** The invite's secret seed, hex: anyone holding it can join, until its uses run out or it expires. */
+  /** What `end` takes it back by. */
+  readonly inviteId: RowId
+  /** Its id and its secret seed, hex: anyone holding it can join, until so many people came or it is over. */
   readonly token: string
-  readonly role: string
-  readonly maxUses: number
-  readonly expiresAtMs: number
+  /** What each who comes by it is given. */
+  readonly gives: readonly Gift[]
+  readonly people: number
+  readonly until: number
   /**
    * Where the log is kept besides the host in use, one address at most. Whoever gets the invitation opens the log with them
    * (`hosts: { also }`), and so gets in where the first host fails. None for a log with one host.
@@ -93,11 +97,11 @@ export interface LogDevicesParts {
   readonly authority: Pick<LogAuthorityWriter, 'say_' | 'sayAs_'>
   readonly delivery: Pick<LogKeyDelivery, 'deliver_' | 'handOnKeys_'>
   readonly entering: Pick<LogEntering, 'hear_'>
-  readonly groups: Pick<LogGroupKeys, 'keyTime_' | 'startEpochs_'>
+  readonly groups: Pick<LogGroupKeys, 'keyTime_' | 'rotateStale_' | 'startEpochs_'>
   readonly hosts: Pick<LogHostDesk, 'atSome_'>
   readonly publishing: Pick<LogCheckpointPublishing, 'expectReader_' | 'signRights_'>
   readonly removals: Pick<LogRemovals, 'goneBy_' | 'keyedWithout_' | 'remove_' | 'takesBack_'>
-  readonly rights: Pick<LogRights, 'authorityGenesis_' | 'requestedRole_'>
+  readonly rights: Pick<LogRights, 'authorityGenesis_'>
   readonly status: Pick<LogStatusFeed, 'emit_'>
   readonly sync: Pick<LogSync, 'kick_'>
 }
@@ -112,23 +116,19 @@ export class LogDevices {
     this.#session = parts.session
   }
 
-  /** Signed-in devices waiting for approval (the log requires it), oldest first. */
-  joinRequests(): readonly (Omit<JoinRequest, 'role'> & { readonly principalHex: PrincipalId; readonly role: string | null })[] {
+  /** Devices that wait to be let in (the log requires it), oldest first: as whom they signed in, by which invitation and what that `gives`. */
+  joinRequests(): readonly (JoinRequest & { readonly principalHex: PrincipalId })[] {
     const at = this.#session.authority?.latest()
-    if (at === undefined) return []
-    return oldestFirst(at.registers.joinRequests, r => r.requestedAtMs).map(([principalHex, r]) => ({ principalHex, ...r, role: this.#parts.rights.requestedRole_(r) }))
+    return at === undefined ? [] : oldestFirst(at.registers.joinRequests, r => r.requestedAtMs).map(([principalHex, r]) => ({ principalHex, ...r }))
   }
 
   /**
-   * Let a waiting device in, binding it to the account it signed in as: granting it `role` on the
-   * page, else the role its request names (its invite's, else the page's `defaultRole`). `'inherit'`
-   * grants none: the device holds whatever its account and the page's grants give it, now and later,
-   * and nothing once they stop. A request with no role to grant is approved as `'inherit'`. Who is
-   * let in reads the whole history (`admitMember`). Of a person who lost their devices and has nothing but a sign-in elsewhere (`signIn`), a new device takes the place of the
-   * lost ones, which are out by the same act. Ask them before you say yes. `members()` names it with the one it `replaces`.
+   * Let a waiting device in, as the account it signed in as, or refuse it (`yes: false`; needs `admit`). It gets what its invitation gives, or `gives` in its place: for good, on all devices of its person.
+   * Without either it has what its account has, and what everybody has here. Who is let in reads the whole history (`admit`). Of a person who lost their devices and has nothing but a
+   * sign-in elsewhere (`signIn`), a new device takes the place of the lost ones, which are out by the same act. Ask them before you say yes. `members()` names it with the one it `replaces`.
    */
-  async approveJoin(principalHex: string, role?: string): Promise<void> {
-    await (await devices()).approveJoin(this.desk_, principalOf(principalHex), role)
+  async answerJoin(principalHex: string, yes: boolean, options: { readonly gives?: readonly Gift[] } = {}): Promise<void> {
+    await (await devices()).answerJoin(this.desk_, principalOf(principalHex), yes, options.gives)
   }
 
   // Devices that only signed in (docs/AUTHORITY_MODEL.md §2.15)
@@ -163,8 +163,8 @@ export class LogDevices {
       keyedWithout: keys => this.#parts.removals.keyedWithout_(keys),
       startEpochs: (groups, change) => this.#parts.groups.startEpochs_(groups, change),
       remove: (removal, added) => this.#parts.removals.remove_(removal, added),
-      requestedRole: request => this.#parts.rights.requestedRole_(request),
       handOnKeys: () => this.#parts.delivery.handOnKeys_(),
+      rotateStale: () => this.#parts.groups.rotateStale_(),
       deliverKeys: to => this.#parts.delivery.deliver_(to),
       expectReader: () => { this.#parts.publishing.expectReader_() },
       shouldSign: id => this.#shouldSign(id),
@@ -289,10 +289,10 @@ export class LogDevices {
     this.#askedAfter = hash
   }
 
-  /** Whether a device governs the log and is not one of those that sign. A group says itself who its devices are. */
+  /** Whether a device governs the log and is not one of those that sign. A group says itself who its devices are, and what works for somebody is none of them. */
   #shouldSign(id: PrincipalId): boolean {
     const at = this.#session.authority!.latest(), regs = at.registers
-    return regs.signers.need === null && !(id in regs.signers.devices) && !(id in regs.signers.proofs) && !regs.keyringScopes.has(id) &&
+    return regs.signers.need === null && !(id in regs.signers.devices) && !(id in regs.signers.proofs) && !regs.keyringScopes.has(id) && workerOf(regs, id) === undefined &&
       capable(this.#parts.rights.authorityGenesis_, regs, id, 'govern', PAGE, this.#parts.groups.keyTime_(at))
   }
 
@@ -313,13 +313,13 @@ export class LogDevices {
   }
 
   /**
-   * Take a person off the page: all their devices and keyrings, what they were granted and their groups
-   * (`removeDevice` takes one device and leaves them the rest). `person`: their account, or a seat of theirs in another log
+   * Take a person off the page: all their devices and keyrings, their powers and their groups
+   * (`removeDevice` takes one device and leaves them the rest). With `at` out of that place alone and all below it, and they keep their keys and what they have elsewhere: nobody refuses these keys then (`refusedFromMs` is null), and this log alone says it. `person`: their account, or a seat of theirs in another log
    * (`LogMember.seats`), by which they don't come in again. No sign-in, list or older invitation
-   * brings them back, only a new grant to the account or a new invitation. An administrator does it who
+   * brings them back, only a new power for the account or a new invitation. An administrator does it who
    * holds everything they hold, or they do it themselves from a device the page approved. `proofs` and the answer as there.
    */
-  async removePerson(person: string | SeatOfPerson, options: RemovalOptions = {}): Promise<Removed> {
+  async removePerson(person: string | SeatOfPerson, options: RemovalOptions & { readonly at?: Place } = {}): Promise<Removed> {
     return (await devices()).removePerson(this.desk_, person, options)
   }
 
@@ -328,8 +328,8 @@ export class LogDevices {
    * holds only now. A keyring is a backup holder, not one of an account's devices: it is admitted
    * as its own key under the `scope` it is kept for (`recovery`, say; `keyrings({ scope })` lists
    * them, `removeDevice` removes one), signed in as no account (so it holds nothing an account or
-   * `@signed-in` is granted), as `role` (reader by default: it only holds keys; any other role the
-   * enroller must be able to grant), with its wrap key in the same fact, and sealed every epoch's
+   * `@signed-in` has), with `may` (`role:reader` by default: it only holds keys; any other the
+   * enroller must be able to give), with its wrap key in the same fact, and sealed every epoch's
    * key; later rotations seal to it like to any member. A device that can derive the same keys later
    * takes them with `unlockWith`. `hostHeld: false` says that the service never has these keys: only such a keyring
    * can be one of the owner's proofs (`changeSigners`).
@@ -349,17 +349,17 @@ export class LogDevices {
    * place: the page's keys that it holds go to the new one with the entry. A person does this alone where the new keyring is theirs
    * and no more than the old one, unless a rule at `/` about `renew` asks somebody.
    */
-  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string; readonly keep?: boolean; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
+  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly may?: readonly May[]; readonly insteadOf?: string; readonly keep?: boolean; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
     return (await devices()).enrollKeyring(this.desk_, keyring, options)
   }
 
   /**
-   * Invite devices with a role (needs `admit`; `admin` for strong roles); returns the token to share.
-   * Who joins reads the whole history (`admitMember`). With `accountId` (the invitee's email
+   * Invite people, each of whom gets what `gives` says for good, and comes in where that is (needs what giving it needs); returns the token to share. `people`: how many may come, 1 if nothing is said;
+   * `until`: through which time, a week. `end(inviteId)` takes it back. Who joins reads the whole history (`admit`). With `accountId` (the invitee's email
    * account, say), the invite admits only a device signed in as that account: a forwarded link is no
    * use to anyone else. The log keeps a digest of the account, never the account itself.
    */
-  async createInvite(params: { readonly role: string; readonly maxUses?: number; readonly expiresAtMs?: number; readonly accountId?: string; readonly signal?: AbortSignal }): Promise<LogInvitation> {
+  async createInvite(params: { readonly gives: readonly Gift[]; readonly people?: number; readonly until?: number; readonly accountId?: string; readonly signal?: AbortSignal }): Promise<LogInvitation> {
     return (await devices()).createInvite(this.desk_, params)
   }
 
@@ -389,4 +389,4 @@ export class LogDevices {
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */
-export type LogDevicesCalls = Pick<LogDevices, 'joinRequests' | 'approveJoin' | 'confirmDevice' | 'compareDevice' | 'deviceDiffers' | 'deviceNumbers' | 'takenOver' | 'takeBack' | 'whoSigns' | 'signersWaiting' | 'changeSigners' | 'goOnWithout' | 'answerSigners' | 'letSign' | 'removeDevice' | 'removePerson' | 'enrollKeyring' | 'createInvite' | 'approvalObject'>
+export type LogDevicesCalls = Pick<LogDevices, 'joinRequests' | 'answerJoin' | 'confirmDevice' | 'compareDevice' | 'deviceDiffers' | 'deviceNumbers' | 'takenOver' | 'takeBack' | 'whoSigns' | 'signersWaiting' | 'changeSigners' | 'goOnWithout' | 'answerSigners' | 'letSign' | 'removeDevice' | 'removePerson' | 'enrollKeyring' | 'createInvite' | 'approvalObject'>

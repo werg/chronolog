@@ -5,10 +5,10 @@ import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { deviceSubjectOf } from './authority-values.js'
-import { PAGE } from '@chronolog/authority'
 import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { ending } from './authority-page.fixture.js'
 
 // The live (provisional) fold goes on from itself (log-session-live-folds.ts `appendLive`, `resumeLive`): a
 // fact after its tip folds onto it, whether this device authored it or it arrived; a fact inside it
@@ -259,9 +259,11 @@ describe('the live fold goes on from itself', () => {
     // The third member reads only from a time between its 60th and 61st writes: those after it
     // are still held, but no longer its to make, wherever they were folded
     const subject = deviceSubjectOf(third.publicKeyHex)
+    // (whoever ends a power names it, so they have to have heard of it)
+    await setup.syncWithHost()
     const demoted = await setup.submitAuthority([
-      { relation: 'revoke_grant', subject, role: 'writer', target: PAGE },
-      { relation: 'grant', subject, role: 'reader', target: PAGE },
+      ...ending(setup.authority!.latest().registers, subject, 'writer'),
+      { relation: 'power', who: subject, may: ['role:reader'], at: '/' },
     ], { authorTimeMs: times[59]! + STEP_MS / 2 })
     expect(demoted.ok).toBe(true)
     const r = reduces()

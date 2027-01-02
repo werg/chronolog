@@ -12,8 +12,9 @@ import { handIn, written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
-import { admitAs, createAuthorityEntry, createLog, createLogIdentity, publicNames } from '@chronolog/peer-session'
+import { createAuthorityEntry, createLog, createLogIdentity, publicNames } from '@chronolog/peer-session'
 import { connectLogService, createLogServiceHandler, encodeLogWire, LOG_CHANGED_SIGNAL, openLogServiceHost, signHostRequest, type RelayedSignal } from '@chronolog/peer-session/log-service'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 type Domain = '/' | 'authority'
 type Step =

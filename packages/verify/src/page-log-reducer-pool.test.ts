@@ -17,6 +17,7 @@ import { createWorkerReducerHost, type WorkerReducerHost } from '@chronolog/mate
 import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
+import type { PrincipalId } from '@chronolog/canonical'
 import type { BindRegister } from '../../peer-session/src/authority-registers.js'
 import { bindingProgramHash } from '../../peer-session/src/named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
@@ -278,7 +279,7 @@ describe('reducer pool overhead and workers on demand', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const module = (await putPackageDag(cas, { name: 'test/counter', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': COUNTER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
     const b = { topics: ['counter'], domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
+    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0, owner: 'acct:ann', made: { key: 'cc'.repeat(32) as PrincipalId, atMs: 0, by: [] } }
     type FoldContext = Parameters<ModuleProgram['reduce']>[3]
     const fold = async (sandbox: ReducerSandbox, n: number) => {
       const program = new ModulePrograms({ logId: 'ab'.repeat(32), cas, sandbox }).forBinding(binding) as ModuleProgram

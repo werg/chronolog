@@ -17,7 +17,7 @@ const LIST: DomainProgram = {
 }
 // Each vote here closes a little more time: votes that say nothing new are not given at all
 const SLACK = 1_000
-const POLICY = { signers: { roles: ['owner', 'admin'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { holders: ['anchor'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 /** The authority domain signs rarely: within the measured windows only the application domain's votes count. */
 const AUTHORITY_POLICY = { ...POLICY, intervalMs: 600_000 } as const satisfies SettlementPolicy
 const COUNTERS = ['finality.verifierCalls', 'finality.evaluations', 'finality.jetHits', 'finality.fuel', 'finality.violations', 'programs.loads'] as const

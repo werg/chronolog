@@ -6,7 +6,6 @@ import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { checkedRows } from './approval-shown.js'
 import { testApprovalWindow } from './approved-by.js'
-import { admitAs } from './authority-asked.js'
 import { give, handIn, said, sealed, written } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { asksRules, LogApplicationSession, type RuleAsksError } from './log-application.js'
@@ -15,6 +14,7 @@ import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession,
 import { LogService } from './log-service-runtime.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import type { ShowRow } from './show-rows.js'
+import { admitAs } from './authority-page.fixture.js'
 
 const TEAM = 'ab'.repeat(32)
 /** Keeps what it is told, and what its write showed. */
@@ -55,7 +55,7 @@ async function shows({ app }: Page, rows: readonly ShownRow[], as?: string, neig
 /** The log's authority says that `domain` goes by `log` under the name `shop`. */
 async function ruled(session: LogSession, domain: string, log: string): Promise<void> {
   const { name, ...said } = sourceValue('shop', rule(log))
-  expect(await session.submitAuthority([{ relation: 'source', name: name as string, domain, rule: said }])).toMatchObject({ ok: true })
+  expect(await session.submitAuthority([{ relation: 'source', at: '/', name: name as string, domain, rule: said }])).toMatchObject({ ok: true })
 }
 const rule = (log: string, more: Partial<SourceRule> = {}): SourceRule =>
   ({ of: [log, '/'], at: [['topic', 'prices']], need: null, who: null, sample: null, old: 60_000, age: null, stronger: 'follow', from: null, ...more })
@@ -102,7 +102,7 @@ it.each([['the service, which can\'t read', false], ['the service and the owner,
   await shop.final(1)
   // They read and have no vote: a key that votes from two devices stops voting
   const reader = createLogIdentity()
-  await here.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+  await here.app.admit({ key: reader.publicKeyHex, gives: [{ may: ['role:reader'] }] })
   const shown = await shows(shop, [PRICE]), second = await here.device(reader)
   const write = async (key: string, change: (keys: readonly unknown[]) => unknown) => {
     const entry = written(here.owner, { logId: here.log, domain: '/', at: Date.now(), commands: [{ topic: 'payments', command: 'pay', input: { key } }], shown: shown.rows })
@@ -133,7 +133,7 @@ it.each([['the service, which can\'t read', false], ['the service and the owner,
 
 it('a page shows its poll to another one by one call, whoever is there: who signs its states, or who only reads what they published', async () => {
   const poll = await page('poll', false), here = await page('board', false), reader = createLogIdentity(), TALLY: ShownRow[] = ['no', 'yes'].map(vote => ({ path: ['topic', 'poll', 'tally', vote], taker: null }))
-  await poll.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+  await poll.app.admit({ key: reader.publicKeyHex, gives: [{ may: ['role:reader'] }] })
   await poll.app.write('poll', 'set', { key: 'tally', value: { yes: 3, no: 1 } })
   await poll.final(1)
   // Nothing is signed yet, and a reader's own word counts for nobody
@@ -155,7 +155,7 @@ it('a page shows its poll to another one by one call, whoever is there: who sign
 
 it.each([false, true])('what came of an entry is shown like any row (its page sealed: %s), and can be taken once', async sealed => {
   const bank = await page('payments', sealed), here = await page('board', false), store = new MemoryBytesStore(), reader = createLogIdentity()
-  await bank.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+  await bank.app.admit({ key: reader.publicKeyHex, gives: [{ may: ['role:reader'] }] })
   const pay = async (key: string, value: unknown) => (await bank.app.write('payments', 'pay', { key, value })).id
   const paid = await pay('tea', 5), refused = await pay('milk', 'no')
   await bank.final(2)
@@ -238,7 +238,7 @@ it('where several decide about the programs, they decide whom these go by, and n
   const shop = await page('prices', false), other = await page('prices', false), here = await page('payments', false), second = createLogIdentity(), is = { logId: shop.log, domain: '/' }
   await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
   await shop.final(1)
-  await here.app.admitMember({ principalHex: second.id, role: 'admin', accountId: 'ben' })
+  await here.app.admit({ key: second.id, gives: [{ may: ['role:admin'] }], as: { account: 'ben' } })
   await here.app.setSource('shop', is, { for: '/' })
   expect(await here.app.rule({ at: '/', may: ['bind', 'govern'], ways: [agree({ of: ['has:bind'], need: 2 })] })).toMatchObject({ proposal: null })
   const ben = await here.device(second), shown = await shows(shop, [PRICE], 'shop')
@@ -261,7 +261,7 @@ it('where several decide about the programs, they decide whom these go by, and n
   expect(await pays('d')).toBe('shown:word')
   // So does a device that never heard of a source before: what a voice carries out it judges like all others
   const third = createLogIdentity()
-  await here.app.admitMember({ principalHex: third.id, role: 'writer', accountId: 'cat' })
+  await here.app.admit({ key: third.id, gives: [{ may: ['role:writer'] }], as: { account: 'cat' } })
   const fresh = await here.device(third), goesBy = (app: LogApplicationSession) => app.session.authority!.latest().registers.domainSources.get('shop//')
   expect(goesBy(fresh)).toEqual(goesBy(ben))
   expect(goesBy(here.app)).toEqual(goesBy(ben))

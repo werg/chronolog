@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { admitAs } from './authority-asked.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import { saidBy } from './checkpoint-state-fixture.js'
 import { give } from './entries.fixture.js'
@@ -16,6 +15,7 @@ import { ANSWER_MS, CALL_MS, VOTING_PERIODS } from './periods.js'
 import type { TagRelay } from './log-session-tags.js'
 import { openTagMail, packTagMail, placeOf, sortTagMail } from './tag-mail.js'
 import { giveVotes } from './votes.fixture.js'
+import { admitAs, agent, agentOf, loan, rekey } from './authority-page.fixture.js'
 
 /** Who votes is settled every hour by those who are there (docs/FINALITY.md#members-who-validate-while-present), in sessions without any service. */
 const LIST: DomainProgram = {
@@ -33,7 +33,7 @@ async function world(members: number, voting = members) {
   const { genesis, entries: first } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t - 1_000, finality: policy({}),
     settings: { '/': { order: policy({ settles: 'topics' }) } },
-    initialAuthority: [{ relation: 'role', name: 'voter', label: 'Voter', caps: ['read', 'write', 'anchor'] }],
+    initialAuthority: [{ relation: 'words', at: '/', name: 'voter', may: ['anchor', 'read', 'write'] }],
   })
   const admitted = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t - 500, assertions: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'voter', `person-${i}`)) })
   const entries = [...first, admitted]
@@ -59,7 +59,7 @@ async function run(clock: { t: number }, sessions: readonly LogSession[], until:
   }
 }
 const votersAt = (s: LogSession, ms: number): readonly PrincipalId[] => {
-  return s.authority!.signerSegments(s.finality(AUTHORITY_DOMAIN).policy!, Number.NEGATIVE_INFINITY).findLast(x => x.from <= ms)!.signers
+  return s.authority!.signerSegments(AUTHORITY_DOMAIN, s.finality(AUTHORITY_DOMAIN).policy!, Number.NEGATIVE_INFINITY).findLast(x => x.from <= ms)!.signers
 }
 /** `by` writes a line, and everybody comes to see it for good. */
 async function lasts(clock: { t: number }, sessions: readonly LogSession[], by: LogSession, text: string): Promise<void> {
@@ -131,13 +131,13 @@ describe('a log whose members vote while they are there', () => {
     expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: [AUTHORITY_DOMAIN], refused: [] })
     expect(fresh.authority!.entries().size).toBe(0)
     const { policy } = fresh.finality(AUTHORITY_DOMAIN), after = fresh.authority!.startsAtMs + 1
-    expect(fresh.authority!.signerSegments(policy!, after)).toEqual(there[0]!.authority!.signerSegments(policy!, after).slice(-2).map((s, i) => i === 0 ? { ...s, from: Number.NEGATIVE_INFINITY } : s))
+    expect(fresh.authority!.signerSegments(AUTHORITY_DOMAIN, policy!, after)).toEqual(there[0]!.authority!.signerSegments(AUTHORITY_DOMAIN, policy!, after).slice(-2).map((s, i) => i === 0 ? { ...s, from: Number.NEGATIVE_INFINITY } : s))
     const all = [fresh, ...there]
     await gossip(all)
     await run(clock, all, CALL + HOUR - 1_000, HOUR / 4)
     await settle(clock, all, NEXT + HOUR)
     for (const s of there) expect(votersAt(s, NEXT + HOUR)).toEqual([...ids].sort())
-    expect(fresh.authority!.signerSegments(policy!, after).at(-1)!.signers).toEqual([...ids].sort())
+    expect(fresh.authority!.signerSegments(AUTHORITY_DOMAIN, policy!, after).at(-1)!.signers).toEqual([...ids].sort())
   }, 60_000)
 
   it('lets a device that would rather not vote go at the end of the period, and come back when it likes', async () => {
@@ -161,24 +161,28 @@ describe('a log whose members vote while they are there', () => {
     for (const s of sessions) expect(votersAt(s, NEXT + HOUR)).toEqual([...ids].sort())
   }, 120_000)
 
-  it('counts a person once, whatever they let work for them and however many devices they have', async () => {
+  it('counts a person once, whatever agents they have and however many devices they have', async () => {
     const { clock, k, ids, open, sessions, owner, logId, entries } = await world(6, 5), workers = Array.from({ length: 3 }, () => createLogIdentity()), second = createLogIdentity(), nobody = createLogIdentity()
     clock.t += 1_000
-    // The sixth person comes with two devices, and with three keys that work for them
+    // The sixth person comes with two devices, and with three agents
     const more = createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.t, assertions: [
       ...admitAs(second.publicKeyHex, 'voter', 'person-5'),
       ...admitAs(nobody.publicKeyHex, 'voter'),
-      ...workers.flatMap(w => [{ relation: 'admit' as const, principalHex: w.publicKeyHex, worksFor: 'person-5' }, { relation: 'grant' as const, subject: `pid:${w.id}`, role: 'voter', target: 'page' }]),
     ] })
+    clock.t += 1_000
+    const theirs = createAuthorityEntry({ logId, author: k[5]!, authorTimeMs: clock.t, assertions: workers.flatMap(w => {
+      const id = agentOf(w)
+      return [agent(id, 'person-5'), rekey(id, 'person-5', w, logId), loan(`acct:${id}`, ['anchor', 'read', 'write'])]
+    }) })
     const all = [...sessions, ...await Promise.all([second, ...workers].map(x => open(x)))]
-    for (const s of all) await give(s, AUTHORITY_DOMAIN, [...entries, more])
-    // The right to vote is never lent, though they were granted it by name
-    expect(all.map(s => s.authority!.can(s.identity.id, 'anchor', logId, clock.t + 1))).toEqual([...sessions, second].map(() => true).concat(workers.map(() => false)))
+    for (const s of all) await give(s, AUTHORITY_DOMAIN, [...entries, more, theirs])
+    // What is lent to them they have, and it makes nobody of theirs a voter: each would be its person's second vote
+    expect(all.map(s => s.authority!.can(s.identity.id, 'anchor', logId, clock.t + 1))).toEqual(all.map(() => true))
     await run(clock, all, CALL - 1_000, HOUR / 4)
     await settle(clock, all)
     // Six voters and the owner of the log may vote, by any of their devices, and nobody who belongs to no account, whoever let them in
     for (const s of all) {
-      const now = s.authority!.signerSegments(s.finality(AUTHORITY_DOMAIN).policy!, Number.NEGATIVE_INFINITY).at(-1)!
+      const now = s.authority!.signerSegments(AUTHORITY_DOMAIN, s.finality(AUTHORITY_DOMAIN).policy!, Number.NEGATIVE_INFINITY).at(-1)!
       expect([now.from, now.signers.length, now.liars]).toEqual([NEXT, 6, 1])
       expect(now.signers.filter(id => !ids.includes(id) && id !== second.id)).toEqual([])
       expect(new Set([...s.authority!.latest().registers.validators.standing.values()].map(d => d.person))).toEqual(new Set(k.map((_, i) => `acct:person-${i}`)))
@@ -192,7 +196,7 @@ describe('a log whose members vote while they are there', () => {
     clock.t += 1_000
     const removal = createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'revoke_device', principalHex: out }] })
     for (const s of sessions) await give(s, AUTHORITY_DOMAIN, [removal])
-    const now = sessions[0]!.authority!.signerSegments(sessions[0]!.finality(AUTHORITY_DOMAIN).policy!, Number.NEGATIVE_INFINITY).at(-1)!
+    const now = sessions[0]!.authority!.signerSegments(AUTHORITY_DOMAIN, sessions[0]!.finality(AUTHORITY_DOMAIN).policy!, Number.NEGATIVE_INFINITY).at(-1)!
     expect(now).toMatchObject({ from: clock.t + 1, signers: [...ids].sort(), stopped: [out], liars: 1 })
     // Nobody brings them back by an entry about who is there
     const left = sessions.filter((_, i) => i !== 2)

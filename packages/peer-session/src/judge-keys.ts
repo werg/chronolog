@@ -1,40 +1,25 @@
-/** Key groups and circles, who signs for the log, which other logs it goes by, and who confirms accounts. One of the four judges of what an entry of the authority says (`authority-fold.ts`). */
-import { accountSubject, asksForItself, fromOf, namedIn, NEVER, sealed, standsAlone, takesOver, type Vouched } from '@chronolog/authority'
+/** Key groups and circles, who signs for the log, and which other logs it goes by. One of the four judges of what an entry of the authority says (`authority-fold.ts`). */
+import { accountSubject, asksForItself, fromOf, nameAt, namedIn, NEVER, sealed, standsAlone, takesOver, type Vouched } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, bytesToHex, principalOf, sameStep, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor, FoldInterruptedError, SOURCE_TOPICS } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
 import type { Acting } from './authority-acting.js'
 import { keepsSetting } from './authority-acts.js'
-import { approvedAccount, confirmersOf, epochReaderExpired } from './authority-asked.js'
-import { trusting } from './authority-credentials.js'
+import { approvedAccount, confirmersOf, epochReaderExpired, isJoined } from './authority-asked.js'
+import { vouches, worksForSomebody } from './authority-credentials.js'
 import { finalityRefusal } from './authority-names.js'
-import { domainSourceKey, memberIndex, reject, type AuthorityRejected } from './authority-registers.js'
+import { domainSourceKey, givesWord, reject, type AuthorityRejected } from './authority-registers.js'
 import type { Said } from './authority-relations.js'
-import { can, rulesAsked } from './authority-rights.js'
+import { authorityStateOf, can, rulesAsked } from './authority-rights.js'
 import { isSeatGroup } from './authority-seats.js'
 import { applySigners, endsAfter, ordersAfter } from './authority-signers.js'
 import { ageOf, logOf } from './authority-sources.js'
 import { changeCircle } from './circles.js'
 
-/** These confirm nobody any more, and `outFromMs`: nobody whom only they confirmed and who came since then is in. */
-function distrust(act: Acting, gone: ReadonlySet<string>, outFromMs?: number): void {
-  const by = (issuer: PrincipalId | undefined): boolean => gone.has(issuer ?? principalOf(act.genesis.trustedIssuers[0] ?? ''))
-  for (const [device, q] of [...act.next.joinRequests]) if (q.accountId !== undefined && by(q.issuer)) act.next.joinRequests.delete(device)
-  if (outFromMs === undefined) return
-  const { memberOf } = memberIndex(act.next)
-  const out = [...act.next.settledJoins].filter(([device, sure]) => {
-    const account = act.next.accounts.get(device)
-    if (sure || account === undefined || account === act.genesis.creatorAccountId || device === act.creatorKey || !by(act.next.confirmedBy.get(device))) return false
-    const who = accountSubject(account)
-    // Whoever is in by another log isn't here on an issuer's word
-    return (act.regs.seats.get(who)?.since ?? Infinity) * 60_000 >= outFromMs && !(memberOf.get(who) ?? []).some(([set]) => fromOf(set) !== null)
-  }).map(([device]) => device).sort()
-  for (const device of out) {
-    act.removeDevice(device)
-    // Nor does it stand for that person any more
-    act.next.accounts.delete(device)
-  }
-  if (out.length > 0) act.narrowed = true
+/** These services say no more who somebody is: each power ends that names one and has `vouch`, and whoever asked to come in on its word asks again. */
+function distrust(act: Acting, gone: ReadonlySet<string>): void {
+  for (const id of gone) for (const power of act.next.powersOf(`pid:${id}`)) if (givesWord(act.next.words, power, 'vouch')) act.endPower(power.id)
+  for (const [device, { issuer }] of [...act.next.joinRequests]) if (issuer !== undefined && gone.has(issuer)) act.next.joinRequests.delete(device)
 }
 /** Nobody is in by this source any more. */
 function leaveSource(act: Acting, name: string): void {
@@ -45,7 +30,8 @@ function leaveSource(act: Acting, name: string): void {
 }
 /** Who has a word where `device` takes the page over by its person's sign-in alone; null where it can't (`Confirmers.alone`). */
 function vouchedFor(act: Acting, device: PrincipalId): Vouched | null {
-  const by = confirmersOf(act.genesis, act.next, act.before, device, act.at)
+  // An agent's key, or one that a loan made, is asked for like any other, and takes nothing over
+  const by = worksForSomebody(act.next, device) ? null : confirmersOf(act.genesis, act.next, act.before, device, act.at)
   return by?.alone === true ? { stops: new Set([...by.keys, ...by.devices, ...by.others]), counts: new Set(by.others), own: new Set(by.devices) } : null
 }
 /** The takeover of this step never was: all that came by it goes, and how things have to be done is as before. */
@@ -55,9 +41,13 @@ function takeBack(act: Acting, step: string): void {
   act.next.takeovers.delete(step)
   for (const key of taken.out) act.next.revoked.delete(key)
   for (const key of [taken.device, ...taken.came]) if (!act.next.revoked.has(key)) act.removeDevice(key)
-  for (const key of taken.grants) act.next.grants.delete(key)
+  // What ended comes back under its old id, and with a power all that was lent from it
+  for (const id of taken.powers.made) act.endPower(id)
+  for (const row of taken.powers.ended) act.next.setPower(row)
+  for (const key of taken.admissions.made) act.next.admissions.delete(key)
+  for (const [key, row] of taken.admissions.ended) act.next.admissions.set(key, row)
   for (const key of taken.members) act.next.groupMembers.delete(key)
-  for (const id of taken.invites) { const invite = act.next.invites.get(id); if (invite !== undefined) act.next.invites.set(id, { ...invite, revoked: true }) }
+  for (const id of taken.invites) act.next.invites.delete(id)
   for (const id of taken.rules.made) act.endRule(id)
   for (const row of taken.rules.ended) act.next.setRule(row)
   act.next.signersRule = taken.signersRule
@@ -67,9 +57,8 @@ function takeBack(act: Acting, step: string): void {
 /** The statements that are judged here. */
 export type KeysSaid =
   | 'group_epoch' | 'circle' | 'group_pseudonyms' | 'wrap_key' | 'member_wrap_key' | 'signers_rule' | 'signers_ask' | 'signers_say' | 'source' | 'seated'
-  | 'issuers'
 
-/** Key groups and circles, who signs for the log, which other logs it goes by, and who confirms accounts: why `a` can't be, null once it is done, and undefined for a statement of another judge. */
+/** Key groups and circles, who signs for the log, and which other logs it goes by: why `a` can't be, null once it is done, and undefined for a statement of another judge. */
 export function judgeKeys(act: Acting, a: Said): AuthorityRejected | null | undefined {
   const { genesis, regs, author, me, at, before, next, rotated, ruled, boundRedemption, selfAdmission, check, entry, nowMs } = act
   switch (a.relation) {
@@ -138,7 +127,8 @@ export function judgeKeys(act: Acting, a: Said): AuthorityRejected | null | unde
       // A device that just joined in this fact, or waits as a join request, publishes it too: whoever
       // admits or approves it seals its keys at once
       const joinedHere = (selfAdmission || boundRedemption) && !next.revoked.has(author)
-      if (!act.holds('read') && !joinedHere && !next.joinRequests.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key needs read')
+      // (whoever is in somewhere, or has but a loan, may be given a key too)
+      if (!isJoined(next, author) && !joinedHere && !next.joinRequests.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key is for whoever was let in')
       next.wrapKeys.set(author, a.wrapKeyHex)
       act.agrees(author)
       break
@@ -149,16 +139,6 @@ export function judgeKeys(act: Acting, a: Said): AuthorityRejected | null | unde
       if (act.isKeyring(a.principalHex)) return reject('AUTHORITY_RECOVERY_KEYRING', 'only guardians change the recovery keyring')
       if (!next.devices.has(a.principalHex) || next.revoked.has(a.principalHex)) return reject('AUTHORITY_MALFORMED', 'the wrap key must name a current member')
       if (!next.wrapKeys.has(a.principalHex)) next.wrapKeys.set(a.principalHex, a.wrapKeyHex)
-      break
-    }
-    case 'issuers': {
-      const refused = act.takes(a, 'saying who confirms accounts')
-      if (refused !== null) return refused
-      const { trustedIssuers } = trusting(genesis, next), ids = new Set<string>(a.issuers.map(principalOf)), gone = new Set(trustedIssuers.map(principalOf).filter(id => !ids.has(id)))
-      if (a.outFromMs !== undefined && gone.size === 0) return reject('AUTHORITY_MALFORMED', 'nobody is out by the word of one who stays')
-      distrust(act, gone, a.outFromMs)
-      next.issuers = a.issuers
-      act.refinalized = true
       break
     }
     case 'signers_rule': {
@@ -187,29 +167,29 @@ export function judgeKeys(act: Acting, a: Said): AuthorityRejected | null | unde
         next.domainSources.set(key, value)
         break
       }
-      const refused = act.takes(a, 'going by another log')
+      const refused = act.takes(a, 'going by another log'), full = nameAt(a.name, a.at)
       if (refused !== null) return refused
       if (a.rule === null) {
-        if (!next.sources.has(a.name)) return reject('AUTHORITY_MALFORMED', `no source ${a.name}`)
-        leaveSource(act, a.name)
+        if (!next.sources.has(full)) return reject('AUTHORITY_MALFORMED', `no source ${full}`)
+        leaveSource(act, full)
         break
       }
       const made = check?.source({ name: a.name, ...a.rule })
       if (made === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
       if (made === null || made.record === null) return reject('AUTHORITY_MALFORMED', 'this is no rule for a source')
-      const old = next.sources.get(a.name), same = old !== undefined && logOf(old.record) === logOf(made.record)
+      const old = next.sources.get(full), same = old !== undefined && logOf(old.record) === logOf(made.record)
       if (!same) {
-        // Whoever the other log has in its audiences gets what is granted to them here already
-        for (const { subject } of next.grants.values()) if (fromOf(subject)?.source === a.name) {
-          if (!act.equals(subject, true)) return reject('AUTHORITY_UNAUTHORIZED', `pointing ${a.name} at another log needs all that ${subject} has here, for as long as it is given`)
+        // Whoever the other log has in its audiences gets what is given to them here already, by themselves or as part of a group
+        for (const who of new Set([...next.powerOf.keys(), ...[...next.groupMembers.values()].map(({ member }) => member)])) if (fromOf(who)?.source === full) {
+          if (!act.equals(who, true)) return reject('AUTHORITY_UNAUTHORIZED', `pointing ${full} at another log needs all that ${who} has here, for as long as it is given`)
         }
-        leaveSource(act, a.name)
+        leaveSource(act, full)
       }
-      next.sources.set(a.name, { record: made.record, lost: same ? old.lost : {}, out: same ? old.out : [], early: same ? old.early : {}, barred: {} })
+      next.sources.set(full, { record: made.record, lost: same ? old.lost : {}, out: same ? old.out : [], early: same ? old.early : {}, barred: {} })
       // Whoever is in without an end has one from now on, where the word ages
       const age = ageOf(made.record)
       if (same && age !== null) for (const [key, m] of [...next.groupMembers]) {
-        if (m.seen !== undefined && fromOf(m.group)!.source === a.name && (m.untilMs ?? NEVER) > at + age) next.groupMembers.set(key, { ...m, untilMs: at + age })
+        if (m.seen !== undefined && fromOf(m.group)!.source === full && (m.until ?? NEVER) > at + age) next.groupMembers.set(key, { ...m, until: at + age })
       }
       break
     }
@@ -236,7 +216,7 @@ export function judgeKeys(act: Acting, a: Said): AuthorityRejected | null | unde
       }
       if (typeof out === 'string') {
         // What can never be done waits for nobody
-        if (a.relation === 'signers_ask' && namedIn(a.changes).distrust.some(id => !trusting(genesis, next).trustedIssuers.some(key => principalOf(key) === id))) return reject('SIGNERS_INVALID', 'this one confirms nobody here')
+        if (a.relation === 'signers_ask' && namedIn(a.changes).distrust.some(id => !vouches(before, id, at))) return reject('SIGNERS_INVALID', 'this one confirms nobody here')
         const ends = a.relation === 'signers_ask' && sameStep(a.step, next.signers.step) ? endsAfter(genesis.logId, next, null, namedIn(a.changes), a.step, nowMs) : null
         if (ends !== null && 'code' in ends) return reject(ends.code, ends.reason)
         break
@@ -248,7 +228,7 @@ export function judgeKeys(act: Acting, a: Said): AuthorityRejected | null | unde
       if (vouched !== null && standsAlone(next.signers, out.step.number)) {
         const device = principalOf(asks!)
         next.takeovers.set(String(out.step.number), {
-          device, atMs: nowMs, older: [...vouched.stops].map(principalOf).sort(), out: [], came: [], grants: [], members: [], invites: [], rules: { ended: [], made: [] }, signersRule: next.signersRule,
+          device, atMs: nowMs, older: [...vouched.stops].map(principalOf).sort(), out: [], came: [], powers: { ended: [], made: [] }, admissions: { ended: [], made: [] }, members: [], invites: [], rules: { ended: [], made: [] }, signersRule: next.signersRule,
         })
         for (const change of changes) if ('remove' in change) for (const key of change.remove) { act.putOut(String(out.step.number), principalOf(key)); act.narrowed = true }
       }
@@ -274,9 +254,9 @@ export function judgeKeys(act: Acting, a: Said): AuthorityRejected | null | unde
       if (orders.changed.length > 0 || ends.size > 0 || out.gone.length > 0) act.refinalized = true
       // It stays off where another step takes the place of this one: only whoever decides about the rules puts one on
       if (out.distrust.length > 0) {
-        const gone = new Set(out.distrust)
-        distrust(act, gone)
-        next.issuers = trusting(genesis, next).trustedIssuers.filter(key => !gone.has(principalOf(key)))
+        distrust(act, new Set(out.distrust))
+        const state = authorityStateOf(genesis, next), still = out.distrust.find(id => vouches(state, id, at))
+        if (still !== undefined) return reject('SIGNERS_INVALID', `${still.slice(0, 16)} has \`vouch\` by more than powers of its own: end that first`)
       }
       break
     }

@@ -1,10 +1,9 @@
 import { expect, it } from 'vitest'
-import { PAGE } from '@chronolog/authority'
+import { PAGE, GUEST } from '@chronolog/authority'
 import { can, capsOf } from './authority-rights.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
-import { grant, lend, member, page, pid, expectReplay, quorumRule } from './authority-page.fixture.js'
-import { admitAs } from './authority-asked.js'
+import { admitAs, grant, lend, member, page, pid, expectReplay, quorumRule } from './authority-page.fixture.js'
 import { proposalIdOf } from './authority-registers.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { createLogIdentity } from './log-session.js'
@@ -13,7 +12,7 @@ import { ruleStatement } from './log-session-rules.js'
 /** A generator with a seed, so that a page that fails can be made again. */
 const random = (seed: number) => () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32 }
 const [TEAM, PLANS] = ['grp:team', 'topic:team']
-const role = (name: string, caps: readonly string[]): AuthorityAssertion => ({ relation: 'role', name, label: name, caps: [...caps].sort() })
+const role = (name: string, caps: readonly string[]): AuthorityAssertion => ({ relation: 'words', at: '/', name, may: [...[...caps].sort()].sort() })
 
 /**
  * Pages where three of four approvers let people in and govern, each with rights of their own, and a device that waits. Whom a proposal lets in follows from who agreed, and not from who proposed it or
@@ -31,11 +30,11 @@ it('lets somebody in where one of those who agreed may, whoever proposed it, and
     for (const { name, device } of people) p.ok(p.owner, [...admitAs(device.publicKeyHex, name, name), member('grp:approvers', `acct:${name}`)])
     if (chance(0.4)) p.ok(p.owner, [member(TEAM, 'acct:eve'), grant(TEAM, 'there', PLANS)])
     for (const { name } of people) if (chance(0.4)) p.ok(p.owner, [grant(`acct:${name}`, 'there', PLANS)])
-    // What works for an approver agrees to nothing
-    p.ok(p.owner, lend(helper, 'ann', ['reader']))
+    // What works for an approver agrees to nothing. Only who answers for an agent gives it its key, so Ann makes it
+    p.ok(people[0]!.device, lend(helper, 'ann', ['reader']))
     p.ok(p.owner, [ruleStatement(quorumRule(3, { of: ['grp:approvers'], may: ['enter', ...gated] }))])
     expect(p.join(comes, 'eve')).toMatchObject({ ok: true })
-    const before = p.regs(), asks = { relation: 'approve_join', principalHex: comes.id, role: 'comes' } as const, state = p.state(), at = p.now(), eve = 'acct:eve'
+    const before = p.regs(), asks = { relation: 'answer_join', key: comes.id, yes: true, gives: [{ who: GUEST, may: ['role:comes'], at: '/' }] } as const, state = p.state(), at = p.now(), eve = 'acct:eve'
     expect(before.joinRequests.has(comes.id)).toBe(true)
     const may = ({ device }: (typeof people)[number]): boolean => {
       const holds = (cap: string, target: string) => can(state, pid(device), cap, target, at) || (target === PAGE && gated.includes(cap))
@@ -45,11 +44,13 @@ it('lets somebody in where one of those who agreed may, whoever proposed it, and
     if (agree.length < 3) continue
     // One of them is back by a recovery code: whom they let in is marked with it, so it can be seen who did it
     const able = agree.filter(may), back = chance(0.6) ? pick(able.length > 0 ? able : agree) : undefined, code = createLogIdentity().id, course = before.clone(), outcomes = new Set<string>()
+    // One proposal, voted on in each order: what it gives is named by it, so another one would give the same under other names
+    const nonce = pick(['a', 'b']).repeat(32), id = proposalIdOf(p.genesis.logId, nonce, [asks])
     if (back !== undefined) course.returned.set(back.device.id, { keyringHex: code })
     for (const turn of [0, 1, 2]) {
       const order = [...agree.slice(turn), ...agree.slice(0, turn)]
       if (chance(0.5)) order.reverse()
-      const twin = p.fork(course), nonce = pick(['a', 'b']).repeat(32), id = proposalIdOf(p.genesis.logId, nonce, [asks])
+      const twin = p.fork(course)
       const voice: AuthorityAssertion = { relation: 'voice', proposalId: id, says: 'yes' }
       const results = order.map(({ device }, i) => {
         if (i === 1) expect(twin.submit(helper, [voice]).ok).toBe(false)
@@ -62,8 +63,8 @@ it('lets somebody in where one of those who agreed may, whoever proposed it, and
       seen[able.length > 0 ? 'in' : 'refused'] += 1
       if (able.length === 0) continue
       if (!able.includes(order[0]!)) seen.byAnother += 1
-      const { returned, grants, accounts, devices, proposals, joinRequests } = now.toRecord()
-      outcomes.add(bytesToHex(encodeKernelCbor([returned, grants, accounts, devices, proposals, joinRequests])))
+      const { returned, powers, accounts, devices, proposals, joinRequests } = now.toRecord()
+      outcomes.add(bytesToHex(encodeKernelCbor([returned, powers, accounts, devices, proposals, joinRequests])))
       if (back === undefined) expectReplay(twin)
     }
     expect(outcomes.size).toBeLessThanOrEqual(1)

@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest'
 import { utf8, NO_STEP, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { programsRoot } from './authority-roots.js'
-import { admitAs } from './authority-asked.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogSession } from './log-session.js'
@@ -12,6 +11,7 @@ import { orderingKeyOf } from './ordering-key.fixture.js'
 import { bftPolicy, sequenceGenesisHead, sequencerPolicy } from './settled-sequence.js'
 import { giveVotes } from './votes.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * A domain on the `settled-sequence` lane before its first batch (docs/SOVEREIGN_DOMAINS.md §2): the
@@ -19,7 +19,7 @@ import { createInProcessSandbox } from '@chronolog/materializer'
  */
 
 const SLACK = 200, WINDOW = 1_000
-const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 const TIMING = { windowMs: WINDOW, intervalMs: 0, quietMs: 0 } as const
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...state, tx.payload] } }, query(state) { return state } }'
 

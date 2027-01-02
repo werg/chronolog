@@ -1,11 +1,4 @@
-import {
-  admitAs,
-  createLog,
-  createLogIdentity,
-  LogApplicationSession,
-  LogService,
-  MemoryBytesStore,
-} from '@chronolog/peer-session'
+import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
 import { seedStandardModules } from '@chronolog/peer-session/kernel'
 
 export interface LocalLogOptions {
@@ -27,7 +20,7 @@ export async function openLocalLog(
   const genesis = await createLog(host, {
     creator,
     ...(finality !== undefined ? { finality } : {}),
-    initialAuthority: identities.slice(1).flatMap(peer => admitAs(peer.publicKeyHex, 'writer')),
+    initialAuthority: identities.slice(1).flatMap(({ id }) => [{ relation: 'admit' as const, key: id, at: '/' }, { relation: 'power' as const, who: `pid:${id}`, may: ['role:writer'], at: '/' }]),
   })
   const peers: LogApplicationSession[] = []
   try {

@@ -1,5 +1,5 @@
 /** Two logs on a service, or on two: somebody's Home, and a page that goes by it (docs/SHOWN.md §1), for the tests of what the one hears of the other. */
-import { fromSubject, PAGE } from '@chronolog/authority'
+import { fromSubject } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { sourceValue } from '@chronolog/state-tree/shown'
 import { expect } from 'vitest'
@@ -24,7 +24,7 @@ const within = (host: LogService, reach: () => boolean): LogService => new Proxy
 interface Begins { readonly signers?: Partial<GenesisSigners>; readonly creatorAccountId?: string; readonly finality?: ReturnType<typeof notaryPolicy> }
 export async function log(host: LogService, owner: LogPrincipalIdentity, now?: () => number, begins: Begins = {}) {
   const genesis = await createLog(host, {
-    creator: owner, finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs: 0 }), ...begins, ...(now === undefined ? {} : { createdAtMs: now() }), trustedIssuers: [host.identity.publicKeyHex],
+    creator: owner, finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs: 0 }), ...begins, ...(now === undefined ? {} : { createdAtMs: now() }), powers: [{ who: `pid:${host.identity.id}`, may: ['vouch'], at: '/' }],
   })
   /** `reach`: whether the service is within reach. */
   const device = async (identity: LogPrincipalIdentity, reach = () => true) => {
@@ -38,16 +38,19 @@ export async function log(host: LogService, owner: LogPrincipalIdentity, now?: (
 export const says = async (app: LogApplicationSession, ...assertions: AuthorityAssertion[]) => { expect(await app.session.submitAuthority(assertions)).toMatchObject({ ok: true }); await app.sync() }
 export const goesBy = (home: string): AuthorityAssertion => {
   const { name, ...rule } = sourceValue('home', { of: [home, 'authority'], at: [['seats'], ['audience'], ['registers']], need: null, who: null, sample: null, old: null, age: null, stronger: 'follow', from: null })
-  return { relation: 'source', name: name as string, rule }
+  return { relation: 'source', at: '/', name: name as string, rule }
 }
-export const grant = (subject: string, role: string): AuthorityAssertion => ({ relation: 'grant', subject, role, target: PAGE })
+export const grant = (subject: string, role: string): AuthorityAssertion => ({ relation: 'power', who: subject, may: [`role:${role}`], at: '/' })
+/** Take back all that somebody was given on the log. */
+export const takes = (app: LogApplicationSession, subject: string): Promise<void> =>
+  says(app, ...(app.session.authority!.latest().registers.powerOf.get(subject) ?? []).map((id): AuthorityAssertion => ({ relation: 'end', id })))
 export const until = (what: () => unknown, is: unknown, timeout = 20_000) => expect.poll(what, { timeout, interval: 50 }).toEqual(is)
 
 /** Somebody's Home with Ann and Ben as members, and a page that lets in whoever is a writer there. */
 export async function both(there = service(), here = there, { owner = createLogIdentity(), pageOwner = owner, begins }: { readonly owner?: LogPrincipalIdentity; readonly pageOwner?: LogPrincipalIdentity; readonly begins?: Begins } = {}) {
   const [ann, ben] = [createLogIdentity(), createLogIdentity()]
   const home = await log(there, owner, undefined, begins), page = await log(here, pageOwner)
-  for (const who of [ann, ben]) await says(home.owner, { relation: 'admit', principalHex: who.id }, grant(`pid:${who.id}`, 'writer'))
+  for (const who of [ann, ben]) await says(home.owner, { relation: 'admit', key: who.id, at: '/' }, grant(`pid:${who.id}`, 'writer'))
   await says(page.owner, goesBy(home.genesis.logId), grant(fromSubject('home', 'writer'), 'writer'))
   /** `signer`: who signs for the Home meanwhile. */
   const joins = async (who: LogPrincipalIdentity, signer = home.owner) => {

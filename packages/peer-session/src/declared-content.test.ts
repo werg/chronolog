@@ -7,7 +7,6 @@ import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { journalIn } from './committee-network.fixture.js'
-import { admitAs } from './authority-asked.js'
 import { createAuthorityEntry, signHostRequest } from './authority-fold.js'
 import { DeclaredContent } from './declared-content.js'
 import { handIn, give, written } from './entries.fixture.js'
@@ -22,6 +21,7 @@ import { orderingKeyOf } from './ordering-key.fixture.js'
 import { said } from './votes.fixture.js'
 import { joinCommittee, type CommitteeMember } from './sequence-member.js'
 import { bftPolicy } from './settled-sequence.js'
+import { admitAs } from './authority-page.fixture.js'
 
 const LIST = `export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state } }`
 
@@ -30,7 +30,7 @@ async function committee() {
   const engine = await createWasiProtocolEngine({ bytes: await readFile(new URL('../../materializer/wasm/engine.wasm', import.meta.url)), manifest: PROTOCOL_ENGINE_MANIFESTS.bft })
   const ids = Array.from({ length: 4 }, () => createLogIdentity()), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
-    creator: ids[0]!, finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
+    creator: ids[0]!, finality: { signers: { holders: ['govern'] }, quietMs: 200, intervalMs: 0 },
     settings: { '/': { order: bftPolicy(ids.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 60_000, intervalMs: 0 }) } },
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })
@@ -121,7 +121,7 @@ describe('content that an entry declares', () => {
 describe('where votes decide', () => {
   /** An owner, whose votes decide, and a writer, both with a store of their own for content. */
   function voted() {
-    const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), policy = { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 } as const
+    const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), policy = { signers: { holders: ['govern'] }, quietMs: 200, intervalMs: 0 } as const
     const { genesis, entries } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: policy, settings: { '/': { order: policy } },
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
@@ -179,7 +179,7 @@ describe('where votes decide', () => {
 describe('where nobody is reckoned to lie', () => {
   it('an entry counts once its content lies in one of the places of the log, however it came here; no vote loads it', async () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), now = () => clock.t
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now }), finality = { signers: { roles: ['owner'] }, quietMs: 60_000, intervalMs: 0 } as const
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now }), finality = { signers: { holders: ['govern'] }, quietMs: 60_000, intervalMs: 0 } as const
     const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality, settings: { '/': { order: finality } }, initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
     const far = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const put = async (name: string) => {

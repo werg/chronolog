@@ -34,7 +34,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `do/0`, `do/1` … | topic, command, input, and a fuel limit if there is one | domains with programs |
 | `say/0` … | relation and its values, as CBOR and no longer as hex text | the authority; elsewhere only `source` (section 12) |
 | `shown/0` … | rows of another log's state, whose word that is, and their proof ([Going by another log](SHOWN.md)). At most 16, and 384 KiB together | domains with programs |
-| `note/0` … | what isn't asked but shown with it: a claim, how much computing its author expects (`runs`), a sign-in, a guest's name, a picture | everywhere |
+| `note/0` … | what isn't asked but shown with it: a claim, how much computing its author expects (`runs`), a sign-in, a guest's name, a picture, the powers it goes `by` (§12) | everywhere |
 | `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
 | `content` | ids of the content its programs may read | everywhere |
 | `approved` | the leaf (section 2) of each `do/n` and `say/n`, and of a vote's `root` and `out`, in their order: the author was shown these and agreed to them. Then, as text, the origin of the page that asked, if one did | domains whose program asks for it |
@@ -94,12 +94,12 @@ others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, 
 | `creator` | The id of the key that made the log |
 | `account` | The account it signed in as |
 | `created` | The date in ms |
-| `rights`, `roles` | The hashes of the program of rights and of the roles it starts with |
+| `rights`, `words` | The hashes of the program of rights and of the standard roles it starts with |
 | `interpreter` | The hash of the interpreter of its JavaScript reducers ([Domains](SOVEREIGN_DOMAINS.md) §4) |
-| `grants` | What it grants from its start |
+| `builtins` | The builtin modules it starts with, by name |
+| `powers` | The powers it starts with, the founder's first ([powers](AUTHORITY_MODEL.md#25-powers)) |
 | `signers` | Whose keys change who signs, and who counts the days |
 | `start` | The hash of the lists of signers that follow from the genesis, so that whoever is shown one of them elsewhere needs this part alone ([Going by another log](SHOWN.md)) |
-| `issuers` | The keys whose word on an account it takes |
 | `skew` | How old such a word may be, in ms |
 | `rate` | How much one person may write |
 | `origin` | What it is a copy of, and of which moment |
@@ -287,9 +287,10 @@ signature.
 Every signature is ML-DSA-65 (FIPS 204) over the message itself, with the context `chronolog/ML-DSA-65/v1`.
 
 **Whatever is signed names its signer by this id:** entries, votes and the roots in them, live signals, the authority's statements, and the genesis with
-its settlement policies. Whole keys stand in three places only: the genesis's `issuers`, who are not on the log and could not be asked for theirs, the
+its settlement policies. Whole keys stand inside only where nobody could be asked for theirs: a join attestation's issuer and the key that an agent
+takes (`rekey`), which need not be on the log yet, the
 members of an ordering policy (every reader needs all of them to check a batch, whose certificate names them by their place there, and whoever orders
-need not be a device of the log, so nobody could be asked for theirs; ids would save nothing), and an invitation, whose key signs
+need not be a device of the log; ids would save nothing), and an invitation, whose key signs
 once and belongs to nobody.
 
 **Keys travel beside, each once.** Whoever sends something signed adds a list of whole keys, `[scheme, key]`: those the other side lacks as far as the
@@ -646,7 +647,7 @@ enters it in the authority first.
   everybody else is text: `acct:<id>`, `grp:<name>`, `@anyone`. Whom a rule names is always text, a key too (`pid:<id>`).
 - **The id of a rule** is the SHA-256 of `chronolog/row/v1\0`, the id of its entry and its number among the statements there (u32, big-endian). For one that was proposed the proposal's id stands for the entry's, and for one of the genesis the log's.
 - **Ids, hashes, keys and signatures are bytes.** All others are plain values, and a time is a number of milliseconds.
-- **A field that has nothing to say is left out,** never `null`. Where leaving it out takes something away (a role's `caps`, a page's `guardians`), the table
+- **A field that has nothing to say is left out,** never `null`. Where leaving it out takes something away (a role's `may`, a page's `guardians`), the table
   says so with *none*.
 - **There is one way to write each statement.** Sets are ascending and have nothing twice. A field that is unknown, missing or of another kind makes the
   whole entry invalid, and so does a nested value in any other form than the one it is written in.
@@ -655,27 +656,28 @@ enters it in the authority first.
 
 | relation | fields |
 |---|---|
-| `admit` | `key`, `account?` or `keyring?` (its scope) |
-| `revoke_device`, `decline_join`, `cancel_recovery`, `recover` | `key` |
-| `revoke_keyring` | `key`, `keeps` (entry ids) |
-| `grant` | `who`, `role`, `target`, `until?` |
-| `revoke_grant` | `who`, `role`, `target` |
-| `role` | `name`, `label`, `caps?` (*none*: the role goes) |
-| `capability` | `name`, `label`, `about?`, `roles?` |
-| `group_member` | `group`, `who`, `until?` or `remove?` |
+| `power` | `who`, `may`, `at`, `until?`, `except?`, `lends?`, `laws?`, `endsWithPerson?`, `from?` (a power's id or `"me"`), `tied?`, `instead?` ([powers](AUTHORITY_MODEL.md#25-powers)) |
+| `words` | `at`, `name`, `may?` (*none*: the role goes) |
 | `rule` | `at` (a place: `/`, a topic, `games/*`, `keys <group>`, `branch <name>`), `may` (words and acts), `to?`, `ways`, `fixed?` (`true`), `instead?` (the id of a rule). A way is `"above"`, `"here"`, `"named"` or { `agree`: { `of`, `need`, … } } ([rules](AUTHORITY_MODEL.md#27-rules)). No `ways`: nobody may |
-| `end` | `rule` (its id) |
+| `end` | `id` (of a power, a rule or an invitation), or `madeBy` and `since` |
+| `admit` | `key`, `at`, `hostKey?` (whole), `as?`: { `account` }, { `keyring` (its scope), `hostHeld?` (`false`) } or { `device`: `true` } |
+| `agent` | `id`, `person?` (*none*: nobody answers for it), `at`, `page?` |
+| `rekey` | `id`, `key?` { `key` (whole), `signature` } (*none*: it rests) |
+| `revoke_device`, `cancel_recovery`, `recover` | `key` |
+| `revoke_keyring` | `key`, `keeps` (entry ids) |
+| `group_member` | `at`, `group`, `who`, `until?` or `remove?` |
+| `join` | `attestation?`: { `account`, `issuer` (whole), `from`, `until`, `signature`, `groups?`, `invite?`, `agent?` { `page?`, `lends` } } |
+| `answer_join` | `key`, `yes`, `gives?` (powers for `@guest`) |
+| `invite` | `key` (whole), `people`, `until`, `gives` (powers for `@guest`), `account?` (a hash) |
+| `redeem` | `invite`, `signature` |
+| `ban` | `who`, `banned` |
+| `remove_person` | `at`, `who`: { `account` } or { `seat`: [source, number] }, somebody who came in by their seat in another log |
+| `audience` | `at`, `name`, `may?` (*none*: it goes) |
 | `signers_rule` | `rule?` { `need`, `by`, `waitMs` } (*none*: none is decided) |
-| `join` | `account`, `issuer`, `from`, `until`, `signature`, `groups?`, `invite?` |
-| `open_join` | |
 | `history_retention` | `at`, `retention?` (*none*: what stands above counts) |
 | `law_policy` | `at`, `policy?` { `liars`, `checkers` } (*none*: what stands above counts) |
 | `guardians` | `guardians?` (*none*: unset) |
-| `issuers` | `issuers` (up to 8 whole keys), `outFrom?` (a time) |
 | `hosts` | `hosts?`: 1 to 8 of [address, `"all"`, key] or [address, `"content"`], one of them with `"all"` (*none*: only the host it was opened at) |
-| `ban` | `who`, `banned` |
-| `remove_person` | `account`, or `seat` [source, number]: somebody who came in by their seat in another log |
-| `audience` | `name`, `question?` { `caps`, `target` } (*none*: it goes) |
 | `signers_ask` | `changes`, `step` { `number`, `hash` } |
 | `signers_say` | `ask`, `word`, `step` |
 | `refresh` | `people`. The first one also says that other logs go by this one |
@@ -684,24 +686,18 @@ enters it in the authority first.
 | `seat_secret` | `changing`, `lasting?` |
 | `new_seat` | `who` |
 | `withdraw`, `hide` | `domain`, `entries`; `withdraw` may have `sealings` and `requests` (§3), `hide` has `height` |
-| `invite` | `key` (whole), `role`, `uses`, `until`, `account?` (a hash) |
-| `revoke_invite` | `invite` |
-| `redeem` | `invite`, `signature` |
 | `group_epoch` | `group`, `epoch` (a hash), `pseudonyms`, `left?` (a hash), `pending?` (key ids), `number?` (at least 2) |
 | `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
-| `bind` | `topics`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` } |
+| `bind` | `topics`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` }, `laws?`, `words?` { word: { `label?`, `lend?` } } |
 | `rebind` | as `bind`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §3) |
-| `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §1) |
+| `source` in the authority | `at`, `name`, `domain?`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §1) |
 | `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, or `name` alone: it goes ([Going by another log](SHOWN.md) §4) |
 | `seated` | `source`, `audience`, `people` [{ `device`, `seat`, `cohort`, `until`, `slots` }]. The rows stand in the entry's `shown` parts |
 | `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |
 | `release` | `branch`, `tree`, `entry`, `files`, `replaces?` |
 | `unrelease` | `branch` |
 | `route` | `who`, `branch?` (*none*: it goes) |
-| `branch_policy` | `branch`, `policy?` (*none*: it goes) |
-| `default_role` | `role?` (*none*: unset) |
-| `approve_join` | `key`, `role?` |
 | `propose` | `nonce`, `until`, `statements`, `at?` (a place: whose rules decide, if several could), `fallback?` (`true`) |
 | `voice` | `proposal`, `says`: `"yes"`, `"no"`, `"abstain"`, `"stop"` or { `for`: a voter's name } |
 | `carry_out` | `proposal`. Where voices stand in a domain of their own, the entry shows the row `outcome` of that vote's topic |
@@ -713,4 +709,7 @@ enters it in the authority first.
 | `settings` | `topic`, and at least one of `order`, `readers`, `authorTime`, `limits` { `fuel?`, `guests?`, `proposals?` }, `allows`, `rulesMs`. `rulesMs` and each of the `limits` can be null: what stands above counts again |
 | `registry_entry` | `at`, `registry`, `name`, `ref`, `profile`, `body?` |
 
-Within `changes`, a branch's `policy` and the settings, ids are hex text, since maps are keyed by them.
+Within `changes` and the settings, ids are hex text, since maps are keyed by them.
+
+The one note that an entry of the authority can have is `by` { `powers` }: the powers that it goes by, and no others of its author's then count
+([POWERS](POWERS.md) §4.2).

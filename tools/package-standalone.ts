@@ -39,9 +39,9 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { generateSigningKeyPair, signMLDSA65, verifyMLDSA65, canonicalJson } from '@chronolog/protocol'
-        import { branchWriteAllowed } from '@chronolog/protocol/branch-policy'
+        import { mayWriteBranch } from '@chronolog/protocol/branch-policy'
         import { materializeExportData } from '@chronolog/protocol/export-data'
-        assert.deepEqual([typeof branchWriteAllowed, typeof materializeExportData], ['function', 'function'])
+        assert.deepEqual([typeof mayWriteBranch, typeof materializeExportData], ['function', 'function'])
         const kp = await generateSigningKeyPair()
         const msg = new TextEncoder().encode(canonicalJson({ b: 2, a: 1 }))
         const sig = await signMLDSA65(kp.privateKey, msg)

@@ -9,12 +9,12 @@ const olga = createLogIdentity(), ann = createLogIdentity()
 try {
   // A team's log, its Home, where Ann may write
   const home = await openLog(await newLog(olga), olga)
-  await home.admitMember({ principalHex: ann.id, role: 'writer' })
+  await home.admit({ key: ann.id, gives: [{ may: ['role:writer'] }] })
 
   // A page. Whoever may write in the Home may write here
   const pageGenesis = await newLog(olga), page = await openLog(pageGenesis, olga)
   await page.setSource('home', { logId: home.logId })
-  await page.grant({ subject: 'from:home/writer', role: 'writer' })
+  await page.give({ who: 'from:home/writer', may: ['role:writer'], at: '/' })
 
   // Ann comes in by herself: her Home is open on her device, and the page is told nothing about her
   const annsHome = await openLog(home.genesis, ann), entrance = new LogEntrance({ host: service, logId: page.logId, identity: ann })

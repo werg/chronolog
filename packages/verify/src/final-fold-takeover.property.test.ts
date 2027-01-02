@@ -3,11 +3,9 @@ import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { giveVotes } from '../../peer-session/src/votes.fixture.js'
-import {
-  admitAs, buildLogGenesis, createLogIdentity, deviceSubjectOf, LogSession, PAGE, reconcilePeerSessions, sequencerPolicy, stateRootOf,
-  type DomainLogGenesis, type LogPrincipalIdentity,
-} from '@chronolog/peer-session'
+import { buildLogGenesis, createLogIdentity, deviceSubjectOf, LogSession, reconcilePeerSessions, sequencerPolicy, stateRootOf, type DomainLogGenesis, type LogPrincipalIdentity } from '@chronolog/peer-session'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs, ending, grant } from '../../peer-session/src/authority-page.fixture.js'
 
 // docs/PARALLEL_FOLDS.md "Final facts": the final fold takes over what the live fold's facts came
 // to. Whatever reached a device, in whatever order, and whatever changed since (an older fact, a
@@ -59,7 +57,7 @@ describe('the final fold takes over from the live one', () => {
       const random = mulberry(seed), clock = { t: 1_000_000 }, from = 1_000_010
       const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!
       const { genesis, entries: facts } = buildLogGenesis({
-        creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
+        creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 },
         settings: { '/': { ...(lane === 'settled-sequence' ? { order: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: 2 * SLACK, intervalMs: 0 }) } : {}) } },
         initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
       })
@@ -92,8 +90,7 @@ describe('the final fold takes over from the live one', () => {
         } else if (kind < 0.76) {
           // It judges facts others already show, too
           const subject = deviceSubjectOf(writer.publicKeyHex)
-          const role = (relation: 'grant' | 'revoke_grant') => ({ relation, subject, role: 'writer', target: PAGE }) as const
-          const res = await a.submitAuthority([role(writes ? 'revoke_grant' : 'grant')], { authorTimeMs: Math.max(clock.t - back, from) })
+          const res = await a.submitAuthority(writes ? ending(a.authority!.latest().registers, subject, 'writer') : [grant(subject, 'writer')], { authorTimeMs: Math.max(clock.t - back, from) })
           if (res.ok) { writes = !writes; did.role++ }
         } else if (kind < 0.8 && lane === 'authored-order') {
           const held = a.heldEntries(DOMAIN)!

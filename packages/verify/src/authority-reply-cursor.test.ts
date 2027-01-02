@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, createLog, createLogIdentity, LogService, LogSession, type LogServiceApi } from '@chronolog/peer-session'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, createLog, createLogIdentity, LogService, LogSession, type LogServiceApi } from '@chronolog/peer-session'
 import { handIn } from '../../peer-session/src/entries.fixture.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 describe('authority pages on write replies', () => {
   it('discards the delayed page when both the writer and its reopened copy must keep the newer cursor', async () => {

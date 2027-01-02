@@ -11,7 +11,7 @@
  *    (`ReducerSandbox.runJob`), and fold alike too, with their refusals (invalid input, fuel
  *    exhausted) and an interrupted run (an input the device does not hold).
  * 2. End to end: the same through `LogSession` folds.
- * 3. Branch read ACL: the TypeScript `evaluateBranchRead` / `resolveBranchForPrincipal` and the
+ * 3. Who reads a branch: the TypeScript `mayReadBranch` / `resolveBranch` and the
  *    `chronolog/publications` program's `canRead` / `resolveBranch` queries answer alike, in the
  *    exact invocation shape of a page-log fold.
  * 4. Closed imports: a worker-hosted fold and an in-process fold of the same facts agree on every
@@ -19,16 +19,16 @@
  */
 import { afterAll, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { HostFaultError, perfCounters, utf8 } from '@chronolog/canonical'
+import { HostFaultError, perfCounters, utf8, type PrincipalId } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol/branch-policy'
+import { mayReadBranch, resolveBranch, type BranchReader, type BranchReads, type BranchStateLike } from '@chronolog/protocol/branch-policy'
 import {
   CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE,
   putHostDescriptor, seedStandardModules, type DeriveHost, type DeriveView, type ReducerSandbox,
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
-import { DEFAULT_COST_SCHEDULE, FoldInterruptedError, ProgramRejectedError, residentValue, SharedMap, SovereignFuelMeter, TopicPage, topicView } from '@chronolog/kernel'
+import { DEFAULT_COST_SCHEDULE, FoldInterruptedError, ProgramRejectedError, residentValue, SharedMap, SovereignFuelMeter, TopicPage, topicView, type WhoMay } from '@chronolog/kernel'
 import { computeCasHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
@@ -147,7 +147,7 @@ async function programSetup() {
   const stdin = `cas:sha256-${(await putBlobDag(cas, utf8('process input'), 'public')).hash}`
   const bind = (topic: string, module: string, config?: JsonValue): BindRegister => {
     const b = { topics: [topic], domain: '/', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...(config === undefined ? {} : { config }) }
-    return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
+    return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0, owner: 'acct:ann', made: { key: 'cc'.repeat(32) as PrincipalId, atMs: 0, by: [] } }
   }
   return {
     cas, descriptor, wasiV3, wasiProcess, stdin,
@@ -494,96 +494,64 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
 })
 
 // ---------------------------------------------------------------------------------------------
-// 3. Branch read ACL (in process)
+// 3. Who reads a branch (in process)
 // ---------------------------------------------------------------------------------------------
 
-/** The words of whoever may bind, and of whoever only writes. */
-const BINDS = ['bind', 'read', 'write']
-const WRITES = ['read', 'write']
 const pks = ['aa', 'bb', 'cc', 'dd'].map(b => b.repeat(32))
 const accounts = ['acc-1', 'acc-2', 'acc-3']
-const groups = ['eng', 'Ops', 'design', 'VIP']
 const links = ['lnk-1', 'lnk-2']
 const invites = ['11111111111111111111111111111111', '22222222222222222222222222222222']
 const branchNames = ['main', 'preview', 'alice', 'team', 'hidden-x']
 
-const policyArb: fc.Arbitrary<BranchPolicyLike> = fc.record({
-  kind: fc.constantFrom<'shared' | 'personal'>('shared', 'personal'),
-  owner: fc.option(fc.record({
-    accountId: fc.option(fc.constantFrom(...accounts), { nil: undefined }),
-    key: fc.option(fc.constantFrom(...pks), { nil: undefined }),
-  }), { nil: undefined }),
-  read: fc.record({
-    mode: fc.constantFrom<'all' | 'members' | 'restricted'>('all', 'members', 'restricted'),
-    keys: fc.subarray(pks),
-    accounts: fc.subarray(accounts),
-    links: fc.subarray([...links, ...invites.map(i => `invite:${i}`)]),
-    groups: fc.subarray(groups),
-    hidden: fc.boolean(),
-  }),
-}).map(r => ({
-  kind: r.kind,
-  ...(r.owner === undefined ? {} : { owner: {
-    ...(r.owner.accountId === undefined ? {} : { accountId: r.owner.accountId }),
-    ...(r.owner.key === undefined ? {} : { key: r.owner.key }),
-  } }),
-  read: r.read,
-}))
-
-const memberArb: fc.Arbitrary<BranchAdmissionMemberLike> = fc.record({
-  id: fc.constantFrom(...pks),
-  binds: fc.boolean(),
-  accountId: fc.constantFrom(...accounts),
-  groups: fc.subarray(groups),
-}, { requiredKeys: ['id', 'binds'] })
-
-const principalArb: fc.Arbitrary<BranchReadPrincipal> = fc.record({
+const readerArb: fc.Arbitrary<BranchReader> = fc.record({
   accountId: fc.option(fc.constantFrom(...accounts), { nil: null }),
   keys: fc.subarray(pks),
   linkId: fc.option(fc.constantFrom(...links), { nil: null }),
   inviteIds: fc.subarray(invites),
-  isOwner: fc.boolean(),
-  isAnonymous: fc.boolean(),
 })
 
+/** All that a power can name a reader by. */
+const subjects = [...accounts.map(a => `acct:${a}`), ...pks.map(k => `pid:${k}`), ...links.map(l => `link:${l}`), '@anyone']
 const routeTargets = [...accounts.map(a => `acct:${a}`), ...pks.map(k => `pid:${k}`), ...invites.map(i => `invite:${i}`), ...links.map(l => `link:${l}`)]
 
 const caseArb = fc.record({
-  members: fc.array(memberArb, { minLength: 0, maxLength: 4 }),
+  /** Who was given `read` at which branch. */
+  given: fc.array(fc.record({ who: fc.constantFrom(...subjects), branch: fc.constantFrom(...branchNames) }), { maxLength: 12 }),
   defaultBranch: fc.constantFrom('main', 'preview'),
-  branches: fc.array(fc.tuple(fc.constantFrom(...branchNames), policyArb), { minLength: 1, maxLength: 5 }),
+  branches: fc.subarray(branchNames, { minLength: 1 }),
   routes: fc.array(fc.tuple(fc.constantFrom(...routeTargets), fc.constantFrom(...branchNames, 'nonexistent')), { minLength: 0, maxLength: 6 }),
-  principal: principalArb,
+  reader: readerArb,
   queryBranch: fc.constantFrom(...branchNames, 'missing-branch', 'toString'),
   availableBranches: fc.option(fc.subarray(branchNames), { nil: undefined }),
 })
-
-/** The `$publications` state and the TS view of the same branches and routes. */
-function publicationsState(defaultBranch: string, branches: readonly (readonly [string, BranchPolicyLike])[], routes: readonly (readonly [string, string])[]) {
-  const stored: Record<string, JsonValue> = {}
-  const ts: Record<string, { readonly policy?: BranchPolicyLike }> = {}
-  for (const [name, policy] of branches) {
-    stored[name] = { name, revision: 0, current: null, history: [], policy: policy as unknown as JsonValue }
-    ts[name] = { policy }
-  }
-  const routeMap: Record<string, string> = {}
-  for (const [target, branch] of routes) routeMap[target] = branch
-  const state = { format: 'chronolog-publications/v2', defaultBranch, branches: stored, routes: routeMap } as unknown as JsonValue
-  return { state, ts: { defaultBranch, branches: ts, routes: routeMap } satisfies BranchStateLike }
+interface Given { readonly who: string; readonly branch: string }
+/** As a host answers, which knows all that the log has given. */
+const readsOf = (given: readonly Given[]): BranchReads => (who, branch) => given.some(g => g.who === who && g.branch === branch)
+/** As a program hears it: only about keys, and only about one that it asks for. */
+const rightsOf = (given: readonly Given[]): WhoMay => {
+  const may = mayAll({})
+  return { ...may, can: (who, word, at) => word === 'read' ? given.some(g => g.who === `pid:${who}` && `branch:${g.branch}` === at) : may.can(who, word, at) }
 }
 
-describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answer alike on page logs', () => {
+/** The `$publications` state and the TS view of the same branches and routes. */
+function publicationsState(defaultBranch: string, branches: readonly string[], routes: readonly (readonly [string, string])[]) {
+  const made = Object.fromEntries(branches.map(name => [name, { name, revision: 0, current: null, history: [] }]))
+  const ts: BranchStateLike = { defaultBranch, branches: made, routes: Object.fromEntries(routes) }
+  return { state: ts as unknown as JsonValue, ts }
+}
+
+describe('who reads a branch: TypeScript and chronolog/publications in QuickJS answer alike on page logs', () => {
   /** A query of the publications program in the invocation shape of a page-log fold (`log-programs.ts`). */
   async function publications() {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const imports = await seedStandardModules(cas)
     const sandbox = createInProcessSandbox()
     sandboxes.push(sandbox)
-    return async (state: JsonValue, payload: JsonValue, opts: { words: Record<string, readonly string[]> }) => {
+    return async (state: JsonValue, payload: JsonValue, whoMay: WhoMay) => {
       const res = await sandbox.invoke({
         imports, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:cas': CAS_BUILTIN_ID },
         moduleSpecifier: 'chronolog/publications', exportName: 'signedReleases', method: 'query', logId: LOG_ID,
-        state, payload, topics: {}, topic: 'releases', whoMay: mayAll(opts.words),
+        state, payload, topics: {}, topic: 'releases', whoMay,
         cas, casPartition: 'public', readOnly: true,
         maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 5_000_000,
       })
@@ -592,40 +560,38 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     }
   }
 
-  it('hides prototype-property branch names in both, and never routes to one', async () => {
+  it('knows no branch by the name of a prototype\'s property, and never routes to one', async () => {
     const query = await publications()
-    const { state, ts } = publicationsState('main', [['main', { kind: 'shared', read: { mode: 'all' } }]], [['acct:evil', 'toString']])
-    const admission = branchAdmissionFromMembers([])
+    const { state, ts } = publicationsState('main', ['main'], [['acct:evil', 'toString']])
+    const key = pks[0]!, all: BranchReads = () => true, whoMay = mayAll({ [key]: ['read'] })
     for (const bad of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
-      expect(evaluateBranchRead(ts, bad, {}, admission)).toEqual({ allowed: false, hidden: true })
-      expect(await query(state, { kind: 'canRead', branch: bad, principal: {} }, { words: {} })).toEqual({ allowed: false, hidden: true })
-      expect(await query(state, { branch: bad }, { words: {} })).toMatchObject({ revision: 0, current: null })
+      expect(mayReadBranch(ts, bad, { keys: [key] }, all)).toBe(false)
+      expect(await query(state, { kind: 'canRead', branch: bad, principal: { keys: [key] } }, whoMay)).toEqual({ allowed: false })
+      expect(await query(state, { branch: bad }, whoMay)).toMatchObject({ revision: 0, current: null })
     }
-    // The nearest accepted read: the existing branch is readable to anyone in both
-    expect(evaluateBranchRead(ts, 'main', {}, admission)).toEqual({ allowed: true, hidden: false })
-    expect(await query(state, { kind: 'canRead', branch: 'main', principal: {} }, { words: {} })).toEqual({ allowed: true, hidden: false })
-    const evil = { accountId: 'evil' }
-    expect(resolveBranchForPrincipal(ts, evil, admission).branch).toBe('main')
-    expect(await query(state, { kind: 'resolveBranch', principal: evil }, { words: {} })).toEqual(resolveBranchForPrincipal(ts, evil, admission))
+    // The nearest accepted read: the branch that is there, in both
+    expect(mayReadBranch(ts, 'main', { keys: [key] }, all)).toBe(true)
+    expect(await query(state, { kind: 'canRead', branch: 'main', principal: { keys: [key] } }, whoMay)).toEqual({ allowed: true })
+    const evil = { accountId: 'evil', keys: [key] }
+    expect(resolveBranch(ts, evil, all).branch).toBe('main')
+    expect(await query(state, { kind: 'resolveBranch', principal: evil }, whoMay)).toEqual(resolveBranch(ts, evil, all))
   })
 
-  it('fast-check: canRead and resolveBranch match 1-to-1 across random policies, members, rights and principals', async () => {
+  it('fast-check: canRead and resolveBranch are those of a host that knows somebody by their keys alone, whatever was given to whom', async () => {
     const query = await publications()
+    let [yes, hostAlone] = [0, 0]
     await fc.assert(fc.asyncProperty(caseArb, async scenario => {
-      const byKey = new Map<string, BranchAdmissionMemberLike>()
-      for (const m of scenario.members) byKey.set(m.id, m)
-      const members = [...byKey.values()]
       const { state, ts } = publicationsState(scenario.defaultBranch, scenario.branches, scenario.routes)
-      const words = Object.fromEntries(members.map(m => [m.id, m.binds === true ? BINDS : WRITES]))
-      // What a page-log program knows of them: who may bind (ctx.can), no attested account or group
-      const admission = branchAdmissionFromMembers(members.map(m => ({ id: m.id, binds: m.binds === true })))
-      const principal = scenario.principal as unknown as JsonValue
-      expect(await query(state, { kind: 'canRead', branch: scenario.queryBranch, principal }, { words }))
-        .toEqual(evaluateBranchRead(ts, scenario.queryBranch, scenario.principal, admission))
+      const reads = readsOf(scenario.given), byKey: BranchReads = (who, branch) => who.startsWith('pid:') && reads(who, branch), whoMay = rightsOf(scenario.given)
+      const principal = scenario.reader as unknown as JsonValue, allowed = mayReadBranch(ts, scenario.queryBranch, scenario.reader, byKey)
+      expect(await query(state, { kind: 'canRead', branch: scenario.queryBranch, principal }, whoMay)).toEqual({ allowed })
       expect(await query(state, {
         kind: 'resolveBranch', principal, ...(scenario.availableBranches === undefined ? {} : { availableBranches: scenario.availableBranches }),
-      }, { words })).toEqual(resolveBranchForPrincipal(ts, scenario.principal, admission, scenario.availableBranches))
-    }), { numRuns: 40, seed: 20261130 })
+      }, whoMay)).toEqual(resolveBranch(ts, scenario.reader, byKey, scenario.availableBranches))
+      // A program never says yes where a host would say no
+      if (allowed) { yes++; expect(mayReadBranch(ts, scenario.queryBranch, scenario.reader, reads)).toBe(true) } else if (mayReadBranch(ts, scenario.queryBranch, scenario.reader, reads)) hostAlone++
+    }), { numRuns: 120, seed: 20261130 })
+    expect(Math.min(yes, hostAlone)).toBeGreaterThan(0)
   }, 120_000)
 })
 

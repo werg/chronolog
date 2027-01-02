@@ -441,8 +441,8 @@ describe('who decides derivations: the decide capability', () => {
     const { app, genesis, host, descriptor, programHash } = await setup(context)
 
     // Allow anonymous guests to write commands to the log, WITHOUT decide: a role of read and write only
-    await app.defineRole('poster', { label: 'Can post', caps: ['read', 'write'] })
-    await app.grant({ subject: ANYONE, role: 'poster' })
+    await app.defineWords('poster', ['read', 'write'])
+    await app.give({ who: ANYONE, may: ['role:poster'], at: '/' })
     await app.sync()
 
     const anonId = createLogIdentity()
@@ -504,10 +504,10 @@ describe('who decides derivations: the decide capability', () => {
 
   it('a guest\'s command and their claim of its run go out together', async context => {
     const { app, genesis, host } = await setup(context)
-    await app.defineRole('poster', { label: 'Can post', caps: ['read', 'write'] })
-    for (const topic of ['process', 'publication']) await app.grant({ subject: ANYONE, role: 'poster', target: `topic:${topic}` })
-    await app.defineRole('decider', { label: 'Decides derivations', caps: ['decide'] })
-    await app.grant({ subject: ANYONE, role: 'decider' })
+    await app.defineWords('poster', ['read', 'write'])
+    for (const topic of ['process', 'publication']) await app.give({ who: ANYONE, may: ['role:poster'], at: topic })
+    await app.defineWords('decider', ['decide'])
+    await app.give({ who: ANYONE, may: ['role:decider'], at: '/' })
     await app.sync()
 
     let away = false
@@ -542,8 +542,8 @@ describe('who decides derivations: the decide capability', () => {
   it('a visitor joined under a role with decide attests; once the role loses decide, replicas no longer take its claim, as ingress would not', async context => {
     // The owner claims nothing in so short a time: only the visitor's claims can settle a claims-only replica
     const { app, genesis, host, descriptor } = await setup(context)
-    await app.defineRole('poster-decider', { label: 'Can post and decide', caps: ['decide', 'read', 'write'] })
-    await app.grant({ subject: ANYONE, role: 'poster-decider' })
+    await app.defineWords('poster-decider', ['decide', 'read', 'write'])
+    await app.give({ who: ANYONE, may: ['role:poster-decider'], at: '/' })
     await app.sync()
 
     // The visitor's first write joins the open page, and it attests its own command
@@ -578,7 +578,7 @@ describe('who decides derivations: the decide capability', () => {
     expect(await before.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from visitor' })
 
     // The role loses decide: the claim, held on the log, no longer counts on any replica
-    await app.defineRole('poster-decider', { label: 'Can post', caps: ['read', 'write'] })
+    await app.defineWords('poster-decider', ['read', 'write'])
     await app.sync()
     const after = await claimsReader()
     expect(after.session.interruptedFolds.get('/')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')

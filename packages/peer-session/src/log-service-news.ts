@@ -1,7 +1,8 @@
 import { AuthorityRoots } from './authority-roots.js'
 import { logOf } from './authority-sources.js'
-import type { AuthorityRegisters} from './datalog-authority.js';
-import { AUTHORITY_DOMAIN, createAuthorityEntry } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
+import { createAuthorityEntry } from './authority-fold.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { signersIn, votesDomain } from './entry-log.js'
 import { keysChanged } from './layered-map.js'
 import type { ServiceAuthorityChanges } from './log-service-authority-changes.js'

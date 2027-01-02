@@ -21,9 +21,9 @@ import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
 import type { GenesisSigners } from './authority-signers.js'
-import type { RowId } from '@chronolog/authority'
+import type { Power, RowId } from '@chronolog/authority'
 import type { AuthorityRegisters, BindRegister, AuthorityRejection } from './authority-registers.js'
-import type { AuthorityAssertion, GenesisGrant, JoinAttestation } from './authority-statements.js'
+import type { AuthorityAssertion, JoinAttestation } from './authority-statements.js'
 import type { SignedHostRequest } from './authority-fold.js'
 import type { StateRef } from './domain-tree.js'
 import type { ResultNode } from './log-result-nodes.js'
@@ -172,8 +172,8 @@ export interface DomainLogGenesis {
   readonly createdAtMs: number
   /** The program that says who may do what in the log (a CAS ref: `RIGHTS_REF`). */
   readonly rights: string
-  /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
-  readonly roles: string
+  /** The roles that `/` has at the start (a CAS ref: `STANDARD_WORDS_REF`). */
+  readonly words: string
   /**
    * The interpreter of the log's JavaScript reducers (a CAS ref): the build that the device which made it came with, whose body the log
    * holds like that of any other program (docs/SOVEREIGN_DOMAINS.md §4). It is the entry `quickjs` of the registry until another one replaces it.
@@ -184,16 +184,12 @@ export interface DomainLogGenesis {
    * Each entry seeds a `'builtin'` registry entry at genesis until a `registry_entry` replaces it.
    */
   readonly builtins: Readonly<Record<string, string>>
-  /**
-   * What the page grants from its start, besides the creator's `owner` grant on the page: a
-   * signed-in page grants `@signed-in` a role, an open page `@anyone` (docs/AUTHORITY_MODEL.md §4).
-   */
-  readonly grants: readonly GenesisGrant[]
+  /** The powers it starts with, the creator's first (`AuthorityGenesis.powers`). */
+  readonly powers: readonly Power[]
   /** Whose keys change who signs for the log, and who counts the days (docs/AUTHORITY_MODEL.md §2.11). */
   readonly signers: GenesisSigners
   /** What topics set from the start, by name. Whoever reads the root gets the log's live signals too. */
   readonly settings: LogSettings
-  readonly trustedIssuers: readonly string[]
   readonly creatorAccountId?: string
   readonly maxAttestationSkewMs: number
   /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
@@ -220,13 +216,13 @@ export interface CreateDomainLogOptions {
   readonly settings?: Readonly<Record<string, TopicOptions>>
   /** Initial `'builtin'` registry entries (defaults to `{ sqlite: SQLITE_BUILTIN_REF }`). */
   readonly builtins?: Readonly<Record<string, string>>
+  /** Whole keys of the services that say whose a key is: each gets `vouch` at `/` by a power of the genesis. */
   readonly trustedIssuers?: readonly string[]
   /**
-   * What the page grants from its start, besides the creator's `owner` grant (default: `writer` to
-   * `@signed-in`, every account the trusted issuers attest). An open page grants `@anyone`
-   * (`openGrants`); an invitation-only page grants nothing (`[]`).
+   * The powers it starts with, besides the creator's own, which the builder puts first, and those of `trustedIssuers` (default: `role:writer` for `@unnamed`, every account
+   * that these attest). An open page has one for `@anyone` (`openPowers`), a page by invitation only none (`[]`).
    */
-  readonly grants?: readonly GenesisGrant[]
+  readonly powers?: readonly Power[]
   readonly maxAttestationSkewMs?: number
   /** Most writes per principal per tumbling window of `windowMs` (default `DEFAULT_INGRESS_WINDOW_MS`). */
   readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number }
@@ -236,7 +232,7 @@ export interface CreateDomainLogOptions {
   readonly initialLockboxes?: readonly GroupLockbox[]
   /**
    * Authority assertions the creator states in its first fact, before its group epochs: who reads
-   * each key group (`grant` on `keys:<group>`), say, so no group is ever without its holders.
+   * each key group (a power at `keys <group>`), say, so no group is ever without its holders.
    */
   readonly initialAuthority?: readonly AuthorityAssertion[]
 }

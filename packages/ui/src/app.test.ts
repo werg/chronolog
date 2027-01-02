@@ -2,7 +2,7 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { MessageChannel } from 'node:worker_threads'
-import { admitAs, committeePolicy, createLogIdentity } from '@chronolog/peer-session'
+import { committeePolicy, createLogIdentity } from '@chronolog/peer-session'
 import { MemoryBytesStore } from '@chronolog/peer-session/kernel'
 import { connectLogApplication, createLog, LogApplicationSession, LogService, type LogOwnerPort } from '@chronolog/peer-session/log-service'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -21,6 +21,7 @@ import { serveApp } from './serve.js'
 import { QUICK, translate, type Lean } from './translate.js'
 import { find, labelled, readOf, textsOf, Trial, type Which } from './testing.js'
 import { made as makes, madeText } from './made.fixture.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 const read = (name: string) => madeText(`${name}.program`)
 const LISTS = Object.keys(QUICK).filter(n => n.startsWith('List.') || n.startsWith('Ui.'))

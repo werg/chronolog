@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { authorId, bytesToHex, hexToBytes, KEY_SCHEME, NO_STEP, principalOf, utf8 } from '@chronolog/canonical'
 import { decodeEntry, voteParts } from '@chronolog/kernel'
 import { computeCasHash, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
-import { ANYONE, SIGNED_IN } from '@chronolog/authority'
+import { ANYONE, UNNAMED, type Power } from '@chronolog/authority'
 import { handIn, written } from './entries.fixture.js'
 import { votesDomain } from './entry-log.js'
 import { signVote } from './own-votes.js'
@@ -23,12 +23,12 @@ const opened: LogApplicationSession[] = []
 afterEach(async () => { await Promise.all(opened.splice(0).map(app => app.close())) })
 
 /** A page nobody but its members reads, with people, a circle and helpers on it, and one note. */
-async function page(options: { readonly grants?: readonly { readonly subject: string; readonly role: string; readonly target: string }[]; readonly open?: string; readonly courier?: boolean; readonly ahead?: { ms: number } } = {}) {
+async function page(options: { readonly powers?: readonly Power[]; readonly open?: string; readonly courier?: boolean; readonly ahead?: { ms: number } } = {}) {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => Date.now() + (options.ahead?.ms ?? 0) })
   const key = generateEpochKey()
   const [owner, ben, helper] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(service, {
-    creator: owner, creatorAccountId: 'acct:ada-lovelace', trustedIssuers: [service.identity.publicKeyHex], grants: options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: 'page' }],
+    creator: owner, creatorAccountId: 'acct:ada-lovelace', trustedIssuers: [service.identity.publicKeyHex], powers: options.powers ?? [{ who: UNNAMED, may: ['role:writer'], at: '/' }],
     settings: { [DOMAIN]: { readers: { group: GROUP } }, ...(options.open !== undefined ? { [options.open]: { readers: 'public' as const } } : {}) },
     initialGroups: [groupEpoch(GROUP, key)],
   })
@@ -58,7 +58,7 @@ async function page(options: { readonly grants?: readonly { readonly subject: st
   const module = `cas:sha256-${await a.cas.put(utf8(LIST), [], 'public')}`
   expect((await a.session.bindTopic({ topic: 'salaries', module, initialState: [] })).ok).toBe(true)
   await a.setDisplayName('Ada Lovelace')
-  await a.admitMember({ principalHex: ben.id, role: 'writer', accountId: 'acct:ben-franklin', wrapKeyHex: bytesToHex(ben.wrapPublicKey) })
+  await a.admit({ key: ben.id, gives: [{ may: ['role:writer'] }], as: { account: 'acct:ben-franklin' }, wrapKeyHex: bytesToHex(ben.wrapPublicKey) })
   expect((await (await a.write('salaries', 'add', { text: 'before you came' })).materialized()).outcome).toBe('accepted')
   await a.sync()
   const attest = (device: LogPrincipalIdentity, accountId: string, inviteId?: string) =>
@@ -97,7 +97,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     // Its own log, under the one name it knows
     openLog: host => host.openLog({ genesis: { v: 2, logId } } as never),
     boot: host => host.boot({ logId, reader: req('read', null) }),
-    selfAdmit: host => host.selfAdmit(logId, authority([{ relation: 'open_join' }])),
+    selfAdmit: host => host.selfAdmit(logId, authority([{ relation: 'join' }])),
     storeLockboxes: host => host.storeLockboxes(logId, req('store_lockboxes', { lockboxes: [] })),
     fetchLockbox: host => host.fetchLockbox(logId, req('fetch_lockbox', { group: GROUP, epoch: 'e1'.repeat(32), recipientHex: about })),
     listLockboxes: host => host.listLockboxes(logId, req('list_lockboxes', { recipientHex: about })),
@@ -112,7 +112,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     putCertificates: host => host.putCertificates(logId, domain, [{} as never]),
     takeOffers: host => host.takeOffers(logId, req('take_offers', { domain, listener: who.id })),
     submitEntries: host => host.submitEntries(logId, { domain, items: [note] }),
-    submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'default_role', role: 'reader' }]) }, { domain, ...note }] }),
+    submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/' }]) }, { domain, ...note }] }),
     compareCopies: host => host.compareCopies(logId, { [domain]: { v: 1, ranges: [] } }, reader()),
     entriesNamed: host => host.entriesNamed(logId, domain, ['a'.repeat(64)], reader()),
     genesisOf: host => host.genesisOf(logId, { reader: req('read', null) }),
@@ -133,7 +133,7 @@ const answerOf = async (call: () => unknown): Promise<string> => {
 /** Names and keys the page's rights hold, by which any of them would be found in an answer. */
 async function rightsOf(p: Page, but: readonly string[] = []): Promise<Record<string, string>> {
   const regs = await p.service.authorityRegisters(p.logId)
-  const keys = [...regs.devices.values()].map(hex => [`key ${hex.slice(0, 8)}`, hex.slice(0, 64)] as const)
+  const keys = [...regs.devices.keys()].map(hex => [`key ${hex.slice(0, 8)}`, hex.slice(0, 64)] as const)
   return Object.fromEntries([...keys,
     ['ada', 'ada-lovelace'], ['ben', 'ben-franklin'], ['name', 'Ada Lovelace'], ['helper', 'Grace Hopper'], ['helper key', p.helper.id],
     ...[...regs.groups.keys()].map(group => [`group ${group.slice(0, 16)}`, group] as const), ['topic', 'salaries'], ['seed', p.genesis.seed],
@@ -148,7 +148,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     const benApp = await p.open(p.ben)
     const circle = await benApp.startCircle({ members: [p.owner.id] })
     await p.a.sync()
-    await p.a.createInvite({ role: 'admin', maxUses: 1 })
+    await p.a.createInvite({ gives: [{ may: ['role:admin'], at: '/' }], people: 1 })
     const removed = createLogIdentity(), waiting = createLogIdentity(), stranger = createLogIdentity()
     const gone = new LogEntrance({ host: p.host, logId: p.logId, identity: removed })
     expect((await gone.join(p.attest(removed, 'acct:mallory'), seatSecretsIn(new MemoryBytesStore(), p.logId, removed))).genesis?.logId).toBe(p.logId)
@@ -156,7 +156,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     await p.a.removeDevice(removed.id)
     await p.a.approveNewcomers('unnamed')
     const late = createLogIdentity()
-    await p.a.admitMember({ principalHex: late.id, role: 'reader', accountId: 'acct:late-comer' })
+    await p.a.admit({ key: late.id, gives: [{ may: ['role:reader'] }], as: { account: 'acct:late-comer' } })
     const waits = await new LogEntrance({ host: p.host, logId: p.logId, identity: waiting }).join(p.attest(waiting, 'acct:wendy'), seatSecretsIn(new MemoryBytesStore(), p.logId, waiting))
     expect(waits).toMatchObject({ genesis: null, lockboxes: [] })
     return { ...p, circle, removed, waiting, stranger, late }
@@ -240,11 +240,11 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     for (const lower of [true, false]) {
       let device = createLogIdentity()
       while (device.id < p.ben.id !== lower) device = createLogIdentity()
-      await p.a.admitMember({ principalHex: device.id, role: 'reader', wrapKeyHex: bytesToHex(device.wrapPublicKey) })
+      await p.a.admit({ key: device.id, gives: [{ may: ['role:reader'] }], wrapKeyHex: bytesToHex(device.wrapPublicKey) })
       await member.sync()
       const fresh = new LogSession({ logId: p.logId, genesis: p.genesis, identity: device })
       await reconcilePeerSessions(member.session, fresh, { signal: AbortSignal.timeout(10_000) })
-      expect([...fresh.authority!.latest().registers.devices], String(lower)).toEqual(expect.arrayContaining(known))
+      expect([...fresh.authority!.latest().registers.devices.keys()], String(lower)).toEqual(expect.arrayContaining(known))
       await fresh.close()
     }
   }, 60_000)
@@ -284,7 +284,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     // Whoever reads the page reads its rights
     expect([await has(p.ben), await has(p.late)]).toEqual([all, all])
     const seen = await new LogEntrance({ host: p.host, logId: p.logId, identity: p.stranger }).standing()
-    expect(seen).toMatchObject({ reads: false, waits: false, removed: false, grants: [], epochs: {}, guards: null, recovery: null })
+    expect(seen).toMatchObject({ reads: false, waits: false, removed: false, powers: [], epochs: {}, guards: null, recovery: null })
     expect(tells(textOf(seen), p.circle)).toBe(false)
   }, 60_000)
 
@@ -326,8 +326,8 @@ describe('a private page is joined first and read then, with everybody else gone
   }, 60_000)
 
   it('by an invitation, with and without an account', async () => {
-    const p = await page({ courier: true, grants: [] })
-    const [one, two] = [await p.a.createInvite({ role: 'reader', maxUses: 1 }), await p.a.createInvite({ role: 'writer', maxUses: 1 })]
+    const p = await page({ courier: true, powers: [] })
+    const [one, two] = [await p.a.createInvite({ gives: [{ may: ['role:reader'], at: '/' }], people: 1 }), await p.a.createInvite({ gives: [{ may: ['role:writer'], at: '/' }], people: 1 })]
     await p.a.close()
     await works((await comes(p, () => ({ inviteToken: one.token }))).app, false)
     await works((await comes(p, d => ({ inviteToken: two.token, ...p.attest(d, 'acct:new', two.inviteId) }))).app)
@@ -337,7 +337,7 @@ describe('a private page is joined first and read then, with everybody else gone
 
   it('by an invitation whose keyring has the keys, as a passkey\'s or a recovery code\'s has', async () => {
     const p = await page()
-    const { token } = await p.a.createInvite({ role: 'writer', maxUses: 2 })
+    const { token } = await p.a.createInvite({ gives: [{ may: ['role:writer'], at: '/' }], people: 2 })
     const keyring = code(p, 3)
     await p.a.enrollKeyring(keyring, { scope: 'invite' })
     await p.a.close()
@@ -345,7 +345,7 @@ describe('a private page is joined first and read then, with everybody else gone
   }, 60_000)
 
   it('by a role anybody has', async () => {
-    const p = await page({ courier: true, grants: [{ subject: ANYONE, role: 'writer', target: 'page' }] })
+    const p = await page({ courier: true, powers: [{ who: ANYONE, may: ['role:writer'], at: '/' }] })
     await p.a.close()
     const device = createLogIdentity(), store = new MemoryBytesStore()
     const entered = await new LogEntrance({ host: p.host, logId: p.logId, identity: device }).join({ open: true }, seatSecretsIn(store, p.logId, device))
@@ -355,7 +355,7 @@ describe('a private page is joined first and read then, with everybody else gone
 
   it('by a recovery code where somebody has to approve: it waits, lets itself in, and reads', async () => {
     const p = await page()
-    await p.a.enrollKeyring(code(p, 7), { scope: 'recovery', role: 'owner' })
+    await p.a.enrollKeyring(code(p, 7), { scope: 'recovery', may: ['role:owner'] })
     await p.a.approveNewcomers('unnamed')
     await p.a.approveNewcomers('every')
     await p.a.close()
@@ -422,7 +422,7 @@ describe('a way in asks for nothing the service has just said', () => {
   }
 
   it('hears with its join how it stands, and only of itself', async () => {
-    const p = await page({ grants: [] }), { host, calls } = counted(p), device = createLogIdentity()
+    const p = await page({ powers: [] }), { host, calls } = counted(p), device = createLogIdentity()
     const entered = await new LogEntrance({ host, logId: p.logId, identity: device }).join(p.attest(device, 'acct:new'), seatSecretsIn(new MemoryBytesStore(), p.logId, device))
     expect(entered).toMatchObject({ genesis: null, standing: { reads: false, waits: true, removed: false } })
     const { nowMs: _, removal: __, keys, ...asked } = await p.host.standing(p.logId, signHostRequest({ action: 'standing', to: p.host.address, logId: p.logId, body: {}, issuedAtMs: Date.now(), signer: device }))

@@ -24,7 +24,7 @@ async function page(options: { readonly code?: boolean; readonly passkey?: boole
   const group = 'b2'.repeat(32), key = generateEpochKey()
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: laptop, creatorAccountId: ADA, createdAtMs: now, trustedIssuers: [service.publicKeyHex],
-    grants: [{ subject: `acct:${ADA}`, role: 'owner', target: 'page' }, { subject: 'acct:acct:ben', role: options.ben ?? 'writer', target: 'page' }], signers: { proofs },
+    powers: [{ who: `acct:${ADA}`, may: ['role:owner'], at: '/' }, { who: 'acct:acct:ben', may: [`role:${options.ben ?? 'writer'}`], at: '/' }], signers: { proofs },
     settings: { '/': { ...(options.sealed === true ? { readers: { group } } : {}) } }, ...(options.sealed === true ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
   const all: LogApplicationSession[] = []
@@ -223,7 +223,7 @@ describe('a device that has nothing but a sign-in, where its person set up no ot
 
   it.each([['open', false], ['sealed', true]])('%s: puts the lost laptop out after the days, which can take the page back with one act', async (_, sealed) => {
     const p = await page({ passkey: false, sealed }), laptop = await p.open(p.laptop), central = createLogIdentity()
-    await laptop.enrollKeyring(central, { scope: 'central', role: 'courier' })
+    await laptop.enrollKeyring(central, { scope: 'central', may: ['role:courier'] })
     const service = await p.open(central), phone = await p.signIn()
     for (const app of [service, phone]) await app.sync()
     expect(await phone.confirmDevice(phone.id, { lost: [p.laptop.id] })).toMatchObject({ confirmed: false })

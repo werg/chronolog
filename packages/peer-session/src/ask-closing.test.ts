@@ -9,11 +9,11 @@ import { createInProcessSandbox } from '@chronolog/materializer'
 const QUIET = 500, INTERVAL = 10_000
 
 /** A page whose service alone votes, or with `device` its owner's device alone, at the pace pages have. `run` lets time pass while somebody writes every 200 ms, and gives the dates of the votes on `app`. */
-async function page(grants?: [], device = false) {
+async function page(powers?: [], device = false) {
   const clock = { t: 1_800_000_000_000 }, now = () => clock.t, owner = createLogIdentity(), [one, two, reader] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(service, {
-    creator: owner, createdAtMs: clock.t, ...(grants === undefined ? {} : { grants }), finality: notaryPolicy(device ? owner.id : service.info().voterId, { quietMs: QUIET, intervalMs: INTERVAL }),
+    creator: owner, createdAtMs: clock.t, ...(powers === undefined ? {} : { powers }), finality: notaryPolicy(device ? owner.id : service.info().voterId, { quietMs: QUIET, intervalMs: INTERVAL }),
   })
   for (const [who, role] of [[one, 'writer'], [two, 'writer'], [reader, 'reader']] as const) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: who.publicKeyHex, role })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })

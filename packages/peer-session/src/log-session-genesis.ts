@@ -2,7 +2,7 @@ import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { bytesToHex, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { encodeEntry, GenesisError, type LogEntry } from '@chronolog/kernel'
-import { AuthorityRegisters, domainFinalityAt, type GroupEpochRegister } from './authority-registers.js'
+import { AuthorityRegisters, domainFinalityAt, genesisPowersProblem, type GroupEpochRegister } from './authority-registers.js'
 import type { AuthorityGenesis } from './authority-statements.js'
 import { domainLabel, domainsOf, type Domains } from './domain-records.js'
 import { signerKeys, votedOn, votesRecord } from './entry-log.js'
@@ -93,6 +93,8 @@ export function assertCreatorKey(hex: unknown): void {
 /** Refuse what is not the genesis of the log `logId`, or none a session can work with. */
 export function assertGenesis(genesis: DomainLogGenesis, logId: string): void {
   if (!isGenesisOf(genesis, logId)) throw new GenesisError('it is not this log\'s')
+  const powers = genesisPowersProblem(genesis)
+  if (powers !== null) throw new GenesisError(powers)
   assertForkBaseBeforeGenesis(genesis)
 }
 
@@ -131,12 +133,11 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     creator: genesis.creator,
     ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
     rights: genesis.rights,
-    roles: genesis.roles,
+    words: genesis.words,
     interpreter: genesis.interpreter,
     builtins: genesis.builtins,
-    grants: genesis.grants,
+    powers: genesis.powers,
     signers: genesis.signers,
-    trustedIssuers: genesis.trustedIssuers,
     maxAttestationSkewMs: genesis.maxAttestationSkewMs,
     settings: genesis.settings,
   })

@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { hexToBytes } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { admitAs } from './authority-asked.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, sealGroupLockbox, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { circlesLeftWithoutKeeper, isSealedCell } from './circles.js'
 import { epochNo, newestNo, keyNo } from './log-testing.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** Keeps what it is given and answers with the words it asks for. */
 const ROWS = `

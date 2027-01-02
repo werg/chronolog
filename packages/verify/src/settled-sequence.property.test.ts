@@ -54,7 +54,7 @@ describe('a sequenced domain over a faulty network', () => {
     const owner = createLogIdentity(), sequencer = createLogIdentity(), orderingKey = createLogIdentity(), writers = [createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(service, {
       creator: owner, creatorAccountId: 'acct:owner', createdAtMs: cluster.virtualTimeMs,
-      finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
+      finality: { signers: { holders: ['govern'] }, quietMs: 200, intervalMs: 0 },
       settings: { '/': { order: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: WINDOW, intervalMs: 100 }) } },
     })
     for (const w of [...writers, sequencer]) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })

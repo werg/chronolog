@@ -1,5 +1,5 @@
 /**
- * Layer 3: the page log's capability grammar and request identity.
+ * Layer 3: the page log's words and request identity.
  *
  * 1. One answer for each word. Every member's role (the standard roles: owner, admin, courier, writer,
  *    reader, and a stranger) gives the same answer to every word along each path: the reference table
@@ -94,12 +94,12 @@ const CHAIN = (() => {
   return out
 })()
 
-describe('page-log request identity and capabilities (Layer 3)', () => {
+describe('page-log request identity and words (Layer 3)', () => {
   it('every role answers every word alike on the reference table, the view, ctx.can and chronolog_can', async () => {
     const { session, members } = await pageLog(['admin', 'courier', 'writer', 'reader'])
     const people: [Role | 'stranger', string][] = [...members.map(([role, who]) => [role, who.id] as [Role, string]), ['stranger', createLogIdentity().id]]
-    // One the log declares is asked and answered like the standard words
-    expect(await session.submitAuthority([{ relation: 'capability', name: DECLARED, label: 'Settle disputes', defaultRoles: ['owner', 'courier'] }])).toMatchObject({ ok: true })
+    // One that a role of the log has is asked and answered like the standard words. The owner has all there are
+    expect(await session.submitAuthority([{ relation: 'words', at: '/', name: 'courier', may: [...HOLDS.courier, DECLARED].sort() }])).toMatchObject({ ok: true })
     const holds = (role: Role | 'stranger') => role === 'owner' || role === 'courier' ? [...HOLDS[role], DECLARED] : HOLDS[role]
     const { can, words } = session.authority!.whoMay(Number.MAX_SAFE_INTEGER)
     await fc.assert(fc.asyncProperty(
@@ -110,7 +110,8 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
         const expected = known ? holds(role).includes(isCommand ? 'write' : word) : 'unknown'
         expect(await session.query('probe', { word, who }), `${role} ${word}`).toEqual({ can: expected, sql: expected })
         expect(can(who, word, 'topic:probe'), `${role} ${word}`).toBe(known ? expected : null)
-        expect([...words(who, 'topic:probe')].sort(), role).toEqual([...holds(role)].sort())
+        // (`device` is everybody's for what is theirs)
+        expect([...words(who, 'topic:probe')].filter(w => w !== 'device').sort(), role).toEqual([...holds(role)].sort())
       },
     ), { numRuns: 60 })
   }, 300_000)

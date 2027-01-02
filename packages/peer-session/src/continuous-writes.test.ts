@@ -2,9 +2,8 @@ import { give } from './entries.fixture.js'
 import { expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
-import {
-  admitAs, AUTHORITY_DOMAIN, buildLogGenesis, createLogIdentity, LogSession, notaryPolicy, reconcilePeerSessions, type DomainLogGenesis,
-} from './index.js'
+import { AUTHORITY_DOMAIN, buildLogGenesis, createLogIdentity, LogSession, notaryPolicy, reconcilePeerSessions, type DomainLogGenesis } from './index.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * Finality while writes never pause: a signer seals what its windows have passed, whatever newer

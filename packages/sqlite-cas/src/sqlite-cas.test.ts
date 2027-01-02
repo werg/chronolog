@@ -181,6 +181,7 @@ describe('rights and circles asked from SQL', () => {
       introspection: {
         can: (word, who, at) => { asked.push(['can', word, who, at]); return who === actor },
         inCircle: (circle, who) => { asked.push(['inCircle', circle, who]); return who === other },
+        viaHead: (word, who, at) => { asked.push(['viaHead', word, who, at]); return who === actor ? `pid:${other}` : null },
       },
     })
     const ask = (call: string): readonly [unknown, unknown[][]] => {
@@ -195,6 +196,10 @@ describe('rights and circles asked from SQL', () => {
     expect(ask("chronolog_in_circle('finance')")).toEqual([0, [['inCircle', 'finance', actor]]])
     expect(ask("chronolog_in_circle('finance', NULL)")).toEqual([0, [['inCircle', 'finance', actor]]])
     expect(ask(`chronolog_in_circle('finance', '${other}')`)).toEqual([1, [['inCircle', 'finance', other]]])
+    expect(ask("chronolog_via_head('write')")).toEqual([`pid:${other}`, [['viaHead', 'write', actor, undefined]]])
+    expect(ask("chronolog_via_head('write', NULL, 'crm')")).toEqual([`pid:${other}`, [['viaHead', 'write', actor, 'crm']]])
+    expect(ask(`chronolog_via_head('write', '${other}', NULL)`)).toEqual([null, [['viaHead', 'write', other, undefined]]])
+    for (const call of ['chronolog_via_head(NULL)', "chronolog_via_head('write', 7)", "chronolog_via_head('write', NULL, 7)"]) expect(ask(call)).toEqual([null, []])
     // What is no text names no word, nobody and no place: no, and nothing is asked about the actor or this topic
     for (const call of ['chronolog_can(NULL)', "chronolog_can('bind', 7)", "chronolog_can('bind', NULL, 7)", 'chronolog_in_circle(NULL)', "chronolog_in_circle('finance', 7)"]) {
       expect(ask(call)).toEqual([0, []])

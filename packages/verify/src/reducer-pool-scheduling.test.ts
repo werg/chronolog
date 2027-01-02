@@ -17,7 +17,7 @@
  */
 import { give, given, badlySigned } from '../../peer-session/src/entries.fixture.js'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import '@chronolog/materializer'
 import { createWorkerReducerHost, type ReducerSandbox, type ReducerWorkerEndpoint, type ToWorker, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import type { DeriveScheduling } from '@chronolog/materializer'
@@ -538,7 +538,7 @@ describe('one pool: scheduling', () => {
     const peer = 'e'.repeat(64)
     const programs = new ModulePrograms({ logId: 'f'.repeat(64), cas, sandbox, localAuthor: me })
     const spec = { domain: 'app', topics: ['list'], module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: [0], sinceMs: 0 }) as ModuleProgram
+    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: [0], sinceMs: 0, owner: 'acct:ann', made: { key: 'cc'.repeat(32) as PrincipalId, atMs: 0, by: [] } }) as ModuleProgram
     // `reduce` may answer synchronously (MaybePromise): an async wrapper calls it at once and catches either way
     const fold = (authorHex: string) => (async () => program.reduce(null, 'add', authorHex, {
       label: 'public', meter: { remaining: 1_000 }, beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({}), topicPrograms: () => new Map(), foldHeads: () => undefined,
@@ -587,7 +587,7 @@ const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
-const POLICY = { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { holders: ['govern'] }, quietMs: 1_000, intervalMs: 0 } as const satisfies SettlementPolicy
 const NOTES = 12
 const signed = (vote: Uint8Array): boolean => decodeAnyEntry(vote).seal !== null
 

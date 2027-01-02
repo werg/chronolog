@@ -77,8 +77,8 @@ describe('authority checkpointing', () => {
       now,
     })
     await ownerApp.caughtUp()
-    await ownerApp.admitMember({ principalHex: admin.id, role: 'admin' })
-    await ownerApp.admitMember({ principalHex: reader.id, role: 'reader' })
+    await ownerApp.admit({ key: admin.id, gives: [{ may: ['role:admin'] }] })
+    await ownerApp.admit({ key: reader.id, gives: [{ may: ['role:reader'] }] })
 
     // Simulate 12 authority mutations (display-name updates)
     for (let i = 1; i <= 12; i++) {

@@ -44,7 +44,7 @@ for (const out of ['refuses', 'hangs'] satisfies Out[]) it(`a page begun while t
   const again = await p.open(p.ann, p.store)
   await expect.poll(() => [again.topic('a'), again.topic('b')], SOON).toEqual([['one'], ['secret']])
   await again.write('a', 'add', 'two')
-  await again.admitMember({ principalHex: ben.id, role: 'writer' })
+  await again.admit({ key: ben.id, gives: [{ may: ['role:writer'] }] })
   expect(again.status.hostMissing).toBe(false)
 
   p.one.out = null

@@ -120,7 +120,7 @@ describe('concurrent key delivery (Layer 3)', () => {
       const a = await open(owner, 'a')
       a.session.setGroupKey(GROUP, key)
       await a.sync()
-      await a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:admin' })
+      await a.admit({ key: admin.id, gives: [{ may: ['role:admin'] }], as: { account: 'acct:admin' } })
       const b = await open(admin, 'b')
       await b.sync()
       const devices = { a, b }
@@ -140,7 +140,7 @@ describe('concurrent key delivery (Layer 3)', () => {
             if (act.kind === 'admit') {
               const m = members[act.member]!
               await devices[act.by].sync()
-              await devices[act.by].admitMember({ principalHex: m.id, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
+              await devices[act.by].admit({ key: m.id, gives: [{ may: ['role:reader'] }], wrapKeyHex: bytesToHex(m.wrapPublicKey) })
             } else if (act.kind === 'enroll') {
               if (enroll && act === run.find(x => x.kind === 'enroll')) await a.enrollKeyring(keyring, { scope: 'recovery' })
             } else {

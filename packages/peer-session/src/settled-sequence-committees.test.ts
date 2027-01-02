@@ -10,7 +10,6 @@ import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
 import { journalIn } from './committee-network.fixture.js'
 import { programsRoot } from './authority-roots.js'
-import { admitAs } from './authority-asked.js'
 import { domainLabel, domainsOf, finalityBinding } from './domain-records.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
@@ -27,6 +26,7 @@ import {
 } from './settled-sequence.js'
 import { giveVotes } from './votes.fixture.js'
 import { votedOn } from './entry-log.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * Domains of one log under different orderings and verifiers (docs/SOVEREIGN_DOMAINS.md §2, §3): each
@@ -38,7 +38,7 @@ const LIST: DomainProgram = {
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
 const SLACK = 200
-const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 const TIMING = { windowMs: 60_000, intervalMs: 0, quietMs: 0 } as const
 type Identity = ReturnType<typeof createLogIdentity>
 
@@ -313,7 +313,7 @@ describe('a bft-qc domain in a log session', () => {
     clock.t += 5
     const late = createLogIdentity()
     expect(await owner.submitAuthority(removes ? [{ relation: 'revoke_device', principalHex: other.identity.id }]
-      : change.startsWith('the admission') ? admitAs(late.publicKeyHex, 'writer') : [{ relation: 'grant', subject: `pid:${members[2]!.identity.id}`, role: 'admin', target: 'page' }])).toMatchObject({ ok: true })
+      : change.startsWith('the admission') ? admitAs(late.publicKeyHex, 'writer') : [{ relation: 'power', who: `pid:${members[2]!.identity.id}`, may: ['role:admin'], at: '/' }])).toMatchObject({ ok: true })
     const changedMs = owner.authority!.latestTimeMs, knows = () => members.every(s => (s.finality(AUTHORITY_DOMAIN).finalThroughMs ?? 0) >= changedMs)
     if (!removes) {
       if (change.startsWith('the admission')) author = await open(genesis, late, clock)

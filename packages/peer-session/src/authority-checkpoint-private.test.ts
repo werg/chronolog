@@ -47,7 +47,7 @@ async function privatePage() {
   const device = async (role: 'writer' | 'reader') => {
     const identity = createLogIdentity(), store = new MemoryBytesStore()
     clock.t += 100
-    await first.admitMember({ principalHex: identity.id, role })
+    await first.admit({ key: identity.id, gives: [{ may: [`role:${role}`] }] })
     return async <T>(work: (app: LogApplicationSession) => Promise<T>): Promise<T> => {
       const app = await open(identity, store)
       try {

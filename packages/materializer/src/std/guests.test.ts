@@ -13,36 +13,36 @@ const as = { guest: true }, open = { guests: true }
 
 /** A program that got as far as its tables has let the author in. */
 const letIn = (answer: Promise<ProgramAnswer>) => expect(answer).rejects.toThrow('NO_DATABASE')
-const branches = (write: JsonValue) => ({ defaultBranch: 'main', routes: {}, branches: { main: { name: 'main', revision: 0, current: null, history: [], policy: { kind: 'shared', write, read: { mode: 'all' } } } } })
+const BRANCHES = { defaultBranch: 'main', routes: {}, branches: { main: { name: 'main', revision: 0, current: null, history: [] } } }
+/** The same, where the holder and the guest may `bind` at the branch `main`, and nowhere else. */
+const all = mayAll(may), atMain: WhoMay = { ...all, can: (who, word, at) => word === 'bind' && (who === HOLDER || who === GUEST) ? at === 'branch:main' : all.can(who, word, at) }
 
 describe('who may, where a program lists them itself', () => {
-  it('publications: a branch is for whoever may bind, and for whom its policy lists', async () => {
-    const program = await oneProgram('chronolog/publications', 'signedReleases', may)
-    const rollback = (who: string, write: JsonValue, more = {}) => program.reduce(who, 'rollback', { action: 'rollback', branch: 'main', revision: 1 }, { state: branches(write), ...more })
-    const passed = { ok: false, code: 'publication_not_found' }, listed = { mode: 'restricted', words: [WORD] }
+  it('publications: a branch is for whoever may bind, where the program runs or at the branch', async () => {
+    const program = await oneProgram('chronolog/publications', 'signedReleases', atMain)
+    const rollback = (who: string, more = {}, branch = 'main') => program.reduce(who, 'rollback', { action: 'rollback', branch, revision: 1 }, { state: BRANCHES, ...more })
+    const passed = { ok: false, code: 'publication_not_found' }
     try {
-      expect(await rollback(BINDER, { mode: 'bind' })).toMatchObject(passed)
-      expect(await rollback(WRITER, { mode: 'bind' })).toMatchObject({ ok: false, code: 'AUTHORITY_ASK:bind@branch:main', lacks: { word: 'bind', at: 'branch:main' } })
-      expect(await rollback(HOLDER, listed)).toMatchObject(passed)
-      expect(await rollback(WRITER, listed)).toMatchObject({ ok: false, code: 'branch_write_forbidden' })
-      for (const write of [listed, { mode: 'restricted', keys: [GUEST] }]) {
-        expect(await rollback(GUEST, write, as)).toMatchObject({ ok: false, code: 'guests' })
-        expect(await rollback(GUEST, write, { ...as, config: open })).toMatchObject(passed)
-      }
-      // Who writes a branch may change its label, and nothing else of its policy
-      const configure = (who: string, policy: JsonValue) => program.reduce(who, 'configureBranch', { action: 'configureBranch', branch: 'main', policy }, { state: branches(listed) })
-      expect(await configure(HOLDER, { label: 'Ours' })).toMatchObject({ ok: true })
-      expect(await configure(HOLDER, { write: { mode: 'bind' } })).toMatchObject({ ok: false, code: 'AUTHORITY_ASK:bind@topic:t' })
+      for (const who of [BINDER, HOLDER]) expect(await rollback(who)).toMatchObject(passed)
+      expect(await rollback(WRITER)).toMatchObject({ ok: false, code: 'AUTHORITY_ASK:bind@branch:main', lacks: { word: 'bind', at: 'branch:main' } })
+      expect(await rollback(HOLDER, {}, 'next')).toMatchObject({ ok: false, code: 'AUTHORITY_ASK:bind@branch:next' })
+      expect(await rollback(GUEST, as)).toMatchObject({ ok: false, code: 'guests' })
+      expect(await rollback(GUEST, { ...as, config: open })).toMatchObject(passed)
+      // Who writes a branch may change what it is called, and makes none
+      const configure = (who: string, more: Record<string, JsonValue>, branch = 'main') => program.reduce(who, 'configureBranch', { action: 'configureBranch', branch, ...more }, { state: BRANCHES })
+      expect(await configure(HOLDER, { label: 'Ours' })).toMatchObject({ ok: true, state: { branches: { main: { label: 'Ours' } } } })
+      expect(await configure(HOLDER, { label: 'Ours' }, 'next')).toMatchObject({ ok: false, code: 'AUTHORITY_ASK:bind@topic:t' })
       expect(await configure(WRITER, { label: 'Mine' })).toMatchObject({ ok: false, code: 'AUTHORITY_ASK:bind@topic:t' })
-      // A policy in which something is no word is none
-      for (const write of [{ mode: 'restricted', words: ['administrator'] }, { mode: 'restricted', words: ['circle:x'] }, { mode: 'publishers' }]) {
-        expect(await configure(BINDER, { kind: 'shared', write })).toMatchObject({ ok: false, code: 'invalid_branch_policy' })
+      expect(await configure(BINDER, { label: 'Next' }, 'next')).toMatchObject({ ok: true })
+      // Who writes or reads it is for the log's powers to say, and no setting of it
+      for (const more of [{ policy: { write: { mode: 'bind' } } }, { write: { mode: 'bind' } }, { read: { mode: 'all' } }, { label: 1 }, { description: 'x'.repeat(513) }] as const) {
+        for (const who of [BINDER, HOLDER]) expect(await configure(who, more)).toMatchObject({ ok: false, code: 'invalid_branch_settings' })
       }
     } finally { program.dispose() }
   })
 
-  it('source: a push goes by the policy or the word of its branch', async () => {
-    const program = await oneProgram('chronolog/source', 'sourceRepo', may)
+  it('source: a push goes by who may bind at its branch, or by the word of it', async () => {
+    const program = await oneProgram('chronolog/source', 'sourceRepo', atMain)
     const push = (who: string, ref: string, more = {}) => program.reduce(who, 'push', { action: 'push', ref, newSha: '1'.repeat(40), commits: [] }, more)
     const main = 'refs/heads/main', kept = { protectedBranches: { main: WORD } }
     try {
@@ -54,9 +54,14 @@ describe('who may, where a program lists them itself', () => {
       expect(await push(WRITER, main, { config: kept })).toMatchObject({ ok: false, code: `AUTHORITY_ASK:${WORD}@branch:main` })
       expect(await push(GUEST, main, { ...as, config: kept })).toMatchObject({ ok: false, code: 'branch_protected' })
       await letIn(push(GUEST, main, { ...as, config: { ...kept, ...open } }))
-      const topics = { $publications: branches({ mode: 'restricted', words: [WORD] }) }
+      // `allowPublicPush` takes no word off a branch that the config itself names
+      expect(await push(WRITER, main, { config: { ...kept, allowPublicPush: true } })).toMatchObject({ ok: false, code: `AUTHORITY_ASK:${WORD}@branch:main` })
+      // One that is released is for whoever may bind there
+      const topics = { $publications: BRANCHES }
       await letIn(push(HOLDER, main, { topics }))
-      expect(await push(WRITER, main, { topics })).toMatchObject({ ok: false, code: 'branch_write_forbidden' })
+      await letIn(push(WRITER, 'refs/heads/next', { topics }))
+      expect(await push(WRITER, main, { topics })).toMatchObject({ ok: false, code: 'AUTHORITY_ASK:bind@branch:main', lacks: { word: 'bind', at: 'branch:main' } })
+      await letIn(push(WRITER, main, { topics, config: { allowPublicPush: true } }))
       expect(await push(GUEST, main, { ...as, topics })).toMatchObject({ ok: false, code: 'guests' })
       await letIn(push(GUEST, main, { ...as, topics, config: open }))
       // Releases and the mirror are for whoever may bind, unless the config opens the repository
@@ -146,9 +151,8 @@ it('with `policy.word`, that word and not `bind` is what publications, the relea
   const releases = await oneProgram('chronolog/release-channel', 'releaseChannel', may)
   const source = await oneProgram('chronolog/source', 'sourceRepo', may)
   try {
-    const state = branches({ mode: 'bind' })
-    const make = (who: string) => publications.asked(who, 'configureBranch', { action: 'configureBranch', branch: 'next', policy: {} }, { state, config })
-    const choose = (who: string) => publications.asked(who, 'setDefaultBranch', { action: 'setDefaultBranch', branch: 'main' }, { state, config })
+    const make = (who: string) => publications.asked(who, 'configureBranch', { action: 'configureBranch', branch: 'next' }, { state: BRANCHES, config })
+    const choose = (who: string) => publications.asked(who, 'setDefaultBranch', { action: 'setDefaultBranch', branch: 'main' }, { state: BRANCHES, config })
     for (const act of [make, choose]) {
       expect(await act(BINDER)).toMatchObject(refused)
       expect(await act(HOLDER)).toMatchObject({ ok: true })

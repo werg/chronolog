@@ -9,7 +9,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { APPLY, DEADLINES_PER_COMMAND, PHASES, type Phase, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind, type WhoMay } from '@chronolog/kernel'
 import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerEngine, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
-import { COMMAND_WORD, DEFAULT_RUNTIME_MANIFEST, isWord, validateTopicExports, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
+import { COMMAND_WORD, DEFAULT_RUNTIME_MANIFEST, isWord, PROGRAM_WORD, validateTopicExports, type DeclaredWord, type DeclaredWords, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
 import { contentResourceHashes, parseCasRef, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './authority-registers.js'
 import { bindingProgramHash } from './named-bytes.js'
@@ -25,6 +25,8 @@ export interface ModuleProgram extends DomainProgram {
   readonly binding: BindRegister
   /** Declarative state-tree exports configured on the binding (`config.exports`, docs/STATE_TREE.md §5). */
   readonly exports?: Readonly<Record<string, TopicExportSpec>>
+  /** What its binding has to say of its words (`bind.words`), which leaves them out where there are none. */
+  wordsOf(label: string): DeclaredWords | Promise<DeclaredWords>
   /** Run the module's `query(state, input, ctx)` against a topic state. */
   query(state: unknown, input: unknown, options: ProgramQueryOptions): Promise<unknown>
 }
@@ -34,8 +36,8 @@ export type LogProgram = ModuleProgram | BatchBinding
 
 /**
  * What a program reads beyond its own state. A write (`reduce`, from the fold's context) and a read
- * (`query`) hand the program the same surfaces, so `ctx.query`, `ctx.can` and SQL
- * `chronolog_topic`, `chronolog_topic_query`, `chronolog_can`, `chronolog_topic_last_op` and
+ * (`query`) hand the program the same surfaces, so `ctx.query`, `ctx.can`, `ctx.via` and SQL
+ * `chronolog_topic`, `chronolog_topic_query`, `chronolog_can`, `chronolog_via_head`, `chronolog_topic_last_op` and
  * `chronolog_author_last_op` answer a read as they answer a write.
  */
 export interface ProgramReadContext {
@@ -214,7 +216,7 @@ function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
   }
 }
 
-/** What reading a program's needs may cost (`DomainProgram.needsOf`). A rule of the log like every limit: a program that takes more has no readable needs. No entry pays for it, so it is
+/** What reading a program's needs and words may cost (`DomainProgram.needsOf`, `wordsOf`). A rule of the log like every limit: a program that takes more has none that can be read. No entry pays for it, so it is
  * little: a `describe()` that never ends holds a device up for seconds, once for each program. */
 const DESCRIBE_FUEL = 100_000
 
@@ -242,6 +244,28 @@ function needsIn(said: JsonValue): ReadonlyMap<string, string> {
   // Every command needs `write` as it is
   for (const [name, word] of needs) if (word === 'write') needs.delete(name)
   return needs
+}
+
+/** As many as a binding holds, and how long what people read of each may be. */
+const DECLARED_MAX = 64, DECLARED_LABEL_MAX = 64
+/**
+ * The words that a program declares (`describe().words`): each `<ns>.<name>`, with a label for people and how far it can be lent. What can't be read refuses, as a need
+ * does: whoever misspells `lend` would otherwise have a word that anybody lends on.
+ */
+function wordsIn(said: JsonValue): DeclaredWords {
+  const invalid = (what: string): ProgramRejectedError => new ProgramRejectedError('COMMAND_WORDS_INVALID', what)
+  const words = said !== null && typeof said === 'object' && !Array.isArray(said) ? (said as Record<string, JsonValue>)['words'] ?? {} : {}
+  if (typeof words !== 'object' || Array.isArray(words)) throw invalid('words')
+  const entries = Object.entries(words as Record<string, JsonValue>)
+  if (entries.length > DECLARED_MAX) throw invalid('words')
+  return Object.fromEntries(entries.map(([word, says]): [string, DeclaredWord] => {
+    if (!PROGRAM_WORD.test(word) || says === null || typeof says !== 'object' || Array.isArray(says)) throw invalid(word)
+    const { label, lend, ...more } = says as Record<string, JsonValue>
+    if (Object.keys(more).length > 0) throw invalid(word)
+    if (label !== undefined && (typeof label !== 'string' || label.length === 0 || label.length > DECLARED_LABEL_MAX)) throw invalid(word)
+    if (lend !== undefined && lend !== 'never' && lend !== 'once') throw invalid(word)
+    return [word, { ...(label === undefined ? {} : { label }), ...(lend === undefined ? {} : { lend }) }]
+  }))
 }
 
 /** What starting a binding's program depends on: every call of it passes the same, so a start serves them all. */
@@ -315,10 +339,11 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   let run = options.runs === undefined ? binding : options.runs(binding)
   // One host per binding: its answers serve every fold of it (re-runs, later parts, candidates)
   let derive: DeriveHost | undefined, ready = false, opening: Promise<void> | null = null
+  const unsealed = async (): Promise<void> => { run ??= await options.opens!(binding) }
   /** What a run needs besides its state. Asked for by the first one: a page that shows a topic without running it loads nothing for that. */
   const opened = () => opening ??= (async () => {
-    run ??= await options.opens!(binding)
-    derive = await options.deriveHost?.(run)
+    await unsealed()
+    derive = await options.deriveHost?.(run!)
     ready = true
   })().finally(() => { opening = null })
   // One invocation shape for writes and reads: only the method, its input and `tx` differ
@@ -340,26 +365,38 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     }
   }
 
-  type Needs = ReadonlyMap<string, string> | ProgramRejectedError
-  let needs: Needs | undefined, reading: Promise<Needs> | null = null
+  /** What a program says of itself: the word that each command needs, and the words that it declares. */
+  interface Described { readonly needs: ReadonlyMap<string, string>; readonly words: DeclaredWords }
+  let says: Described | ProgramRejectedError | undefined, reading: Promise<Described | ProgramRejectedError> | null = null
   /**
-   * What the program says its commands need, or why that can't be read. It rests on the program alone: it is told of no topic, log, entry or right, and
+   * What the program says of its commands and words, or why that can't be read. It rests on the program alone: it is told of no topic, log, entry or right, and
    * content it reads has to be its own, so every device comes to the same. What this device lacks throws, and is asked for again.
    */
-  const readNeeds = async (label: string): Promise<Needs> => {
-    if (!ready) await opened()
+  const readSays = async (label: string): Promise<Described | ProgramRejectedError> => {
+    // What runs processes isn't loaded for this: nothing is derived here
+    await unsealed()
     const res = await options.sandbox.invoke({
       ...bindingStart(run!, label, options), ...interpreterOf(run!),
-      ...(derive === undefined ? {} : { derive: NOTHING_DERIVED }),
+      ...(options.deriveHost === undefined || bindingDerivations(run!) === null ? {} : { derive: NOTHING_DERIVED }),
       ...(run!.config === undefined ? {} : { config: run!.config as JsonValue }),
       method: 'describe', logId: null, state: null, payload: null, topics: {}, readOnly: true, contentReads: { declared: [] }, maxFuel: DESCRIBE_FUEL,
     })
     // It may refuse under any code it likes: what fails on this device alone is thrown
-    if (!res.ok) return res.code === 'vm:missing_method:describe' ? new Map<string, string>() : new ProgramRejectedError(res.code, res.detail)
-    try { return needsIn(res.value) } catch (error) {
+    if (!res.ok) return res.code === 'vm:missing_method:describe' ? { needs: new Map<string, string>(), words: {} } : new ProgramRejectedError(res.code, res.detail)
+    try { return { needs: needsIn(res.value), words: wordsIn(res.value) } } catch (error) {
       if (error instanceof ProgramRejectedError) return error
       throw error
     }
+  }
+  /** `of` what it says, at once where that was read before. What can't be read refuses whoever asks. */
+  const said = <T>(label: string, of: (all: Described) => T): T | Promise<T> => {
+    const told = (all: Described | ProgramRejectedError): T => {
+      if (all instanceof ProgramRejectedError) throw all
+      return of(all)
+    }
+    if (says !== undefined) return told(says)
+    reading ??= readSays(label).then(all => says = all).finally(() => { reading = null })
+    return reading.then(told)
   }
 
   const instances = (binding.config as { instanceCommands?: unknown } | null)?.instanceCommands
@@ -390,17 +427,12 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     wellFormed: true,
     ...(Number.isSafeInteger(results) && (results as number) >= 0 && (results as number) <= RESULTS_MAX ? { results: results as number } : {}),
     binding,
-    needsOf(command, input, label) {
-      const of = (all: Needs): readonly string[] => {
-        if (all instanceof ProgramRejectedError) throw all
-        // An entry names its command up to three times, and which of them a program goes by is its own affair
-        const said = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
-        return [...new Set([command, said?.command, said?.action].flatMap(name => (typeof name === 'string' ? all.get(name) : undefined) ?? []))]
-      }
-      if (needs !== undefined) return of(needs)
-      reading ??= readNeeds(label).then(all => needs = all).finally(() => { reading = null })
-      return reading.then(of)
-    },
+    needsOf: (command, input, label) => said(label, ({ needs }) => {
+      // An entry names its command up to three times, and which of them a program goes by is its own affair
+      const named = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
+      return [...new Set([command, named?.command, named?.action].flatMap(name => (typeof name === 'string' ? needs.get(name) : undefined) ?? []))]
+    }),
+    wordsOf: label => said(label, ({ words }) => words),
     async reduce(state, command, input, ctx) {
       // Programs find their command in the input too: there as well, only the fold hands on what another topic sent
       const asked = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
@@ -447,12 +479,14 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           // The entry's commands and this one's place among them
           updates: ctx.updates.map(u => ({ topic: u.topic, input: u.input instanceof Uint8Array ? bytesToHex(u.input) : (u.input ?? null) as JsonValue })),
           updateIndex: ctx.updateIndex,
-          // A guest (writing under a grant to `@signed-in` or `@anyone`) holds no role: programs tell it apart from members
+          // A guest writes by a power for `@signed-in`, `@anyone` or its key, and is no member: programs tell them apart
           ...(ctx.guest !== undefined ? { guest: { account: ctx.guest.account, ...(ctx.guest.displayName !== undefined ? { displayName: ctx.guest.displayName } : {}) } } : {}),
           // The account the author signed in as, member or guest: one person's devices share it
           ...(ctx.account !== undefined ? { account: ctx.account } : {}),
           // What the log knows of the author beside that: an agent's account, and more than a sign-in to say whose the key is
           ...(ctx.agent === true ? { agent: true } : {}),
+          // Who answers for that agent
+          ...(ctx.answers !== undefined ? { answers: ctx.answers } : {}),
           ...(ctx.confirmed === true ? { confirmed: true } : {}),
           // Present where the log lets something of this topic change only with an approval: whether this entry has one
           ...(ctx.approved !== undefined ? { approved: ctx.approved } : {}),
@@ -606,6 +640,11 @@ export class ModulePrograms {
       this.#programs.set(key, program)
     }
     return program
+  }
+
+  /** A program that is only asked what it says of itself: the one that is there, or one that isn't kept. One kept from here would run later under a binding that nobody has made yet. */
+  describing(binding: BindRegister): LogProgram {
+    return this.get(binding.programHash, binding.domain) ?? createModuleProgram(binding, this.options)
   }
 
   /** Every program created so far for `domain`'s bindings. */

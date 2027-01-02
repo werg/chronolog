@@ -5,9 +5,7 @@ import { amount as whereAmount, bytesToHex, encodeCanonicalCbor, hexToBytes, KEY
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { judgeMessage } from '../../materializer/src/batch-messages.js'
 import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set, signed } from '../../materializer/src/batch-program.test-support.js'
-import {
-  admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, sequencerPolicy, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
-} from '@chronolog/peer-session'
+import { batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, sequencerPolicy, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef } from '@chronolog/peer-session'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
@@ -20,6 +18,7 @@ import type { AuthoredEntry } from '../../peer-session/src/authority-fold.js'
 import { ruleStatement } from '../../peer-session/src/log-session-rules.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 const DOMAIN = '/', AUTHORITY = 'authority', SLACK = 200, TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1'
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
@@ -73,7 +72,7 @@ class Shelf extends MemoryBytesStore {
 async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?: MemoryBytesStore, bind = true, orderer?: LogPrincipalIdentity) {
   const clock = { t: 1_000_000 }
   const { genesis, entries: facts } = buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 },
     settings: { [DOMAIN]: { ...rootOf(sealed), ...(orderer === undefined ? {} : { order: sequencerPolicy(orderer.publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }) } }, ...groupsOf(sealed),
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...[reader, other].flatMap(r => admitAs(r.publicKeyHex, 'reader'))],
   })
@@ -657,7 +656,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   it('takes over all topics of a template at once, or none, and those that come later are there too', async () => {
     const clock = { t: 1_000_000 }, crowd = Array.from({ length: 200 }, (_, i) => `p${i}`), own = config({ split: 2n ** 63n + 60n })
     const { genesis, entries: facts } = buildLogGenesis({
-      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 },
       settings: { [DOMAIN]: rootOf(sealed) }, ...groupsOf(sealed), initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(other.publicKeyHex, 'reader')],
     })
     const open = (identity: LogPrincipalIdentity) => giveKeys(new LogSession({ logId: genesis.logId, genesis, identity, modules: { cas, sandbox }, now: () => clock.t }))

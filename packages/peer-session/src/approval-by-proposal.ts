@@ -1,4 +1,4 @@
-import { accountSubject, agreesOf, decidingOf, ENTERS, fewest, type Enough, type RuleRow } from '@chronolog/authority'
+import { accountSubject, agreesOf, decidingOf, ENTERS, fewest, type Enough, type Made, type RuleRow } from '@chronolog/authority'
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
 import { standOf } from './authority-counts.js'
 import { authorityStateOf, rulesAsked, type AuthorityState } from './authority-rights.js'
@@ -6,7 +6,7 @@ import { isUse } from './authority-rows.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { speaksFor, votersOf } from './authority-voters.js'
 import { entersNamed } from './authority-asked.js'
-import { oldestFirst, type ProposalRegister } from './authority-registers.js'
+import { admissionKey, oldestFirst, type ProposalRegister } from './authority-registers.js'
 
 /** What a device waiting for approval needs, where it takes the agreement of those whom a rule names (`approvalByProposal`). */
 export interface ApprovalByProposal {
@@ -43,17 +43,18 @@ export function approvalByProposal(state: AuthorityState, keyOrId: string, viewe
     const threshold = fewest(decidingOf(enough, regs.signers.need ?? 1), people)
     return { endorsements: yes, threshold, missing: Math.max(0, threshold - yes) }
   }
-  const pending = oldestFirst(regs.proposals, p => p.proposedAtMs).find(([, p]) => p.assertions.some(a => a.relation === 'approve_join' && principalOf(a.principalHex) === principalHex))
+  const pending = oldestFirst(regs.proposals, p => p.proposedAtMs).find(([, p]) => p.assertions.some(a => a.relation === 'answer_join' && a.yes && a.key === principalHex))
   // Somebody else is told only what still lacks and what they have a say in
   const hears: Hears = (rule, lacks) => viewer === undefined || viewer === principalHex ||
     (lacks?.missing !== 0 && agreesOf(rule).some(enough => speaksFor(state, rule, enough, viewer, pending?.[1].assertions ?? [], regs.timeMs) !== null))
   // Once it is in, its person counts by each rule that means them, or it has what the keys that they lost had
   const comes = (): Comes => {
     if (request.accountId === undefined) return { state, as: request.signIn!.lost.map(deviceSubjectOf) }
-    const then = regs.clone()
-    then.devices.add(principalHex)
+    const then = regs.clone(), person = accountSubject(request.accountId), made: Made = { key: principalHex, atMs: regs.timeMs, by: [] }
+    then.devices.set(principalHex, { made })
     then.accounts.set(principalHex, request.accountId)
-    return { state: authorityStateOf(state.genesis, then), as: [accountSubject(request.accountId)] }
+    then.admissions.set(admissionKey(person, '/'), { made })
+    return { state: authorityStateOf(state.genesis, then), as: [person] }
   }
   const needs = pending === undefined ? [...regs.rules.values()].flatMap(rule => asked(state, rule, comes, lacks, hears)) : ballots(state, pending[1], lacks, hears)
   if (needs.length === 0) return null

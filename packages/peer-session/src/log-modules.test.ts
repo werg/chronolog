@@ -8,6 +8,7 @@ import { deviceSubjectOf } from './authority-values.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { ending } from './authority-page.fixture.js'
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, store = new MemoryBytesStore()) {
   const cas = new ContentAddressedStore({ store })
@@ -138,19 +139,22 @@ describe('topics bound on-log to pinned modules', () => {
     expect(r.session.getEngine().getTopicState('board')).toHaveLength(1)
   }, 120_000)
 
-  it('answers ctx.can for a capability the log declares, from the write that follows the grant to the one after its loss', async () => {
+  it('answers ctx.can for a word that the program declares, from the write that follows the power to the one after its end', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), arbiter = createLogIdentity()
     const genesis = await createLog(host, { creator: owner })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: arbiter.id, role: 'writer' })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
-    const source = `export default {
-      reduce(state, tx, ctx) { return { ok: true, state: [...state, ctx.can('escrow.arbiter', { who: tx.payload.who })] } },
-      query(state, input, ctx) { return input.ask ? ctx.can(input.ask, { who: input.who }) : state },
-    };`
-    const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
-    expect((await a.session.bindTopic({ topic: 'deals', module, initialState: [] })).ok).toBe(true)
+    const bind = async (declares: string) => {
+      const source = `export default {
+        reduce(state, tx, ctx) { return { ok: true, state: [...state, ctx.can('escrow.arbiter', { who: tx.payload.who })] } },
+        query(state, input, ctx) { return input.ask ? ctx.can(input.ask, { who: input.who }) : state },${declares}
+      };`
+      const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
+      expect((await a.session.bindTopic({ topic: 'deals', module, initialState: [] })).ok).toBe(true)
+    }
+    await bind('')
     const act = async (...assertions: Parameters<typeof a.session.submitAuthority>[0]) => { expect(await a.session.submitAuthority(assertions)).toEqual(expect.objectContaining({ ok: true })) }
     const judge = (who: string = arbiter.id) => a.session.authorCommand({ topic: 'deals', command: 'judge', input: { who } })
     const ask = (name: string) => a.session.query('deals', { ask: name, who: arbiter.id })
@@ -159,17 +163,18 @@ describe('topics bound on-log to pinned modules', () => {
     expect((await judge()).provisionalOutcome).toMatchObject({ status: 'rejected', reason: expect.stringContaining('capability:unknown') as string })
     await expect(ask('escrow.arbiter')).rejects.toThrow(/capability:unknown/u)
 
-    // Whoever is to give a capability holds it, so the declaration puts it in the owner's role too
-    await act({ relation: 'role', name: 'arbiter', label: 'Arbiter', caps: ['read'] })
-    await act({ relation: 'capability', name: 'escrow.arbiter', label: 'Settle disputes', defaultRoles: ['arbiter', 'owner'] })
+    // The binding says which words its program declares. The owner has every one of them, and gives this one
+    await bind(" describe() { return { words: { 'escrow.arbiter': { label: 'Settle disputes' } } } }")
+    expect(a.session.authority!.latest().registers.bindings.get('deals')?.words).toEqual({ 'escrow.arbiter': { label: 'Settle disputes' } })
+    await act({ relation: 'words', at: '/', name: 'arbiter', may: ['escrow.arbiter', 'read'] })
     expect(await ask('escrow.arbiter')).toBe(false)
     await expect(ask('escrow.arbitre')).rejects.toThrow(/capability:unknown.*escrow\.arbitre/u)
     await judge()
     await judge(owner.id)
-    await act({ relation: 'grant', subject: deviceSubjectOf(arbiter.publicKeyHex), role: 'arbiter', target: 'page' })
+    await act({ relation: 'power', who: deviceSubjectOf(arbiter.publicKeyHex), may: ['role:arbiter'], at: '/' })
     expect(await ask('escrow.arbiter')).toBe(true)
     await judge()
-    await act({ relation: 'revoke_grant', subject: deviceSubjectOf(arbiter.publicKeyHex), role: 'arbiter', target: 'page' })
+    await act(...ending(a.session.authority!.latest().registers, deviceSubjectOf(arbiter.publicKeyHex), 'arbiter'))
     await judge()
     await a.session.syncWithHost()
     expect(a.session.getEngine().getTopicState('deals')).toEqual([false, true, true, false])

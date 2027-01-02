@@ -1,7 +1,7 @@
 import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { MessageChannel } from 'node:worker_threads'
-import { admitAs, committeePolicy, createLogIdentity } from '@chronolog/peer-session'
+import { committeePolicy, createLogIdentity } from '@chronolog/peer-session'
 import { MemoryBytesStore } from '@chronolog/peer-session/kernel'
 import { connectLogApplication, createLog, LogApplicationSession, LogService, type LogOwnerPort } from '@chronolog/peer-session/log-service'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -15,6 +15,7 @@ import { madeText } from './made.fixture.js'
 import { outcomeWords, receipt, SentHere, type Outcome, type SentPage, type Standing } from './sent.js'
 import { serveApp } from './serve.js'
 import { find, labelled, readOf, type Which } from './testing.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 let lean: AppModule, reducer: string
 beforeAll(async () => {

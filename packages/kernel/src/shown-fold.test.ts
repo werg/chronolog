@@ -104,7 +104,7 @@ describe('what an entry shows of another log', () => {
   })
 
   it('says nothing of the log: whom the domain goes by is for the authority, whoever asks and whatever comes with it', async () => {
-    const e = engine(), says = [{ relation: 'source', value: { name: 'shop', rule: 2 } }]
+    const e = engine(), says = [{ relation: 'source', at: '/', value: { name: 'shop', rule: 2 } }]
     const out = await e.fold(rows([rule(), does('a', 'x', [show(1, true)]), fact({ commands: [], says }), fact({ commands: [{ topic: 'a', command: 'x', input: {} }], says }), fact({ commands: [], says: [{ relation: 'grant', value: 5 }] })]))
     expect(said(out)).toEqual(['accepted', 'ENTRY_SAYS', 'ENTRY_SAYS', 'ENTRY_SAYS'])
     expect(e.getTopicState('source/shop')).toEqual({ rule: 1, roots: [hex(1)], ended: false })

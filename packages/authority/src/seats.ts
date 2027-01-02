@@ -3,9 +3,9 @@
  * short proof: another log, a page, Postgres. It has no other part of Chronolog behind it.
  *
  *     seats             a list of 64-byte records, one for each person and each key that has no account
- *     audience/<name>   { caps, target, anyone?: until, cohorts: { number: until }, bits: { number: bit }, lost, left }
+ *     audience/<name>   { may, at, anyone?: until, cohorts: { number: until }, agents: [number], bits: { number: bit }, lost, left }
  *
- * A cohort is a group, a kind of sign-in, or "granted directly" for one audience, and has a number.
+ * A cohort is a group, a kind of sign-in, or everybody who was given the same, and has a number. What is lent makes no cohort, so nothing here tells of it.
  * The kernel works out which cohorts lead to a right (climbing, cuts, nested groups, ends), so a
  * reader compares numbers and climbs nothing. Times in rows are whole minutes since 1970 in 32 bits,
  * an end rounded down and a beginning up; `lost` is a place, the author time in ms of an authority fact.
@@ -20,14 +20,15 @@ export const SEATS = 'seats'
 export const AUDIENCE = 'audience'
 /** Cohorts that a record without a name has room for. One with a higher number gets a bit when an audience asks for it without a name. */
 export const COHORT_BITS = 64
-/** Audiences an owner may declare beside those of the page's roles. */
+/** Audiences a log may declare beside those of its roles. */
 export const MAX_AUDIENCES = 64
 /** Devices and cohorts of one person, together. */
 export const MAX_SLOTS = 1024
-/** The cohorts every page has: whoever has an account, accounts of agents, and accounts that the page does not name (`UNNAMED`). */
+/** The cohorts every log has: whoever has an account, agents, whoever was given nothing by name at `/` (`UNNAMED`), and whoever was let in there (`ALL_JOINED`). */
 export const ACCOUNT_COHORT = 0
 export const AGENT_COHORT = 1
 export const UNNAMED_COHORT = 2
+export const JOINED_COHORT = 3
 
 /** What stands in the slot of a device that is in the log on a sign-in's word alone, by its key's id. */
 export const onSignIn = (device: Uint8Array): Uint8Array => sha256Sync(concatBytes(ON_SIGN_IN, device))
@@ -81,13 +82,19 @@ export function encodeUnnamed(seat: UnnamedSeat): Uint8Array {
 
 /** One question others may ask of a log, as its row answers it. */
 export interface AudienceRow {
-  /** Who is in one of the cohorts holds all of these on `target`. */
-  readonly caps: readonly string[]
-  readonly target: string
+  /** Who is in one of the cohorts was given all of these words there. */
+  readonly may: readonly string[]
+  /** The place where the audience's name stands. */
+  readonly at: string
   /** Until when any key at all holds the right (minutes); not there where only cohorts do. */
   readonly anyone?: number
   /** Until when each cohort holds it, by number (minutes, `NO_END`). */
   readonly cohorts: Readonly<Record<string, number>>
+  /**
+   * Those of them that agents alone are in, ascending. No person is in one of these, and no agent in another one that stands here. So whoever counts people asks about the others: a proof
+   * without a name is for all the cohorts of its mask at once, thus one cohort for each question, and a mask of forbidden ones isn't needed for it.
+   */
+  readonly agents: readonly number[]
   /** The cohorts' bits in the records without a name; not there for one that nobody has asked for that way yet. */
   readonly bits: Readonly<Record<string, number>>
   /** The place of the last act by which anybody lost this right (`passStands`). */
@@ -128,13 +135,14 @@ export function parseAudience(value: unknown): AudienceRow {
   const row = value as { [K in keyof AudienceRow]?: unknown } | null
   const bad = (what: string): never => { throw new Error(`AUDIENCE_ROW: ${what}`) }
   if (row === null || typeof row !== 'object' || Array.isArray(row)) return bad('no row')
-  const { caps, target, cohorts, bits, lost, left } = row
-  if (Object.keys(row).filter(k => k !== 'anyone').sort().join() !== 'bits,caps,cohorts,left,lost,target') return bad('other fields than a row has')
-  if (!Array.isArray(caps) || caps.length === 0 || !caps.every(c => typeof c === 'string') || typeof target !== 'string') return bad('caps or target')
+  const { may, at, cohorts, agents, bits, lost, left } = row
+  if (Object.keys(row).filter(k => k !== 'anyone').sort().join() !== 'agents,at,bits,cohorts,left,lost,may') return bad('other fields than a row has')
+  if (!Array.isArray(may) || may.length === 0 || !may.every(w => typeof w === 'string') || typeof at !== 'string') return bad('may or at')
   if ('anyone' in row && !isNumber(row.anyone)) return bad('anyone')
   if (!Number.isSafeInteger(lost) || (lost as number) < 0) return bad('lost')
   if (readLeft(left) === null) return bad('left')
   if (!isNumbers(cohorts, NO_END)) return bad('cohorts')
+  if (!Array.isArray(agents) || !(agents as unknown[]).every((n, i, all) => isNumber(n) && String(n) in cohorts && (i === 0 || (all[i - 1] as number) < n))) return bad('agents')
   if (!isNumbers(bits, COHORT_BITS * MAX_SLOTS) || Object.keys(bits).some(n => !(n in cohorts)) || new Set(Object.values(bits)).size !== Object.keys(bits).length) return bad('bits')
   return row as AudienceRow
 }

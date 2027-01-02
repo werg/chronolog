@@ -2,26 +2,25 @@
  * What a device may do while only a sign-in says whose it is (docs/AUTHORITY_MODEL.md §2.15): it reads and writes as its person,
  * and the rest waits until a key of that person, or somebody who may let people in, has said yes to it.
  */
-import { CONFIRMED_CAPABILITIES, PAGE } from '@chronolog/authority'
-import { capsOf } from './authority-rights.js'
-import { bytesToHex } from '@chronolog/canonical'
+import { CONFIRMED_CAPABILITIES, PAGE, GUEST } from '@chronolog/authority'
 import { describe, expect, it } from 'vitest'
-import { expectReplay, grant, HOUR, member, MIN, page, pid, revoke, type Page } from './authority-page.fixture.js'
+import { admitKeyringAs, agent, agentOf, expectReplay, given, grant, HOUR, inviteOf, loan, member, MIN, page, pid, rekey, revoke, type Page, type Told, powerWords } from './authority-page.fixture.js'
 import { genesisSigners } from './authority-signers.js'
 import { letIn } from './signer-steps.js'
 import { approvedFirst, ruleStatement } from './log-session-rules.js'
-import { admitKeyringAs, capable, signsAs } from './authority-asked.js'
-import { inviteIdOf, signInviteRedeem } from './authority-credentials.js'
+import { capable, signsAs } from './authority-asked.js'
+import { signInviteRedeem } from './authority-credentials.js'
 import type { AuthorityAssertion } from './authority-statements.js'
+import { AuthorityRegisters } from './authority-registers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
-
 const key = createLogIdentity
-const caps = (p: Page, who: LogPrincipalIdentity, target = PAGE): readonly string[] => capsOf(p.state(), pid(who), target, p.now())
-const admit = (who: LogPrincipalIdentity, accountId?: string): AuthorityAssertion => ({ relation: 'admit', principalHex: who.id, ...(accountId === undefined ? {} : { accountId }) })
+const caps = (p: Page, who: LogPrincipalIdentity, target = PAGE): readonly string[] => powerWords(p.state(), pid(who), target, p.now())
+const admit = (who: LogPrincipalIdentity, accountId?: string): AuthorityAssertion => ({ relation: 'admit', key: who.id, at: '/', ...(accountId === undefined ? {} : { as: { account: accountId } }) })
 const code = (res: ReturnType<Page['submit']>): string => (res.ok ? 'ok' : res.code)
 const link = (p: Page, by: LogPrincipalIdentity, role: string) => {
-  const secret = key(), inviteId = inviteIdOf(secret.publicKeyHex)
-  p.ok(by, [{ relation: 'invite', publicKeyHex: secret.publicKeyHex, role, maxUses: 5, expiresAtMs: 1e15 }])
+  const secret = key()
+  p.ok(by, [{ relation: 'invite', publicKeyHex: secret.publicKeyHex, people: 5, until: 1e15, gives: [{ who: GUEST, may: [`role:${role}`], at: '/' }] }])
+  const inviteId = inviteOf(p.regs(), secret.publicKeyHex)
   return { inviteId, redeem: (who: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'redeem', inviteId, signatureHex: signInviteRedeem(secret.signingSeed, { logId: p.genesis.logId, inviteId, deviceHex: who.publicKeyHex }) }) }
 }
 
@@ -33,7 +32,7 @@ describe('a device that only signed in', () => {
     for (const what of [admit(guest), grant(pid(guest), 'reader'), { relation: 'revoke_device', principalHex: p.owner.id }, ruleStatement(approvedFirst('every')), ruleStatement({ at: '/', may: ['govern'], ways: [] }), grant('acct:owner', 'reader')] as AuthorityAssertion[]) {
       expect([what.relation, code(p.submit(phone, [what]))]).toEqual([what.relation, 'AUTHORITY_UNCONFIRMED'])
     }
-    expect(signsAs(p.genesis, p.regs(), phone.id, ['owner', 'admin'], PAGE)).toBe(false)
+    expect(signsAs(p.genesis, p.regs(), phone.id, [], PAGE)).toBe(false)
     // Its word on itself is nobody's
     expect(code(p.submit(phone, [admit(phone, 'owner')]))).toBe('AUTHORITY_UNCONFIRMED')
     p.ok(p.owner, [admit(phone, 'owner')])
@@ -42,10 +41,21 @@ describe('a device that only signed in', () => {
     expectReplay(p)
   })
 
+  it('makes no device of its person before that either, which each confirmed key of theirs does by nobody\'s leave', () => {
+    const p = page(), [laptop, phone, tablet] = [key(), key(), key()], makes = (who: LogPrincipalIdentity) => capable(p.genesis, p.regs(), who.id, 'device')
+    p.ok(p.owner, [grant('acct:ann', 'reader')])
+    p.join(laptop, 'ann')
+    p.ok(p.owner, [admit(laptop, 'ann')])
+    p.join(phone, 'ann')
+    expect([makes(laptop), makes(phone), makes(p.owner)]).toEqual([true, false, true])
+    expect(code(p.submit(phone, [admit(tablet, 'ann')]))).toBe('AUTHORITY_UNCONFIRMED')
+    p.ok(laptop, [admit(tablet, 'ann')])
+    expect(makes(tablet)).toBe(true)
+  })
+
   it('has the rights that the page itself defines', () => {
     const p = page(), phone = key()
-    p.ok(p.owner, [{ relation: 'role', name: 'billing', label: 'Pays', caps: ['read', 'moderate'] }])
-    p.ok(p.owner, [{ relation: 'capability', name: 'shop.pay', label: 'Pay', defaultRoles: ['billing', 'owner'] }])
+    p.ok(p.owner, [{ relation: 'words', at: '/', name: 'billing', may: ['moderate', 'read', 'shop.pay'] }])
     p.ok(p.owner, [grant('acct:ann', 'billing')])
     p.join(phone, 'ann')
     expect(caps(p, phone)).toEqual(['read', 'shop.pay'])
@@ -53,7 +63,7 @@ describe('a device that only signed in', () => {
 
   it('is confirmed by a key of its person, whatever their role, and by nobody else of that role', () => {
     const p = page(), [laptop, phone, tablet, bens, passkey, central] = [key(), key(), key(), key(), key(), key()]
-    p.ok(p.owner, [{ relation: 'role', name: 'librarian', label: 'Binds', caps: ['read', 'write', 'bind'] }]); p.ok(p.owner, [grant('acct:ann', 'librarian'), grant('acct:ben', 'librarian')])
+    p.ok(p.owner, [{ relation: 'words', at: '/', name: 'librarian', may: ['bind', 'read', 'write'] }]); p.ok(p.owner, [grant('acct:ann', 'librarian'), grant('acct:ben', 'librarian')])
     for (const [who, account] of [[laptop, 'ann'], [phone, 'ann'], [tablet, 'ann'], [bens, 'ben']] as const) p.join(who, account)
     p.ok(p.owner, [admit(laptop, 'ann')])
     p.ok(p.owner, [admit(bens, 'ben')])
@@ -76,7 +86,7 @@ describe('a device that only signed in', () => {
     expect(caps(p, home)).toEqual(['admit', 'courier', 'decide', 'introduce', 'read', 'write'])
     p.ok(home, [admit(phone, 'owner')])
     expect(caps(p, phone)).toEqual(['decide', 'introduce', 'read', 'write'])
-    for (const what of [{ relation: 'revoke_device', principalHex: p.owner.id }, grant(pid(other), 'owner'), grant(pid(other), 'admin')] as AuthorityAssertion[]) expect(code(p.submit(home, [what]))).not.toBe('ok')
+    for (const what of [{ relation: 'revoke_device', principalHex: p.owner.id }, grant(pid(other), 'owner'), grant(pid(other), 'admin'), loan('grp:team', ['govern'])] as AuthorityAssertion[]) expect(code(p.submit(home, [what]))).not.toBe('ok')
     // Another keyring of which it says that no host has it: that is its word, too
     p.ok(home, admitKeyringAs(other.publicKeyHex, 'reader', 'recovery', false))
     expect(p.regs().keyringOwners.get(other.id)?.hostHeld).toBeUndefined()
@@ -109,7 +119,7 @@ describe('nobody has to confirm', () => {
   })
 
   it('the first device of whom a page was made for, and only while nobody ever governed it', () => {
-    const p = page({ grants: [{ subject: 'acct:ann', role: 'owner', target: PAGE }, { subject: 'acct:ben', role: 'owner', target: PAGE }] })
+    const p = page({ powers: [{ who: 'acct:ann', may: ['role:owner'], at: '/' }, { who: 'acct:ben', may: ['role:owner'], at: '/' }] })
     const governs = capable(p.genesis, p.regs(), p.owner.id, 'govern'), [first, next, bens] = [key(), key(), key()]
     p.join(first, 'ann')
     // Where whoever made it governs it, they confirm her
@@ -125,19 +135,20 @@ describe('a service that lies', () => {
     let n = seed * 2_654_435_761 >>> 0
     const next = (below: number): number => { n = Math.imul(n ^ n >>> 15, 2_246_822_519) + 0x9e3779b9 >>> 0; return (n >>> 7) % below }, pick = <T>(of: readonly T[]): T => of[next(of.length)]!
     const p = page(), [ann, ben, home, central] = [key(), key(), key(), key()], accounts = ['owner', 'ann', 'ben', 'nobody'], roles = ['owner', 'admin', 'courier', 'writer', 'reader', 'librarian']
-    p.ok(p.owner, [{ relation: 'role', name: 'librarian', label: 'Binds', caps: ['read', 'write', 'bind'] }]); p.ok(p.owner, [grant('acct:ann', 'admin'), grant('acct:ben', 'librarian')])
+    p.ok(p.owner, [{ relation: 'words', at: '/', name: 'librarian', may: ['bind', 'read', 'write'] }]); p.ok(p.owner, [grant('acct:ann', 'admin'), grant('acct:ben', 'librarian')])
     p.join(ann, 'ann'); p.join(ben, 'ben')
     p.ok(p.owner, [admit(ann, 'ann')]); p.ok(p.owner, [admit(ben, 'ben')])
     p.ok(p.owner, [...admitKeyringAs(home.publicKeyHex, 'owner', 'home')]); p.ok(p.owner, [...admitKeyringAs(central.publicKeyHex, 'courier', 'central')])
     const readers = link(p, p.owner, 'reader'), theirs = [key(), key(), key(), key()], own = [home, central, ...theirs], people = [p.owner, ann, ben]
-    const said = (): AuthorityAssertion => {
+    const said = (): Told => {
       const who = pick([...own, ...people]), subject = pick([pid(who), ...accounts.map(a => `acct:${a}`), 'grp:team', 'keyring:home', 'keyring:recovery'])
-      return pick<() => AuthorityAssertion>([
+      return pick<() => Told>([
         () => admit(who, pick([undefined, ...accounts])), () => admitKeyringAs(who.publicKeyHex, null, pick(['home', 'recovery', 'passkey']), pick([false, undefined] as const))[0]!,
         () => grant(subject, pick(roles)), () => revoke(subject, pick(roles)), () => member('grp:team', pick([pid(who), 'acct:owner', 'acct:ann'])),
-        () => ({ relation: 'approve_join', principalHex: who.id, ...(next(2) === 0 ? { role: pick(roles) } : {}) }), () => ({ relation: 'revoke_device', principalHex: who.id }),
-        () => ruleStatement(approvedFirst(pick(['unnamed', 'every'] as const))), () => ({ relation: 'end', id: pick([...p.regs().rules.keys(), '0'.repeat(64)]) }), () => ({ relation: 'open_join' }),
-        () => ({ relation: 'role', name: pick(roles), label: 'x', caps: ['admit', 'govern', 'read', 'write'] }), () => ({ relation: 'accept', job: 'job-1', keyHex: who.publicKeyHex, signatureHex: bytesToHex(new Uint8Array(3309)) }),
+        () => ({ relation: 'answer_join', key: who.id, yes: true, ...(next(2) === 0 ? { gives: [{ who: GUEST, may: [`role:${pick(roles)}`], at: '/' }] } : {}) }), () => ({ relation: 'revoke_device', principalHex: who.id }),
+        () => ruleStatement(approvedFirst(pick(['unnamed', 'every'] as const))), () => ({ relation: 'end', id: pick([...p.regs().rules.keys(), ...p.regs().powers.keys(), '0'.repeat(64)]) }), () => ({ relation: 'join' }),
+        () => ({ relation: 'words', at: '/', name: pick(roles), may: ['admit', 'govern', 'read', 'write'] }), () => agent(agentOf(who), pick([null, ...accounts])), () => rekey(agentOf(pick(theirs)), pick(accounts), pick([null, ...theirs])),
+        () => loan(subject, pick([['*'], ['admit', 'govern'], ['device'], ['read', 'write']])),
       ])()
     }
     let taken = 0
@@ -236,7 +247,7 @@ describe('an owner whose last device is gone, with neither passkey nor code', ()
     expect(code(p.submit(next, [revoke('acct:owner', 'owner')]))).toBe('AUTHORITY_OLDER_KEY')
     expect(code(ask(p, p.owner, [{ by: [service.id], waitMs: DAYS }], start))).toBe('ok')
     expect([caps(p, p.owner), caps(p, next), p.regs().revoked.has(p.owner.id), p.regs().revoked.has(next.id), p.regs().takeovers.size]).toEqual([had, [], false, true, 0])
-    expect(p.regs().grants.has('acct:thief\u0000owner\u0000page')).toBe(false)
+    expect(given(p.regs(), 'acct:thief')).toEqual([])
     expectReplay(p)
   })
 
@@ -274,6 +285,21 @@ describe('an owner whose last device is gone, with neither passkey nor code', ()
     expectReplay(p)
   })
 
+  it('is noted the same by who has the rows in the order in which they came and by who read them back from a store', () => {
+    let since = 0
+    const names = ['a', 'b', 'c', 'd', 'e', 'f'], { p, service, next } = lost(p => { since = p.now() + 1; p.ok(p.owner, names.map(name => grant(`acct:${name}`, 'reader'))) })
+    ask(p, next)
+    expect(code(over(p, service))).toBe('ok')
+    const record = p.regs().toRecord(), ends: AuthorityAssertion[] = [{ relation: 'end', madeBy: p.owner.id, since }]
+    const noted = [record, { ...record, powers: new Map([...record.powers].reverse()) }].map(rows => {
+      const there = p.fork(AuthorityRegisters.fromRecord(rows))
+      expect(code(there.submit(next, ends))).toBe('ok')
+      return [...there.regs().takeovers.values()][0]!.powers.ended.map(({ who, id }) => [who, id])
+    })
+    expect(noted[0]!.map(([who]) => who).sort()).toEqual(names.map(name => `acct:${name}`))
+    expect(noted[1]).toEqual(noted[0])
+  })
+
   it('is taken back by an older device, however late, whatever the other one did in between', () => {
     const [ben, thief, friend, fake] = [key(), key(), key(), key()]
     const { p, service, next } = lost(p => { p.ok(p.owner, [grant('acct:ben', 'admin')]); p.ok(p.owner, [admit(ben, 'ben')]) })
@@ -282,9 +308,9 @@ describe('an owner whose last device is gone, with neither passkey nor code', ()
     expect(code(over(p, ben))).toBe('ok')
     // Nothing takes anything from who was there before
     for (const what of [
-      { relation: 'revoke_device', principalHex: ben.id }, { relation: 'remove_person', accountId: 'ben' }, revoke('acct:ben', 'admin'), revoke('acct:owner', 'owner'),
-      { relation: 'ban', subject: 'acct:ben', banned: true }, { relation: 'role', name: 'admin', label: 'x', caps: ['read'] }, admit(ben, 'somebody'),
-    ] as AuthorityAssertion[]) expect([what, code(p.submit(next, [what]))]).not.toEqual([what, 'ok'])
+      { relation: 'revoke_device', principalHex: ben.id }, { relation: 'remove_person', at: '/', who: { account: 'ben' } }, revoke('acct:ben', 'admin'), revoke('acct:owner', 'owner'),
+      { relation: 'ban', subject: 'acct:ben', banned: true }, { relation: 'words', at: '/', name: 'admin', may: ['read'] }, admit(ben, 'somebody'),
+    ] as Told[]) expect([what, code(p.submit(next, [what]))]).not.toEqual([what, 'ok'])
     // All else it may do, and nothing of that helps
     p.ok(next, [admit(friend, 'owner')])
     p.ok(friend, [grant('acct:thief', 'owner')])
@@ -297,7 +323,7 @@ describe('an owner whose last device is gone, with neither passkey nor code', ()
     const before = caps(p, ben)
     expect(code(back(p, ben))).toBe('ok')
     for (const who of [next, friend, thief, fake]) expect([who.id, caps(p, who)]).toEqual([who.id, []])
-    expect([caps(p, ben), p.regs().takeovers.size, p.regs().grants.has('acct:thief\u0000owner\u0000page')]).toEqual([before, 0, false])
+    expect([caps(p, ben), p.regs().takeovers.size, given(p.regs(), 'acct:thief')]).toEqual([before, 0, []])
     p.ok(p.owner, [grant('acct:cem', 'admin')])
     const again = key()
     p.join(again, 'thief')

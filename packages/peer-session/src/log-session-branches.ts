@@ -1,6 +1,6 @@
 import { stateRootOf } from './domain-tree.js'
 import { SessionError, unknownTopic } from './operation-error.js'
-import { exactNames, needsBindingSync, syncBinding } from './binding-sync.js'
+import { exactNames, needsBindingSync, NOT_SAID, syncBinding } from './binding-sync.js'
 import { domainLabel, settingsOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
@@ -216,7 +216,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     const binding: BindRegister = {
       topics: [topic], domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
       ...(p.config !== undefined ? { config: p.config } : {}),
-      interpreter, interpreterRef, programHash: bindingProgramHash({ ...p, interpreterRef }), revision: 0, boundMs: [0], sinceMs: 0,
+      interpreter, interpreterRef, programHash: bindingProgramHash({ ...p, interpreterRef }), revision: 0, boundMs: [0], sinceMs: 0, ...(bound === undefined ? NOT_SAID : { owner: bound.owner, made: bound.made }),
     }
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)
@@ -794,7 +794,8 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
       ...(account !== undefined ? { creatorAccountId: account } : {}),
       // The child settles, orders and seals as its parent started (the same signers, window and quorum), and has its domains
       settings: settingsOptionsOf({ ...parent.settings, ...laterSettings(session) }),
-      grants: parent.grants,
+      // The parent's first power is its founder's: this device founds the copy, and has one of its own. Whose word counts for who somebody is, the host of the copy says
+      powers: parent.powers.slice(1).filter(({ may }) => may.join() !== 'vouch'),
       origin: {
         parentLogId: session.logId,
         ...(await session.familyRootIfCopy()),

@@ -1,21 +1,28 @@
-import { askedRight, mayBy, mayWithout, type AskingRight } from './asked-right.js'
+import { askedRight, isInWith, mayBy, mayWithout, type AskingRight } from './asked-right.js'
 import { personOf, workerOf } from './authority-members.js'
-import type { AudienceQuestion } from './authority-seats.js'
-import { admitAs, admitKeyringAs, pageRoleOf } from './authority-asked.js'
+import type { AudienceRegister } from './authority-seats.js'
+import { AGENT_ACCOUNT, isAgentAccount, pageRoleOf } from './authority-asked.js'
 import { deviceSubjectOf, validDisplayName } from './authority-values.js'
+import { lettingIn, powerSaid, sorted, type Gift } from './authority-lets-in.js'
 import {
-  displayNameKey, type GrantRegister, type GroupMemberRegister, type InviteRegister, type JoinRequest, type KeyringOwner, type RemovedKeyring,
-  type ReturnRegister, type WorksFor,
+  displayNameKey, type AgentRegister, type AuthorityRegisters, type GroupMemberRegister, type InviteRegister, type KeyringOwner, type RemovedKeyring, type ReturnRegister,
 } from './authority-registers.js'
-import type { AuthorityAssertion } from './authority-statements.js'
+import type { AdmittedAs, AuthorityAssertion } from './authority-statements.js'
+import { madeSince } from './judge-powers.js'
 import type { LogAuthorityWriter } from './log-application-authority.js'
 import type { LogDevices } from './log-application-devices.js'
 import type { LogGroupKeys } from './log-application-group-keys.js'
 import type { LogKeyDelivery } from './log-application-key-delivery.js'
+import type { Approver } from './log-approver.js'
+import { wordsKnown } from './authority-rights.js'
+import { withApproval } from './log-session-changes.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import type { DomainLogGenesis, LogPrincipalIdentity, LogSession } from './log-session.js'
-import { ANYONE, PAGE, fromOf, type RoleDefinition } from '@chronolog/authority'
+import {
+  accountSubject, isAtOrBelow, MAX_LOANS, NEVER, PAGE, fromOf, placeOfNamed, rowIdOf, type EndRow, type Made, type May, type Place, type Power, type PowerRow, type RowId, type Who,
+} from '@chronolog/authority'
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
+import { PROGRAM_WORD } from '@chronolog/protocol'
 
 /** Somebody by their seat in a log this one goes by: what this one calls that log, and the seat's number there. */
 export type SeatOfPerson = readonly [source: string, seat: number]
@@ -27,8 +34,8 @@ export interface LogMember {
   readonly accountId?: string
   /** A keyring's scope (`enrollKeyring`): what it is kept for. A keyring has no `accountId`. */
   readonly keyringScope?: string
-  /** Whom it works for, where it is a key with a limit or a job's (`admitLimited`, `jobs`). A key with a limit has no `accountId`. */
-  readonly worksFor?: WorksFor
+  /** Who answers for it, where it is an agent's key (null: nobody does now) or one that a loan of `device` made. The latter has no `accountId`. */
+  readonly worksFor?: Pick<AgentRegister, 'person' | 'page'>
   /** Whose a keyring is, from which device and when; without `accountId` it is nobody's (`KeyringOwner`). */
   readonly keyringOwner?: KeyringOwner
   /** Its account rests on the sign-in service's word alone: nobody approved it. */
@@ -49,10 +56,26 @@ export interface LogMember {
   readonly displayName?: string
 }
 
-/** Somebody as the authority names them: a key or its id, in hex, becomes `pid:<id>`. */
-export function subjectOf(subject: string): string {
-  return /^(?:[0-9a-f]{2}){32,}$/u.test(subject) ? deviceSubjectOf(subject) : subject
+/** Somebody as the authority names them: a key or its id, in hex, becomes `pid:<id>`, and an agent's account `acct:<agent>`. */
+export function subjectOf(subject: string): Who {
+  return /^(?:[0-9a-f]{2}){32,}$/u.test(subject) ? deviceSubjectOf(subject) : AGENT_ACCOUNT.test(subject) ? accountSubject(subject) : subject
 }
+
+/** What `LogApplicationSession.give` takes. `instead`: the power in whose place this stands, whose loans go on under it. */
+export type GivenPower = Omit<Power, 'from' | 'tied'> & { readonly instead?: RowId }
+/** What `LogApplicationSession.lend` takes. Left out, `from` is `me`, `may` is all there is, and `at` the whole page. */
+export interface LentPower extends Partial<Omit<Power, 'who' | 'endsWithPerson'>> { readonly to: Who; readonly instead?: RowId }
+/** A power that was written. */
+export interface LogGiven {
+  /** What `end`, `instead` and a loan's `from` take. */
+  readonly id: RowId
+  /** What may not be meant: words that no program here declares, or a loan that gives nothing more than another one does already. */
+  readonly warnings: readonly string[]
+}
+/** Who signs along with a change of the rights where a rule is met `together` (`LogApplicationSession.decided`). */
+interface Signed { readonly approved?: Approver }
+/** What `end` leaves standing that was made by what ended: programs, and what topics set. It is undone by binding or setting something else. */
+export type LeftStanding = { readonly topics: readonly string[]; readonly made: Made } | { readonly settings: string; readonly made: Made }
 
 /** What `LogRights` works with. */
 export interface LogRightsParts {
@@ -65,7 +88,7 @@ export interface LogRightsParts {
   readonly groups: Pick<LogGroupKeys, 'rotateStale_'>
 }
 
-/** Who is on the page and what they may: members, grants, roles, groups, bans and invitations. */
+/** Who is on the page and what they may: members, powers, roles, groups, bans and invitations (docs/POWERS.md). */
 export class LogRights {
   readonly #parts: LogRightsParts
   readonly #session: LogSession
@@ -99,9 +122,9 @@ export class LogRights {
     return this.#session.needOf(topic, command)
   }
 
-  /** Whether somebody is in: they have any word on the whole page. */
+  /** Whether somebody is in: they have any word on the whole page besides `device`, which everybody with an account has for themselves. */
   isMember(principalHex: string = this.#parts.identity.id): boolean {
-    return this.rights({ who: principalHex }).length > 0
+    return isInWith(this.rights({ who: principalHex }))
   }
 
   /** The log's members as this device folded its authority. */
@@ -125,13 +148,13 @@ export class LogRights {
         role: pageRoleOf(this.authorityGenesis_, at.registers, principalHex),
         ...(accountId !== undefined ? { accountId } : {}),
         ...(keyringScope !== undefined ? { keyringScope } : {}),
-        ...(worksFor !== undefined ? { worksFor } : {}),
+        ...(worksFor !== undefined ? { worksFor: { person: worksFor.person, ...(worksFor.page === undefined ? {} : { page: worksFor.page }) } } : {}),
         ...(at.registers.keyringOwners.has(principalHex) ? { keyringOwner: at.registers.keyringOwners.get(principalHex)! } : {}),
         ...(at.registers.settledJoins.get(principalHex) === false ? { attested: true as const } : {}),
         ...(at.registers.returned.has(principalHex) ? { returned: at.registers.returned.get(principalHex)! } : {}),
         ...(from !== undefined ? { seats: [...from.values()] } : {}),
         ...(places.has(deviceSubjectOf(principalHex)) ? { replaces: places.get(deviceSubjectOf(principalHex))! } : {}),
-        ...(/^agent:./u.test(at.registers.accountOf(principalHex) ?? '') ? { agent: true as const } : {}),
+        ...(accountId !== undefined && isAgentAccount(at.registers, accountId) ? { agent: true as const } : {}),
         capabilities: words(principalHex, PAGE),
         wrapKey: at.registers.wrapKeys.has(principalHex),
         ...(displayName !== undefined ? { displayName } : {}),
@@ -164,107 +187,124 @@ export class LogRights {
     await this.#parts.authority.say_([{ relation: 'display_name', displayName }])
   }
 
-  /** The role approving a waiting device grants unless the approver names one: its invite's, else the page's default (null: none). */
-  requestedRole_(request: JoinRequest): string | null {
-    // A key with a limit comes in with that
-    return request.limit !== undefined || request.signIn !== undefined ? null : request.role ?? this.defaultRole
-  }
-
   get authorityGenesis_(): ReturnType<typeof authorityGenesisOf> {
     return authorityGenesisOf(this.#parts.genesis)
   }
 
-  /** Every grant on the page as this device folded its authority: subject, role, target and until. */
-  grants(): readonly GrantRegister[] {
-    return [...(this.#session.authority?.latest().registers.grants.values() ?? [])]
+  /**
+   * Say something of the rights and hand on what keys it gives. Where it may take some from somebody (`less`), the key groups that they read rotate first.
+   * `id`: of the row that the first statement makes.
+   */
+  async #say(says: readonly AuthorityAssertion[], { less = false, approved }: Signed & { readonly less?: boolean } = {}): Promise<{ readonly id: RowId }> {
+    const { factId } = await this.#parts.authority.say_(says, withApproval(approved === undefined ? {} : { approved }))
+    if (less) await this.#parts.groups.rotateStale_()
+    await this.#parts.delivery.handOnKeys_()
+    return { id: rowIdOf(factId, 0) }
+  }
+
+  /** The powers in this log (docs/POWERS.md §2): all, or those that name `who` (a key, `acct:<id>`, a group), those that reach `at`, or those made `by` a power or a key, or lent from it. */
+  powers({ who, at, by }: { readonly who?: Who; readonly at?: Place; readonly by?: RowId | PrincipalId } = {}): readonly PowerRow[] {
+    const all = [...this.#session.authority?.latest().registers.powers.values() ?? []], whom = who === undefined ? undefined : subjectOf(who)
+    return all.filter(p => (whom === undefined || p.who === whom) && (at === undefined || isAtOrBelow(at, p.at)) && (by === undefined || p.from === by || p.made.key === by || p.made.by.includes(by)))
   }
 
   /**
-   * Grant `role` on `target` (the page by default; `keys:`, `branch:`, `topic:`) to
-   * `subject`: a key (`pid:<id>`, or the key or its id in hex), `acct:<id>`, a group (`grp:`), the keyrings
-   * of a scope (`keyring:<scope>`, `enrollKeyring`), `@anyone`, `@signed-in` or an attested
-   * organization group (`org:<kind>:<id>`). Needs `admit` on the target
-   * and every capability of the role there; `untilMs` lapses it at that authority time. A grant that
-   * narrows who reads a key group rotates its key.
+   * Let somebody do something at a place and below it: `who` is a key (`pid:<id>`, or the key or its id in hex), `acct:<id>`, an agent, a group (`grp:`, `org:<kind>:<id>`, `from:<source>/<audience>`),
+   * the keyrings of a scope (`keyring:<scope>`), `@anyone` or `@signed-in`. `may`: words, `role:<name>`, or `*`. Needs `admit` there and each of them, by a power that was
+   * given and not lent. Somebody who is named comes in by it. Where a rule asks others, `decided` asks them.
+   *
+   *     await app.give({ who: 'acct:ann', may: ['role:writer'], at: 'games/7' })
    */
-  async grant(params: { readonly subject: string; readonly role: string; readonly target?: string; readonly untilMs?: number }): Promise<void> {
-    await this.#parts.authority.say_([{ relation: 'grant', subject: subjectOf(params.subject), role: params.role, target: params.target ?? PAGE, ...(params.untilMs !== undefined ? { untilMs: params.untilMs } : {}) }])
-    await this.#parts.delivery.handOnKeys_()
+  async give({ instead, ...power }: GivenPower, options: Signed = {}): Promise<LogGiven> {
+    return this.#write({ ...powerSaid(power), who: subjectOf(power.who) }, instead, options)
   }
 
-  /** Revoke a grant (needs what granting it needs); key groups it let read rotate. */
-  async revokeGrant(params: { readonly subject: string; readonly role: string; readonly target?: string }): Promise<void> {
-    await this.#parts.authority.say_([{ relation: 'revoke_grant', subject: subjectOf(params.subject), role: params.role, target: params.target ?? PAGE }])
-    await this.#parts.groups.rotateStale_()
-    await this.#parts.delivery.handOnKeys_()
+  /**
+   * Lend somebody what one may do oneself: it ends or shrinks with that. `from` `me`: whatever one has there, now and later. Or the id of one power. They may lend it on, unless `lends`
+   * says how often. All else is as with `give`, but words are named one by one or all (`*`), and no roles.
+   */
+  async lend({ to, from = 'me', may = ['*'], at = '/', instead, ...rest }: LentPower, options: Signed = {}): Promise<LogGiven> {
+    return this.#write(powerSaid({ ...rest, who: subjectOf(to), may, at, from }), instead, options)
   }
 
-  /** The page's roles: the standard five as the page holds them now, and any it defined. */
-  roles(): readonly RoleDefinition[] {
-    return [...(this.#session.authority?.latest().registers.roleDefs.values() ?? [])]
+  /** Let an agent, a device or a person do all that one may do oneself at a place, now and later, and lend it on. It is `lend` and nothing else: that takes what is to be left out. */
+  delegate(agent: Who, { at = '/', ...options }: Signed & { readonly at?: Place } = {}): Promise<LogGiven> { return this.lend({ to: agent, from: 'me', may: ['*'], at }, options) }
+
+  async #write(power: Power, instead: RowId | undefined, options: Signed): Promise<LogGiven> {
+    const regs = this.#session.authority?.latest().registers, warnings = regs === undefined ? [] : this.#warnings(regs, power, instead)
+    return { ...await this.#say([{ relation: 'power', ...(instead === undefined ? {} : { instead }), ...power }], { ...options, less: instead !== undefined }), warnings }
   }
 
-  /** Define or change a role (`caps` its capabilities; needs `govern` and each of them), or delete an unused one (`null`). */
-  async defineRole(name: string, def: { readonly label: string; readonly caps: readonly string[] } | null): Promise<void> {
-    await this.#parts.authority.say_([{ relation: 'role', name, ...(def === null ? { label: '', caps: null } : { label: def.label, caps: [...def.caps] }) }])
+  #warnings(regs: AuthorityRegisters, power: Power, instead: RowId | undefined): readonly string[] {
+    const known = wordsKnown(regs), unknown = power.may.filter(word => PROGRAM_WORD.test(word) && !known.has(word)), me = this.#parts.identity.id, account = regs.accounts.get(me)
+    // A loan with a limit changes nothing beside one without it
+    const mine = (p: PowerRow): boolean => p.lender === deviceSubjectOf(me) || (account !== undefined && p.lender === accountSubject(account))
+    const more = power.from === undefined ? undefined : regs.powersOf(power.who).find(p => p.id !== instead && p.from === power.from && mine(p) && isAtOrBelow(power.at, p.at) &&
+      (p.until ?? NEVER) >= (power.until ?? NEVER) && p.except === undefined && p.laws === undefined && p.tied === undefined && (p.lends ?? MAX_LOANS) >= (power.lends ?? MAX_LOANS) && (p.may.includes('*') || power.may.every(word => p.may.includes(word))))
+    return [
+      ...unknown.map(word => `no program here declares \`${word}\` yet: it means nothing until one does`),
+      ...(more === undefined ? [] : [`they have all of this already by ${more.id}, so this changes nothing: name that one in \`instead\``]),
+    ]
   }
 
-  /** Members of named groups (`grp:<name>`), each with its expiry if any. */
+  /**
+   * End a power, with all that was lent from it, a rule or an invitation, by its id. Or all that came about by a power or a key since a time, by whoever had it from there: for one that was
+   * stolen. What a power needs to be given it also needs to be ended, and who has it may give it up. Programs and settings stay: the answer names those that what ended had made.
+   */
+  async end(what: RowId | Extract<EndRow, { readonly madeBy: unknown }>, options: Signed = {}): Promise<{ readonly left: readonly LeftStanding[] }> {
+    const before = this.#session.authority?.latest().registers
+    const by = new Set<string>([typeof what === 'string' ? what : what.madeBy]), since = typeof what === 'string' ? 0 : what.since
+    if (typeof what !== 'string' && before !== undefined) {
+      const { powers, invites, devices, agents } = madeSince(before, what)
+      for (const id of [...powers, ...invites, ...devices, ...[...agents].flatMap(agent => before.agents.get(agent)?.key ?? [])]) by.add(id)
+    }
+    await this.#say([{ relation: 'end', ...(typeof what === 'string' ? { id: what } : what) }], { ...options, less: true })
+    const regs = this.#session.authority?.latest().registers, left = ({ made }: { readonly made: Made }): boolean => made.atMs >= since && (by.has(made.key) || made.by.some(id => by.has(id)))
+    return {
+      left: regs === undefined ? [] : [
+        ...[...regs.bindings.values()].flatMap(binding => (left(binding) ? [{ topics: binding.topics, made: binding.made }] : [])),
+        ...[...regs.settings].flatMap(([settings, set]) => (left(set) ? [{ settings, made: set.made }] : [])),
+      ],
+    }
+  }
+
+  /** What each role stands for, by its full name (`writer`, `staff@games`): those that the log began with, as they are now, and any that were defined. */
+  words(): ReadonlyMap<string, readonly May[]> {
+    return new Map([...this.#session.authority?.latest().registers.words ?? []].map(([name, { may }]) => [name, may]))
+  }
+
+  /** Say what the role `name` stands for, at a place and below it (needs `govern` there, and each word as if it were given to all who have the role), or that it is gone (`null`, for one that no power names). */
+  async defineWords(name: string, may: readonly May[] | null, { at = '/', ...options }: Signed & { readonly at?: Place } = {}): Promise<void> {
+    await this.#say([{ relation: 'words', at, name, may: may === null ? null : sorted(may) }], { ...options, less: true })
+  }
+
+  /** Members of named groups (`grp:<name>`), each with its end if any. */
   groupMembers(): readonly GroupMemberRegister[] {
     return [...(this.#session.authority?.latest().registers.groupMembers.values() ?? [])]
   }
 
-  /** Add `member` (a subject, or a group) to `group` (needs `admit` and to dominate the group). */
-  async addGroupMember(group: string, member: string, options: { readonly untilMs?: number } = {}): Promise<void> {
-    await this.#parts.authority.say_([{ relation: 'group_member', group, member: subjectOf(member), ...(options.untilMs !== undefined ? { untilMs: options.untilMs } : {}) }])
-    await this.#parts.delivery.handOnKeys_()
+  /** Add `member` (a subject, or a group) to `group` (needs `admit` where the group stands, and the right to give all that it has). `at`: where that is, if its name doesn't say it (`grp:staff@games`). */
+  async addGroupMember(group: string, member: Who, { at, until, ...options }: Signed & { readonly at?: Place; readonly until?: number } = {}): Promise<void> {
+    await this.#say([{ relation: 'group_member', ...groupAt(group, at), member: subjectOf(member), ...(until !== undefined ? { until } : {}) }], options)
   }
 
-  /** Remove `member` from `group`; key groups it read through the group rotate. */
-  async removeGroupMember(group: string, member: string): Promise<void> {
-    await this.#parts.authority.say_([{ relation: 'group_member', group, member: subjectOf(member), remove: true }])
-    await this.#parts.groups.rotateStale_()
-    await this.#parts.delivery.handOnKeys_()
+  /** Take `member` out of `group`; key groups it read through the group rotate. */
+  async removeGroupMember(group: string, member: Who, { at, ...options }: Signed & { readonly at?: Place } = {}): Promise<void> {
+    await this.#say([{ relation: 'group_member', ...groupAt(group, at), member: subjectOf(member), remove: true }], { ...options, less: true })
   }
 
-  /**
-   * The role anyone holds on the page (a grant to `ANYONE`, `@anyone`; `join({ open: true })` makes a device
-   * known so it gets keys), or null when the page is not open.
-   */
-  get openRole(): string | null {
-    return this.grants().find(g => g.subject === ANYONE && g.target === PAGE)?.role ?? null
+  /** The questions others may ask of this log, by their full names: the roles at `/`, and what was declared. */
+  audiences(): ReadonlyMap<string, Pick<AudienceRegister, 'may' | 'at'>> {
+    return new Map([...this.#session.authority?.latest().registers.audiences ?? []].map(([name, { may, at }]) => [name, { may, at }]))
   }
 
   /**
-   * Open the page to anyone as `role` (`reader`, `writer`, ...), or close it (`null`): one grant to
-   * `@anyone` replaces the last. Needs `admit` and the role's capabilities; closing rotates key groups.
+   * Let others ask who has all of `may` at a place (needs `govern` there), or take the question back (`null`). What a name asks is what everybody who relies on it relies on:
+   * declared anew for something else, every right shown under it before ends. The roles at `/` ask for themselves.
+   * One power has to give all of `may`: whoever has one word by a group and another by a power of their own is refused, though each alone holds.
    */
-  async setOpenRole(role: string | null): Promise<void> {
-    const held = this.grants().filter(g => g.subject === ANYONE && g.target === PAGE && g.role !== role)
-    const assertions: AuthorityAssertion[] = held.map(g => ({ relation: 'revoke_grant', subject: g.subject, role: g.role, target: PAGE }))
-    if (role !== null && !this.grants().some(g => g.subject === ANYONE && g.target === PAGE && g.role === role)) {
-      assertions.push({ relation: 'grant', subject: ANYONE, role, target: PAGE })
-    }
-    if (assertions.length === 0) return
-    await this.#parts.authority.say_(assertions)
-    await this.#parts.groups.rotateStale_()
-    await this.#parts.delivery.handOnKeys_()
-  }
-
-  /** The questions others may ask of this log, by name: the page's roles, and what its owners declared. */
-  audiences(): ReadonlyMap<string, AudienceQuestion> {
-    const all = this.#session.authority?.latest().registers.audiences ?? new Map<string, AudienceQuestion>()
-    return new Map([...all].map(([name, { caps, target }]) => [name, { caps, target }]))
-  }
-
-  /**
-   * Let others ask who holds all of `caps` on `target` (needs `govern`), or take the question back
-   * (`null`). What a name asks is what everybody who relies on it relies on: declared anew for something
-   * else, every right shown under it before ends. The page's roles ask for themselves.
-   * One role or grant has to give all of `caps`: whoever has one by a group and another by a grant of their own is refused, though each alone holds.
-   */
-  async declareAudience(name: string, question: AudienceQuestion | null): Promise<void> {
-    await this.#parts.authority.say_([{ relation: 'audience', name, question }])
+  async declareAudience(name: string, may: readonly May[] | null, { at = '/', ...options }: Signed & { readonly at?: Place } = {}): Promise<void> {
+    await this.#parts.authority.say_([{ relation: 'audience', at, name, may: may === null ? null : sorted(may) }], withApproval(options))
   }
 
   /** Who is banned: `pid:<key id>` and `acct:<id>`. */
@@ -284,59 +324,19 @@ export class LogRights {
   }
 
   /**
-   * The role approving a waiting device grants when neither the approver nor its invite names one
-   * (`approveJoin`). Null: none, so an approved device holds only what its account and the page's
-   * grants give it.
+   * Let a key in at a place, with powers of its own, or its account's where it is a device of one (`as`). `power` lets in whom it names, so this is for a device of an account, a keyring kept
+   * elsewhere, one's own key for something else (`device`), or a key that is offline: with `wrapKeyHex` it gets the page's keys at once. A member who may read reads everything written
+   * since the log began, in private domains too: for one who must not, start a new log.
    */
-  get defaultRole(): string | null {
-    return this.#session.authority?.latest().registers.defaultRole ?? null
-  }
-
-  /** Set the default role (needs `govern`). */
-  async setDefaultRole(role: string | null): Promise<void> {
-    await this.#parts.authority.say_([{ relation: 'default_role', role }])
-  }
-
-  /** Decline a waiting device's request (needs `admit`). */
-  async declineJoin(principalHex: string): Promise<void> {
-    await this.#parts.authority.say_([{ relation: 'decline_join', principalHex }])
-  }
-
-  /**
-   * Admit a device and grant it `role` on the page (needs `admit` and every capability of the role:
-   * an admin may make admins, only an owner makes owners). `role: null` admits the key with no grant
-   * of its own: it holds what its account and the page's grants give it. A member who may read reads
-   * everything written since the log began, in private domains too: for one who must not, start a new log.
-   */
-  async admitMember(params: { readonly principalHex: string; readonly role: string | null; readonly accountId?: string; readonly keyringScope?: string; readonly wrapKeyHex?: string }): Promise<void> {
-    await this.#parts.authority.say_([
-      // A keyring kept elsewhere (`keyringScope`, its wrap key below) is admitted as its own key, under no account
-      ...(params.keyringScope !== undefined ? admitKeyringAs(params.principalHex, params.role, params.keyringScope) : admitAs(params.principalHex, params.role, params.accountId)),
-      // A member that is not online (a keyring kept elsewhere): its wrap key in the same fact
-      ...(params.wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex: params.principalHex, wrapKeyHex: params.wrapKeyHex }] : []),
-    ])
-    await this.#parts.delivery.handOnKeys_()
-    await this.#parts.devices.letSignToo_(principalOf(params.principalHex))
-  }
-
-  /**
-   * Let in a key that works for a person (this device's own, unless `worksFor` names somebody else) and is none of their devices: an agent, or
-   * an app on another page. It does what `grants` say (on the whole page, where they name no target) and never more than the person may, and
-   * nothing is added later. Their own devices let it in, and take it back with `removeDevice`; for others it takes whoever may let people in.
-   * `page` is the address of the page it is for. `members()` shows it with `worksFor`.
-   */
-  async admitLimited(params: {
-    readonly principalHex: string; readonly grants: readonly { readonly role: string; readonly target?: string; readonly untilMs?: number }[]
-    readonly page?: string; readonly worksFor?: string; readonly wrapKeyHex?: string; readonly hostKeyHex?: string
+  async admit({ key, gives = [], as, at = '/', wrapKeyHex, hostKeyHex, ...options }: Signed & {
+    readonly key: string; readonly gives?: readonly (Omit<Gift, 'at'> & { readonly at?: Place })[]; readonly as?: AdmittedAs; readonly at?: Place; readonly wrapKeyHex?: string; readonly hostKeyHex?: string
   }): Promise<void> {
-    const { principalHex, page, wrapKeyHex, hostKeyHex } = params, worksFor = params.worksFor ?? this.#session.authority?.latest().registers.accounts.get(this.#parts.identity.id)
-    if (worksFor === undefined) throw Object.assign(new Error('LIMITED_KEY_FOR_NOBODY: this device acts for no account'), { code: 'LIMITED_KEY_FOR_NOBODY' })
-    await this.#parts.authority.say_([
-      { relation: 'admit', principalHex, worksFor, ...(page !== undefined ? { page } : {}), ...(hostKeyHex !== undefined ? { hostKeyHex } : {}) },
-      ...params.grants.map(({ role, target = PAGE, untilMs }) => ({ relation: 'grant' as const, subject: deviceSubjectOf(principalHex), role, target, ...(untilMs !== undefined ? { untilMs } : {}) })),
-      ...(wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex, wrapKeyHex }] : []),
-    ])
-    await this.#parts.delivery.handOnKeys_()
+    const id = principalOf(key)
+    await this.#say([
+      ...lettingIn(key, gives.map(gift => powerSaid({ at, ...gift })), as, at).map(a => (a.relation === 'admit' && hostKeyHex !== undefined ? { ...a, hostKeyHex } : a)),
+      ...(wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex: id, wrapKeyHex }] : []),
+    ], options)
+    await this.#parts.devices.letSignToo_(id)
   }
 
   /**
@@ -345,16 +345,18 @@ export class LogRights {
    */
   async newSeat(person: string): Promise<void> { await this.#parts.authority.say_([{ relation: 'new_seat', person }]) }
 
-  async revokeInvite(inviteId: string): Promise<void> {
-    await this.#parts.authority.say_([{ relation: 'revoke_invite', inviteId }])
-  }
-
-  /** The log's invitations (ids, roles, uses), as this device folded its authority. */
-  invites(): readonly (InviteRegister & { readonly inviteId: string })[] {
+  /** The log's invitations, as this device folded its authority: what each gives, to how many, and how often it was used. `end` takes one back by its id. */
+  invites(): readonly (InviteRegister & { readonly inviteId: RowId })[] {
     const at = this.#session.authority?.latest()
     return at === undefined ? [] : [...at.registers.invites].map(([inviteId, inv]) => ({ inviteId, ...inv }))
   }
 }
 
+/** A group as a statement names it: by its name and where that stands. */
+function groupAt(group: string, at?: Place): { readonly group: string; readonly at: Place } {
+  const named = placeOfNamed(group)
+  return at === undefined ? { group: named.name, at: named.at } : { group, at }
+}
+
 /** What of it an application calls, through `LogApplicationSession`. */
-export type LogRightsCalls = Pick<LogRights, 'can' | 'rights' | 'needOf' | 'isMember' | 'members' | 'keyrings' | 'removedKeyrings' | 'setDisplayName' | 'grants' | 'grant' | 'revokeGrant' | 'roles' | 'defineRole' | 'groupMembers' | 'addGroupMember' | 'removeGroupMember' | 'openRole' | 'setOpenRole' | 'audiences' | 'declareAudience' | 'banned' | 'ban' | 'defaultRole' | 'setDefaultRole' | 'declineJoin' | 'admitMember' | 'admitLimited' | 'newSeat' | 'revokeInvite' | 'invites'>
+export type LogRightsCalls = Pick<LogRights, 'can' | 'rights' | 'needOf' | 'isMember' | 'members' | 'keyrings' | 'removedKeyrings' | 'setDisplayName' | 'powers' | 'give' | 'lend' | 'delegate' | 'end' | 'words' | 'defineWords' | 'groupMembers' | 'addGroupMember' | 'removeGroupMember' | 'audiences' | 'declareAudience' | 'banned' | 'ban' | 'admit' | 'newSeat' | 'invites'>

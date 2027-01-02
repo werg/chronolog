@@ -54,7 +54,7 @@ export class SessionRulesDecided {
       .map(([id, entry]) => ({ id, copies: [id], t: entry.head.at! }))
     // Read each round: a refused rotation or step takes its segment with it
     const bindingsNow = () => lasting(this.#parts.decisions.finalityBindings_(AUTHORITY_DOMAIN)), endsNow = () => endsIn(this.#parts.decisions.finalityBindings_(AUTHORITY_DOMAIN))
-    const segmentsOf = (policy: ResolvedSettlement, there = endsNow()) => view.signerSegments(policy, base === undefined ? Number.NEGATIVE_INFINITY : base.throughMs + 1, there)
+    const segmentsOf = (policy: ResolvedSettlement, there = endsNow()) => view.signerSegments(AUTHORITY_DOMAIN, policy, base === undefined ? Number.NEGATIVE_INFINITY : base.throughMs + 1, there)
     const input = (bindings: readonly FinalitySegment[], votes: VoteBook, facts: readonly HeldFact[], settled: Settled | null) => {
       const over = settled === null ? [] : facts.filter(f => f.t <= settled.throughMs), from = Math.max(floor, settled?.throughMs ?? Number.NEGATIVE_INFINITY)
       return { over, of: {

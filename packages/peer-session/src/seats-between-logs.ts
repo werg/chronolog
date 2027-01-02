@@ -100,7 +100,7 @@ export async function newsBetween(here: AuthorityRegisters, there: ShowRowsAcces
     const seen = steps.findLast(s => there.registers().signerSteps.get(String(s.number))?.hash === s.hash) ?? NO_STEP
     const news: { says: readonly AuthorityAssertion[]; rows: readonly ShownRow[] }[] = [...seatNews(here, name, tree, signed.throughMs)]
     if (device !== undefined && here.devices.has(device)) {
-      const person = personOf(here, deviceSubjectOf(device)), own = [...here.groupMembers.values()].flatMap(m => { const from = m.member === person ? fromOf(m.group) : null; return from?.source === name ? [{ audience: from.audience, over: (m.untilMs ?? NEVER) <= signed.throughMs }] : [] })
+      const person = personOf(here, deviceSubjectOf(device)), own = [...here.groupMembers.values()].flatMap(m => { const from = m.member === person ? fromOf(m.group) : null; return from?.source === name ? [{ audience: from.audience, over: (m.until ?? NEVER) <= signed.throughMs }] : [] })
       const seat = ownSeat(name, audiencesOf(here, name).filter(a => !own.some(o => o.audience === a && !o.over)), tree, device, signed.throughMs)
       if (seat !== null && !seat.says.some(s => s.people.some(p => barred.includes(p.seat)))) {
         // Whose time here is over says that first: until then they may say nothing about others

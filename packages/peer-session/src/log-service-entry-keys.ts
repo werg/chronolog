@@ -1,4 +1,4 @@
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { votesDomain } from './entry-log.js'
 import { logTimeKey } from './log-entries.js'
 import { LogStoreKeys } from './log-session-storage.js'

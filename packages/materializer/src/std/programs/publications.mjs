@@ -1,18 +1,15 @@
-import { KEY_ID } from './shared/key-id.mjs';
 import { derivationVerifiable } from './shared/drv-node.mjs';
-import { branchRefusal, branchWrite } from './shared/branch-write.mjs';
+import { mayWrite, refuseWrite } from './shared/branch-write.mjs';
 import { adminWord, withAdminWord } from './shared/holds.mjs';
-import { branchAdmissionOf, evaluateBranchRead, resolveBranchForPrincipal } from '../../../../protocol/src/branch-policy.ts';
-import { isWord } from '../../../../protocol/src/standard-constants.ts';
+import { branchReadsOf, mayReadBranch, resolveBranch } from '../../../../protocol/src/branch-policy.ts';
 
 const branchOwn = (obj, key) => obj !== null && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
 const HEX32 = /^[0-9a-f]{64}$/;
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/;
 const BRANCH_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const ROUTE_TARGET = /^(?:acct:[A-Za-z0-9_.:-]{1,128}|pid:[0-9a-f]{64}|invite:[0-9a-f]{32}|link:[A-Za-z0-9_.:-]{1,128})$/;
-const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
-// An org group a host attests (e.g. `github-team:acme/infra`, `google-domain:acme.com`); lowercase.
-const GROUP_ID = /^[a-z0-9][a-z0-9_.:/-]{0,191}$/;
+/** What `configureBranch` takes. Who may write or read the branch is no part of it, and is refused rather than passed over. */
+const BRANCH_FIELDS = ['action', 'branch', 'label', 'description'];
 const MAX_BRANCHES = 64;
 const MAX_ROUTES = 512;
 const MAX_HISTORY_DEFAULT = 128;
@@ -45,91 +42,32 @@ function checkProvenance(input, tx, builders) {
   return null;
 }
 
-function defaultBranchPolicy(kind) {
-  return kind === 'personal'
-    ? { kind: 'personal', write: { mode: 'restricted' }, read: { mode: 'restricted' } }
-    : { kind: 'shared', write: { mode: 'bind' }, read: { mode: 'all' } };
-}
-
-function cleanStringList(raw, re, max) {
-  if (raw === undefined) return undefined;
-  if (!Array.isArray(raw) || raw.length > max) return null;
-  const out = [];
-  for (const item of raw) {
-    if (typeof item !== 'string' || !re.test(item)) return null;
-    if (!out.includes(item)) out.push(item);
+/**
+ * `entry` with its label and description as `input` says them: what it leaves out stays, and null or a blank text takes it away. Null: it says something else.
+ */
+function named(entry, input) {
+  const out = { ...entry };
+  for (const [field, most] of Object.entries({ label: 128, description: 512 })) {
+    const said = input[field];
+    if (said === undefined) continue;
+    if (said !== null && (typeof said !== 'string' || said.length > most)) return null;
+    const text = said === null ? '' : said.trim();
+    if (text === '') delete out[field];
+    else out[field] = text;
   }
-  out.sort();
-  return out;
-}
-
-function cleanBranchPolicy(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const kind = raw.kind === undefined ? 'shared' : raw.kind;
-  if (kind !== 'shared' && kind !== 'personal') return null;
-  const out = { kind };
-  if (raw.owner !== undefined && raw.owner !== null) {
-    if (typeof raw.owner !== 'object' || Array.isArray(raw.owner)) return null;
-    const owner = {};
-    if (raw.owner.accountId !== undefined) {
-      if (typeof raw.owner.accountId !== 'string' || !OPAQUE_ID.test(raw.owner.accountId)) return null;
-      owner.accountId = raw.owner.accountId;
-    }
-    if (raw.owner.key !== undefined) {
-      if (typeof raw.owner.key !== 'string' || !KEY_ID.test(raw.owner.key)) return null;
-      owner.key = raw.owner.key;
-    }
-    if (Object.keys(owner).length > 0) out.owner = owner;
-  }
-  if (raw.label !== undefined && raw.label !== null) {
-    if (typeof raw.label !== 'string' || raw.label.length > 128) return null;
-    if (raw.label.trim()) out.label = raw.label.trim();
-  }
-  if (raw.description !== undefined && raw.description !== null) {
-    if (typeof raw.description !== 'string' || raw.description.length > 512) return null;
-    if (raw.description.trim()) out.description = raw.description.trim();
-  }
-  const wIn = raw.write && typeof raw.write === 'object' && !Array.isArray(raw.write) ? raw.write : defaultBranchPolicy(kind).write;
-  if (!['bind', 'restricted'].includes(wIn.mode)) return null;
-  const write = { mode: wIn.mode };
-  const wKeys = cleanStringList(wIn.keys, KEY_ID, 64);
-  if (wKeys === null) return null;
-  if (wKeys && wKeys.length) write.keys = wKeys;
-  const words = cleanStringList(wIn.words, /./, 32);
-  if (words === null || words?.some(word => !isWord(word))) return null;
-  if (words && words.length) write.words = words;
-  if (wIn.allowOwnerAccount === false) write.allowOwnerAccount = false;
-  out.write = write;
-
-  const rIn = raw.read && typeof raw.read === 'object' && !Array.isArray(raw.read) ? raw.read : defaultBranchPolicy(kind).read;
-  if (!['all', 'members', 'restricted'].includes(rIn.mode)) return null;
-  const read = { mode: rIn.mode };
-  const rKeys = cleanStringList(rIn.keys, KEY_ID, 128);
-  if (rKeys === null) return null;
-  if (rKeys && rKeys.length) read.keys = rKeys;
-  const rAccounts = cleanStringList(rIn.accounts, OPAQUE_ID, 128);
-  if (rAccounts === null) return null;
-  if (rAccounts && rAccounts.length) read.accounts = rAccounts;
-  const rLinks = cleanStringList(rIn.links, OPAQUE_ID, 128);
-  if (rLinks === null) return null;
-  if (rLinks && rLinks.length) read.links = rLinks;
-  const rGroups = cleanStringList(Array.isArray(rIn.groups) ? rIn.groups.map(g => (typeof g === 'string' ? g.toLowerCase() : g)) : rIn.groups, GROUP_ID, 64);
-  if (rGroups === null) return null;
-  if (rGroups && rGroups.length) read.groups = rGroups;
-  if (rIn.hidden === true) read.hidden = true;
-  out.read = read;
   return out;
 }
 
 /**
- * Releases of a page, branch by branch. A branch's policy says who writes it: whoever may `bind`, here or at the branch, and with `restricted` also who is
- * listed. The config can let guests be among those (`guests: true`).
+ * Releases of a page, branch by branch. The log's powers say who writes one and who reads it, and nothing here does: whoever may `bind`, here or at the
+ * branch (`branch:<name>`), releases on it, and whoever has `read` there gets it. Somebody's own branch is a power with `bind` there, and a rule about `read`
+ * with `here` keeps out whoever reads the page. Guests write one only where the config says `guests: true`, whatever their keys were given.
  *
  * Branches, the default one and routes are changed by whoever may `bind`, or by whoever holds the word that the config names in its place:
- * `policy: { word }`. Who writes a branch stays with that branch's policy.
+ * `policy: { word }`. Who writes a branch may change what it is called.
  *
  * The stored state: `{ defaultBranch, branches: { [name]: { name, revision, current, history,
- * policy } }, routes }`. Each release lives once, under its branch; `query` derives the default
+ * label?, description? } }, routes }`. Each release lives once, under its branch; `query` derives the default
  * branch's `revision` / `current` / `history` view from it.
  */
 const EMPTY = { defaultBranch: 'main', branches: {}, routes: {} };
@@ -184,29 +122,15 @@ export const signedReleases = {
     if (input.action === 'configureBranch') {
       if (typeof input.branch !== 'string' || !BRANCH_NAME.test(input.branch)) return { ok: false, code: 'invalid_branch' };
       const existing = branchOwn(cur.branches, input.branch) || null;
-      if (!ctx.can(word)) {
-        // Who writes a branch may change what it is called there, and no more
-        const p = input.policy && typeof input.policy === 'object' ? input.policy : null;
-        if (!existing || !p || Object.keys(p).some(k => k !== 'label' && k !== 'description') || !branchWrite(ctx, tx, existing.policy, input.branch).ok) return ctx.need(word);
-        const merged = cleanBranchPolicy({ ...existing.policy, ...p });
-        if (!merged) return { ok: false, code: 'invalid_branch_policy' };
-        const branches = { ...cur.branches, [input.branch]: { ...existing, policy: merged } };
-        return {
-          ok: true,
-          state: { defaultBranch: cur.defaultBranch, branches, routes: cur.routes },
-          events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
-        };
-      }
+      // Who writes a branch may change what it is called, and no more
+      if (!ctx.can(word) && (existing === null || !mayWrite(ctx, tx, input.branch))) return ctx.need(word);
       if (!existing && Object.keys(cur.branches).length >= MAX_BRANCHES) return { ok: false, code: 'too_many_branches' };
-      const policy = cleanBranchPolicy(input.policy);
-      if (!policy) return { ok: false, code: 'invalid_branch_policy' };
-      const nextEntry = existing
-        ? { ...existing, policy }
-        : { name: input.branch, revision: 0, current: null, history: [], policy };
-      const branches = { ...cur.branches, [input.branch]: nextEntry };
+      if (Object.keys(input).some(key => !BRANCH_FIELDS.includes(key))) return { ok: false, code: 'invalid_branch_settings' };
+      const entry = named(existing ?? { name: input.branch, revision: 0, current: null, history: [] }, input);
+      if (entry === null) return { ok: false, code: 'invalid_branch_settings' };
       return {
         ok: true,
-        state: { defaultBranch: cur.defaultBranch, branches, routes: cur.routes },
+        state: { defaultBranch: cur.defaultBranch, branches: { ...cur.branches, [input.branch]: entry }, routes: cur.routes },
         events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
       };
     }
@@ -264,9 +188,8 @@ export const signedReleases = {
     if (typeof branch !== 'string' || !BRANCH_NAME.test(branch)) return { ok: false, code: 'invalid_branch' };
     const existing = branchOwn(cur.branches, branch) || null;
     if (!existing && Object.keys(cur.branches).length >= MAX_BRANCHES) return { ok: false, code: 'too_many_branches' };
-    const branchEntry = existing || { name: branch, revision: 0, current: null, history: [], policy: defaultBranchPolicy('shared') };
-    const auth = branchWrite(ctx, tx, branchEntry.policy, branch);
-    if (!auth.ok) return branchRefusal(ctx, auth);
+    const branchEntry = existing || { name: branch, revision: 0, current: null, history: [] };
+    if (!mayWrite(ctx, tx, branch)) return refuseWrite(ctx, tx, branch);
     const maxHistory = branch === cur.defaultBranch ? MAX_HISTORY_DEFAULT : MAX_HISTORY_BRANCH;
 
     if (input.action === 'rollback') {
@@ -369,16 +292,15 @@ export const signedReleases = {
     const cur = state ?? EMPTY;
     if (input && typeof input === 'object') {
       if (input.kind === 'canRead') {
-        if (typeof input.branch !== 'string') return { allowed: false, hidden: true };
-        return evaluateBranchRead(cur, input.branch, input.principal, branchAdmissionOf(ctx));
+        return { allowed: typeof input.branch === 'string' && mayReadBranch(cur, input.branch, input.principal, branchReadsOf(ctx)) };
       }
       if (input.kind === 'resolveBranch') {
-        return resolveBranchForPrincipal(cur, input.principal, branchAdmissionOf(ctx), Array.isArray(input.availableBranches) ? input.availableBranches : null);
+        return resolveBranch(cur, input.principal, branchReadsOf(ctx), Array.isArray(input.availableBranches) ? input.availableBranches : null);
       }
       if (input.kind === 'branches') {
         const list = Object.keys(cur.branches).sort().map(name => {
-          const b = cur.branches[name];
-          return { name: b.name, revision: b.revision, current: b.current, policy: b.policy };
+          const { history: _, ...b } = cur.branches[name];
+          return b;
         });
         return { defaultBranch: cur.defaultBranch, branches: list, routes: cur.routes };
       }
@@ -403,8 +325,8 @@ export const signedReleases = {
       if (input.history === true) return hist;
       if (typeof input.branch === 'string') {
         return entry
-          ? { defaultBranch: cur.defaultBranch, branch: targetName, revision: entry.revision, current: entry.current, history: hist, policy: entry.policy }
-          : { defaultBranch: cur.defaultBranch, branch: targetName, revision: 0, current: null, history: [], policy: null };
+          ? { ...entry, defaultBranch: cur.defaultBranch, branch: targetName, history: hist }
+          : { defaultBranch: cur.defaultBranch, branch: targetName, revision: 0, current: null, history: [] };
       }
     }
     return stateView(cur);
@@ -420,7 +342,8 @@ export const signedReleases = {
         command('publish', 'Release files on a branch (default: the default one).',
           { branch: text, entry: text, files: { type: 'array', items: open }, treeRoot: text, derivation: text, claim: text, expectedRevision: { type: 'integer' } }, ['entry', 'files', 'treeRoot']),
         command('rollback', 'Release again what was out before, by its revision or `opId`.', { branch: text, revision: { type: 'integer' }, opId: text }, []),
-        command('configureBranch', 'Make a branch, or change its policy. That needs `bind`; who writes the branch may change its label and description.', { branch: text, policy: open }, ['branch', 'policy']),
+        command('configureBranch', 'Make a branch, or change what it is called. That needs `bind`, or for one that is there to be who writes it. Who writes and who reads it say the powers at `branch:<name>`.',
+          { branch: text, label: { anyOf: [text, { type: 'null' }] }, description: { anyOf: [text, { type: 'null' }] } }, ['branch']),
         command('deleteBranch', 'Delete a branch and the routes to it.', { branch: text }, ['branch'], 'bind'),
         command('setDefaultBranch', 'Choose the branch that everybody gets.', { branch: text }, ['branch'], 'bind'),
         command('setRoute', 'Give somebody a branch of their own: `acct:`, `pid:`, `invite:` or `link:` with an id.', { target: text, branch: text }, ['target', 'branch'], 'bind'),

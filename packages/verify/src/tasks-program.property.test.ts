@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { bytesToHex, type CborValue, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
 import { createInProcessSandbox } from '@chronolog/materializer'
-import { admitAs, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
+import { batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import * as fc from 'fast-check'
@@ -9,6 +9,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { give } from '../../peer-session/src/entries.fixture.js'
 import { actHash, leafOf, noAct, standingTask, taskId, type StandingTask, type TaskActs, type TaskWhen } from '../../derivations/src/standing/index.js'
 import { preloadStateTree, Tree } from '../../state-tree/src/index.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /**
  * The program `tasks` as it is built (rust/private/tasks-program, docs/PRIVATE_COMPUTE_PHASE2-4.md §4.7; `node tools/build-tasks-program.ts`). First against a second writing of what its `lib.rs` says, on random entries: that one keeps

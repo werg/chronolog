@@ -12,6 +12,7 @@ import { LogEntrance } from './log-entrance.js'
 import { signedVote } from './votes.fixture.js'
 import { approvalPurpose } from './approval-entry.js'
 import { testApprovalWindow, testPasskey } from './approved-by.js'
+import { ending } from './authority-page.fixture.js'
 
 afterEach(closeAll)
 
@@ -20,8 +21,8 @@ const [passkey, code] = [createLogIdentity(), createLogIdentity()]
 async function olgas(there = service(), here = there, passkeyFor: (creator: string) => LogPrincipalIdentity | Promise<LogPrincipalIdentity> = () => passkey) {
   const phone = createLogIdentity(), proof = await passkeyFor(phone.id), all = await both(there, here, { owner: phone, pageOwner: createLogIdentity(), begins: { creatorAccountId: 'olga', signers: { proofs: { [proof.id]: 'passkey', [code.id]: 'code' } } } })
   const [laptop, tablet, cem] = [createLogIdentity(), createLogIdentity(), createLogIdentity()], { home, page, ann, ben, joins, writes } = all
-  for (const who of [laptop, tablet]) await says(home.owner, { relation: 'admit', principalHex: who.id, accountId: 'olga' })
-  await says(home.owner, { relation: 'admit', principalHex: cem.id }, grant(`pid:${cem.id}`, 'writer'))
+  for (const who of [laptop, tablet]) await says(home.owner, { relation: 'admit', key: who.id, at: '/', as: { account: 'olga' } })
+  await says(home.owner, { relation: 'admit', key: cem.id, at: '/' }, grant(`pid:${cem.id}`, 'writer'))
   const own = new Map<LogPrincipalIdentity, LogApplicationSession>()
   for (const who of [ann, ben, cem, phone, laptop, tablet]) own.set(who, (await joins(who)).own)
   const b = await page.device(ben), stands = (...who: LogPrincipalIdentity[]) => who.map(({ id }) => b.session.authority!.can(id, 'write', PAGE, Date.now()))
@@ -48,7 +49,7 @@ it('of three devices only the third is there, which signs nothing: whom it remov
   await hears([ann, ben], [false, true])
   expect(Date.now() - from).toBeLessThan(5_000)
   // The same for a right alone
-  await says(t, { relation: 'revoke_grant', subject: `pid:${cem.id}`, role: 'writer', target: PAGE })
+  await says(t, ...ending(t.session.authority!.latest().registers, `pid:${cem.id}`, 'writer'))
   await hears([cem, tablet, ben], [false, true, true])
   expect(await writes(a)).toBe(false)
   const late = await a.write('notes', 'add', { text: 'still here' }).catch(() => null)
@@ -169,7 +170,7 @@ it('whoever stole a phone that signs puts out the new one: with passkey and code
   await expect(thief.removeDevice(ann.id)).rejects.toThrow()
   await thief.session.signRights().catch(() => null)
   const anew = createLogIdentity()
-  await says(t, { relation: 'admit', principalHex: anew.id, accountId: 'olga' })
+  await says(t, { relation: 'admit', key: anew.id, at: '/', as: { account: 'olga' } })
   await joins(anew, t)
   await hears([phone, anew, tablet, ann, ben], [false, true, true, true, true])
 }, 120_000)

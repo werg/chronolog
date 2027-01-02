@@ -1082,6 +1082,7 @@ function buildFollowedRebindFromPush(
     builtins: binding.builtins,
     ...(binding.config === undefined ? {} : { config: binding.config }),
     interpreter: binding.interpreter,
+    ...(binding.words === undefined ? {} : { words: binding.words }),
     from: { programHash: binding.programHash, revision: binding.revision },
     release,
   }

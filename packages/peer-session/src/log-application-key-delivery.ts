@@ -133,7 +133,7 @@ export class LogKeyDelivery {
   /** The groups whose keys this device hands on (`#delivers`), and those of its circles. A circle that is due a new key waits for it. */
   #groupsToDeliver(at: AuthorityAt): (readonly [string, GroupEpochRegister])[] {
     const person = at.registers.accounts.get(this.#parts.identity.id)
-    const some = this.#isCourier || (person !== undefined && at.registers.worksFor.size > 0 && memberIndex(at.registers).workers.has(accountSubject(person)))
+    const some = this.#isCourier || (person !== undefined && memberIndex(at.registers).workers.has(accountSubject(person)))
     return [...at.registers.groups].filter(([group]) => (isCircle(group) ? this.#parts.groups.holdsGroup(group) && !at.registers.staleGroups.has(group) : some))
   }
 

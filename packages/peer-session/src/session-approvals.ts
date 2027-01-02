@@ -5,11 +5,11 @@
 import { bytesToHex, hexToBytes, isTemplate, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, utf8, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { draftParts, encodeEntry, readEntry, type EntryDraft, type RootVote } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { agreesOf, SIGNERS, type Held, type Place, type Rule, type RuleRow } from '@chronolog/authority'
+import { agreesOf, roleMay, SIGNERS, type Held, type Place, type Rule, type RuleRow } from '@chronolog/authority'
 import type { ApprovalObject } from './approval.js'
 import type { RuleRegisters } from './authority-acts.js'
 import { writeStatement } from './authority-relations.js'
-import { admitKeyringAs } from './authority-asked.js'
+import { lettingIn } from './authority-lets-in.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { displayNameKey, type AuthorityRegisters } from './authority-registers.js'
 import { said, type AuthoredEntry } from './authority-fold.js'
@@ -137,7 +137,7 @@ export function approvalChanges(regs: AuthorityRegisters, on: readonly Place[], 
   ]
   const out = ask === null || group ? [] : passkeys.filter(key => !regs.devices.has(key))
   return {
-    lets: out.flatMap(key => admitKeyringAs(key, 'owner', 'approval', false)),
+    lets: out.flatMap(key => lettingIn(key, [{ may: [roleMay('owner')], at: '/' }], { keyring: 'approval', hostHeld: false })),
     changes,
   }
 }

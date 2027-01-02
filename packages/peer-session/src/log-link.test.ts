@@ -1,10 +1,11 @@
 import { perfCounters, type PrincipalId } from '@chronolog/canonical'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { openWebRtcConnection } from '@chronolog/transport-webrtc'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { LinkKemOffer, LinkOpener, LinkSealer, answerLinkKem, sealFrameLane, sealLiveLane, sealStreams, type LinkCarrier, type LinkKeys, type LinkParty } from './log-link.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 import { connectLogPeer, logPeerSignaling } from './log-rtc.js'
+import * as signalFrames from './log-signal-frame.js'
 import { encodeLinkSignalFrame, isLinkSignalFrame, signLogSignalFrame } from './log-signal-frame.js'
 import { LOG_PRESENCE_TOPIC, LogSignals, type LogSignal, type LogSignalSiblings, type LogSignalSiblingsFactory } from './log-signals.js'
 import { createLogIdentity } from './log-session.js'
@@ -267,6 +268,9 @@ describe('links between members', () => {
     const signs = () => perfCounters()['signal.sign:room'] ?? 0
     // Addressed to the linked member: a link frame, no signature
     let before = signs()
+    // (0 and 2 go on dialling each other, and each of those messages is signed too)
+    const signed = vi.spyOn(signalFrames, 'signLogSignalFrame')
+    onTestFinished(() => { signed.mockRestore() })
     const diag0 = a.signals.diagnostics()
     await a.signals.send('room', 'to b', { to: b.id })
     await vi.waitFor(() => expect(got.get('b')).toEqual([['to b', 'peer']]), { timeout: 10_000 })
@@ -278,7 +282,9 @@ describe('links between members', () => {
     await vi.waitFor(() => expect(got.get('c')).toEqual([['to all', 'peer']]), { timeout: 10_000 })
     expect(got.get('b')).toEqual([['to b', 'peer'], ['to all', 'peer']])
     expect(signs() - before).toBe(1)
-    expect(a.signals.diagnostics().signed - diag0.signed).toBe(1)
+    const byA = signed.mock.calls.filter(([, { author }]) => author === a.id).map(([, { topic }]) => topic)
+    expect(byA.filter(topic => topic === 'room')).toHaveLength(1)
+    expect(a.signals.diagnostics().signed - diag0.signed).toBe(byA.length)
     stop.abort()
   }, 120_000)
 

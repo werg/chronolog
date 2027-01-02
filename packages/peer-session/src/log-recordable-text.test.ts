@@ -42,7 +42,7 @@ async function setup() {
   const identity = createLogIdentity()
   const genesis = await createLog(service, {
     creator: identity, settings: { u: { readers: 'public' } },
-    finality: { signers: { roles: ['owner', 'admin'] }, quietMs: 1_000, intervalMs: 0 },
+    finality: { signers: { holders: ['anchor'] }, quietMs: 1_000, intervalMs: 0 },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const sandbox = createInProcessSandbox()

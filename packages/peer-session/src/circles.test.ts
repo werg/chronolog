@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import { PAGE } from '@chronolog/authority'
+import { PAGE, placeOfTarget } from '@chronolog/authority'
 import { holdersOf, can, capsOf, authorityStateOf } from './authority-rights.js'
 import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -8,7 +8,7 @@ import { AuthorityTree } from './authority-tree.js'
 import { readStatement, writeStatement } from './authority-relations.js'
 import { decodeRecord, encodeRecord } from './log-session-storage.js'
 import { changeCircle, circleId, circlesLeftWithoutKeeper, settleCircles, CIRCLE_MAX_MEMBERS, CIRCLE_MAX_STARTED, type CircleAssertion, type Circles } from './circles.js'
-import { admitAs, admitKeyringAs, groupAdmits } from './authority-asked.js'
+import { groupAdmits } from './authority-asked.js'
 import { applyAuthorityEntry, createAuthorityEntry } from './authority-fold.js'
 import { AuthorityRegisters } from './authority-registers.js'
 import { deviceSubjectOf } from './authority-values.js'
@@ -17,6 +17,7 @@ import type { AuthorityAssertion } from './authority-statements.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { agree, ruleStatement } from './log-session-rules.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { admitAs, admitKeyringAs } from './authority-page.fixture.js'
 
 const RANDOM = '01'.repeat(16)
 const lists = (l: Partial<Pick<CircleAssertion, 'keepers' | 'members' | 'gone'>>) => ({ keepers: [], members: [], gone: [], ...l })
@@ -123,7 +124,7 @@ describe('circles in the log', () => {
     }
     signIn(device: LogPrincipalIdentity, accountId: string): AuthorityAssertion {
       const claim = { issuedAtMs: this.time, expiresAtMs: this.time + 60_000 }
-      return { relation: 'join', accountId, issuerHex: issuer.publicKeyHex, ...claim, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: this.genesis.logId, deviceHex: device.publicKeyHex, accountId, ...claim }) }
+      return { relation: 'join', attestation: { accountId, issuerHex: issuer.publicKeyHex, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: this.genesis.logId, deviceHex: device.publicKeyHex, accountId, ...claim }), ...claim } }
     }
   }
 
@@ -137,7 +138,7 @@ describe('circles in the log', () => {
       expect(p.try(governs, epoch(2))).toMatch(/UNAUTHORIZED/)
       expect(p.try(governs, { relation: 'group_pseudonyms', group: id, epoch: 'a1'.padStart(64, 'a'), pseudonyms: ['b'.repeat(64)] })).toMatch(/UNAUTHORIZED/)
       // Nothing is granted on a circle's key, nor cut off or asked there
-      expect(p.try(governs, { relation: 'grant', subject: deviceSubjectOf(governs.publicKeyHex), role: 'reader', target })).toMatch(/MALFORMED/)
+      expect(p.try(governs, { relation: 'power', who: deviceSubjectOf(governs.publicKeyHex), may: ['role:reader'], at: placeOfTarget(target) })).toMatch(/MALFORMED/)
       expect(p.try(governs, { relation: 'rule', at: `keys ${id}`, may: ['*'], ways: ['here', 'above'] })).toMatch(/MALFORMED/)
     }
     expect(holdersOf(p.state, 'read', target, p.time)).toEqual([deviceSubjectOf(ben.publicKeyHex)])
@@ -235,7 +236,7 @@ describe('circles in the log', () => {
   })
 
   it('no rule that counts people changes one, and no proposal names one', () => {
-    const p = new Page().act(owner, { relation: 'grant', subject: 'acct:ada', role: 'owner', target: PAGE }).act(owner, ruleStatement({ at: '/', may: ['admit', 'govern'], ways: [agree({ of: ['has:govern'], need: 2 })] }))
+    const p = new Page().act(owner, { relation: 'power', who: 'acct:ada', may: ['role:owner'], at: '/' }).act(owner, ruleStatement({ at: '/', may: ['admit', 'govern'], ways: [agree({ of: ['has:govern'], need: 2 })] }))
     p.act(ben, circle({ members: ids(cem) }), epoch(2))
     expect(p.try(owner, { relation: 'propose', nonce: 'a'.repeat(32), expiresAtMs: p.time + 100_000, assertions: [circle({ members: ids(owner) }) as never] })).not.toBe('ok')
   })

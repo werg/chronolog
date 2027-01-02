@@ -13,7 +13,7 @@ import type {
   SqliteQueryResult,
 } from '@chronolog/materializer/sqlite-driver'
 
-export const SQLITE_CAS_BUILTIN_ID = 'cas:sha256-2887ecd59f949e31e79569114b2c8337785f6c5209ec28b31c239c4e8e2ba100'
+export const SQLITE_CAS_BUILTIN_ID = 'cas:sha256-eda72a3f2bfd1e949138c19bef623689edae9c2909a6be29f17a0b442ad8f69e'
 import type { JsonValue } from '@chronolog/protocol'
 import { MerklePageFile } from '@chronolog/records'
 
@@ -88,6 +88,7 @@ interface EmscriptenSqliteModule {
     topicsCount?(): number
     topicsCol?(row: number, col: number): string | null
     can?(word: string, who: string, at?: string): boolean
+    viaHead?(word: string, who: string, at?: string): string | null
     inCircle?(circle: string, who: string): boolean
     /** Called every 1000 VDBE opcodes; nonzero interrupts the statement (fuel exhausted). */
     progress?(): number
@@ -206,14 +207,14 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
     }
 
     // A rights question of a statement. Its hook may run SQL on another handle; what it throws is raised after the statement
-    const askRights = (question: () => boolean): boolean => {
+    const askRights = <T>(question: () => T, no: T): T => {
       const prevRestore = activeRestore
       const prevDdl = activeDdl
       try {
-        return question() === true
+        return question()
       } catch (err) {
         if (missingCasError === null) missingCasError = err instanceof Error ? err : new Error(String(err))
-        return false
+        return no
       } finally {
         prevRestore?.()
         activeDdl = prevDdl
@@ -310,11 +311,15 @@ export async function createSqliteCasDriver(options: CreateSqliteCasDriverOption
       },
       can(word, who, at) {
         const fn = activeIntrospection?.can
-        return fn !== undefined && askRights(() => fn(word, who, at))
+        return fn !== undefined && askRights(() => fn(word, who, at), false)
+      },
+      viaHead(word, who, at) {
+        const fn = activeIntrospection?.viaHead
+        return fn === undefined ? null : askRights(() => fn(word, who, at), null)
       },
       inCircle(circle, who) {
         const fn = activeIntrospection?.inCircle
-        return fn !== undefined && askRights(() => fn(circle, who))
+        return fn !== undefined && askRights(() => fn(circle, who), false)
       },
       topicsCount() {
         return readIntrospection(() => activeIntrospection?.topics?.length ?? 0, 0)

@@ -7,12 +7,12 @@ import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER
 import { programRef } from './program-bodies.js'
 import { notaryPolicy } from './log-anchors.js'
 import { buildLogGenesis } from './log-session-authority-commands.js'
-import { admitAs } from './authority-asked.js'
 import { LogSession } from './log-session.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import { createLogIdentity } from './log-session-identity.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 import { signedVote, votesBy } from './votes.fixture.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** The fact protocol of a peer link (`log-peer-facts.ts`), spoken by hand by a peer. */
 closePagesAfterEach()

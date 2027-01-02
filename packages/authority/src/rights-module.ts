@@ -17,7 +17,7 @@ export interface RightsRows {
 /** Rows that a change writes, or (undefined) takes out. */
 export type RightsEdits = readonly (readonly [key: string, value: Uint8Array | undefined])[]
 
-const TABLES: Readonly<Record<string, number>> = { who: 1, rules: 2, voices: 3, held: 4, in: 5, given: 6, keys: 7, topics: 8 }
+const TABLES: Readonly<Record<string, number>> = { who: 1, rules: 2, voices: 3, held: 4, in: 5, given: 6, keys: 7, topics: 8, powers: 9, from: 10 }
 /** Tables whose keys have a zero between their two steps. */
 const PARTED: ReadonlySet<number> = new Set([TABLES['held']!, TABLES['given']!])
 

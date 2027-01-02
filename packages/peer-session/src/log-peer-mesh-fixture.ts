@@ -220,7 +220,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     const writer = i <= writers
     await admitPrincipal(service, genesis.logId, {
       admitter: owner, principalHex: identities[i]!.id, role: writer ? 'writer' : 'reader',
-      ...(writer ? { also: [{ role: 'reader', target: `keys:${SECRET}` }] } : {}),
+      ...(writer ? { also: [{ may: ['role:reader'], at: `keys ${SECRET}` }] } : {}),
     })
   }
   const network = createMemoryRtcNetwork()

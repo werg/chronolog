@@ -1,16 +1,7 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { TextEncoder } from 'node:util'
-import {
-  admitAs,
-  createLog,
-  createLogIdentity,
-  LogApplicationSession,
-  LogService,
-  MemoryBytesStore,
-  reconcilePeerSessions,
-  type LogOperation,
-} from '@chronolog/peer-session'
+import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore, reconcilePeerSessions, type LogOperation } from '@chronolog/peer-session'
 
 // The reducer: (state, operation) -> new state. Edit it and run the file again.
 const reducer = `export default {
@@ -27,7 +18,7 @@ const alice = createLogIdentity()
 const bob = createLogIdentity()
 const genesis = await createLog(host, {
   creator: alice,
-  initialAuthority: admitAs(bob.publicKeyHex, 'writer'),
+  initialAuthority: [{ relation: 'admit', key: bob.id, at: '/' }, { relation: 'power', who: `pid:${bob.id}`, may: ['role:writer'], at: '/' }],
 })
 
 const peers: LogApplicationSession[] = []

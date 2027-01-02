@@ -15,6 +15,7 @@ import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { votesBy } from './votes.fixture.js'
+import { grant } from './authority-page.fixture.js'
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR, QUIET = 500
 const open: LogApplicationSession[] = []
@@ -44,8 +45,12 @@ async function page({ voter = 'service', strict = false, account = false }: { re
   await desk.bindTopic({ topic: 'notes', module, initialState: [] })
   if (strict) await said(ruleStatement(approvedFirst('every')))
   const end = clock.t + DAY, subject = account ? 'acct:ann' : `pid:${ann.id}`
-  const until = (untilMs?: number): AuthorityAssertion => ({ relation: 'grant', subject, role: 'writer', target: PAGE, ...(untilMs === undefined ? {} : { untilMs }) })
-  if (!account) await said({ relation: 'admit', principalHex: ann.id })
+  /** She may write until then, or always: what she had before gives way to it. */
+  const until = (untilMs?: number): AuthorityAssertion => {
+    const had = desk.powers({ who: subject })[0]
+    return { ...grant(subject, 'writer', PAGE, untilMs), ...(had === undefined ? {} : { instead: had.id }) }
+  }
+  if (!account) await said({ relation: 'admit', key: ann.id, at: '/' })
   await said(until(end))
   await pass(5_000)
   return {
@@ -62,7 +67,7 @@ const write = (app: LogApplicationSession, text: string, authorTimeMs?: number) 
 describe.each(['service', 'device'] as const)('a quiet page that the %s closes', voter => {
   it('is closed past the ends of an hour with one vote for each domain, and gives none for the time alone', async () => {
     const p = await page({ voter }), before = p.votes()
-    await p.said({ relation: 'grant', subject: 'acct:ben', role: 'writer', target: PAGE, untilMs: p.end + 20 * MINUTE })
+    await p.said({ relation: 'power', who: 'acct:ben', may: ['role:writer'], at: '/', until: p.end + 20 * MINUTE })
     await p.pass(5_000)
     const quiet = p.votes()
     expect(quiet.every((n, i) => n <= before[i]! + 1)).toBe(true)
@@ -103,7 +108,7 @@ describe.each(['service', 'device'] as const)('a quiet page that the %s closes',
     for (const to of [p.desk, reader]) await reconcilePeerSessions(changed.session, to.session)
     await changed.sync()
     await p.pass(MINUTE, changed, reader)
-    await p.said({ relation: 'default_role', role: null })
+    await p.said({ relation: 'words', at: '/', name: 'guest', may: ['read'] })
     await p.pass(MINUTE, changed, reader)
     for (const app of [p.desk, reader, changed]) expect([await p.texts(app), app.session.factStatus('/', late.id) === 'final']).toEqual([['in time'], false])
     expect((await late.inspect()).materialized).toMatchObject({ outcome: 'rejected' })
@@ -136,7 +141,8 @@ describe('whoever was away when their right ended', () => {
     const p = await page(), a = await p.device(p.ann)
     a.setOnline(false)
     const early = await write(a, 'early')
-    await p.said({ relation: 'revoke_grant', subject: `pid:${p.ann.id}`, role: 'writer', target: PAGE })
+    // (with nothing of her own she would have what everybody has who is in, which is to write)
+    await p.said({ relation: 'power', who: `pid:${p.ann.id}`, may: ['role:reader'], at: '/', instead: p.desk.powers({ who: `pid:${p.ann.id}` })[0]!.id })
     await p.pass(HOUR)
     a.setOnline(true)
     await a.sync()

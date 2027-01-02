@@ -1,4 +1,7 @@
-import { AUTHORITY_DOMAIN, domainFactKey, mayRestore, type SignedHostRequest } from './datalog-authority.js'
+import { mayRestore } from './authority-asked.js'
+import type { SignedHostRequest } from './authority-fold.js'
+import { domainFactKey } from './authority-registers.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { assertGenesisRecords, domainLabel, domainsOf, type LogDomains } from './domain-records.js'
 import { entryRow, outerEntry, signerKeys, votedOn, votesNames, votesRecord, votesStanding } from './entry-log.js'
 import { genesisBytes } from './genesis-parts.js'

@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from 'node:fs'
-import { PAGE } from '@chronolog/authority'
+import { GUEST, type Power } from '@chronolog/authority'
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it, vi } from 'vitest'
@@ -25,24 +25,29 @@ const attested = { issuerHex: whole, issuedAtMs: T0, expiresAtMs: T0 + 1, signat
 const step = { number: 2, hash: hash('step') }
 const sampleLaw: Law = { checker: hash('checker'), asks: ['before', 'after'], shell: null, of: 'whole' }
 const sampleLawId = lawId(sampleLaw)
+const gift: Power = { who: GUEST, may: ['role:reader'], at: '/' }, loan: Power = { who: GUEST, may: ['*'], at: 'notes', until: T0, from: 'me' }
 const share = { encapsulatedKeyHex: some(1088, 1), ciphertextHex: some(48, 2) }
 
 type Relation = AuthorityAssertion['relation']
+type Fields<A> = A extends unknown ? Omit<A, 'relation'> : never
 /** One without a statement does not compile. */
-const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion, { readonly relation: R }>, 'relation'>[] } = {
-  admit: [{ principalHex: ann }, { principalHex: whole, accountId: 'ann' }, { principalHex: ann, keyringScope: 'recovery' }, { principalHex: ann, keyringScope: 'recovery', hostHeld: false }, { principalHex: ann, hostKeyHex: whole }, { principalHex: ann, worksFor: 'ben', page: 'tendriller.dev/choir' }],
-  responsible: [{ job: 'job-7', person: 'ann' }, { job: 'job-7' }],
-  accept: [{ job: 'job-7', keyHex: whole, signatureHex: some(3309, 3) }],
+const SAID: { readonly [R in Relation]: readonly Fields<Extract<AuthorityAssertion, { readonly relation: R }>>[] } = {
+  power: [
+    { who: 'acct:ann', may: ['*'], at: '/' }, { who: `pid:${ann}`, may: ['read', 'role:writer'], at: 'notes', until: T0, lends: 0, laws: [hash('law')], instead: hash('power') },
+    ...['@anyone', '@signed-in', '@joined', '@unnamed', '@owner', 'org:github:choir', 'link:a7', 'grp:choir@notes', 'from:home/admins'].map(who => ({ who, may: ['read'], at: 'notes' })),
+    { who: 'acct:agent:7', may: ['*', 'os.sudo'], at: 'notes', except: ['govern'], from: 'me' as const, tied: true as const, endsWithPerson: true as const }, { who: 'grp:choir', may: ['do:post'], at: 'branch beta', from: hash('power') },
+  ],
+  words: [{ at: '/', name: 'helper', may: ['read', 'write'] }, { at: 'notes', name: 'helper', may: null }],
+  admit: [
+    { key: ann, at: '/' }, { key: ann, at: '/', as: { account: 'ann' } }, { key: ann, at: '/', as: { keyring: 'recovery' } }, { key: ann, at: '/', as: { keyring: 'recovery', hostHeld: false } },
+    { key: ann, at: 'notes', hostKeyHex: whole }, { key: ann, at: 'notes', as: { device: true } },
+  ],
+  agent: [{ id: 'agent:7', person: 'ann', at: '/', page: 'tendriller.dev/choir' }, { id: 'agent:7', person: null, at: 'notes' }],
+  rekey: [{ id: 'agent:7', key: { keyHex: whole as KeyHex, signatureHex: some(3309, 3) } }, { id: 'agent:7', key: null }],
   revoke_device: [{ principalHex: ann }],
   revoke_keyring: [{ principalHex: ann, keeps: [] }, { principalHex: ann, keeps: [ben, log].sort() }],
-  grant: [{ subject: `pid:${ann}`, role: 'writer', target: PAGE }, { subject: 'acct:ann', role: 'reader', target: 'topic:notes', untilMs: T0 },
-    ...['@anyone', '@signed-in', 'org:github:choir'].map(subject => ({ subject, role: 'reader' as const, target: PAGE }))],
-  revoke_grant: [{ subject: '@anyone', role: 'reader', target: PAGE }],
-  role: [{ name: 'helper', label: 'Helper', caps: ['read', 'write'] }, { name: 'helper', label: '', caps: null }],
-  capability: [{ name: 'escrow.arbiter', label: 'Arbiter' }, { name: 'escrow.arbiter', label: 'Arbiter', description: 'Settles', defaultRoles: ['admin', 'writer'] }],
-  group_member: [{ group: 'grp:choir', member: 'acct:ann', untilMs: T0 }, { group: 'grp:choir', member: `pid:${ann}`, remove: true }],
-  join: [{ accountId: 'ann', ...attested }, { accountId: 'ann', ...attested, groups: ['github:org/a', 'github:org/b'], inviteId: hash('invite') }, { accountId: 'ann', ...attested, limit: { grants: [{ role: 'reader', target: PAGE }, { role: 'writer', target: 'topic:notes', untilMs: T0 }], page: 'tendriller.dev/choir' } }],
-  open_join: [{}],
+  group_member: [{ at: '/', group: 'grp:choir', member: 'acct:ann', until: T0 }, { at: 'notes', group: 'grp:choir', member: `pid:${ann}`, remove: true }, { at: 'notes', group: 'grp:choir', member: 'grp:tenors@notes' }],
+  join: [{}, { attestation: { accountId: 'ann', ...attested } }, { attestation: { accountId: 'ann', ...attested, groups: ['github:org/a', 'github:org/b'], inviteId: hash('invite') } }, { attestation: { accountId: 'ann', ...attested, agent: { lends: [loan, { ...loan, at: '/', may: ['read'] }], page: 'tendriller.dev/choir' } } }],
   hosts: [{ hosts: [{ address: 'https://one.test/log', keeps: 'all', key: ann }, { address: 'https://files.test/', keeps: 'content' }] }, { hosts: null }],
   rule: [
     { at: '/', may: ['govern'], ways: [{ agree: { of: ['has:admit'], need: 2 } }], fixed: true },
@@ -53,13 +58,12 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
     { at: 'source', may: ['bind', 'release'], ways: ['above', { agree: { of: [`pid:${ann}`], need: 1, acts: ['release'], together: true, from: 'https://home.example', notAuthor: true } }] },
     { at: 'games/*', may: ['moderate'], ways: [{ agree: { of: ['grp:team'], need: 1, each: 'agent' } }, { agree: { of: ['grp:team'], need: 3, waitMs: 60_000, votes: 'council' } }] },
   ],
-  end: [{ id: hash('rule') }],
+  end: [{ id: hash('rule') }, { madeBy: ann, since: T0 }],
   signers_rule: [{ rule: { need: 2, by: [ann], waitMs: 60_000 } }, { rule: null }],
-  issuers: [{ issuers: [whole], outFromMs: T0 }, { issuers: [] }],
   history_retention: [{ at: '/', retention: { keep: 'auto', minAgeMs: 86_400_000 } }, { at: 'notes', retention: null }],
   ban: [{ subject: 'acct:ann', banned: true }, { subject: `pid:${ann}`, banned: false }],
-  remove_person: [{ accountId: 'ann' }, { seat: ['home', 7] }],
-  audience: [{ name: 'editors', question: { caps: ['write'], target: PAGE } }, { name: 'editors', question: null }],
+  remove_person: [{ at: '/', who: { account: 'ann' } }, { at: 'notes', who: { seat: ['home@notes', 7] } }],
+  audience: [{ at: '/', name: 'editors', may: ['crm.sales', 'write'] }, { at: 'notes', name: 'editors', may: null }],
   signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: [], waitMs: 0 }], step }],
   signers_say: [{ ask: hash('ask'), word: { yes: true }, step }],
   stands: [{ from: T0, number: some(32, 4) }],
@@ -69,28 +73,24 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   new_seat: [{ person: 'acct:ann' }],
   withdraw: [{ domain: 'app', factIds: [entry] }, { domain: 'app', factIds: [entry], sealings: [{ factId: entry, digests: [hash('sealing 1'), hash('sealing 2')].sort() }], requests: [{ factId: entry, shown: { group: new Uint8Array(32), epoch: new Uint8Array(32).fill(2), nonce: new Uint8Array(24).fill(3), ciphertext: new Uint8Array(40).fill(4) } }] }],
   hide: [{ domain: 'app', height: 7, factIds: [entry] }],
-  invite: [{ publicKeyHex: whole, role: 'writer', maxUses: 1, expiresAtMs: T0 }, { publicKeyHex: whole, role: 'writer', maxUses: 1, expiresAtMs: T0, accountDigest: hash('ann') }],
-  revoke_invite: [{ inviteId: hash('invite') }],
+  invite: [{ publicKeyHex: whole, people: 1, until: T0, gives: [gift] }, { publicKeyHex: whole, people: 30, until: T0, gives: [gift, { ...gift, may: ['write'], at: 'notes', until: T0 }], accountDigest: hash('ann') }],
   redeem: [{ inviteId: hash('invite'), signatureHex: some(3309, 3) }],
   group_epoch: [{ group: 'team', epoch: hash('key'), pseudonyms: [] }, { group: 'team', epoch: hash('key'), pseudonyms: [], left: hash('gone') }, { group: 'team', epoch: hash('key'), pseudonyms: [], number: 3 }],
   group_pseudonyms: [{ group: 'team', epoch: hash('key'), pseudonyms: [hash('p')] }],
-  source: [{ name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'], at: [['seats'], ['audience'], ['registers']], stronger: 'stop' } }, { name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'] } }, { name: 'home', rule: null }],
+  source: [{ at: '/', name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'], at: [['seats'], ['audience'], ['registers']], stronger: 'stop' } }, { at: 'notes', name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'] } }, { at: '/', name: 'home', rule: null }],
   seated: [{ source: 'home', audience: 'admins', people: [{ deviceHex: ann, seat: 7, cohort: 12, until: 29_000_000, slots: new Uint8Array(80).fill(4) }] }],
-  bind: [{ topics: ['notes'], ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topics: ['notes'], ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null }],
+  bind: [{ topics: ['notes'], ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topics: ['notes'], ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null, words: { 'crm.sales': { label: 'Sales' }, 'crm.pay': { lend: 'never' }, 'crm.see': {} } }],
   rebind: [
     { topics: ['notes'], ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 } },
-    { topics: ['notes'], ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 }, initialState: null },
+    { topics: ['notes'], ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 }, initialState: null, words: { 'crm.pay': { lend: 'once' } } },
   ],
   wrap_key: [{ wrapKeyHex: some(1184, 4) }],
   member_wrap_key: [{ principalHex: ann, wrapKeyHex: some(1184, 4) }],
   release: [{ branch: 'main', treeRoot: MODULE, entry: 'index.html', files: { 'index.html': { hash: hash('file'), size: 1, type: 'text/html' } } }, { branch: 'main', treeRoot: MODULE, entry: 'index.html', files: { 'index.html': { hash: hash('file'), size: 1, type: 'text/html' } }, replaces: hash('release') }],
   unrelease: [{ branch: 'main' }],
   route: [{ key: `pid:${ann}`, branch: 'main' }, { key: 'default', branch: null }],
-  decline_join: [{ principalHex: ann }],
-  approve_join: [{ principalHex: ann }, { principalHex: ann, role: 'writer' }],
-  default_role: [{ role: 'reader' }, { role: null }],
-  branch_policy: [{ branch: 'main', policy: { kind: 'personal', owner: { key: ann }, read: { mode: 'restricted', keys: [ann], hidden: true } } }, { branch: 'main', policy: null }],
-  propose: [{ nonce: some(16, 5), expiresAtMs: T0, assertions: [{ relation: 'grant', subject: 'acct:ann', role: 'admin', target: PAGE }, { relation: 'revoke_device', principalHex: ann }] }, { nonce: some(16, 5), expiresAtMs: T0, assertions: [{ relation: 'end', id: hash('rule') }], at: 'notes', fallback: true }],
+  answer_join: [{ key: ann, yes: true }, { key: ann, yes: true, gives: [gift] }, { key: ann, yes: false }],
+  propose: [{ nonce: some(16, 5), expiresAtMs: T0, assertions: [{ relation: 'power', who: 'acct:ann', may: ['role:admin'], at: '/' }, { relation: 'revoke_device', principalHex: ann }] }, { nonce: some(16, 5), expiresAtMs: T0, assertions: [{ relation: 'end', id: hash('rule') }], at: 'notes', fallback: true }],
   voice: [{ proposalId: hash('proposal'), says: 'yes' }, { proposalId: hash('proposal'), says: 'stop' }, { proposalId: hash('proposal'), says: { for: hash('voter') } }],
   carry_out: [{ proposalId: hash('proposal') }],
   withdraw_proposal: [{ proposalId: hash('proposal') }],
@@ -124,7 +124,7 @@ const all = Object.entries(SAID).flatMap(([relation, said]) => said.map(fields =
 /** As it comes out of an entry. */
 const sent = (statement: unknown): readonly [string, Record<string, unknown>] => decodeKernelCbor(encodeKernelCbor(statement)) as [string, Record<string, unknown>]
 /** The assertion with every person by the id of their key, except where a whole key is meant. */
-const byIds = (a: AuthorityAssertion): unknown => JSON.parse(JSON.stringify(a, (k, v: unknown) => (v === whole && ['principalHex', 'issuerHex', 'keyringHex'].includes(k) ? id : v)))
+const byIds = (a: AuthorityAssertion): unknown => JSON.parse(JSON.stringify(a, (k, v: unknown) => (v === whole && ['principalHex', 'keyringHex'].includes(k) ? id : v)))
 
 describe('how the authority\'s statements are written', () => {
   it('reads what it writes, people by the ids of their keys', () => {
@@ -167,6 +167,22 @@ describe('how the authority\'s statements are written', () => {
     for (const relation of ['nothing', '', 'constructor', '__proto__', null, 1]) expect(readStatement(relation, {})).toBeNull()
   })
 
+  it('reads no power, name or admission that means nothing', () => {
+    const reads = (a: object): boolean => { const [relation, fields] = sent(writeStatement(a as AuthorityAssertion)); return readStatement(relation, fields) !== null }
+    const to = { relation: 'power', who: 'acct:ann', may: ['read'], at: 'notes' }
+    expect([to, { ...to, from: 'me' }].map(reads)).toEqual([true, true])
+    expect([{ ...to, who: GUEST }, { ...to, tied: true }, { ...to, may: ['vouch'] }, { ...to, may: ['role:writer'], from: 'me' }].map(reads)).toEqual([false, false, false, false])
+    // At a place nobody says whose a key is, or what is for the whole log
+    expect([{ account: 'ann' }, { keyring: 'recovery' }, { device: true }].map(as => reads({ relation: 'admit', key: ann, at: 'notes', as }))).toEqual([false, false, true])
+    expect(reads({ relation: 'words', at: 'notes', name: 'helper', may: ['host'] })).toBe(false)
+    expect([['role:writer'], ['*'], []].map(may => reads({ relation: 'audience', at: '/', name: 'editors', may }))).toEqual([false, false, false])
+    const invite = { relation: 'invite', publicKeyHex: whole, people: 1, until: T0 }
+    expect([[to], [loan], []].map(gives => reads({ ...invite, gives }))).toEqual([false, false, false])
+    expect(reads({ relation: 'answer_join', key: ann, yes: false, gives: [gift] })).toBe(false)
+    expect([[gift], [loan]].map(lends => reads({ relation: 'join', attestation: { accountId: 'ann', ...attested, agent: { lends } } }))).toEqual([false, true])
+    expect(readStatement('end', { id: new Uint8Array(32), madeBy: new Uint8Array(32), since: T0 })).toBeNull()
+  })
+
   it('reads a limit of fuel whichever module is loaded first', async () => {
     const [, fields] = sent(writeStatement({ relation: 'settings', topic: 'app', limits: { fuel: 1000 } }))
     vi.resetModules()
@@ -182,12 +198,12 @@ describe('how the authority\'s statements are written', () => {
   it('has vectors for readers in other languages', () => {
     const plain = (v: unknown): unknown => v instanceof Uint8Array ? { hex: bytesToHex(v) } : Array.isArray(v) ? v.map(plain)
       : v !== null && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, plain(x)])) : v
-    // What is signed outside an entry: a host's word on whose key it is, and a job's new key for its person
+    // What is signed outside an entry: a service's word on whose key it is, and an agent's new key for who answers for it
     const body = { logId: log, deviceHex: whole, accountId: 'ann', issuedAtMs: T0, expiresAtMs: T0 + 1 }
-    const limited = { ...body, groups: ['github:org/a'], limit: { grants: [{ role: 'reader', target: PAGE }, { role: 'writer', target: 'topic:notes', untilMs: T0 }], page: 'choir.example' } }
+    const limited = { ...body, groups: ['github:org/a'], agent: { lends: [loan], page: 'choir.example' } }
     const signed = [
-      ...[body, { ...body, inviteId: hash('invite') }, limited].map(b => ({ what: 'join attestation', label: 'chronolog/join-attestation/v6:', body: b, bytes: bytesToHex(joinAttestationMessage(b)) })),
-      { what: 'accept', label: 'chronolog/accept/v1', body: { logId: log, job: 'job-7', person: 'ann', key: whole }, bytes: bytesToHex(acceptMessage(log, 'job-7', 'ann', whole)) },
+      ...[body, { ...body, inviteId: hash('invite') }, limited].map(b => ({ what: 'join attestation', label: 'chronolog/join-attestation/v7:', body: b, bytes: bytesToHex(joinAttestationMessage(b)) })),
+      { what: 'accept', label: 'chronolog/accept/v1', body: { logId: log, job: 'agent:7', person: 'ann', key: whole }, bytes: bytesToHex(acceptMessage(log, 'agent:7', 'ann', whole)) },
     ]
     const vectors = { key: whole, id, signed, statements: all.map(a => { const [relation, fields] = writeStatement(a); return { relation, fields: plain(fields), bytes: bytesToHex(encodeKernelCbor([relation, fields])) } }) }
     if (process.env['STATEMENT_VECTORS'] === 'write') writeFileSync(FILE, `${JSON.stringify(vectors, null, 1)}\n`)

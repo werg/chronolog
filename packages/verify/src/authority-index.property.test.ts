@@ -3,42 +3,19 @@
  *
  * The root of the authority's state is made from the one before (`AuthorityRoots`), and a service stores
  * the registers as rows of which a fact writes only those it changed (`registerRowChanges`). After every
- * random authority fact (admissions, removals, grants to accounts and on other targets, group
+ * random authority fact (admissions, removals, powers of accounts and at other places, loans, agents, group
  * members, role definitions, wrap keys, group epochs and pseudonyms, invites, rules about what a place takes
  * from above, about who comes in and about how many agree, and proposals under them):
  *   - the root equals that of the same registers built whole, as a device starting from a checkpoint does;
  *   - the stored rows, read back in any order, are the same registers and take the next fact the same way.
  */
+import { GUEST, UNNAMED } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import {
-  genesisSigners,
-  QUICKJS_INTERPRETER_REF,
-  STANDARD_ROLES_REF,
-  AuthorityRegisters,
-  admitAs,
-  AuthorityRoots,
-  authorityRoot,
-  applyAuthorityEntry,
-  createAuthorityEntry,
-  createLogIdentity,
-  deviceSubjectOf,
-  registerRowAt,
-  registerRowChanges,
-  registerRowPath,
-  registersFromRows,
-  agree,
-  approvedFirst,
-  onlyHere,
-  ruleStatement,
-  type AuthorityAssertion,
-  type AuthorityGenesis,
-  type RegisterRow,
-  type RuleParams,
-} from '@chronolog/peer-session'
-import { wholeCheck } from '../../peer-session/src/authority-page.fixture.js'
+import { genesisSigners, QUICKJS_INTERPRETER_REF, STANDARD_WORDS_REF, AuthorityRegisters, AuthorityRoots, authorityRoot, applyAuthorityEntry, createAuthorityEntry, createLogIdentity, deviceSubjectOf, registerRowAt, registerRowChanges, registerRowPath, registersFromRows, agree, approvedFirst, onlyHere, ruleStatement, type AuthorityAssertion, type AuthorityGenesis, type RegisterRow, type RuleParams } from '@chronolog/peer-session'
+import { admitAs, ending, grant, loan, wholeCheck } from '../../peer-session/src/authority-page.fixture.js'
 
 function deviceHex(seed: string): string {
   let hex = ''
@@ -67,6 +44,9 @@ type Step =
   | { readonly kind: 'default_role'; readonly role: string | null }
   | { readonly kind: 'quorum'; readonly on: boolean }
   | { readonly kind: 'propose'; readonly device: number }
+  | { readonly kind: 'agent'; readonly person: number | null }
+  | { readonly kind: 'loan'; readonly to: number; readonly place: 'page' | 'topic:notes'; readonly replace: boolean }
+  | { readonly kind: 'made_by'; readonly since: number }
 
 const role = fc.constantFrom('admin', 'writer', 'reader', 'courier')
 const arbStep: fc.Arbitrary<Step> = fc.oneof(
@@ -85,6 +65,9 @@ const arbStep: fc.Arbitrary<Step> = fc.oneof(
   fc.record({ kind: fc.constant('default_role' as const), role: fc.option(fc.constantFrom('writer', 'reader')) }),
   fc.record({ kind: fc.constant('quorum' as const), on: fc.boolean() }),
   fc.record({ kind: fc.constant('propose' as const), device: fc.integer({ min: 0, max: 9 }) }),
+  fc.record({ kind: fc.constant('agent' as const), person: fc.option(fc.integer({ min: 0, max: 3 })) }),
+  fc.record({ kind: fc.constant('loan' as const), to: fc.integer({ min: 0, max: 3 }), place: fc.constantFrom('page' as const, 'topic:notes' as const), replace: fc.boolean() }),
+  fc.record({ kind: fc.constant('made_by' as const), since: fc.integer({ min: 1_002, max: 1_020 }) }),
 )
 
 /** A value with its maps and sets by key: no rule goes by their order. */
@@ -106,9 +89,8 @@ describe('page-log authority: its root and its stored rows change by what a fact
           creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
           creatorAccountId: 'acct:owner',
           rights: RIGHTS_REF,
-          roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
-          grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }, { subject: '@anyone', role: 'reader', target: 'page' }],
-          trustedIssuers: [],
+          words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
+          powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: '@signed-in', may: ['role:writer'], at: '/' }, { who: '@anyone', may: ['role:reader'], at: '/' }],
           maxAttestationSkewMs: 300_000,
         }
         const roots = new AuthorityRoots()
@@ -129,6 +111,11 @@ describe('page-log authority: its root and its stored rows change by what a fact
           const there = (regs.ruleAt.get(rule.at) ?? []).find(id => regs.rules.get(id)!.may.join() === rule.may.join())
           return on ? ruleStatement({ ...rule, ...(there === undefined ? {} : { instead: there }) }) : { relation: 'end', id: there ?? sha('no rule') }
         }
+        /** What the owner has goes to an account, or what an earlier loan gave goes to this one instead. */
+        const lent = ({ to, place, replace }: Extract<Step, { kind: 'loan' }>): AuthorityAssertion => {
+          const old = replace ? [...regs.powers.values()].find(power => power.from !== undefined)?.id : undefined
+          return { ...loan(`acct:acct:${to}`, ['admit', 'write'], place), ...(old === undefined ? {} : { instead: old }) }
+        }
         // Two admins on accounts of their own first, so that two who hold `admit` can agree and proposals stay pending
         const seeded: Step[] = [{ kind: 'admit', device: 8, role: 'admin', account: 8 }, { kind: 'admit', device: 9, role: 'admin', account: 9 }]
         for (const step of [...seeded, ...steps]) {
@@ -140,15 +127,15 @@ describe('page-log authority: its root and its stored rows change by what a fact
               : step.kind === 'revoke'
                 ? [{ relation: 'revoke_device', principalHex: device }]
                 : step.kind === 'account_grant'
-                  ? [{ relation: step.revoke ? 'revoke_grant' : 'grant', subject: `acct:acct:${step.account}`, role: step.role, target: 'page' }]
+                  ? step.revoke ? ending(regs, `acct:acct:${step.account}`, step.role) : [grant(`acct:acct:${step.account}`, step.role)]
                   : step.kind === 'target_grant'
-                    ? [{ relation: step.revoke ? 'revoke_grant' : 'grant', subject: deviceSubjectOf(device), role: 'reader', target: `keys:${g}` }]
+                    ? step.revoke ? ending(regs, deviceSubjectOf(device), 'reader', `keys:${g}`) : [grant(deviceSubjectOf(device), 'reader', `keys:${g}`)]
                     : step.kind === 'group_member'
-                      ? [{ relation: 'group_member', group: 'grp:team', member: deviceSubjectOf(device), ...(step.remove ? { remove: true } : {}) }]
+                      ? [{ relation: 'group_member', at: '/', group: 'grp:team', member: deviceSubjectOf(device), ...(step.remove ? { remove: true } : {}) }]
                       : step.kind === 'cut'
                         ? [ruled(step.on, onlyHere(`keys ${g}`))]
                         : step.kind === 'role'
-                          ? [{ relation: 'role', name: 'member', label: 'Member', caps: step.caps }]
+                          ? [{ relation: 'words', at: '/', name: 'member', may: step.caps === null ? null : [...step.caps].sort() }]
                           : step.kind === 'wrap_key'
                             ? [{ relation: 'member_wrap_key', principalHex: device, wrapKeyHex: sha(`wrap:${step.key}`).repeat(37).slice(0, 2368) }]
                             : step.kind === 'epoch'
@@ -156,14 +143,20 @@ describe('page-log authority: its root and its stored rows change by what a fact
                               : step.kind === 'pseudonyms'
                                 ? [{ relation: 'group_pseudonyms', group: g, epoch: epochs.get(g) ?? sha('no epoch'), pseudonyms: Array.from({ length: step.count }, (_, i) => sha(`q:${g}:${t}:${i}`)).sort() }]
                                 : step.kind === 'invite'
-                                  ? [{ relation: 'invite', publicKeyHex: deviceHex(`invite:${step.n}`), role: step.role, maxUses: 2, expiresAtMs: 1_000_000 }]
+                                  ? [{ relation: 'invite', publicKeyHex: deviceHex(`invite:${step.n}`), people: 2, until: 1_000_000, gives: [{ who: GUEST, may: [`role:${step.role}`], at: '/' }] }]
                                   : step.kind === 'approval'
                                     ? [ruled(step.on, approvedFirst('unnamed'))]
                                     : step.kind === 'default_role'
-                                      ? [{ relation: 'default_role', role: step.role }]
+                                      ? step.role === null ? ending(regs, UNNAMED, 'reader') : [grant(UNNAMED, step.role)]
                                       : step.kind === 'quorum'
                                         ? [ruled(step.on, { at: '/', may: ['govern'], ways: [agree({ of: ['has:admit'], need: 2 })] })]
-                                        : [{ relation: 'propose', nonce: sha(`nonce:${t}`), expiresAtMs: 900_000, assertions: admitAs(device, 'admin') }]
+                                        : step.kind === 'agent'
+                                          ? [{ relation: 'agent', id: 'agent:bot', person: step.person === null ? null : `acct:${step.person}`, at: '/' }]
+                                          : step.kind === 'loan'
+                                            ? [lent(step)]
+                                            : step.kind === 'made_by'
+                                              ? [{ relation: 'end', madeBy: owner.id, since: step.since }]
+                                              : [{ relation: 'propose', nonce: sha(`nonce:${t}`), expiresAtMs: 900_000, assertions: admitAs(device, 'admin') }]
           t += 1
           const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions })
           const res = applyAuthorityEntry(genesis, regs, fact.said, t, wholeCheck)

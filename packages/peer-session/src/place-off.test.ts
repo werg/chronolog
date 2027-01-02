@@ -21,7 +21,7 @@ afterEach(() => { for (const page of pages.splice(0)) for (const gate of page.ga
 let failsAfterMs = 0
 /** An owner and writers, all linked; then the service is out of reach for everybody. */
 async function linked(n = 4, closed = false): Promise<Page> {
-  const page = await meshPage(n, { passed, closed, writers: n - 1, finality: () => ({ signers: { roles: ['owner', 'admin'] }, quorum: 'majority', quietMs: 1_500, intervalMs: 0 }) })
+  const page = await meshPage(n, { passed, closed, writers: n - 1, finality: () => ({ signers: { holders: ['anchor'] }, quorum: 'majority', quietMs: 1_500, intervalMs: 0 }) })
   pages.push(page)
   await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(n * (n - 1) / 2)
   // Everybody has everybody's wrap key and is done with what the service brought
@@ -58,15 +58,15 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
   }, 60_000)
 
   it('somebody gets another role', async () => {
-    const page = await linked(), role = { subject: page.identities[3]!.id, role: 'reader', target: 'topic:new' }
-    await page.apps[0]!.grant(role)
-    for (const app of page.apps) await expect.poll(() => [...registers(app).grants.values()].some(g => g.target === role.target), SOON).toBe(true)
+    const page = await linked(), role = { who: page.identities[3]!.id, may: ['role:reader'], at: 'new' }
+    await page.apps[0]!.give(role)
+    for (const app of page.apps) await expect.poll(() => registers(app).powersOf(`pid:${role.who}`).some(({ at }) => at === role.at), SOON).toBe(true)
     await settled(page, page.apps[1]!)
   }, 60_000)
 
   it('a device is let in', async () => {
     const page = await linked(), other = createLogIdentity()
-    await page.apps[0]!.admitMember({ principalHex: other.id, role: 'writer' })
+    await page.apps[0]!.admit({ key: other.id, gives: [{ may: ['role:writer'] }] })
     for (const app of page.apps) await expect.poll(() => app.can('write', { who: other.id }), SOON).toBe(true)
   }, 60_000)
 
@@ -110,7 +110,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
     const page = await linked(), keyring = createLogIdentity()
     // The answer says that it is of no use elsewhere yet
     expect(await page.apps[0]!.enrollKeyring(keyring, { scope: 'recovery' })).toMatchObject({ created: true, sent: false })
-    await page.apps[0]!.grant({ subject: keyring.id, role: 'reader', target: `keys:${SECRET}` })
+    await page.apps[0]!.give({ who: keyring.id, may: ['role:reader'], at: `keys ${SECRET}` })
     await expect.poll(() => page.apps[1]!.keyrings({ scope: 'recovery' }).length, SOON).toBe(1)
     for (const gate of page.gates) gate.off = false
     await page.apps[0]!.sync()
@@ -119,7 +119,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
 
   it('a keyring says something for itself', async () => {
     const page = await linked(), keyring = createLogIdentity(), mine = Buffer.from(keyring.wrapPublicKey).toString('hex')
-    await page.apps[0]!.admitMember({ principalHex: keyring.id, role: 'reader', keyringScope: 'recovery' })
+    await page.apps[0]!.admit({ key: keyring.id, gives: [{ may: ['role:reader'] }], as: { keyring: 'recovery' } })
     expect((await page.apps[0]!.session.submitAuthorityAs(keyring, [{ relation: 'wrap_key', wrapKeyHex: mine }])).ok).toBe(true)
     await expect.poll(() => registers(page.apps[1]!).wrapKeys.get(keyring.id), SOON).toBe(mine)
   }, 60_000)
@@ -155,7 +155,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
   }, 60_000)
 
   it('a signer who hears from nobody closes no time in which others write', async () => {
-    const page = await meshPage(2, { passed, mesh: false, finality: () => ({ signers: { roles: ['owner', 'admin'] }, quorum: 'majority', quietMs: 1_500, intervalMs: 0 }) }), [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
+    const page = await meshPage(2, { passed, mesh: false, finality: () => ({ signers: { holders: ['anchor'] }, quorum: 'majority', quietMs: 1_500, intervalMs: 0 }) }), [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
     Object.assign(page.gates[0]!, { off: true, failsAfterMs })
     await owner.write('feed', 'say', 'alone')
     const { id } = await writer.write('feed', 'say', 'meanwhile')

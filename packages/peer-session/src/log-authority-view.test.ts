@@ -4,12 +4,11 @@ import { LOG_WORDS } from '@chronolog/protocol'
 import { ANYONE, PAGE } from '@chronolog/authority'
 import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
-import { admitAs } from './authority-asked.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { rightsWork } from '@chronolog/authority/rights'
 import { LogAuthorityView } from './log-authority-view.js'
-import { pid } from './authority-page.fixture.js'
+import { admitAs, pid } from './authority-page.fixture.js'
 import { agree, ruleStatement } from './log-session-rules.js'
 import { rightsFold } from './rights-fold.fixture.js'
 import { buildLogGenesis, createLog, createLogIdentity } from './log-session.js'
@@ -51,8 +50,8 @@ describe('the authority view', () => {
       expect(encodeLogWire(view.latest().registers.toRecord())).toBe(encodeLogWire(full.latest().registers.toRecord()))
       expect(view.latestTimeMs).toBe(full.latestTimeMs)
       for (const at of [t - 30, t - 7, t]) expect(encodeLogWire(view.atTime(at).registers.toRecord())).toBe(encodeLogWire(full.atTime(at).registers.toRecord()))
-      const roles = { roles: ['owner', 'admin'] as const, keys: [], weights: new Map<string, number>(), roleWeight: 1, oneLiarIn: null }
-      expect(view.signerSegments(roles, Number.NEGATIVE_INFINITY)).toEqual(full.signerSegments(roles, Number.NEGATIVE_INFINITY))
+      const roles = { holders: ['anchor'] as const, keys: [], weights: new Map<string, number>(), weight: 1, oneLiarIn: null }
+      expect(view.signerSegments(AUTHORITY_DOMAIN, roles, Number.NEGATIVE_INFINITY)).toEqual(full.signerSegments(AUTHORITY_DOMAIN, roles, Number.NEGATIVE_INFINITY))
     }
     same()
     // A fact dated inside the history is folded from the start, and agrees too
@@ -62,14 +61,28 @@ describe('the authority view', () => {
     expect(inside).toBeGreaterThan(at45)
     same()
   })
+  it('counts who signs for a domain by what they have on the topic that began it', () => {
+    const owner = createLogIdentity(), ada = createLogIdentity(), t = 1_800_000_000_000, { genesis } = buildLogGenesis({ creator: owner, createdAtMs: t, powers: [] }), view = new LogAuthorityView(genesis)
+    const facts = [
+      [...admitAs(ada.publicKeyHex, 'reader'), { relation: 'power' as const, who: pid(ada), may: ['anchor'], at: 'games' }],
+      [ruleStatement({ at: 'games', may: ['anchor'], ways: ['here'] })],
+    ]
+    const roles = { holders: ['anchor'] as const, keys: [], weights: new Map<string, number>(), weight: 1, oneLiarIn: null }, both = [owner.id, ada.id].sort()
+    const after = facts.map((assertions, i) => {
+      view.ingest([createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t + 1 + i, assertions }).said])
+      return [AUTHORITY_DOMAIN, '/', 'shop', 'games'].map(domain => view.signerSegments(domain, roles, Number.NEGATIVE_INFINITY).at(-1)!.signers)
+    })
+    // Ada signs there alone once those from above don't, and never anywhere else
+    expect(after).toEqual([[[owner.id], [owner.id], [owner.id], both], [[owner.id], [owner.id], [owner.id], [ada.id]]])
+  })
   it('answers for the time asked, whichever time was asked first: a role with an end, a membership with an end', () => {
     const owner = createLogIdentity(), [ada, ben] = [createLogIdentity(), createLogIdentity()], t = 1_800_000_000_000
-    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: t, grants: [] })
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: t, powers: [] })
     const facts = [
       [...admitAs(ada.publicKeyHex, 'reader'), ...admitAs(ben.publicKeyHex, 'reader')],
-      [{ relation: 'grant' as const, subject: deviceSubjectOf(ada.publicKeyHex), role: 'admin', target: 'page', untilMs: t + 100 }],
-      [{ relation: 'grant' as const, subject: 'grp:helpers', role: 'writer', target: 'page' }],
-      [{ relation: 'group_member' as const, group: 'grp:helpers', member: deviceSubjectOf(ben.publicKeyHex), untilMs: t + 200 }],
+      [{ relation: 'power' as const, who: deviceSubjectOf(ada.publicKeyHex), may: ['role:admin'], at: '/', until: t + 100 }],
+      [{ relation: 'power' as const, who: 'grp:helpers', may: ['role:writer'], at: '/' }],
+      [{ relation: 'group_member' as const, at: '/', group: 'grp:helpers', member: deviceSubjectOf(ben.publicKeyHex), until: t + 200 }],
     ].map((assertions, i) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t + 1 + i, assertions }).said)
     const at = [t + 50, t + 100, t + 101, t + 200, t + 201]
     const held = [[true, true], [true, true], [false, true], [false, true], [false, false]]
@@ -88,10 +101,9 @@ describe('the authority view', () => {
   })
 
   it('says who may do what at a place the same whether it is asked, listed or looked up by the word', async () => {
-    const { owner, say, view, write, now } = await rightsFold({ source: 'export default {}', topics: ['crm'], grants: [{ subject: ANYONE, role: 'writer', target: 'topic:crm' }] })
+    const { owner, say, view, write, now } = await rightsFold({ source: 'export default {}', topics: ['crm'], powers: [{ who: ANYONE, may: ['role:writer'], at: 'crm' }] })
     const [ada, ben, stranger] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    say(owner, [{ relation: 'role', name: 'seller', label: 'Seller', caps: ['read'] }])
-    say(owner, [{ relation: 'capability', name: 'crm.sales', label: 'Sales', defaultRoles: ['owner', 'seller'] }])
+    say(owner, [{ relation: 'words', at: '/', name: 'seller', may: ['crm.sales', 'read'] }])
     say(owner, [...admitAs(ada.publicKeyHex, 'reader', undefined, [{ role: 'admin', target: 'topic:crm' }, { role: 'seller', target: 'topic:page' }]), ...admitAs(ben.publicKeyHex, null)])
     const rights = view.whoMay(now()), everybody = [owner, ada, ben, stranger].map(({ id }) => id)
     for (const at of [PAGE, 'topic:crm', 'topic:page', 'topic:notes', 'branch:main']) for (const word of [...LOG_WORDS, 'crm.sales']) {
@@ -103,7 +115,7 @@ describe('the authority view', () => {
     // The word of one command goes with `write`, in both
     for (const at of [PAGE, 'topic:crm']) expect([rights.can(ada.id, 'do:close', at), rights.holders('do:close', at)]).toEqual([rights.can(ada.id, 'write', at), rights.holders('write', at)])
     // No word of this log, whoever is asked about
-    for (const word of ['crm.buyer', 'administrator', 'do:', '']) expect([rights.can(owner.id, word, PAGE), rights.can(stranger.id, word, PAGE), rights.holders(word, PAGE)]).toEqual([null, null, []])
+    for (const word of ['crm.buyer', 'administrator', 'do:', '']) expect([rights.can(owner.id, word, PAGE), rights.can(stranger.id, word, PAGE), rights.holders(word, PAGE), rights.via(owner.id, word, PAGE)]).toEqual([null, null, [], null])
     // A key that isn't in has only what its own entry brings it, though the topic is open to anybody
     const first = write(stranger, 'crm', 'say', {}), at = first.head.at!, rules = view.rulesAt('/', { position: at, dateMs: at }, { fuel: () => 1, signedIn: () => { /* no sign-in in it */ } })
     expect([rights.can(stranger.id, 'write', 'topic:crm'), rights.words(stranger.id, 'topic:crm'), rules.can(stranger.id, 'write', 'topic:crm')]).toEqual([false, [], false])
@@ -115,6 +127,10 @@ describe('the authority view', () => {
     }
     // Who holds something on the page: not who was let in with nothing, nor whoever wasn't
     expect(view.members(now())).toEqual([owner.id, ada.id].sort())
+    // Nor whoever has an account and nothing else: to add a device is everybody's own
+    const cem = createLogIdentity()
+    say(owner, admitAs(cem.publicKeyHex, null, 'cem'))
+    expect([view.whoMay(now()).words(cem.id, PAGE), view.members(now())]).toEqual([['device'], [owner.id, ada.id].sort()])
   })
 
   it('tells a program whether what comes was approved wherever a rule asks for that, about its program or about what is written', async () => {

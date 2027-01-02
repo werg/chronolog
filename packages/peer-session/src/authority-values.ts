@@ -3,8 +3,8 @@
  * statements (`authority-relations.ts`) and the rules (`authority-fold.ts`) both go by these.
  */
 import { areSignerChanges } from '@chronolog/authority'
-import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
-import type { AuthorityAssertion, BranchPolicy, HistoryRetention, SignersRule } from './authority-statements.js'
+import { principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
+import type { AuthorityAssertion, HistoryRetention, SignersRule } from './authority-statements.js'
 import { MAX_WINDOW_MS, type GuestLimits } from '@chronolog/kernel'
 
 /** The most topics one binding names. */
@@ -84,9 +84,9 @@ export function validDisplayName(name: string): boolean {
   return name.length > 0 && name.length <= MAX_DISPLAY_NAME && name.trim().length > 0 && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(name)
 }
 
-/** Assertions a device makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
+/** Assertions that a device or an agent makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
-  'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms', 'circle',
+  'join', 'redeem', 'rekey', 'wrap_key', 'group_epoch', 'group_pseudonyms', 'circle',
   'propose', 'voice', 'carry_out',
   'recovery_request', 'recovery_number', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh', 'seated', 'stands', 'present', 'signers_ask', 'signers_say',
   'law_commit', 'law_show', 'law_convict',
@@ -122,63 +122,6 @@ const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSaf
 /** A keyring's scope: what it is kept for (`recovery`, `invite:<id>`), up to 128 characters. */
 const KEYRING_SCOPE_RE = /^[a-z0-9][a-z0-9._:-]{0,127}$/u
 export const isKeyringScope = (v: unknown): v is string => typeof v === 'string' && KEYRING_SCOPE_RE.test(v)
-
-/** Entries one list of a branch policy holds at most. */
-const MAX_POLICY_ENTRIES = 64
-const sortedStrings = (v: unknown, valid: (x: string) => boolean = () => true, maxLength = 256): string[] | null =>
-  Array.isArray(v) && v.length <= MAX_POLICY_ENTRIES && v.every(x => typeof x === 'string' && x.length > 0 && x.length <= maxLength && valid(x))
-    ? [...new Set(v as string[])].sort()
-    : null
-
-/** `policy` with everybody it names by a key named by the key's id. */
-export const policyByIds = (policy: BranchPolicy): BranchPolicy => ({
-  ...policy, read: { ...policy.read, ...(policy.read.keys !== undefined ? { keys: policy.read.keys.map(principalOf) } : {}) },
-  ...(policy.owner?.key !== undefined ? { owner: { ...policy.owner, key: principalOf(policy.owner.key) } } : {}),
-})
-
-/** A branch policy in canonical form (people by the ids of their keys, sorted, deduplicated, empty fields left out), or null when malformed. */
-export function parseBranchPolicy(raw: unknown): BranchPolicy | null {
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const v = raw as Record<string, unknown>
-  if (Object.keys(v).some(k => !['kind', 'owner', 'read'].includes(k))) return null
-  const read = v.read
-  if (read === null || typeof read !== 'object' || Array.isArray(read)) return null
-  const r = read as Record<string, unknown>
-  if (Object.keys(r).some(k => !['mode', 'accounts', 'keys', 'links', 'groups', 'hidden'].includes(k))) return null
-  if (r.mode !== 'all' && r.mode !== 'members' && r.mode !== 'restricted') return null
-  const outRead: Record<string, unknown> = { mode: r.mode }
-  for (const key of ['accounts', 'keys', 'links', 'groups'] as const) {
-    if (r[key] === undefined) continue
-    const list = sortedStrings(r[key])
-    if (list === null || (key === 'keys' && !list.every(isPrincipalId))) return null
-    if (list.length > 0) outRead[key] = list
-  }
-  if (r.hidden !== undefined) {
-    if (typeof r.hidden !== 'boolean') return null
-    if (r.hidden) outRead.hidden = true
-  }
-  const out: { -readonly [K in keyof BranchPolicy]: BranchPolicy[K] } = { read: outRead as unknown as BranchPolicy['read'] }
-  if (v.kind !== undefined) {
-    if (v.kind !== 'shared' && v.kind !== 'personal') return null
-    if (v.kind === 'personal') out.kind = 'personal'
-  }
-  if (v.owner !== undefined) {
-    const o = v.owner
-    if (o === null || typeof o !== 'object' || Array.isArray(o)) return null
-    const owner = o as Record<string, unknown>
-    if (Object.keys(owner).some(k => k !== 'accountId' && k !== 'key')) return null
-    const ownerOut: { accountId?: string; key?: string } = {}
-    for (const key of ['accountId', 'key'] as const) {
-      const value = owner[key]
-      if (value === undefined) continue
-      if (typeof value !== 'string' || value.length === 0 || value.length > 256 || (key === 'key' && !isPrincipalId(value))) return null
-      ownerOut[key] = value
-    }
-    if (Object.keys(ownerOut).length > 0) out.owner = ownerOut
-  }
-  if (out.kind === 'personal' && out.owner === undefined) return null
-  return out
-}
 
 /** The subject a device key acts as, from the key or its id: `pid:<id>`. */
 export const deviceSubjectOf = (keyOrId: string): string => `pid:${principalOf(keyOrId)}`

@@ -1,16 +1,19 @@
 import { inCircle } from './circles.js'
-import { cameInThrough, displayNameKey, type RemovedKey } from './authority-registers.js'
-import { capable } from './authority-asked.js'
-import type { AuthorityAssertion } from './authority-statements.js'
+import { cameInThrough, displayNameKey, type AgentRegister, type AuthorityRegisters, type RemovedKey } from './authority-registers.js'
+import { AGENT_ACCOUNT, capable } from './authority-asked.js'
+import { principalOfSubject } from './authority-values.js'
+import { workerOf } from './authority-members.js'
+import { powerSaid } from './authority-lets-in.js'
+import type { AgentKey, AuthorityAssertion, Removed } from './authority-statements.js'
 import type { RemovalStands } from './early-word.js'
 import { ChangeRefused, type LogAuthorityWriter } from './log-application-authority.js'
 import { NO_ONE, type LogGroupKeys } from './log-application-group-keys.js'
 import type { LogKeyDelivery } from './log-application-key-delivery.js'
-import type { LogRights } from './log-application-rights.js'
+import type { LentPower, LogRights } from './log-application-rights.js'
 import type { LogStatusFeed } from './log-application-status.js'
 import type { OwnChange } from './log-session-types.js'
 import type { LogPrincipalIdentity, LogSession } from './log-session.js'
-import { accountSubject } from '@chronolog/authority'
+import { accountSubject, fromOf, rowIdOf, subjectKind, type Place, type RowId } from '@chronolog/authority'
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
 import { isCircle } from '@chronolog/protocol'
 
@@ -19,6 +22,21 @@ export interface OwnRemoval extends RemovedKey {
   readonly name?: string
   readonly own: boolean
   readonly signs: boolean
+}
+
+const keyOfAgent = (regs: AuthorityRegisters, id: string): readonly PrincipalId[] => { const key = regs.agents.get(id)?.key ?? null; return key === null ? [] : [key] }
+
+/** All keys of whoever is taken out of the log: their devices, keyrings, and what works for them. By a seat: of all who are in by it. */
+export function keysOf(regs: AuthorityRegisters, who: Removed): readonly PrincipalId[] {
+  const by = 'account' in who ? [accountSubject(who.account)] : [...regs.groupMembers.values()].flatMap(m => (m.seen?.seat === who.seat[1] && fromOf(m.group)!.source === who.seat[0] ? [m.member] : []))
+  const accounts = new Set(by.flatMap(one => (subjectKind(one) === 'account' ? [one.slice('acct:'.length)] : [])))
+  const works = (key: PrincipalId): boolean => { const person = workerOf(regs, key)?.person; return person != null && accounts.has(person) }
+  return [...new Set([
+    ...by.flatMap(one => (subjectKind(one) === 'device' ? [principalOfSubject(one)] : [])),
+    ...[...regs.accounts].flatMap(([key, account]) => (accounts.has(account) || works(key) ? [key] : [])),
+    ...[...regs.deputies.keys()].filter(works),
+    ...[...regs.keyringOwners].flatMap(([key, { accountId }]) => (accountId !== undefined && accounts.has(accountId) ? [key] : [])),
+  ])]
 }
 
 /** What `LogRemovals` works with. */
@@ -32,7 +50,10 @@ export interface LogRemovalsParts {
   readonly status: Pick<LogStatusFeed, 'emit_'>
 }
 
-/** Who goes: devices, people, keyrings and the keys of jobs, each with new keys for the groups they read. */
+/** An agent as `LogApplicationSession.agents` lists it: who answers for it, its key, and whom somebody asked to answer for it from now on (`offer`). */
+export interface LogAgent extends AgentRegister { readonly id: string }
+
+/** Who goes: devices, people, keyrings and the keys of agents, each with new keys for the groups they read. */
 export class LogRemovals {
   readonly #parts: LogRemovalsParts
   readonly #session: LogSession
@@ -42,36 +63,43 @@ export class LogRemovals {
     this.#session = parts.session
   }
 
-  /** The jobs of this log: who answers for each, the key that does it now, and whose offers wait for `setResponsible`. */
-  jobs(): readonly { readonly job: string; readonly person: string | null; readonly principalHex: PrincipalId | null; readonly waiting: readonly { readonly person: string; readonly principalHex: PrincipalId }[] }[] {
-    const regs = this.#session.authority?.latest().registers
-    if (regs === undefined) return []
-    const jobs = new Map([...regs.worksFor].flatMap(([subject, w]) => (subject.startsWith('acct:') && !regs.removedPeople.has(subject.slice(5)) ? [[subject.slice(5), w.person ?? null] as const] : [])))
-    const keys = new Map([...regs.accounts].flatMap(([key, account]) => (jobs.has(account) && !regs.revoked.has(key) ? [[account, key] as const] : [])))
-    const waiting = [...regs.acceptedKeys].map(([key, whole]) => { const [job, person] = key.split('\u0000') as [string, string]; return { job, person, principalHex: principalOf(whole) } })
-    return [...new Set([...jobs.keys(), ...waiting.map(w => w.job)])].sort()
-      .map(job => ({ job, person: jobs.get(job) ?? null, principalHex: keys.get(job) ?? null, waiting: waiting.filter(w => w.job === job).map(({ person, principalHex }) => ({ person, principalHex })) }))
+  /** The agents of this log (docs/POWERS.md §6.1), by their accounts. Each is somebody of its own, with the powers it was given (`powers({ who: id })`). */
+  agents(): readonly LogAgent[] { return [...this.#session.authority?.latest().registers.agents ?? []].map(([id, agent]) => ({ id, ...agent })) }
+
+  /**
+   * Make an agent, or say who answers for one from now on. `id` begins with `agent:` or `mcp:`, and is its account (`acct:<id>` in a power). `person`: who answers, by account. Left out for a new one it is
+   * oneself, and for one that is there whoever does already. Somebody else is asked: until they give it a key (`rekey`) the one before goes on. Null: it rests, and its key ends. `key`: its first one, or the next, which whoever
+   * holds it signed (`agentKeyOf`). `lends`: what one lends it of one's own in the same act, and `delegate(id)` lends it all later. The answer has the ids of these.
+   * It takes no right to have an agent of one's own where one is in, and `admit` to make one for somebody else.
+   */
+  async agent({ id, person, at = '/', page, key, lends = [] }: {
+    readonly id: string; readonly person?: string | null; readonly at?: Place; readonly page?: string; readonly key?: AgentKey; readonly lends?: readonly Omit<LentPower, 'to'>[]
+  }): Promise<{ readonly loans: readonly RowId[] }> {
+    if (!AGENT_ACCOUNT.test(id)) throw Object.assign(new Error('AGENT_ID: an agent\'s id begins with `agent:` or `mcp:`'), { code: 'AGENT_ID' })
+    const regs = this.#session.authority?.latest().registers, had = regs?.agents.get(id), whose = person !== undefined ? person : had === undefined ? regs?.accounts.get(this.#parts.identity.id) : had.person
+    if (whose === undefined) throw Object.assign(new Error('AGENT_FOR_NOBODY: this device acts for no account, so say who answers for the agent'), { code: 'AGENT_FOR_NOBODY' })
+    const says: readonly AuthorityAssertion[] = [
+      { relation: 'agent', id, person: whose, at, ...(page === undefined ? {} : { page }) },
+      ...(key === undefined ? [] : [{ relation: 'rekey' as const, id, key }]),
+      ...lends.map(({ from = 'me', may = ['*'], at: where = at, ...rest }): AuthorityAssertion => ({ relation: 'power', ...powerSaid({ ...rest, who: accountSubject(id), may, at: where, from }) })),
+    ]
+    const factId = await this.#sayWithout(says), first = says.length - lends.length
+    return { loans: lends.map((_, i) => rowIdOf(factId, first + i)) }
   }
 
   /**
-   * Say who answers for a job from now on (needs `admit`), or that nobody does; a new name makes a new job. It may do what is granted to its
-   * account (`acct:<job>`), and never more than that person. Its key ends, and it rests until they accept (`acceptJob`); where they did
-   * before, their key takes over at once. Asked again for the same person, it lets in the key that waits. `removePerson(job)` ends it for good.
+   * Give an agent another key (`agentKeyOf`), as who answers for it, or with the key it has. It keeps its account and all that it was given; where the old key doesn't sign this itself, what
+   * that one lent ends. Whoever was asked to answer for it (`agent`) takes it on by this. Null: it rests without a key.
    */
-  async setResponsible(job: string, person: string | null): Promise<void> {
-    const say: AuthorityAssertion = { relation: 'responsible', job, ...(person !== null ? { person } : {}) }
-    await (this.#session.authority !== null && this.#takesOut(say).length > 0 ? this.remove_(say) : this.#parts.authority.say_([say]))
-    await this.#parts.delivery.handOnKeys_()
-  }
+  async rekey(id: string, key: AgentKey | null): Promise<void> { await this.#sayWithout([{ relation: 'rekey', id, key }]) }
 
-  /**
-   * Take a job on, or give it another key: `offer` comes from whoever holds the new key (`offerForJob`). It works from now on where this
-   * person answers for the job, and otherwise once they do; where each device is approved, whoever may do that confirms with `setResponsible`.
-   */
-  async acceptJob(job: string, offer: { readonly keyHex: string; readonly signatureHex: string }): Promise<void> {
-    const say: AuthorityAssertion = { relation: 'accept', job, ...offer }
-    await (this.#session.authority !== null && this.#takesOut(say).length > 0 ? this.remove_(say) : this.#parts.authority.say_([say]))
+  /** Say what may take out keys that read: then the groups get new ones in the same entry. Its id. */
+  async #sayWithout(says: readonly AuthorityAssertion[]): Promise<string> {
+    const gone = this.#session.authority === null ? NO_ONE : new Set(says.flatMap(a => this.#takesOut(a)))
+    const { factId } = gone.size === 0 ? await this.#parts.authority.say_(says)
+      : await this.#parts.groups.startEpochs_(gone.has(this.#parts.identity.id) ? [] : this.keyedWithout_(gone), { removed: gone, before: says })
     await this.#parts.delivery.handOnKeys_()
+    return factId
   }
 
   /**
@@ -135,19 +163,15 @@ export class LogRemovals {
       case 'revoke_device': return [principalOf(a.principalHex)]
       // Also whoever came in through it since, unknown to the one who takes it back
       case 'revoke_keyring': return [principalOf(a.principalHex), ...[...cameInThrough(regs.returned, principalOf(a.principalHex))].filter(hex => !a.keeps.includes(hex))]
-      case 'remove_person': return [...[...regs.accounts].flatMap(([hex, account]) => account === a.accountId ? [hex] : []), ...[...regs.keyringOwners].flatMap(([hex, owner]) => owner.accountId === a.accountId ? [hex] : [])]
-      case 'approve_join': return regs.joinRequests.get(principalOf(a.principalHex))?.signIn?.lost ?? []
+      // Out of a place alone somebody keeps their keys, and what these read goes stale by itself
+      case 'remove_person': return a.at === '/' ? keysOf(regs, a.who) : []
+      case 'answer_join': return a.yes ? regs.joinRequests.get(a.key)?.signIn?.lost ?? [] : []
       case 'circle': return a.gone
-      // Another person answers for the job, or takes it on with another key: the key it had ends
-      case 'responsible': return regs.worksFor.get(accountSubject(a.job))?.person !== a.person || regs.acceptedKeys.has(`${a.job}\u0000${a.person}`) ? this.#keysOfJob(a.job) : []
-      case 'accept': return regs.worksFor.get(accountSubject(a.job))?.person === regs.accounts.get(this.#parts.identity.id) ? this.#keysOfJob(a.job) : []
+      // Nobody answers for the agent, or it gets another key: the one it had ends
+      case 'agent': return a.person === null ? keyOfAgent(regs, a.id) : []
+      case 'rekey': return keyOfAgent(regs, a.id)
       default: return []
     }
-  }
-
-  #keysOfJob(job: string): PrincipalId[] {
-    const regs = this.#session.authority!.latest().registers
-    return [...regs.accounts].flatMap(([key, account]) => (account === job && !regs.revoked.has(key) ? [key] : []))
   }
 
   /**
@@ -183,4 +207,4 @@ export class LogRemovals {
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */
-export type LogRemovalsCalls = Pick<LogRemovals, 'jobs' | 'setResponsible' | 'acceptJob' | 'wasRemoved' | 'removalStands' | 'revokeKeyring' | 'ownChanges' | 'dismissChange'>
+export type LogRemovalsCalls = Pick<LogRemovals, 'agents' | 'agent' | 'rekey' | 'wasRemoved' | 'removalStands' | 'revokeKeyring' | 'ownChanges' | 'dismissChange'>

@@ -202,7 +202,7 @@ describe('members name themselves', () => {
     await c.join({ ...attested(grace, 'user:grace'), displayName: 'Grace' })
     await a.sync()
     expect(a.joinRequests()).toMatchObject([{ principalHex: grace.id, displayName: 'Grace' }])
-    await a.approveJoin(grace.publicKeyHex)
+    await a.answerJoin(grace.publicKeyHex, true)
     await c.sync()
     expect(c.members().find(m => m.principalHex === grace.id)?.displayName).toBe('Grace')
     for (const s of [a, b, c]) await s.close()

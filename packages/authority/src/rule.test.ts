@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { decide } from './deciding.js'
-import { decidingOf, enoughProblem, governsItself, isHeld, readRule, rowIdOf, ruleProblem, sealed, type Enough } from './rule.js'
+import { decidingOf, enoughProblem, governsItself, isHeld, isWho, readRule, rowIdOf, ruleProblem, sealed, type Enough } from './rule.js'
 
 const ann = 'acct:ann', ben = 'acct:ben', two: Enough = { of: [ann, ben], need: 2 }
 
@@ -36,7 +36,14 @@ describe('a rule', () => {
     expect([sealed({ ways: [] }), sealed({ ways: ['above'] })]).toEqual([true, false])
     expect([governsItself({ may: ['govern'] }), governsItself({ may: ['*'] }), governsItself({ may: ['bind'] }), governsItself({ may: ['govern'], to: '@anyone' })]).toEqual([true, true, false, false])
     expect(['bind', 'crm.sales', 'settings.order', 'registry:quickjs', 'enter', '*'].every(isHeld)).toBe(true)
-    expect(['publisher', 'registry:', 'settings', 'do:post'].some(isHeld)).toBe(false)
+    expect(['publisher', 'registry:', 'settings', 'do:post', 'issuers'].some(isHeld)).toBe(false)
+  })
+
+  it('counts nobody who can\'t be told, but may hold back giving to them', () => {
+    expect([ann, 'grp:staff@crm', '@signers', 'has:govern', '@anyone'].every(isWho)).toBe(true)
+    expect(['@joined', '@unnamed', '@owner', 'link:a7', '@guest', 'has:enter', 'has:*'].some(isWho)).toBe(false)
+    for (const to of ['@joined', '@unnamed', '@owner', 'link:a7']) expect(ruleProblem({ at: 'crm', may: ['write'], ways: ['above'], to })).toBeNull()
+    expect(ruleProblem({ at: 'crm', may: ['write'], ways: ['above'], to: '@guest' })).toContain('`to`')
   })
 
   it('counts by the one way of counting', () => {

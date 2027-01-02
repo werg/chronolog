@@ -21,7 +21,7 @@ async function page() {
     return (service[m] as (...a: unknown[]) => unknown).apply(service, args)
   }])), address: HERE } as unknown as LogServiceApi
   const genesis = await createLog(service, {
-    finality: notaryPolicy(service.info().voterId, { quietMs: 0, intervalMs: 0 }), creator: agentKey, creatorAccountId: 'acct:agent', grants: [],
+    finality: notaryPolicy(service.info().voterId, { quietMs: 0, intervalMs: 0 }), creator: agentKey, creatorAccountId: 'acct:agent', powers: [],
     trustedIssuers: [identity.publicKeyHex],
   })
   const open = async (who: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
@@ -35,7 +35,7 @@ async function page() {
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(BOOK), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'book', module, initialState: [] })).ok).toBe(true)
   const agent = await open(agentKey)
-  expect((await agent.session.submitAuthority([{ relation: 'grant', subject: `acct:${ADA}`, role: 'owner', target: 'page' }, { relation: 'grant', subject: `acct:${BO}`, role: 'writer', target: 'page' }])).ok).toBe(true)
+  expect((await agent.session.submitAuthority([{ relation: 'power', who: `acct:${ADA}`, may: ['role:owner'], at: '/' }, { relation: 'power', who: `acct:${BO}`, may: ['role:writer'], at: '/' }])).ok).toBe(true)
   const signIn = async (accountId: string, store?: MemoryBytesStore) => {
     const who = createLogIdentity(), app = await open(who, store)
     await app.join({ accountId, attestation: service.issueJoinAttestation(genesis.logId, { deviceHex: who.publicKeyHex, accountId, issuedAtMs: Date.now() }) })

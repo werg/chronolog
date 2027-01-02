@@ -491,7 +491,7 @@ The authority itself keeps to votes and closings, and so does a domain that take
 - **Who votes is the same for a whole period** (one hour, `voting-periods.ts`): whom the authority named five minutes before it began. So nothing that is written waits for the authority. Where nobody
   could vote by that, or fewer are present than the liars reckoned with allow, those of the period before go on.
 - **Whoever starts from a state starts at a closing,** and what a voter says of a topic counts only if it said it after the last closing there. So nobody who starts there lacks a word that others count. With the
-  state it gets the votes of the last settlement before, and goes on from that one. Where signers have their say by role, a device whose authority starts within the period can't tell who they were, and counts from the next period on.
+  state it gets the votes of the last settlement before, and goes on from that one. Where signers have their say by what they may do, a device whose authority starts within the period can't tell who they were, and counts from the next period on.
 - **A batch program says itself which topics an entry uses,** by its bytes alone, and in which turns ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md)). It alone says who may write. Of any other program an entry writes the
   topics of its commands, and voters name it if its author may write in the log at its date. An entry with both uses
   all of these, and needs that right.
@@ -576,7 +576,7 @@ log that doesn't want that names its admins, or its admins and the notary.
 
 ### Guest limits
 
-Where a log takes guest writes (a grant of `write` on topics to `@anyone` or `@signed-in`), each **domain** counts its own guests and has its own
+Where a log takes guest writes (a power of `write` at topics for `@anyone` or `@signed-in`), each **domain** counts its own guests and has its own
 limits (`limits.guests` of its topic, `setGuestLimits(limits, name)`; at most what the topic above it gives): in a window of `windowMs`, so many entries of a key (`perKey`), of a signed-in
 account over all its keys (`perAccount`) and of all guests together (`perDomain`), and how large an entry may be (`maxEntryBytes`, over its parts).
 Nothing is counted over several domains, so none waits for another. A log with two open domains takes as much as both allow.
@@ -626,8 +626,8 @@ account, and whoever is banned comes back with a new key. Close the page to new 
 admit them by name.
 
 Banning an account stops each of its devices, and so do signals and direct links. Banning and lifting
-a ban need `moderate` or `admit` on the page, and every capability that the account and each of its
-devices hold (devices already removed don't count). The creator is never banned.
+a ban need `moderate` or `admit` on the page, and every word that the account and each of its
+devices have (devices already removed don't count). The creator is never banned.
 
 **Withdrawing** (`app.withdraw(factIds)`, needs `moderate`) takes facts out of a domain in authored
 order. A withdrawn fact never happened: every device folds without it, it is in no list and no count,
@@ -700,8 +700,8 @@ type SettlementPolicy =
   | {
       // A key weighs 1; { key, weight } any other positive integer (at least 2)
       readonly signers: {
-        readonly roles?: readonly ('owner' | 'admin')[]
-        readonly roleWeight?: number                          // what each role holder weighs: at least 2; absent: 1
+        readonly holders?: readonly string[]                  // words, 1 to 8, ascending: whoever has `anchor` and each of them signs
+        readonly weight?: number                              // what each such holder weighs: at least 2; absent: 1
         readonly keys?: readonly (string | { key: string; weight: number })[]
       }
       readonly quorum?: number | 'majority' | 'all' | 'any'   // a weight; default 'majority' (floor(n/2) + 1)
@@ -716,21 +716,21 @@ type SettlementPolicy =
 
 | Policy | Signers | Meaning |
 | --- | --- | --- |
-| default | `{ roles: ['owner', 'admin'] }`, majority | The log's admin devices vote on it. No server is needed |
+| default | `{ holders: ['anchor'] }`, majority | Whoever may sign votes on it, the owners and administrators. No server is needed |
 | `notaryPolicy(key)` | `{ keys: [key] }`, quorum 1 | One key votes, typically a service's. It keeps sparsely populated logs bounded |
 | `committeePolicy(signers, q)` | `{ keys }`, quorum `q` (a weight) | A fixed committee, for example the validators of a consensus engine, each a key or `{ key, weight }` |
-| `sharedPolicy(key)` | `{ roles: ['owner', 'admin'], roleWeight: 2, keys: [key] }`, majority | Owners and administrators, and a service that breaks their ties |
+| `sharedPolicy(key)` | `{ holders: ['anchor'], weight: 2, keys: [key] }`, majority | Owners and administrators, and a service that breaks their ties |
 | `'none'` | none | Eventual consistency only. Nothing is ever final, and backdating is unbounded |
 
-`S(t)` is the set of listed keys plus every principal whose role at `t` is one of `roles`, read from
-the authority state just before `t`. The authority domain is decided in time order: an authority fact
+`S(t)` is the set of listed keys plus everybody who at `t` has `anchor` and each word of `holders` at the topic that
+began the domain (`/` for the authority), read from the authority state just before `t`. The authority domain is decided in time order: an authority fact
 at `t` is decided with `S(t)` from the accepted authority facts before it. Signer sets therefore
 change as admins are admitted and removed, and every replica derives the same set for every `t` up to
 the authority domain's final cut. A numeric quorum larger than `n` is capped at `n`.
 
 ### A person with most of the devices
 
-By `roles` each device of an owner or administrator has a vote, not each person. A proposal's approvals count people
+By `holders` each device of an owner or administrator has a vote, not each person. A proposal's approvals count people
 ([AUTHORITY_MODEL](AUTHORITY_MODEL.md)), but someone with three of five devices decides alone what becomes final. They can't
 write in anybody's name, or change what is final. They can leave out what somebody writes for as long as they like, and also the entry that would remove them.
 
@@ -800,7 +800,7 @@ Counted in members, the three light signers (three of four) could refuse a fact 
 lying light signer accepted on another replica.
 
 - A key is named by its id, and a weight is a positive integer. A weight of 1 is written as the bare id, so each policy has one
-  encoding (`committeePolicy` writes it so). A role holder whom `keys` doesn't name weighs `roleWeight`, or 1.
+  encoding (`committeePolicy` writes it so). A holder whom `keys` doesn't name weighs `weight`, or 1.
 - Keys are distinct and weigh at most `MAX_SETTLEMENT_WEIGHT` (2^52) together: weights are JSON
   numbers in the genesis and the authority registers, and the sums stay exact. The verifier's byte
   ABI carries weights and quorums as u64.
@@ -854,7 +854,7 @@ What a device behind a broken connection wrote in that time is late once the oth
   vote who are left ([where a domain goes on](AUTHORITY_MODEL.md#211-who-signs-for-the-log), `going-on.test.ts`). `removeDevice(device, { proofs })` does it
   in the same act, `goOnWithout` afterwards.
 - **Joins.** A principal admitted at `t` is a signer only after `t`. Its earlier facts are refused by
-  authorization anyway. A self-admission (attestation, invite, open role) is an authority fact of a
+  authorization anyway. A self-admission (attestation or invitation) is an authority fact of a
   non-signer, so it is accepted only once a quorum of signers covers it in time.
 - **Clock skew.** A signer closes only through dates of entries it has known for `quietMs`, so a wrong clock closes nothing
   early. One with a slow clock lists what is dated ahead of it later, and so delays finality where it is needed. Facts dated beyond a replica's clock plus `maxFutureSkewMs` are
@@ -880,7 +880,7 @@ an earlier one on the same store stopped, with no need for a write or for anyone
 Admission, roles, key epochs and bindings live in the authority domain. It has no special path.
 
 - **Order.** Authority facts fold in authored order, or as their batches place them where the log gave the rules to somebody who orders them ([ONE_TREE.md](ONE_TREE.md#who-orders-the-rules)). Each fact's rules are checked against the
-  authority state just before it (`applyAuthorityFact(…, authorTime)`): the admitter's role, the
+  authority state just before it (`applyAuthorityFact(…, authorTime)`): what the admitter may do, the
   attestation and its freshness, invite caps and expiry, and lockbox rules. Those signatures are
   the admission rule's own evidence. No receipt adds anything to them.
 - **Concurrent conflicting changes.** These resolve by the same order. If admin A removes admin B at
@@ -903,7 +903,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
   And every member's device keeps a list, in its store, of those it saw let in and whose admission isn't final. Where one is refused who may have
   the group's newest key, a device that hands out keys starts a new one, whether it was the one that let them in or not. A private log's members deliver
   keys among themselves, with no service.
-- **Expiries** (invites, proposals, grants, join attestations) compare against author
+- **Expiries** (invites, proposals, powers, join attestations) compare against author
   time. A backdated redemption can stretch an expiry only up to what the signers have closed, about a second behind while the log is in use. Not-before
   checks (recovery delays) can only be stretched by future dating, which the hold rule bounds by
   `maxFutureSkewMs`.

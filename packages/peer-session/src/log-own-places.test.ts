@@ -4,8 +4,7 @@ import { utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
-import { grant, page, type Page } from './authority-page.fixture.js'
-import { admitAs } from './authority-asked.js'
+import { admitAs, grant, page, type Page } from './authority-page.fixture.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { finalityBinding } from './domain-records.js'
@@ -41,7 +40,7 @@ describe('an app at a place of its own', () => {
     const owner = await device(ann), others: LogApplicationSession[] = []
     for (const name of names) {
       const key = createLogIdentity()
-      await owner.admitMember({ principalHex: key.id, role: 'reader', accountId: name })
+      await owner.admit({ key: key.id, gives: [{ may: ['role:reader'] }], as: { account: name } })
       others.push(await device(key))
     }
     return { owner, others }
@@ -55,7 +54,7 @@ describe('an app at a place of its own', () => {
     expect(said.says.map(s => s.relation)).toEqual(['settings', 'rule'])
     expect(owner.rules('games/7')[0]!.id).toBe(rowIdOf(said.id, 1))
     await owner.begin('hall', { readers: 'public' })
-    await owner.begin('yard', { order: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } })
+    await owner.begin('yard', { order: { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 } })
     expect([owner.rules('hall'), owner.rules('yard')]).toEqual([[], []])
     await expect(owner.begin('hall')).rejects.toMatchObject({ code: 'DOMAIN_NAME_TAKEN' })
     // With nothing of its own it is a topic like any other
@@ -96,7 +95,7 @@ describe('an app at a place of its own', () => {
 
 describe('what is final', () => {
   const LIST: DomainProgram = { hash: programRef(utf8('test/list/v1')).slice('cas:sha256-'.length), reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } } }
-  const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const
+  const POLICY = { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 } as const
   /** An owner, a writer and whoever orders `/`, or nobody. */
   const log = async (ordered: boolean) => {
     const clock = { t: 1_000_000 }, [owner, writer, sequencer] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]

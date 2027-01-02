@@ -3,7 +3,7 @@ import { isLogWord, isWord, placeOf } from './standard-constants.js'
 
 describe('words and places', () => {
   it('knows the words of the runtime, of a program and of one command, and none of the old ones', () => {
-    for (const word of ['read', 'bind', 'govern', 'crm.sales', 'do:post', 'do:notes/add']) expect(isWord(word), word).toBe(true)
+    for (const word of ['read', 'bind', 'govern', 'device', 'vouch', 'enter', 'host', 'crm.sales', 'do:post', 'do:notes/add']) expect(isWord(word), word).toBe(true)
     for (const word of ['administrator', 'publisher', 'writer', 'reader', 'member', 'scope:x', 'admin', 'do:', 'Crm.sales', '']) expect(isWord(word), word).toBe(false)
     expect(isLogWord('crm.sales')).toBe(false)
   })

@@ -1,6 +1,6 @@
 /** How a log is governed, changed by whoever governs it, step by step, on one log and one genesis (docs/POWERS.md §5). */
 import { decidingOf, type Enough } from '@chronolog/authority'
-import { principalOf, utf8 } from '@chronolog/canonical'
+import { utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer/std-modules'
 import { MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect, it } from 'vitest'
@@ -50,7 +50,7 @@ async function world(...names: string[]) {
   }
   for (const [i, name] of names.entries()) {
     all.push(await device(i))
-    if (i === 0) await all[0]!.grant({ subject: '@signed-in', role: 'writer' })
+    if (i === 0) await all[0]!.give({ who: '@signed-in', may: ['role:writer'], at: '/' })
     else await all[i]!.join({ accountId: name, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: identities[i]!.publicKeyHex, accountId: name, issuedAtMs: time }) })
     await pass()
   }
@@ -96,7 +96,7 @@ it('goes from named governors to the votes of all members, and from there to a r
 
   // The members decide by the standard program, with voices that stand outside the authority: a fee, and one that is refused
   const size = () => ann.session.authority!.latest().registers.proposals.size, before = eve.session.authority!.latest().timeMs
-  const [fee, no] = [(await setFee(ann, 5))!, await eve.propose([{ relation: 'default_role', role: 'reader' }])]
+  const [fee, no] = [(await setFee(ann, 5))!, await eve.propose([{ relation: 'words', at: '/', name: 'guest', may: ['read'] }])]
   await pass()
   const voteOf = (id: string) => ann.session.authority!.latest().registers.proposals.get(id)!.ballots[0]!.vote!
   const [v1, v2] = [voteOf(fee.proposalId), voteOf(no.proposalId)], asked = ann.session.authority!.latest().timeMs
@@ -113,7 +113,7 @@ it('goes from named governors to the votes of all members, and from there to a r
   expect((await ann.carryOut(fee.proposalId)).dueMs).toBeGreaterThan(ann.session.nowMs())
   expect(await ann.carryOut(no.proposalId)).toMatchObject({ applied: true })
   await pass()
-  expect([size(), await fees(), eve.defaultRole]).toEqual([1, [0, 0, 0, 0, 0], null])
+  expect([size(), await fees(), eve.words().has('guest')]).toEqual([1, [0, 0, 0, 0, 0], false])
   await pass(HOUR)
   expect(await eve.carryOut(fee.proposalId)).toMatchObject({ applied: true })
   await pass()
@@ -152,17 +152,18 @@ it('goes from named governors to the votes of all members, and from there to a r
 
 it('says who confirms accounts, and its signers take off one whose key was stolen', async () => {
   const { genesis, host, all: [ann, ben], pass } = await world('ann', 'ben') as Awaited<ReturnType<typeof world>> & { all: [LogApplicationSession, LogApplicationSession] }
-  const [first] = genesis.trustedIssuers as [string], second = createLogIdentity().publicKeyHex
-  expect([ann.issuers, await ann.setIssuers([second, first])]).toEqual([[first], null])
+  const first = `pid:${host.identity.id}`, second = `pid:${createLogIdentity().id}`
+  const issuers = (app: LogApplicationSession) => app.powers().filter(power => power.may.includes('vouch')).map(power => power.who).sort()
+  expect([issuers(ann), await ann.decided(() => ann.give({ who: second, may: ['vouch'], at: '/' }))]).toEqual([[first], null])
   await pass()
-  expect(ben.issuers).toEqual([first, second].sort())
+  expect(issuers(ben)).toEqual([first, second].sort())
   // Two of the owner's keys do it at once (`authority-decides.test.ts`), one alone after some days in which another could say no
-  const { dueMs } = await ann.changeSigners([{ distrust: [principalOf(first)] }])
+  const { dueMs } = await ann.changeSigners([{ distrust: [host.identity.id] }])
   await pass()
-  expect(ann.issuers).toHaveLength(2)
+  expect(issuers(ann)).toHaveLength(2)
   await pass(dueMs! - ann.session.nowMs())
   await pass()
-  expect([ann.issuers, ben.issuers, ben.can('write')]).toEqual([[second], [second], true])
+  expect([issuers(ann), issuers(ben), ben.can('write')]).toEqual([[second], [second], true])
   const late = createLogIdentity(), app = await LogApplicationSession.open({ genesis, identity: late, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => ann.session.nowMs() })
   open.push(app)
   await expect(app.join({ accountId: 'late', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: late.publicKeyHex, accountId: 'late', issuedAtMs: ann.session.nowMs() }) })).rejects.toThrow('AUTHORITY_SELF_ADMISSION_REJECTED')

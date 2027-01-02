@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { bytesToBase64, type CborValue, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
 import { generateMlKemKeyPair } from '@chronolog/crypto'
 import { createInProcessSandbox } from '@chronolog/materializer'
-import { admitAs, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
+import { batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
@@ -11,6 +11,7 @@ import {
 } from '../../derivations/src/split/index.js'
 import { give } from '../../peer-session/src/entries.fixture.js'
 import { preloadStateTree } from '../../state-tree/src/index.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /**
  * A run on split data from the ask to what the asker reads (docs/PRIVATE_COMPUTE_PHASE2-4.md §5.5 and §6.6): the seats of `@chronolog/derivations/split` with their engine, and the program `groups` as it is

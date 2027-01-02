@@ -54,7 +54,7 @@ async function page({ sealed = false, asked = ASKED }: { readonly sealed?: boole
   }
   const a = await open(owner)
   if (sealed) a.session.setGroupKey(GROUP, key)
-  for (const [who, role] of [[admin, 'admin'], [reader, 'reader']] as const) await a.admitMember({ principalHex: who.id, role, wrapKeyHex: bytesToHex(who.wrapPublicKey) })
+  for (const [who, role] of [[admin, 'admin'], [reader, 'reader']] as const) await a.admit({ key: who.id, gives: [{ may: [`role:${role}`] }], wrapKeyHex: bytesToHex(who.wrapPublicKey) })
   const settle = async (...apps: LogApplicationSession[]) => {
     for (let i = 0; i < 2; i++) {
       for (const app of [a, ...apps]) await app.sync()

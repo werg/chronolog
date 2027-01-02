@@ -16,7 +16,7 @@ const isRoleName = (text: string): boolean => ROLE_NAMES.has(text) || text.start
 const SOME = '_x_'
 const isNoWord = (text: string): boolean => isRoleName(text) || !(text.includes(SOME) || isWord(text))
 /** Names that mean nothing any more, wherever they stand. */
-const GONE = /\b(?:requiredScope|requiredCapability|adminOnly|allowPublicWrite|authorityGrants|declaredCapabilities|UNAUTHORIZED_WRITE|LOG_PROGRAM_CAPABILITIES|LOG_PROGRAM_CAPABILITY_NAMES|LOG_AUTHORITY_ACTIONS|LOG_CAPABILITIES|logCapabilitiesOf)\b|\.(?:isAdministrator|isWriter)\(/gu
+const GONE = /\b(?:requiredScope|requiredCapability|adminOnly|allowPublicWrite|authorityGrants|declaredCapabilities|UNAUTHORIZED_WRITE|LOG_PROGRAM_CAPABILITIES|LOG_PROGRAM_CAPABILITY_NAMES|LOG_AUTHORITY_ACTIONS|LOG_CAPABILITIES|logCapabilitiesOf|STANDARD_ROLES|GenesisGrant|KeyLimit|BranchPolicy|branchWriteAllowed|evaluateBranchRead|resolveBranchForPrincipal|inviteIdOf|setBranchPolicy|setIssuers|setDefaultRole|setResponsible|acceptJob|admitLimited)\b|\.(?:isAdministrator|isWriter)\(/gu
 const SQL = /chronolog_can\(\s*\\*(['"])([^'"\\]*)\\*\1/gu
 /** Who is asked, whatever it is called as: `ctx.can`, `app.can`, `rules.holders`, `need(…)`. */
 const ASKING: ReadonlySet<string> = new Set(['can', 'need', 'holders'])

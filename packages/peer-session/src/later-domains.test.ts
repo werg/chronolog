@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { Rule } from '@chronolog/authority'
-import { admitAs } from './authority-asked.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { stateRootOf } from './domain-tree.js'
 import { finalityBinding } from './domain-records.js'
@@ -14,6 +13,7 @@ import { agree, ruleStatement } from './log-session-rules.js'
 import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import type { TopicOptions } from './log-session-types.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** Domains that begin after the log did (docs/ONE_TREE.md, "Domains that begin later"), at devices that hear of it at different times. */
 
@@ -224,7 +224,7 @@ describe('a domain that begins later', () => {
   it.each(['a topic', 'the rule'] as const)('waits for a second voice where a log asks for one, also from a device that knows the proposal only by a checkpoint: of %s', async what => {
     const { desk, hers, ann, device, make, settle, say, tick } = await log(), pid = (k: LogPrincipalIdentity) => `pid:${k.id}`
     const both = { of: [pid(ann), pid(desk.session.identity)], need: 2 }, governs = (ways: Rule['ways'], instead?: string) => ruleStatement({ at: '/', may: ['govern'], ways, ...(instead === undefined ? {} : { instead }) })
-    expect(await say(desk, { relation: 'grant', subject: pid(ann), role: 'owner', target: 'page' }, governs([agree(both)]))).toMatchObject({ ok: true })
+    expect(await say(desk, { relation: 'power', who: pid(ann), may: ['role:owner'], at: '/' }, governs([agree(both)]))).toMatchObject({ ok: true })
     const vault: AuthorityAssertion = { relation: 'settings', topic: 'vault', readers: 'public' }
     const { proposalId, applied } = await desk.propose([what === 'a topic' ? vault : governs([agree({ ...both, waitMs: 60_000 })], desk.rules('/')[0]!.id)])
     expect([applied, domainsOf(desk)]).toEqual([false, ['/']])

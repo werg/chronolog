@@ -6,9 +6,10 @@
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ANYONE, isSomebody, NEVER, NOT_HELD, PAGE, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget } from '@chronolog/authority'
 import { targetOf } from './authority-acts.js'
-import { cohortsOf, cohortUntil, rightUntil, authorityStateOf } from './authority-rights.js'
+import { cohortsOf, rightUntil, authorityStateOf } from './authority-rights.js'
 import { entersNamed } from './authority-asked.js'
-import { memberIndex, type AuthorityRegisters } from './authority-registers.js'
+import { capOf } from './authority-rows.js'
+import { admissionOf, memberIndex, type AuthorityRegisters } from './authority-registers.js'
 import type { AuthorityGenesis } from './authority-statements.js'
 
 /** How long an end may wait for others, so that one vote closes past them all: as long can somebody still date back. */
@@ -32,30 +33,38 @@ export function endsIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, doma
   // Of the authority all that any domain has: none is final past it
   const targets = new Set(whole ? [PAGE, ...regs.domainPrivacy.keys()].map(at => (at === PAGE ? PAGE : topicTarget(at))) : [topicTarget(domain)])
   // Where something is given, and where a rule may hold back what was given above it
-  for (const target of [...[...regs.grants.values()].map(g => g.target), ...[...regs.ruleAt.keys()].flatMap(place => targetOf(place) ?? [])]) if (whole || (targetKind(target) === 'topic' && regs.domainOf(targetName(target)) === domain)) targets.add(target)
+  for (const target of new Set([...[...regs.powers.values()].map(p => p.at), ...regs.ruleAt.keys()].flatMap(place => targetOf(place) ?? []))) if (whole || (targetKind(target) === 'topic' && regs.domainOf(targetName(target)) === domain)) targets.add(target)
   // Whoever only reads writes nothing
-  const caps = [...new Set([...regs.roleDefs.values()].flatMap(r => r.caps))].filter(cap => cap !== 'read')
+  const caps = [...state.rows.words].map(capOf).filter(cap => cap !== 'read')
   const asked = [...targets].flatMap(target => caps.map(cap => [cap, target] as const))
 
-  // Whose right may end: who is in something until then, or in something that is, and what works for them
-  const people = new Set<string>([ANYONE, SIGNED_IN])
+  // Whose right may end: who has something until then, by name or by a set, or is in a set until then; what works for them, and whomever they lent something
+  const people = new Set<string>(), lent = new Map<string, string[]>()
   const add = (who: string): void => {
     if (people.has(who)) return
     people.add(who)
-    for (const worker of members.workers.get(who)?.keys() ?? []) add(worker)
+    for (const other of [...members.workers.get(who)?.keys() ?? [], ...members.members.get(who)?.keys() ?? [], ...lent.get(who) ?? []]) add(other)
+    // Nobody lists who is in an organization, or whose keyring it is: so it may be anybody who lent
+    if (!isSomebody(who) && subjectKind(who) !== 'group') for (const others of lent.values()) others.forEach(add)
   }
-  for (const [who, sets] of members.memberOf) if (isSomebody(who) && sets.some(([, until]) => until !== NEVER)) add(who)
-  for (const set of members.leading.keys()) {
-    if (!asked.some(([cap, target]) => { const until = cohortUntil(state, set, [cap], target); return until !== NEVER && until !== NOT_HELD })) continue
-    // Nobody lists who is in an organization, or whose keyring it is
-    if (subjectKind(set) !== 'group') add(set)
-    else for (const who of members.members.get(set)?.keys() ?? []) if (isSomebody(who)) add(who)
+  const ending = new Set<string>()
+  for (const { who, until, lender } of regs.powers.values()) {
+    if (lender !== undefined) { const some = lent.get(lender); if (some === undefined) lent.set(lender, [who]); else some.push(who) }
+    if (until !== undefined) ending.add(who)
   }
+  for (const [who, sets] of members.memberOf) if (sets.some(([, until]) => until !== NEVER)) ending.add(who)
+  // (who is in by a loan is in no longer than that lasts)
+  for (const [key, { tie }] of regs.admissions) if (tie !== undefined) ending.add(admissionOf(key).who)
+  for (const who of ending) add(who)
+  people.add(ANYONE).add(SIGNED_IN)
 
   const ends = new Set<number>(), seen = new Set<string>()
   for (const who of people) {
-    // Everybody who is in the same sets has the same rights
-    const alike = regs.worksFor.has(who) ? who : JSON.stringify(cohortsOf(state, who).filter(([set]) => set !== who || !isSomebody(who)))
+    // (a group acts by who is in it)
+    if (subjectKind(who) === 'group') continue
+    // Everybody who is in the same sets and was given the same has the same rights. Loans are of one each, and an agent's go by who answers for it
+    const own = regs.powersOf(who), loner = own.some(p => p.lender !== undefined) || (who.startsWith('acct:') && regs.agents.has(who.slice(5)))
+    const alike = loner || !isSomebody(who) ? who : JSON.stringify([cohortsOf(state, who).filter(([set]) => set !== who), own.map(({ may, at, until, except }) => [may, at, until, except])])
     if (seen.has(alike)) continue
     seen.add(alike)
     for (const [cap, target] of asked) {

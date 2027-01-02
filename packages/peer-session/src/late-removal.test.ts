@@ -27,7 +27,7 @@ async function page() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const names = ['ann', 'ben', 'cat', 'writer', 'gone'] as const, who = Object.fromEntries(names.map(n => [n, createLogIdentity()])) as Record<typeof names[number], ReturnType<typeof createLogIdentity>>
   const key = generateEpochKey(), genesis = await createLog(host, {
-    creator: who.ann, createdAtMs: clock.t, finality: { signers: { roles: ['owner', 'admin'] }, quorum: 2, quietMs: SLACK, intervalMs: 0 },
+    creator: who.ann, createdAtMs: clock.t, finality: { signers: { holders: ['anchor'] }, quorum: 2, quietMs: SLACK, intervalMs: 0 },
     settings: { team: { readers: { group: GROUP } } },
     initialGroups: [groupEpoch(GROUP, key)],
   })
@@ -184,14 +184,14 @@ describe.each(OUT)('a removal by a device that is out of reach: the service %s',
   it('somebody else changed the same meanwhile: the old wish isn\'t put over the newer one, and the device names it', async () => {
     const p = await page()
     p.off.add('ann')
-    await p.apps.ann.defineRole('helper', { label: 'Helper', caps: ['read'] })
+    await p.apps.ann.defineWords('helper', ['read'])
     const [change] = p.apps.ann.ownChanges()
     await p.go(10 * MINUTE)
-    await p.apps.ben.defineRole('helper', { label: 'Helper', caps: ['read', 'write'] })
+    await p.apps.ben.defineWords('helper', ['read', 'write'])
     await p.go(HOUR, 8)
     p.off.clear()
     await p.go(MINUTE, 6); await p.go(2 * SLACK, 6)
-    for (const n of p.staying) expect(p.apps[n].roles().find(role => role.name === 'helper')?.caps, n).toEqual(['read', 'write'])
+    for (const n of p.staying) expect(p.apps[n].words().get('helper'), n).toEqual(['read', 'write'])
     expect(p.apps.ann.ownChanges()).toMatchObject([{ id: change!.id, state: 'refused', refusal: { code: 'superseded' } }])
     await p.apps.ann.dismissChange(change!.id)
     expect(p.apps.ann.status.ownChanges).toBe(0)
@@ -316,7 +316,7 @@ describe.each(OUT)('somebody is let in, had the key, and the log refused it: the
   const admitted = async (p: Awaited<ReturnType<typeof page>>) => {
     const stranger = createLogIdentity()
     p.off.add('ann')
-    await p.apps.ann.admitMember({ principalHex: stranger.id, role: 'writer', wrapKeyHex: bytesToHex(stranger.wrapPublicKey) })
+    await p.apps.ann.admit({ key: stranger.id, gives: [{ may: ['role:writer'] }], wrapKeyHex: bytesToHex(stranger.wrapPublicKey) })
     return stranger
   }
 
@@ -341,7 +341,7 @@ describe.each(OUT)('somebody is let in, had the key, and the log refused it: the
 
   it('without a new key at the time, whoever saw them let in and hands out keys starts one', async () => {
     const p = await page()
-    await p.apps.ben.grant({ subject: p.who.writer.id, role: 'courier' })
+    await p.apps.ben.give({ who: p.who.writer.id, may: ['role:courier'], at: '/' })
     await p.go(2 * SLACK, 8)
     p.off.add('writer')
     const stranger = await admitted(p), first = p.registers('ben').groups.get(GROUP)!.currentEpoch
@@ -362,7 +362,7 @@ describe.each(OUT)('somebody is let in, had the key, and the log refused it: the
 
   it('costs nothing where the admission becomes final', async () => {
     const p = await page(), ben = createLogIdentity()
-    await p.apps.ann.admitMember({ principalHex: ben.id, role: 'writer', wrapKeyHex: bytesToHex(ben.wrapPublicKey) })
+    await p.apps.ann.admit({ key: ben.id, gives: [{ may: ['role:writer'] }], wrapKeyHex: bytesToHex(ben.wrapPublicKey) })
     await p.go(2 * SLACK, 8)
     for (const n of p.staying) expect(p.registers(n).groups.get(GROUP)!.epochs.size, n).toBe(1)
   }, 60_000)

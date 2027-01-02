@@ -4,11 +4,9 @@ import { handedOver } from './checkpoint-state-fixture.js'
 import { bytesToHex, KEY_SCHEME, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import {
-  admitAs, buildLogGenesis, committeePolicy, createLog, createLogIdentity, LogService, LogSession, notaryPolicy, reconcilePeerSessions,
-  encodeCheckpointBundle, type SettlementPolicy,
-} from './index.js'
+import { buildLogGenesis, committeePolicy, createLog, createLogIdentity, LogService, LogSession, notaryPolicy, reconcilePeerSessions, encodeCheckpointBundle, type SettlementPolicy } from './index.js'
 import { giveVotes, signedVote, votesBy, votesOf } from './votes.fixture.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * A new `order` for the authority domain itself: the signers it replaces decide it and

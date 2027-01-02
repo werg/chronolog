@@ -40,6 +40,7 @@ const RIGHTS: WhoMay = {
   words: (who, at) => (at === 'page' ? PAGE : HERE).words(who, at),
   holders: (word, at) => (at === 'page' ? PAGE : HERE).holders(word, at),
   inCircle: (who, circle) => circle === CIRCLE && Number(who.slice(1)) % 5 === 0,
+  via: (who, word, at) => (at === 'page' ? PAGE : HERE).via(who, word, at),
 }
 
 /** Calls `ask(who, ctx)` for each of `names`, on a worker and on a bare sandbox, which have to agree. */

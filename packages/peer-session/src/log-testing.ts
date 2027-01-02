@@ -69,8 +69,8 @@ export interface CreateLogSessionTestOptions {
   readonly bindings: readonly LogSessionTestBinding[]
   /** What only the test's key group reads: each of these names, and what is below it, is a domain with ML-KEM-768 lockboxes. */
   readonly privateTopics?: readonly string[]
-  /** The genesis grants (absent: the standard ones, `@signed-in` writes the page). */
-  readonly grants?: CreateDomainLogOptions['grants']
+  /** The powers that the genesis gives beside the creator's (absent: the standard ones, `@signed-in` writes the page). */
+  readonly powers?: CreateDomainLogOptions['powers']
   readonly createdAtMs?: number
 }
 
@@ -131,7 +131,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
     creator: identities[0]!,
     creatorAccountId: `acct:${peerNames[0]!}`,
     createdAtMs,
-    ...(options.grants !== undefined ? { grants: options.grants } : {}),
+    ...(options.powers !== undefined ? { powers: options.powers } : {}),
     trustedIssuers: [host.identity.publicKeyHex],
     ...(privateGroupId !== null ? { settings: Object.fromEntries(privateTopics.map(topic => [topic, { readers: { group: privateGroupId } }])) } : {}),
     ...(hasPrivate && privateGroupId !== null && epoch1Key !== null ? { initialGroups: [groupEpoch(privateGroupId, epoch1Key)] } : {}),

@@ -2,25 +2,10 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
-import {
-  admitAs,
-  committeePolicy,
-  createLog,
-  createLogIdentity,
-  isLaw,
-  isLawChecker,
-  lawId,
-  lawProofKey,
-  lemmaProgramId,
-  LogService,
-  LogSession,
-  parseLawPolicy,
-  signLawClaim,
-  signLawRefutation,
-  type Law,
-} from './index.js'
+import { committeePolicy, createLog, createLogIdentity, isLaw, isLawChecker, lawId, lawProofKey, lemmaProgramId, LogService, LogSession, parseLawPolicy, signLawClaim, signLawRefutation, type Law } from './index.js'
 import { putHashChecker } from './law-checker.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from './authority-page.fixture.js'
 
 const digest = (label: string): string => bytesToHex(sha256Sync(utf8(label)))
 const sandbox = createInProcessSandbox()

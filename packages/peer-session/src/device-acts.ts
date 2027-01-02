@@ -2,17 +2,18 @@
  * What a page does now and then about who somebody is: a device is confirmed, or takes a page back (docs/AUTHORITY_MODEL.md §2.15), a keyring is enrolled, somebody is invited or goes, and
  * who signs for the log is changed. Loaded with the first of these, so a page that starts has none of it.
  */
-import { accountSubject, askNow, CONFIRMED_CAPABILITIES, fromOf, standsAlone, subjectKind, type SignerChange } from '@chronolog/authority'
+import { askNow, CONFIRMED_CAPABILITIES, GUEST, roleMay, rowIdOf, standsAlone, type May, type Place, type SignerChange } from '@chronolog/authority'
 import { subjectsOf } from './authority-rights.js'
 import { bytesToHex, decodeUtf8, principalOf, utf8, type PrincipalId, type StepName, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import type { BytesStore } from '@chronolog/records'
-import { admitKeyringAs, confirmersOf } from './authority-asked.js'
+import { confirmersOf } from './authority-asked.js'
+import { inviteToken, lettingIn, powerSaid, sorted, type Gift } from './authority-lets-in.js'
 import { deviceSubjectOf, isKeyringScope } from './authority-values.js'
-import { inviteAccountDigest, type AuthorityRegisters, type JoinRequest } from './authority-registers.js'
-import { inviteIdOf } from './authority-credentials.js'
+import { givesWord, inviteAccountDigest, type AuthorityRegisters } from './authority-registers.js'
 import type { AuthorityAssertion, AuthorityGenesis } from './authority-statements.js'
 import type { ConfirmNeeds, TakenOver } from './device-confirm.js'
+import { keysOf } from './log-application-removals.js'
 import type { Comparing } from './device-number.js'
 import type { KeyringEnrollment, LogApplicationSession, LogInvitation, RemovalOptions, Removed, SeatOfPerson } from './log-application.js'
 import { openGroupLockbox, type LogPrincipalIdentity } from './log-session-identity.js'
@@ -48,9 +49,8 @@ export interface DeviceActsDesk {
   startEpochs(groups: readonly string[], change: { readonly removed: ReadonlySet<PrincipalId>; readonly before: readonly AuthorityAssertion[]; readonly along: readonly LogPrincipalIdentity[] }): Promise<{ readonly sent: boolean }>
   /** `added`: whom the same act lets in. */
   remove(removal: AuthorityAssertion, added?: ReadonlySet<PrincipalId>): Promise<void>
-  /** The role that somebody who waits gets if nobody names another. */
-  requestedRole(request: JoinRequest): string | null
   handOnKeys(): Promise<void>
+  rotateStale(): Promise<unknown>
   deliverKeys(to: PrincipalId): Promise<unknown>
   expectReader(): void
   /** Whether a device governs the log and isn't one of those that sign. */
@@ -71,7 +71,7 @@ const keyringError = (code: string, reason: string): Error => Object.assign(new 
 export function confirmNeeds({ genesis, app: { id: device }, keyTime }: DeviceActsDesk, now: Now): ConfirmNeeds | null {
   const { registers: regs, state } = now, at = keyTime(now)
   const who = confirmersOf(genesis, regs, state, device, at)
-  const has = new Set(subjectsOf(state, deviceSubjectOf(device), at)), more = [...regs.grants.values()].some(g => has.has(g.subject) && (g.untilMs ?? at) >= at && regs.roleDefs.get(g.role)?.caps.some(cap => CONFIRMED_CAPABILITIES.has(cap)) === true)
+  const more = [...subjectsOf(state, deviceSubjectOf(device), at)].some(subject => regs.powersOf(subject).some(p => (p.until ?? at) >= at && [...CONFIRMED_CAPABILITIES].some(word => givesWord(regs.words, p, word))))
   if (who === null || !more) return null
   const passkeys = who.keys.filter(key => regs.signers.proofs[key] === 'passkey' || regs.keyringScopes.get(key) === 'passkey').length
   const asked = [...regs.signersAsks.values()].find(a => a.author === device && a.since !== null), dueMs = asked === undefined ? null : askNow({ signers: regs.signers, before: regs.signersBefore }, asked).dueMs
@@ -96,13 +96,14 @@ async function confirmedBy(desk: DeviceActsDesk, keys: readonly OwnersKey[]): Pr
 }
 const atHand = ({ proofs = [], approved }: RemovalOptions): readonly OwnersKey[] => approved === undefined ? proofs : [...proofs, approved]
 
-/** `LogApplicationSession.approveJoin`. */
-export async function approveJoin(desk: DeviceActsDesk, id: PrincipalId, role: string | undefined): Promise<void> {
+/** `LogApplicationSession.answerJoin`. */
+export async function answerJoin(desk: DeviceActsDesk, id: PrincipalId, yes: boolean, gives?: readonly Gift[]): Promise<void> {
   const request = desk.app.session.authority?.latest().registers.joinRequests.get(id)
   if (request === undefined) throw Object.assign(new Error('JOIN_REQUEST_UNKNOWN'), { code: 'JOIN_REQUEST_UNKNOWN' })
-  const fixed = role === 'inherit' ? null : (role ?? desk.requestedRole(request)), approve: AuthorityAssertion = { relation: 'approve_join', principalHex: id, ...(fixed !== null ? { role: fixed } : {}) }
-  if (request.signIn !== undefined) await desk.remove(approve, new Set([id]))
-  else await desk.authority([approve])
+  const answer: AuthorityAssertion = { relation: 'answer_join', key: id, yes, ...(yes && gives !== undefined ? { gives: gives.map(gift => ({ ...powerSaid(gift), who: GUEST })) } : {}) }
+  if (!yes) { await desk.authority([answer]); return }
+  if (request.signIn !== undefined) await desk.remove(answer, new Set([id]))
+  else await desk.authority([answer])
   await desk.handOnKeys()
   if (request.signIn !== undefined) await removed(desk, request.signIn.lost, {})
   await desk.letSignToo(id)
@@ -124,8 +125,9 @@ export async function confirmDevice(desk: DeviceActsDesk, principalHex: string, 
     const { step, dueMs } = asked === null ? await app.changeSigners(changes) : { step: null, dueMs: signersWaiting(regs).find(w => w.ask === asked)!.dueMs }
     return { confirmed: step !== null, waitsUntilMs: step === null ? dueMs : null }
   }
-  const accountId = regs.accounts.get(id), confirm: AuthorityAssertion = { relation: 'admit', principalHex: id, ...(accountId !== undefined ? { accountId } : {}) }
+  const accountId = regs.accounts.get(id)
   if (accountId === undefined) throw Object.assign(new Error('DEVICE_UNKNOWN: no device of anybody\'s here'), { code: 'DEVICE_UNKNOWN' })
+  const confirm: AuthorityAssertion = { relation: 'admit', key: id, at: '/', as: { account: accountId } }
   // A step that nothing but a sign-in made gets the yes that it lacked. It confirms for the other pages too, where its author is on this log's lists
   const step = [...regs.takeovers].find(([, taken]) => taken.device === id)?.[0], made = step === undefined ? undefined : regs.signerSteps.get(step), before = step === undefined ? undefined : regs.signersBefore.get(step)?.signers.step
   const says: AuthorityAssertion = made === undefined || before === undefined ? confirm : { relation: 'signers_say', ask: made.ask, word: { yes: true }, step: { number: before.number, hash: before.hash } }
@@ -230,10 +232,10 @@ async function affirmStep(desk: DeviceActsDesk, { registers: regs }: Now): Promi
 }
 
 /** `LogApplicationSession.enrollKeyring`. */
-export async function enrollKeyring(desk: DeviceActsDesk, keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string; readonly keep?: boolean; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
+export async function enrollKeyring(desk: DeviceActsDesk, keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly may?: readonly May[]; readonly insteadOf?: string; readonly keep?: boolean; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
   const { app } = desk
   // A keyring is labelled by its scope, never by an account (`keyring:<scope>` names none)
-  if (typeof (options as unknown) === 'string') throw keyringError('KEYRING_SCOPE_REQUIRED', 'enrollKeyring takes { scope, role?, insteadOf? }, not an account label')
+  if (typeof (options as unknown) === 'string') throw keyringError('KEYRING_SCOPE_REQUIRED', 'enrollKeyring takes { scope, may?, insteadOf? }, not an account label')
   if (!isKeyringScope(options?.scope)) throw keyringError('KEYRING_SCOPE_INVALID', 'name what the keyring is kept for: lowercase letters, digits and . _ : -')
   const principalHex = keyring.id, owner = (): string | null => app.session.authority?.latest().registers.keyringOwners.get(principalHex)?.accountId ?? null
   const mine = bytesToHex(keyring.wrapPublicKey)
@@ -241,7 +243,7 @@ export async function enrollKeyring(desk: DeviceActsDesk, keyring: LogPrincipalI
   const created = existing === undefined
   let repaired = false
   if (existing === undefined) {
-    const admitted: AuthorityAssertion[] = [...admitKeyringAs(principalHex, options.role ?? 'reader', options.scope, options.hostHeld), { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine }]
+    const admitted: AuthorityAssertion[] = [...lettingIn(principalHex, [{ may: sorted(options.may ?? [roleMay('reader')]), at: '/' }], { keyring: options.scope, ...(options.hostHeld === undefined ? {} : { hostHeld: options.hostHeld }) }), { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine }]
     const removal = options.insteadOf === undefined ? null : desk.takesBack(options.insteadOf, options.keep === true), gone = removal === null ? NO_ONE : desk.goneBy(removal)
     // A keyring that puts another in its own place is out with this entry, and can't hand on keys afterwards: they go with it
     const heir = removal?.relation === 'revoke_keyring' && removal.principalHex === app.id ? { principalHex, wrapKeyHex: mine } : undefined
@@ -329,11 +331,11 @@ export async function createInvite(desk: DeviceActsDesk, params: Parameters<LogA
   const key = await importSigningPrivateKey(seed)
   const publicKeyHex = bytesToHex(key.publicKey())
   key.destroy()
-  const maxUses = params.maxUses ?? 1
+  const { people = 1 } = params, gives = params.gives.map(powerSaid)
   // The service judges expiry by its clock: a week by that clock, whatever this device's says
-  const expiresAtMs = params.expiresAtMs ?? app.session.nowMs() + 7 * 24 * 60 * 60 * 1000
+  const until = params.until ?? app.session.nowMs() + 7 * 24 * 60 * 60 * 1000
   const { factId, sent } = await desk.authority([{
-    relation: 'invite', publicKeyHex, role: params.role, maxUses, expiresAtMs,
+    relation: 'invite', publicKeyHex, people, until, gives: gives.map(gift => ({ ...gift, who: GUEST })),
     ...(params.accountId !== undefined ? { accountDigest: inviteAccountDigest(app.logId, params.accountId) } : {}),
   }])
   if (!sent) {
@@ -342,7 +344,8 @@ export async function createInvite(desk: DeviceActsDesk, params: Parameters<LogA
   }
   desk.expectReader()
   const also = app.session.hosts.filter(address => address !== app.session.host?.url).slice(0, INVITE_HOSTS - 1)
-  return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs, ...(also.length > 0 ? { also } : {}) }
+  const inviteId = rowIdOf(factId, 0)
+  return { inviteId, token: inviteToken(inviteId, seed), gives, people, until, ...(also.length > 0 ? { also } : {}) }
 }
 
 // Who signs for the log (docs/AUTHORITY_MODEL.md §2.11)
@@ -402,28 +405,23 @@ export async function removeDevice(desk: DeviceActsDesk, id: PrincipalId, option
 }
 
 /** `LogApplicationSession.removePerson`. */
-export async function removePerson(desk: DeviceActsDesk, person: string | SeatOfPerson, options: RemovalOptions): Promise<Removed> {
+export async function removePerson(desk: DeviceActsDesk, person: string | SeatOfPerson, { at = '/', ...options }: RemovalOptions & { readonly at?: Place }): Promise<Removed> {
   await confirmedBy(desk, atHand(options))
   const regs = desk.regs()
-  const by = typeof person === 'string' ? [accountSubject(person)] : whoHas(regs, person)
-  const accounts = new Set(by.flatMap(who => (subjectKind(who) === 'account' ? [who.slice('acct:'.length)] : [])))
-  const all = new Set([...regs.accounts].flatMap(([hex, account]) => (accounts.has(account) ? [hex] : [])))
-  for (const who of by) if (subjectKind(who) === 'device') all.add(who.slice('pid:'.length) as PrincipalId)
-  for (const [hex, owner] of regs.keyringOwners) if (owner.accountId !== undefined && accounts.has(owner.accountId)) all.add(hex)
-  // What works for them goes too
-  const theirs = new Set([...regs.worksFor].flatMap(([subject, w]) => (w.person !== undefined && accounts.has(w.person) ? [subject] : [])))
-  for (const hex of regs.devices) if (theirs.has(deviceSubjectOf(hex)) || theirs.has(accountSubject(regs.accounts.get(hex) ?? ''))) all.add(hex)
-  const keys = new Set([...all].filter(hex => !regs.revoked.has(hex)))
-  const removal: AuthorityAssertion = { relation: 'remove_person', ...(typeof person === 'string' ? { accountId: person } : { seat: person }) }
+  const who = typeof person === 'string' ? { account: person } : { seat: person }, removal: AuthorityAssertion = { relation: 'remove_person', at, who }
+  if (at !== '/') {
+    // They stay in the log, and keep their keys: only what they read there gets new ones
+    await desk.authority([removal])
+    await desk.rotateStale()
+    await desk.handOnKeys()
+    return { stands: { in: 'here', waitsFor: [] }, refusedFromMs: null }
+  }
+  const all = keysOf(regs, who), keys = new Set(all.filter(hex => !regs.revoked.has(hex)))
   // Whoever leaves starts no epoch any more: the groups are stale until somebody who stays does
   if (keys.has(desk.app.id)) await desk.authority([removal])
   else if (keys.size > 0 || typeof person !== 'string' || !regs.removedPeople.has(person)) await desk.remove(removal)
-  return removed(desk, [...all], options)
+  return removed(desk, all, options)
 }
-
-/** Who is here by this seat: accounts, and keys without one. */
-const whoHas = (regs: AuthorityRegisters, [source, seat]: SeatOfPerson): readonly string[] =>
-  [...new Set([...regs.groupMembers.values()].flatMap(m => (m.seen?.seat === seat && fromOf(m.group)!.source === source ? [m.member] : [])))]
 
 /** What is left once the log has them out: whoever goes by it hears of it, and a step takes them off the lists. */
 export async function removed(desk: DeviceActsDesk, ids: readonly PrincipalId[], { proofs = [], approved, passkey }: RemovalOptions): Promise<Removed> {

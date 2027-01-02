@@ -7,6 +7,7 @@
  * so that all three refuse the same settings and come to the same domains.
  */
 import type { TopicIntroducer } from '@chronolog/kernel'
+import type { Power } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { encodeKernelCbor, type FactLabel, type GuestLimits, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, assertKnownOptions, compareBytes, domainLookup, equalBytes, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId } from '@chronolog/canonical'
@@ -87,7 +88,7 @@ export function verifierBindingProblem(binding: unknown): string | null {
   if (isSequencePolicy(policy)) return sequencePolicyProblem(policy)
   if (policy !== 'none') {
     if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'quietMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])) return 'malformed policy'
-    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'roleWeight', 'keys', 'present'])) return 'malformed policy signers'
+    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['holders', 'weight', 'keys', 'present'])) return 'malformed policy signers'
   }
   return settlementPolicyProblem(policy as SettlementPolicy)
 }
@@ -309,8 +310,7 @@ export function genesisRecordsProblem(genesis: {
   readonly signers: unknown
   readonly settings: unknown
   readonly creator: PrincipalId
-  readonly grants: readonly { readonly subject: string }[]
-  readonly trustedIssuers: readonly string[]
+  readonly powers: readonly Pick<Power, 'who' | 'may'>[]
 }): string | null {
   if (genesis.rights !== RIGHTS_REF) return 'RIGHTS_UNKNOWN: this version has no other program of rights than its own'
   const signers = genesisSignersProblem(genesis.signers)
@@ -336,10 +336,11 @@ export function genesisRecordsProblem(genesis: {
   const policies = all.map(r => r.finality.policy)
   const { devices, proofs, helpers, by, roots, list } = genesis.signers as GenesisSigners
   const signs = new Set([...devices, ...Object.keys(proofs), ...Object.keys(helpers?.weights ?? {}), ...by, ...roots.keys, ...list.keys])
-  return orderingKeyProblem(policies, key => principalOf(key) === genesis.creator ? 'is the creator’s device'
-    : genesis.trustedIssuers.includes(key) ? 'signs guests in'
-      : signs.has(principalOf(key)) ? 'has a say in who signs'
-        : genesis.grants.some(g => g.subject === `pid:${principalOf(key)}`) ? 'holds a role' : null)
+  return orderingKeyProblem(policies, key => {
+    const theirs = genesis.powers.filter(({ who }) => who === `pid:${principalOf(key)}`)
+    return principalOf(key) === genesis.creator ? 'is the creator’s device' : theirs.some(({ may }) => may.includes('vouch')) ? 'says whose a key is'
+      : signs.has(principalOf(key)) ? 'has a say in who signs' : theirs.length > 0 ? 'has a power' : null
+  })
 }
 
 /** Throw the refusal `genesisRecordsProblem` names, if any. */

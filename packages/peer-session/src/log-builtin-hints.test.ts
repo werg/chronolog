@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { BuiltinRuntime, seedStandardModules, type BuiltinProvider } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import type { PrincipalId } from '@chronolog/canonical'
 import type { BindRegister } from './authority-registers.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
@@ -10,8 +11,8 @@ import { SQLITE_PROVIDER_ID } from './builtin-providers.js'
 
 const LOG = 'ab'.repeat(32)
 
-function binding({ topic, ...b }: { readonly topic: string } & Omit<BindRegister, 'topics' | 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'boundMs' | 'sinceMs' | 'interpreter' | 'interpreterRef'> & Partial<BindRegister>): BindRegister {
-  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, boundMs: [0], sinceMs: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...b, topics: [topic] }
+function binding({ topic, ...b }: { readonly topic: string } & Omit<BindRegister, 'topics' | 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'boundMs' | 'sinceMs' | 'interpreter' | 'interpreterRef' | 'owner' | 'made'> & Partial<BindRegister>): BindRegister {
+  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, boundMs: [0], sinceMs: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, owner: 'acct:ann', made: { key: 'cd'.repeat(32) as PrincipalId, atMs: 0, by: [] }, ...b, topics: [topic] }
   return { ...full, programHash: bindingProgramHash(full) }
 }
 

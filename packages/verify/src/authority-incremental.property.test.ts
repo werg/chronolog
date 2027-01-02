@@ -7,23 +7,8 @@ import { RIGHTS_REF, rightsWork } from '@chronolog/authority/rights'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import {
-  genesisSigners,
-  QUICKJS_INTERPRETER_REF,
-  STANDARD_ROLES_REF,
-  AuthorityRegisters,
-  admitAs,
-  applyAuthorityEntry,
-  authorityStateOf,
-  capsOf,
-  createAuthorityEntry,
-  createLogIdentity,
-  deviceSubjectOf,
-  type AuthorityAssertion,
-  type AuthorityGenesis,
-  type LogPrincipalIdentity,
-  signJoinAttestation,
-} from '@chronolog/peer-session'
+import { genesisSigners, QUICKJS_INTERPRETER_REF, STANDARD_WORDS_REF, AuthorityRegisters, applyAuthorityEntry, authorityStateOf, capsOf, createAuthorityEntry, createLogIdentity, deviceSubjectOf, type AuthorityAssertion, type AuthorityGenesis, type LogPrincipalIdentity, signJoinAttestation } from '@chronolog/peer-session'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /** A device key as long as an ML-DSA-65 one (1952 bytes, 3904 hex). */
 function deviceHex(seed: string): string {
@@ -43,9 +28,8 @@ function authorityLog(name: string) {
     creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     rights: RIGHTS_REF,
-    roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
-    grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }],
-    trustedIssuers: [issuer.publicKeyHex],
+    words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
+    powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, { who: '@signed-in', may: ['role:writer'], at: '/' }],
     maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
@@ -60,22 +44,24 @@ function authorityLog(name: string) {
   const join = (device: LogPrincipalIdentity, accountId: string) => {
     const issuedAtMs = t
     const body = { logId: genesis.logId, deviceHex: device.publicKeyHex, accountId, issuedAtMs, expiresAtMs: issuedAtMs + 60_000 }
-    return submit([{ relation: 'join', accountId, issuerHex: issuer.publicKeyHex, issuedAtMs, expiresAtMs: body.expiresAtMs, signatureHex: signJoinAttestation(issuer.signingSeed, body) }], device)
+    return submit([{ relation: 'join', attestation: { accountId, issuerHex: issuer.publicKeyHex, issuedAtMs, expiresAtMs: body.expiresAtMs, signatureHex: signJoinAttestation(issuer.signingSeed, body) } }], device)
   }
-  /** Set what account `accountId` holds on the page: its grants there replaced by `role` (null: none). */
+  /** Set what account `accountId` was given on the page: `role` in the place of all that it has there by name (null: nothing). */
   const accountRole = (accountId: string, role: string | null) => {
     const subject = `acct:${accountId}`
-    const held = [...regs.grants.values()].filter(g => g.subject === subject && g.target === 'page')
+    const held = regs.powersOf(subject).filter(power => power.at === '/' && power.from === undefined), has = (power: typeof held[number]) => power.may.join() === `role:${role}`
     const assertions: AuthorityAssertion[] = [
-      ...held.filter(g => g.role !== role).map(g => ({ relation: 'revoke_grant' as const, subject, role: g.role, target: 'page' })),
-      ...(role !== null && !held.some(g => g.role === role) ? [{ relation: 'grant' as const, subject, role, target: 'page' }] : []),
+      ...held.filter(power => !has(power)).map(({ id }) => ({ relation: 'end' as const, id })),
+      ...(role !== null && !held.some(has) ? [{ relation: 'power' as const, who: subject, may: [`role:${role}`], at: '/' }] : []),
     ]
     return assertions.length > 0 ? submit(assertions) : null
   }
   return { genesis, submit, join, accountRole, regs: () => regs, now: () => t }
 }
 
+/** What somebody lends, from what they have: accounts by their number, and the page or a topic. */
 type Step =
+  | { readonly kind: 'lend'; readonly joiner: number; readonly to: number; readonly words: readonly string[]; readonly at: '/' | 'notes'; readonly from: boolean }
   | { readonly kind: 'admit'; readonly device: number; readonly role: string; readonly account: number | null }
   | { readonly kind: 'revoke'; readonly device: number }
   | { readonly kind: 'account_role'; readonly account: number; readonly role: string | null }
@@ -94,8 +80,17 @@ const arbStep: fc.Arbitrary<Step> = fc.oneof(
     account: fc.integer({ min: 0, max: 3 }),
     role: fc.option(fc.constantFrom('admin', 'writer', 'reader')),
   }),
+  fc.record({
+    kind: fc.constant('lend' as const), joiner: fc.integer({ min: 0, max: 2 }), to: fc.integer({ min: 0, max: 3 }),
+    words: fc.subarray(['admit', 'read', 'write'], { minLength: 1 }), at: fc.constantFrom('/' as const, 'notes' as const), from: fc.boolean(),
+  }),
   fc.record({ kind: fc.constant('join' as const), joiner: fc.integer({ min: 0, max: 2 }), account: fc.integer({ min: 0, max: 3 }) }),
 )
+
+/** Eight who lend to the next one each: as many loans as a line has. */
+const LINE = Array.from({ length: 8 }, () => createLogIdentity())
+/** The id of a key that nobody signs by. */
+const sha256Key = (seed: string): string => bytesToHex(sha256Sync(utf8(seed)))
 
 const DEVICES = Array.from({ length: 12 }, (_, i) => deviceHex(`authority-incremental:device:${i}`))
 
@@ -108,6 +103,10 @@ describe('page-log authority: from one entry to the next', () => {
         for (const step of steps) {
           if (step.kind === 'join') {
             log.join(JOINERS[step.joiner]!, `acct:${step.account}`)
+          } else if (step.kind === 'lend') {
+            // By a power of theirs, or from whatever they have. What they lack is refused
+            const by = JOINERS[step.joiner]!, theirs = log.regs().powersOf(`acct:${log.regs().accounts.get(by.id) ?? ''}`)
+            log.submit([{ relation: 'power', who: `acct:acct:${step.to}`, may: step.words, at: step.at, from: step.from ? theirs[0]?.id ?? 'me' : 'me' }], by)
           } else if (step.kind === 'admit') {
             log.submit(admitAs(DEVICES[step.device]!, step.role, step.account !== null ? `acct:${step.account}` : undefined))
           } else if (step.kind === 'revoke') {
@@ -116,7 +115,7 @@ describe('page-log authority: from one entry to the next', () => {
             log.accountRole(`acct:${step.account}`, step.role)
           }
           const kept = authorityStateOf(log.genesis, log.regs()), made = authorityStateOf(log.genesis, AuthorityRegisters.fromRecord(log.regs().toRecord()))
-          for (const who of [...DEVICES.map(deviceSubjectOf), ...JOINERS.map(j => deviceSubjectOf(j.publicKeyHex)), 'acct:acct:0', 'acct:acct:1', SIGNED_IN, ANYONE]) for (const target of ['page', 'topic:notes', 'keys:default']) {
+          for (const who of [...DEVICES.map(deviceSubjectOf), ...JOINERS.map(j => deviceSubjectOf(j.publicKeyHex)), 'acct:acct:0', 'acct:acct:1', 'acct:acct:2', 'acct:acct:3', SIGNED_IN, ANYONE]) for (const target of ['page', 'topic:notes', 'keys:default']) {
             expect(capsOf(kept, who, target, log.now()), `${who.slice(0, 20)} on ${target}`).toEqual(capsOf(made, who, target, log.now()))
           }
         }
@@ -133,7 +132,7 @@ describe('page-log authority: from one entry to the next', () => {
         const batch = Array.from({ length: Math.min(25, members - i) }, (_, k) => admitAs(deviceHex(`reads:${members}:${i + k}`), 'writer')).flat()
         expect(log.submit(batch).ok).toBe(true)
       }
-      return [admitAs(deviceHex(`reads:${members}:new`), 'writer'), [{ relation: 'grant' as const, subject: 'grp:crew', role: 'writer', target: 'page' }]].map(says => {
+      return [admitAs(deviceHex(`reads:${members}:new`), 'writer'), [{ relation: 'power' as const, who: 'grp:crew', may: ['role:writer'], at: '/' }]].map(says => {
         const before = rightsWork.reads
         expect(log.submit(says).ok).toBe(true)
         return rightsWork.reads - before
@@ -144,4 +143,29 @@ describe('page-log authority: from one entry to the next', () => {
     expect(reads(60)).toEqual(small)
     expect(reads(200)).toEqual(small)
   })
+
+  it('reads as many rows for a loan at the end of a line, whatever the membership: 10,000 people, and eight loans', () => {
+    /** Somebody lends somebody else what came to them over seven others, all of whom may let people in. */
+    const reads = (members: number): number => {
+      const log = authorityLog(`line:${members}`), line = [...LINE, deviceHex(`line:${members}:last`)], key = (i: number) => (typeof line[i] === 'string' ? line[i] : line[i]!.publicKeyHex)
+      for (let i = 0; i < members; i += 100) {
+        expect(log.submit(Array.from({ length: Math.min(100, members - i) }, (_, k) => admitAs(sha256Key(`line:${i + k}`), 'writer')).flat()).ok).toBe(true)
+      }
+      for (const [i] of line.entries()) expect(log.submit(admitAs(key(i), null, `line-${i}`)).ok).toBe(true)
+      expect(log.submit([{ relation: 'power', who: 'acct:line-0', may: ['admit', 'write'], at: 'notes' }]).ok).toBe(true)
+      for (const [i, by] of LINE.entries()) {
+        const before = rightsWork.reads
+        expect(log.submit([{ relation: 'power', who: `acct:line-${i + 1}`, may: ['admit', 'write'], at: 'notes', from: 'me' }], by).ok).toBe(true)
+        if (i === LINE.length - 1) {
+          const cost = rightsWork.reads - before, last = deviceSubjectOf(key(line.length - 1))
+          expect(capsOf(authorityStateOf(log.genesis, log.regs()), last, 'topic:notes', log.now())).toContain('admit')
+          return cost
+        }
+      }
+      throw new Error('unreachable')
+    }
+    const small = reads(100)
+    expect(small).toBeGreaterThan(0)
+    expect(reads(10_000)).toBe(small)
+  }, 300_000)
 })

@@ -94,7 +94,7 @@ describe('the group keys of a fork', () => {
       const app = await open(owner)
       if (isPrivate) app.session.setGroupKey(group, key)
       await app.sync()
-      await app.admitMember({ principalHex: friend.id, role: 'writer', wrapKeyHex: bytesToHex(friend.wrapPublicKey) })
+      await app.admit({ key: friend.id, gives: [{ may: ['role:writer'] }], wrapKeyHex: bytesToHex(friend.wrapPublicKey) })
       const module = `cas:sha256-${await app.cas.put(utf8(LIST), [], 'public')}`
       for (const topic of ['notes', 'notes/more', 'desk']) await app.bindTopic({ topic, module, initialState: [] })
       for (const topic of ['notes', 'desk']) await app.write(topic, 'add', `words of ${topic} before`)
@@ -139,7 +139,7 @@ describe('the group keys of a fork', () => {
       const app = await open(owner)
       if (isPrivate) app.session.setGroupKey(group, key)
       await app.sync()
-      await app.admitMember({ principalHex: friend.id, role: 'writer', wrapKeyHex: bytesToHex(friend.wrapPublicKey) })
+      await app.admit({ key: friend.id, gives: [{ may: ['role:writer'] }], wrapKeyHex: bytesToHex(friend.wrapPublicKey) })
       const module = `cas:sha256-${await app.cas.put(utf8(LIST), [], 'public')}`
       await app.bindTopic({ topic: 'account/*', module, initialState: null, config: { instanceCommands: ['add'] } })
       await app.write('account/1', 'add', 'of account 1')
@@ -197,8 +197,8 @@ describe('the group keys of a fork', () => {
     const module = `cas:sha256-${await app.cas.put(utf8(LIST), [], 'public')}`
     await app.bindTopic({ topic: 'notes', module, initialState: [] })
     await app.write('notes', 'add', 'before')
-    const friend = createLogIdentity(), admits = { principalHex: friend.id, role: 'writer', wrapKeyHex: bytesToHex(friend.wrapPublicKey) }
-    await app.admitMember(admits)
+    const friend = createLogIdentity(), admits = { key: friend.id, gives: [{ may: ['role:writer'] }], wrapKeyHex: bytesToHex(friend.wrapPublicKey) }
+    await app.admit(admits)
     await app.sync()
     const other = await LogApplicationSession.open({ genesis, identity: friend, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => other.close())
@@ -213,7 +213,7 @@ describe('the group keys of a fork', () => {
     await child.cas.put(utf8(LIST), [], 'public')
     expect((await (await child.setReducer({ topic: 'notes', module, state: ['forged'] })).materialized()).outcome).toBe('accepted')
     await child.bindTopic({ topic: 'notes', module, initialState: [] })
-    await child.admitMember(admits)
+    await child.admit(admits)
     await child.sync()
     await expect(other.joinBranch(childGenesis!)).rejects.toThrow('BRANCH_BASE_MISMATCH:notes')
   }, 60_000)

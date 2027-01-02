@@ -5,7 +5,7 @@
  * settings of topics (`authority-settings.ts`). Few pages have any of it, so it loads with the first such rule or setting (`AuthorityCheck.decides`).
  * How a ballot stands says `authority-counts.ts`.
  */
-import { accountSubject, agreesOf, closesMs, decide, decidingOf, MAX_VOICES, readDecidingRule, startMinute, type Enough, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
+import { accountSubject, agreesOf, closesMs, decide, decidingOf, fromOf, isAtOrBelow, MAX_VOICES, placeOfNamed, readDecidingRule, startMinute, type Enough, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, principalOf, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry, type ShownRows } from '@chronolog/kernel'
 import { fallbackOf, inPlaces } from './authority-acts.js'
@@ -21,6 +21,7 @@ import { assertionOf } from './authority-fold.js'
 import { isJoined, mayAgree } from './authority-asked.js'
 import { MAX_BALLOTS, MAX_PROPOSAL_TTL_MS, memberIndex, type AuthorityRegisters, type AuthorityRejected, type ProposalBallot, type ProposalRegister } from './authority-registers.js'
 import type { AuthorityAssertion } from './authority-statements.js'
+import { madeSince } from './judge-powers.js'
 
 export { openedAt } from './authority-counts.js'
 export { beginDomain, changeSettings, holdSettings } from './authority-settings.js'
@@ -166,8 +167,7 @@ export function dueMs(regs: AuthorityRegisters, p: ProposalRegister): number | n
 /** Whether somebody was here when a ballot was opened. One who came in the same minute can't be told from one who came after it. */
 const wasHere = (regs: AuthorityRegisters, who: string, openedMs: number): boolean => {
   const seat = regs.seats.get(who)
-  // What works for somebody has no seat: only a rule that names it gives it a voice, and to come to one takes that rule
-  return seat === undefined ? regs.worksFor.has(who) : seat.since < startMinute(openedMs)
+  return seat !== undefined && seat.since < startMinute(openedMs)
 }
 /** For whom a key speaks in one way of a ballot, by the name that the roll has or would have: itself, or its person. Null: for nobody who counts. */
 export function voterIn(state: AuthorityState, p: ProposalRegister, { rule: id, rolls }: ProposalBallot, way: number, key: PrincipalId): string | null {
@@ -205,20 +205,37 @@ export const STOPS_MS = 150 * 86_400_000
 /** What was stopped, by the rule that decided it and what it says, whoever proposes it again and when (`AuthorityRegisters.stops`). */
 export const stopKey = (rule: RowId, assertions: readonly AuthorityAssertion[]): string => `${rule}/${bytesToHex(sha256Sync(encodeKernelCbor(assertions.map(writeStatement))))}`
 
-/** Whether what is proposed takes somebody out, or their voice by this rule, and not that of all. */
-function takesOut(state: AuthorityState, assertions: ProposalRegister['assertions'], who: string, nowMs: number): boolean {
+/**
+ * Whether what is proposed takes somebody out, or their voice by a rule at `place`, and not that of all. What they have or are in at other places than there and above gives them no
+ * voice by it: that one of those goes along keeps nobody from stopping the rest.
+ */
+function takesOut(state: AuthorityState, assertions: ProposalRegister['assertions'], place: Place, who: string, nowMs: number): boolean {
   const { regs } = state, keys = (who.startsWith('pid:') ? [who] : [...memberIndex(regs).devices.get(who)?.keys() ?? []]).map(subject => principalOf(subject.slice(4))).filter(key => bodyOf(regs, key) === who)
   const gone = new Set(assertions.flatMap(a => (a.relation === 'revoke_device' || a.relation === 'revoke_keyring' ? [principalOf(a.principalHex)] : a.relation === 'ban' && a.banned && a.subject.startsWith('pid:') ? [principalOf(a.subject.slice(4))] : [])))
   const named = (subject: string): boolean => subject === who || keys.some(key => subject === `pid:${key}`)
+  const counts = (at: Place): boolean => isAtOrBelow(place, at)
+  const loses = (id: RowId): boolean => { const power = regs.powers.get(id); return power !== undefined && counts(power.at) && named(power.who) }
   return (keys.length > 0 && keys.every(key => gone.has(key))) || assertions.some(a => {
     switch (a.relation) {
-      case 'remove_person': return a.accountId !== undefined && who === accountSubject(a.accountId)
+      case 'remove_person': {
+        if (!counts(a.at)) return false
+        if ('account' in a.who) return who === accountSubject(a.who.account)
+        const [source, seat] = a.who.seat
+        return [...regs.groupMembers.values()].some(m => m.seen?.seat === seat && fromOf(m.group)?.source === source && named(m.member))
+      }
       case 'ban': return a.banned && a.subject === who
-      case 'revoke_grant': return named(a.subject)
-      case 'group_member': return a.remove === true && named(a.member)
+      case 'end': {
+        if ('id' in a) return loses(a.id)
+        const made = madeSince(regs, a)
+        return [...made.powers].some(loses) || (keys.length > 0 && keys.every(key => gone.has(key) || made.devices.has(key)))
+          || [...made.members].some(key => { const m = regs.groupMembers.get(key); return m !== undefined && counts(placeOfNamed(fromOf(m.group)?.source ?? m.group).at) && named(m.member) })
+      }
+      // Another power in the place of theirs that isn't for them
+      case 'power': return a.instead !== undefined && loses(a.instead) && !named(a.who)
+      case 'group_member': return a.remove === true && counts(a.at) && named(a.member)
       case 'rule': {
-        const old = a.instead === undefined ? undefined : regs.rules.get(a.instead), counts = (rule: Rule & { readonly id?: RowId }) => agreesOf(rule).some(enough => votersOf(state, rule, enough, nowMs).includes(who))
-        return old !== undefined && agreesOf(a).length > 0 && counts(old) && !counts(a)
+        const old = a.instead === undefined ? undefined : regs.rules.get(a.instead), votes = (rule: Rule & { readonly id?: RowId }) => agreesOf(rule).some(enough => votersOf(state, rule, enough, nowMs).includes(who))
+        return old !== undefined && agreesOf(a).length > 0 && votes(old) && !votes(a)
       }
       default: return false
     }
@@ -236,7 +253,7 @@ export function stopsOf(state: AuthorityState, p: ProposalRegister, key: Princip
     const who = stop === undefined ? null : speaksFor(state, rule!, { of: stop, need: 1 }, key, p.assertions, nowMs)
     if (who === null) continue
     const at = stopKey(id, p.assertions), before = regs.stops.get(at)
-    if (takesOut(state, p.assertions, who, nowMs)) why = 'nobody stops what takes them out'
+    if (takesOut(state, p.assertions, rule!.at, who, nowMs)) why = 'nobody stops what takes them out'
     else if (before !== undefined && nowMs <= before.atMs + STOPS_MS && before.who.includes(who)) why = 'they stopped the same before'
     else out.push({ key: at, who })
   }
@@ -257,25 +274,29 @@ function keysThatCount(state: AuthorityState): readonly PrincipalId[] {
 /** The keys that said yes to a proposal and still count in it. */
 export const agreedTo = (state: AuthorityState, p: ProposalRegister): readonly PrincipalId[] =>
   Object.values(p.voices).flatMap(({ by, says }) => (says === 'yes' ? by.filter(key => mayAgree(state.regs, key) && !isGuest(state, p, key)) : []))
-/** Whether a statement is about whoever says it without naming them: a keyring is its enroller's, guardians recover who set them, and somebody accepts a job for themselves. */
-const ofItsSayer = (a: AuthorityAssertion): boolean => (a.relation === 'admit' && a.keyringScope !== undefined) || (a.relation === 'guardians' && a.guardians !== null) || a.relation === 'accept'
+/**
+ * Whether a statement is about whoever says it without naming them: a keyring is its enroller's, as a device is that comes in by a loan, guardians recover who set them, what is
+ * lent is its lender's, and what an agent lent goes or stays by who signs for its new key.
+ */
+const ofItsSayer = (a: AuthorityAssertion): boolean =>
+  (a.relation === 'admit' && a.as !== undefined && !('account' in a.as)) || (a.relation === 'guardians' && a.guardians !== null) || (a.relation === 'power' && a.from !== undefined) || a.relation === 'rekey'
 /**
  * In whose name a proposal can be carried out, in the order in which that is tried: the first who may do all that it says does it. That is its proposer, and after them, by
  * their ids, those who said yes: nobody's rights are used for what they didn't agree to. While it is being opened nobody has said anything, so then it is those who count by some rule,
  * and whoever opens it looks whether they have a voice in it. Letting somebody in is the same act whoever does it, so there the proposer comes last: the log says the same of it,
- * whoever proposed it. What speaks of its sayer stays the proposer's: else a voter would get a keyring that somebody else holds.
+ * whoever proposed it. What speaks of its sayer stays the proposer's: else a voter would get a keyring that somebody else holds, or lend what is theirs.
  */
 export function doersOf(state: AuthorityState, p: ProposalRegister | Pick<ProposalRegister, 'proposer' | 'assertions'>): readonly PrincipalId[] {
   const proposer = isJoined(state.regs, p.proposer) ? [p.proposer] : []
   if (p.assertions.some(ofItsSayer)) return proposer
   const others = [...'voices' in p ? agreedTo(state, p) : keysThatCount(state)].sort()
-  return [...new Set(p.assertions.every(a => a.relation === 'approve_join') ? [...others, ...proposer] : [...proposer, ...others])]
+  return [...new Set(p.assertions.every(a => a.relation === 'answer_join' && a.yes) ? [...others, ...proposer] : [...proposer, ...others])]
 }
 
 /** The registers that say how the log is set up, and what its programs are. Where one of them is another than when something passed, that waits anew. */
 const SET_UP: ReadonlySet<string> = new Set([
-  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'historyRetention', 'rules', 'signersRule', 'lawPolicy', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
-  'sources', 'domainSources', 'banned', 'invites', 'capabilities', 'defaultRole', 'hosts', 'routes', 'releases',
+  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'historyRetention', 'rules', 'signersRule', 'lawPolicy', 'powers', 'words', 'groupMembers', 'guardians',
+  'sources', 'domainSources', 'banned', 'invites', 'hosts', 'routes', 'releases',
 ])
 /** What stands in `before` where `after`, with the proposal carried out, is different, in one digest with the rules that decided it (`ProposalRegister.passed`). */
 export function basisOf(before: AuthorityRegisters, after: AuthorityRegisters, rules: readonly RowId[]): string {

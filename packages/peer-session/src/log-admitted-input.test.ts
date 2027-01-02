@@ -31,8 +31,8 @@ async function roomPage() {
   const descriptor = `cas:sha256-${await ada.cas.put(new TextEncoder().encode('{}'), [], 'public')}`
   expect(await ada.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptor] } } })).toMatchObject({ ok: true })
-  await ada.defineRole('guest', { label: 'Guest', caps: ['read', 'write'] })
-  await ada.grant({ subject: SIGNED_IN, role: 'guest', target: 'topic:procs' })
+  await ada.defineWords('guest', ['read', 'write'])
+  await ada.give({ who: SIGNED_IN, may: ['role:guest'], at: 'procs' })
   expect(await final(await write(ada, 'spawn', { pid: 'pi', runFirstQuantum: false,
     permissions: { compute: 'anyone', deliver: 'anyone', signal: 'owner', fork: 'anyone' } }))).toMatchObject({ outcome: 'accepted' })
   return { host, owner, genesis, ada, ownerStore }
@@ -61,7 +61,7 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     tabB.writeAsGuest({ accountId: 'acct:bob', attestation: page.host.issueJoinAttestation(page.genesis.logId, { deviceHex: bob.publicKeyHex, accountId: 'acct:bob', issuedAtMs: Date.now() }) })
     expect(tabB.can('write')).toBe(false)
     const fork = await write(tabB, 'fork', { pid: 'pi', childPid: 'bob-fork' })
-    await page.ada.admitMember({ principalHex: bob.id, role: 'writer' })
+    await page.ada.admit({ key: bob.id, gives: [{ may: ['role:writer'] }] })
     await page.ada.sync()
     return { ...page, bob, bobStore, tabB, fork }
   }

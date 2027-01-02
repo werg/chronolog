@@ -136,7 +136,7 @@ it('a missing right to write is told the same for a command, for what a topic se
 
 describe('whom a program asks about', () => {
   /** What an entry's own sign-in gives: `write` and `read`, anywhere. The registers know nothing of its author, and `bob` holds everything. */
-  const bob = 'b0'.repeat(32), may: Pick<WhoMay, 'can' | 'words'> = { can: (_, word) => word === 'write' || word === 'read', words: () => ['read', 'write'] }
+  const bob = 'b0'.repeat(32), may: Pick<WhoMay, 'can' | 'via' | 'words'> = { can: (_, word) => word === 'write' || word === 'read', words: () => ['read', 'write'], via: () => null }
   const strangers = (standing: Standing): LogRules => openRules({ admit: () => standing, can: who => who === bob, words: who => (who === bob ? ['bind'] : []), holders: () => [bob], inCircle: who => who === bob })
 
   it('gets the author\'s rights from the entry\'s sign-in where the key hasn\'t joined, for declared needs too', async () => {

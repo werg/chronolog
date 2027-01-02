@@ -46,7 +46,7 @@ export async function createReleaseChannelLog(
   const { createLog } = await import('@chronolog/peer-session')
   return createLog(service, {
     creator: options.creator,
-    finality: options.finality ?? { signers: { roles: ['owner', 'admin'] }, quorum: 'majority' },
+    finality: options.finality ?? { signers: { holders: ['admit'] }, quorum: 'majority' },
     ...(options.signers !== undefined ? { signers: options.signers } : {}),
     ...(options.privateGroup !== undefined ? { settings: { '/': { readers: { group: options.privateGroup } } } } : {}),
   })

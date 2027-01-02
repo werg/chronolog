@@ -4,7 +4,6 @@ import { encodeKernelCbor, entryContents, entryPart, entryRoot, keysBeside, read
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { epochKeyCommitment } from '@chronolog/crypto'
-import { admitAs } from './authority-asked.js'
 import { give, handIn, sealed, written } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { addGroupPseudonyms, buildLogGenesis, createLog, createLogIdentity, createPseudonym, groupEpoch, LogSession, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
@@ -12,6 +11,7 @@ import { LogStoreKeys } from './log-session-storage.js'
 import { decodeLogValue } from './log-wire.js'
 import type { WholeKey } from './log-keys.js'
 import { said } from './votes.fixture.js'
+import { admitAs } from './authority-page.fixture.js'
 
 const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5)
 interface Call { readonly method: string; readonly up: number; readonly down: number; readonly asked: unknown; readonly answer: unknown }
@@ -144,7 +144,7 @@ describe('without a key', () => {
   })
 
   it('a voter names no entry whose signer it can\'t check, goes on with the others, and takes it up when the key comes', async () => {
-    const clock = { t: 1_000_000 }, owner = createLogIdentity(), late = createLogIdentity(), known = createLogIdentity(), policy = { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 } as const
+    const clock = { t: 1_000_000 }, owner = createLogIdentity(), late = createLogIdentity(), known = createLogIdentity(), policy = { signers: { holders: ['govern'] }, quietMs: 200, intervalMs: 0 } as const
     const { genesis, entries } = buildLogGenesis({
       creator: owner, createdAtMs: clock.t, finality: policy, settings: { '/': { order: policy } },
       initialAuthority: [...admitAs(late.id, 'writer'), ...admitAs(known.id, 'writer')],
@@ -185,7 +185,7 @@ describe('without a key', () => {
 
 it('of who signed inside a sealed entry the key lies under the seal: a reader asks nobody, and who carries the entry learns nothing', async () => {
   const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), member = createLogIdentity(), [ours, theirs] = [createPseudonym(), createPseudonym()]
-  const policy = { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 } as const
+  const policy = { signers: { holders: ['govern'] }, quietMs: 200, intervalMs: 0 } as const
   const { genesis, entries } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: policy, initialAuthority: admitAs(member.id, 'writer'), initialGroups: [groupEpoch(GROUP, KEY, [ours.publicKey, theirs.publicKey])],
     settings: { '/': { order: policy, readers: { group: GROUP }, authorTime: 'sealed' } },

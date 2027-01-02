@@ -2,17 +2,18 @@
  * How something must be done at a place: the `rule` row (docs/POWERS.md §2.3, §5). This is its form and nothing of its meaning: which rules an act
  * is asked for says the rights module (`rights.ts`), and whether enough agree says `deciding.ts`.
  */
-import { bytesToHex, concatBytes, isTopicName, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, isTopicName, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { isLogWord, PROGRAM_WORD } from '@chronolog/protocol'
 import { MAX_VOTE_MS, type DecidingRule, type Part } from './deciding.js'
-import { subjectKind } from './model.js'
+import { subjectKind, type SubjectKind } from './model.js'
 import { isPlace, type Place } from './place.js'
+import type { Made } from './power.js'
 
 /** The id of a row, as hex: of what made it (`rowIdOf`) and its place in that. */
 export type RowId = string
 /**
  * `source`: the entry that says it; of a row that is proposed the proposal, so that voters know by its id what they decide about; of one of the genesis
- * the log.
+ * the log, whose rules are numbered from 0 on. `index`: of a statement in its entry, or `MORE_ROWS` and up.
  */
 export function rowIdOf(source: string, index: number): RowId {
   const at = new Uint8Array(4)
@@ -20,23 +21,41 @@ export function rowIdOf(source: string, index: number): RowId {
   return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/row/v1\0'), utf8(source), at)))
 }
 
+/**
+ * From here on are numbered the powers of the genesis, and those that an entry makes by other statements than `power` (`redeem`, `answer_join`, an agent's sign-in), one
+ * after the other over the whole entry. So none of these meets the index of a statement or of a rule of the genesis.
+ */
+export const MORE_ROWS = 0x1_0000
+/**
+ * What ends. A power, a rule or an invitation by its id. Or all that was made by a power or a key (one that was stolen) at or after `since`, in the log's time, and
+ * what was made by that in turn, at the places that the author governs. An id and a key are both 32 bytes of a hash: the log looks for a row first.
+ */
+export type EndRow = { readonly id: RowId } | { readonly madeBy: RowId | PrincipalId; readonly since: number }
+
 /** What changes how a log or a place is set up, and isn't a word. Of `registry` and `words` one name can be meant alone: `registry:<name>`. */
 export const ACTS = Object.freeze([
   'settings.order', 'settings.readers', 'settings.limits', 'settings.allows',
-  'registry', 'words', 'rebind', 'release', 'withdraw', 'route', 'retention', 'laws', 'sources', 'guardians', 'issuers', 'hosts', 'signers', 'renew',
+  'registry', 'words', 'groups', 'audiences', 'rebind', 'release', 'withdraw', 'route', 'retention', 'laws', 'sources', 'guardians', 'agents', 'hosts', 'signers', 'renew',
 ] as const)
 export type Act = (typeof ACTS)[number]
 /** Coming in by oneself: what `named` and an approval of newcomers hold back. */
 export const ENTERS = 'enter'
-/** What a rule holds back: a word of the runtime, one of a program, `*` for every word, or an act. */
+/** What a rule holds back: a word of the runtime, one of a program, `*` for every word but `enter`, or an act. */
 export type Held = string
 const NAMED_ACT = /^(?:registry|words):[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/u
-export const isHeld = (v: unknown): v is Held => typeof v === 'string' && (v === '*' || v === ENTERS || isLogWord(v) || PROGRAM_WORD.test(v) || (ACTS as readonly string[]).includes(v) || NAMED_ACT.test(v))
+export const isHeld = (v: unknown): v is Held => typeof v === 'string' && (v === '*' || isLogWord(v) || PROGRAM_WORD.test(v) || (ACTS as readonly string[]).includes(v) || NAMED_ACT.test(v))
 
-/** Whoever is counted or meant: a subject as grants have it, `@signers`, or whoever was given a word there (`has:<word>`). */
+/**
+ * Whoever is counted or meant. In a power any subject (`subjectKind`). A rule counts those that `isWho` takes: `@signers` and whoever was given a word there
+ * (`has:<word>`) too, and none of `@joined`, `@unnamed`, `@owner` and `link:<id>`.
+ */
 export type Who = string
 export const SIGNERS = '@signers'
-export const isWho = (v: unknown): v is Who => typeof v === 'string' && (v === SIGNERS || subjectKind(v) !== null || (v.startsWith('has:') && (isLogWord(v.slice(4)) || PROGRAM_WORD.test(v.slice(4)))))
+/** Sets of a power that no rule counts. It may hold back giving to them (`Rule.to`). */
+const UNCOUNTED: ReadonlySet<SubjectKind | null> = new Set([null, 'joined', 'unnamed', 'owner', 'link'])
+/** Nobody is given `enter` as a right, so nobody counts by it. */
+const isCountedWord = (word: string): boolean => word !== ENTERS && (isLogWord(word) || PROGRAM_WORD.test(word))
+export const isWho = (v: unknown): v is Who => typeof v === 'string' && (v === SIGNERS || !UNCOUNTED.has(subjectKind(v)) || (v.startsWith('has:') && isCountedWord(v.slice(4))))
 
 /** More than this part, of all who count or of those who said yes or no. */
 export interface Share { readonly part: readonly [n: number, d: number]; readonly of: 'all' | 'voices' }
@@ -76,7 +95,7 @@ export type Way = 'here' | 'above' | 'named' | { readonly agree: Enough }
 export interface Rule {
   readonly at: Place
   readonly may: readonly Held[]
-  /** It holds back giving these words to them, and not having them. Beside a `Who`: any organization (`org:*`), or whoever takes an invitation (`@invite`). */
+  /** It holds back giving these words to them, and not having them. Any subject that a power can name, any organization (`org:*`), or whoever takes an invitation (`@invite`). */
   readonly to?: Who
   /** None: sealed. */
   readonly ways: readonly Way[]
@@ -86,10 +105,7 @@ export interface Rule {
 /** A rule as the log has it. */
 export interface RuleRow extends Rule {
   readonly id: RowId
-  /** The rule by whose decision it was made, or null. */
-  readonly by: RowId | null
-  readonly author: string
-  readonly madeMs: number
+  readonly made: Made
 }
 
 export const sealed = (r: Pick<Rule, 'ways'>): boolean => r.ways.length === 0
@@ -155,7 +171,7 @@ export function ruleProblem(v: unknown): string | null {
   const { at, may, to, ways, fixed } = v
   if (!isPlace(at)) return '`at` is `/`, a topic, `<topic>/*`, `keys <group>` or `branch <name>`'
   if (!isSet(may, isHeld, MAX_HELD)) return `\`may\` names 1 to ${MAX_HELD} words and acts, in ascending order`
-  if (to !== undefined && to !== 'org:*' && to !== '@invite' && !(isWho(to) && !to.startsWith('has:') && to !== SIGNERS)) return '`to` is somebody, a group, `org:*` or `@invite`'
+  if (to !== undefined && to !== 'org:*' && to !== '@invite' && subjectKind(to) === null) return '`to` is somebody, a group, `org:*` or `@invite`'
   if (fixed !== undefined && fixed !== true) return '`fixed` is true or left out'
   if (!Array.isArray(ways) || ways.length > MAX_WAYS) return `\`ways\` are ${MAX_WAYS} at most`
   const plain = new Set<string>()

@@ -25,7 +25,7 @@ const calls = {
     await app.session.publishContent(modules.map(m => m.slice('cas:sha256-'.length)))
     const files = [{ 'index.html': 'one', 'a.js': 'a' }, { 'index.html': 'two', 'b.js': 'b' }]
     await app.publishRelease(await release(files[0]!))
-    await app.admitMember({ principalHex: laptop.id, role: 'owner' })
+    await app.admit({ key: laptop.id, gives: [{ may: ['role:owner'] }] })
     await app.askFirst(['branch main', 'notes'], { origin })
     serveLogApplication(app, self as unknown as Parameters<typeof serveLogApplication>[1])
     return { release: await release(files[1]!), program: { topic: 'notes', module: modules[1]!, exportName: 'default' }, laptop: laptop.id, files: Object.fromEntries(files.flatMap(f => Object.values(f)).map(body => [bytesToHex(sha256Sync(utf8(body))), body])) }

@@ -1,16 +1,15 @@
 /** What is asked of the registers: who is a member, who signs, votes or confirms, and who reads a key group. Nothing here changes them. */
-import { accountSubject, agreesOf, type ANYONE, directGrant, ENTERS, isUnboundedSubject, PAGE, sealed, STANDARD_ROLES, subjectKind, targetKind, type Place } from '@chronolog/authority'
+import { accountSubject, agreesOf, ALL_JOINED, type ANYONE, isUnboundedSubject, PAGE, PAGE_WORDS, RUNTIME_CAPABILITIES, sealed, STANDARD_WORDS, type May, type Place } from '@chronolog/authority'
 import { bytesToHex, principalOf, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import type { GuestLimits } from '@chronolog/kernel'
-import { nearest, rulesAt, rulesOnTheWay } from './authority-acts.js'
-import type { MemberRegisters } from './authority-members.js'
+import { nearest, rulesAt } from './authority-acts.js'
+import { workerOf, type MemberRegisters } from './authority-members.js'
 import {
-  domainPrivacyAt, isOwnKeyring, memberIndex, reject, seatSide, withheldFrom, type AuthorityRegisters, type AuthorityRegistersRecord,
-  type AuthorityRejected, type FinalitySegment,
+  domainPrivacyAt, givesWord, isOwnKeyring, memberIndex, seatSide, withheldFrom, type AuthorityRegisters, type AuthorityRegistersRecord, type FinalitySegment,
 } from './authority-registers.js'
 import { actsAs, authorityStateOf, can, capsOf, rulesAsked, type AuthorityState } from './authority-rights.js'
 import { liveDevices } from './authority-seats.js'
-import { DEFAULT_HISTORY_RETENTION, type AuthorityAssertion, type AuthorityGenesis, type HistoryRetention } from './authority-statements.js'
+import { DEFAULT_HISTORY_RETENTION, type AuthorityGenesis, type HistoryRetention } from './authority-statements.js'
 import { DEFAULT_GUEST_LIMITS, deviceSubjectOf } from './authority-values.js'
 import type { ResolvedSettlement } from './log-anchors.js'
 import { liarsAmong, NO_SEED, type MemberRules, type PresentVoters } from './member-draw.js'
@@ -26,7 +25,7 @@ export function historyRetentionOf(regs: Pick<AuthorityRegisters, 'historyRetent
 
 /** Whether whoever comes in by themselves waits for an approval: a rule about that stands at `/` alone. `named`: somebody gave them `read` by name. The registers alone say it, also to a service and for a checkpoint. */
 export const waitsToEnter = (regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt'>, named: boolean): boolean =>
-  rulesAt(regs, '/').some(r => r.to === undefined && r.may.includes(ENTERS) && !(named && r.ways.includes('named')))
+  rulesAt(regs, '/').some(r => r.to === undefined && r.may.includes('enter') && !(named && r.ways.includes('named')))
 /** Whether whom the log names comes in on a sign-in service's word, where not everybody does. Where they don't, the log doesn't take that word for whose device a key is: every account waits for approval. */
 export const entersNamed = (regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt'>): boolean => !waitsToEnter(regs, true)
 /** Whether the voices of a rule are counted in topics of this name: whoever could introduce one would decide. */
@@ -39,8 +38,7 @@ export function guestLimitsOf(regs: Pick<AuthorityRegisters, 'domains'>, domain:
 }
 
 // ---------------------------------------------------------------------------
-// Capabilities over the registers (docs/AUTHORITY_MODEL.md §5)
-// (`@chronolog/authority`) reads the registers and the rule set's evaluation.
+// Who has what, by the registers (docs/POWERS.md §2)
 // ---------------------------------------------------------------------------
 
 /** What an agent's account looks like: its issuer names it `agent:` or `mcp:` (a hosted connection). */
@@ -48,16 +46,8 @@ export const AGENT_ACCOUNT = /^(?:agent|mcp):/u
 /** Whether an account is that of an agent which a host runs, as its name says. */
 export const isHostedAccount = (account: string): boolean => AGENT_ACCOUNT.test(account)
 
-/** Every grant to a set of people (`[set, role, target, until]`): the page's own, and what its lists' cohorts are given. */
-function setGrants(regs: MemberRegisters): readonly (readonly [string, string, string, number])[] {
-  return [...memberIndex(regs).setGrants].flatMap(([key, held]) => {
-    const [subject, target] = key.split('\u0000') as [string, string]
-    return held.map(([role, until]) => [subject, role, target, until] as const)
-  })
-}
-
 const ENDS = new WeakMap<ReadonlyMap<number, number>, readonly number[]>()
-/** Every end of a grant or membership, sorted. */
+/** Every end of a power or membership, sorted. */
 export function endsOf(regs: MemberRegisters): readonly number[] {
   const { ends } = memberIndex(regs)
   let sorted = ENDS.get(ends)
@@ -92,9 +82,9 @@ export function confirmersOf(genesis: AuthorityGenesis, regs: AuthorityRegisters
   if (regs.keyringScopes.has(device) || withheldFrom(regs, subject) === null || who === null || who === subject) return null
   const governs = can(state, who, 'govern', PAGE, at), hostKeeps = [...regs.keyringScopes.keys()].some(k => !isOwnKeyring(regs, k) && !regs.revoked.has(k))
   const keys = new Set<PrincipalId>(governs ? Object.keys(proofs).map(principalOf) : []), devices: PrincipalId[] = [], others: PrincipalId[] = []
-  for (const key of regs.devices) {
+  for (const key of regs.devices.keys()) {
     const other = deviceSubjectOf(key), keyring = regs.keyringScopes.has(key)
-    if (key === device || regs.revoked.has(key) || regs.banned.has(other) || regs.worksFor.has(other) || withheldFrom(regs, other) !== null) continue
+    if (key === device || regs.revoked.has(key) || regs.banned.has(other) || workerOf(regs, key) !== undefined || withheldFrom(regs, other) !== null) continue
     if (accountSubject(ownerOfKey(regs, key) ?? '') === who) { if (keyring) keys.add(key); else devices.push(key) }
     else if (!keyring && can(state, other, 'admit', PAGE, at)) others.push(key)
   }
@@ -114,26 +104,10 @@ export function domainsByGroup(regs: AuthorityRegisters): ReadonlyMap<string, re
   return of
 }
 
-/** Whether an account is an agent's: one that works for somebody, or a hosted one. */
-export const isAgentAccount = (regs: Pick<AuthorityRegisters, 'worksFor'>, account: string): boolean => AGENT_ACCOUNT.test(account) || regs.worksFor.has(accountSubject(account))
-/** Whether an account was given a role on the page itself: then what every signed-in account has there isn't theirs. It goes by the grant, also past its end. */
-export const namedOnPage = (regs: AuthorityRegisters, account: string): boolean => (memberIndex(regs).memberOf.get(account) ?? []).some(([set]) => directGrant(set)?.target === PAGE)
-
-/** Why nobody can be given this, whoever gives it; or null. */
-export function wrongGrant(regs: AuthorityRegisters, { subject, role, target }: { readonly subject: string; readonly role: string; readonly target: string }): AuthorityRejected | null {
-  if (subjectKind(subject) === null) return reject('AUTHORITY_MALFORMED', `not a subject: ${subject}`)
-  if (targetKind(target) === null) return reject('AUTHORITY_MALFORMED', `not a target: ${target}`)
-  const caps = regs.roleDefs.get(role)?.caps
-  if (caps === undefined) return reject('AUTHORITY_MALFORMED', `no role ${role}`)
-  if (caps.includes('anchor') && isUnboundedSubject(subject)) return reject('AUTHORITY_ANCHOR_UNBOUNDED', `anchor goes only to keys, accounts and named groups, not ${subject}`)
-  // Only a grant that gives nothing but `read` is a read limit; a role with more is what a rule without those above is for (in a public domain its read comes from above anyway)
-  if (caps.length > 0 && caps.every(cap => cap === 'read') && target.startsWith('topic:')) {
-    const topic = target.slice(6), domain = regs.domainOf(topic)
-    const limited = rulesOnTheWay(regs, topic).some(rule => rule.at !== '/' && rule.to === undefined && rule.ways.includes('here') && (rule.may.includes('*') || rule.may.includes('read')))
-    if (limited && (domainPrivacyAt(regs, domain, regs.timeMs)?.content ?? 'public') === 'public') return reject('AUTHORITY_READ_NOT_PRIVATE', 'Make this private to limit who can read it')
-  }
-  return null
-}
+/** Whether an account is an agent's: one that the log has a row about, or that its issuer calls one. */
+export const isAgentAccount = (regs: Pick<AuthorityRegisters, 'agents'>, account: string): boolean => AGENT_ACCOUNT.test(account) || regs.agents.has(account)
+/** Whether somebody (`acct:…`, `pid:…`) was given something at `/` by name: then what every signed-in account has there isn't theirs. It goes by the power, also past its end. */
+export const namedOnPage = (regs: Pick<AuthorityRegisters, 'powersOf'>, who: string): boolean => regs.powersOf(who).some(p => p.at === '/' && p.from === undefined)
 
 /**
  * Whether device `principalHex` holds `cap` on `target` (the page by default) at authority time `at`
@@ -165,42 +139,36 @@ export function mayRestore(genesis: AuthorityGenesis, regs: AuthorityRegisters, 
 /** Whether a device was ever let in here of somebody who governs the page now: one that was removed since counts too, and a keyring doesn't. */
 export function everGoverned(state: AuthorityState, regs: AuthorityRegisters, at: number = regs.timeMs): boolean {
   const governs = (subject: string): boolean => can(state, subject, 'govern', PAGE, at)
-  return [...regs.devices].some(device => {
+  return [...regs.devices.keys()].some(device => {
     const account = regs.accounts.get(device)
     return !regs.keyringScopes.has(device) && (governs(deviceSubjectOf(device)) || (account !== undefined && governs(accountSubject(account))))
   })
 }
 
+/** Every word that `*` stands for and no program declares. `device` is given to nobody: each has it for themselves, and a key without an account hasn't got it at all. */
+const EVERY_WORD: readonly string[] = RUNTIME_CAPABILITIES.filter(word => !PAGE_WORDS.has(word) && word !== 'device')
 /**
- * The role a principal holds on the page, for display: the first of the page's roles (the standard
- * ones from owner down, then defined ones by name) whose every capability it holds there. Null: none.
+ * The role at `/` whose words somebody has there, for display: the first of those that every page starts with (from `owner` down), then of the others by name. Null: none.
  */
 export function pageRoleOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string, at: number = regs.timeMs): string | null {
   const caps = new Set(capsOf(authorityStateOf(genesis, regs), deviceSubjectOf(principalHex), PAGE, at))
   if (caps.size === 0) return null
-  const standard = STANDARD_ROLES.map(r => r.name)
-  const defined = [...regs.roleDefs.keys()].filter(r => !standard.includes(r)).sort()
-  for (const name of [...standard, ...defined]) {
-    const def = regs.roleDefs.get(name)
-    if (def !== undefined && def.caps.length > 0 && def.caps.every(c => caps.has(c))) return name
-  }
-  return null
+  const has = (word: May): boolean => (word === '*' ? EVERY_WORD.every(w => caps.has(w)) : caps.has(word)), standard = STANDARD_WORDS.map(r => r.name)
+  // (the name of a role at another place says which, after an `@`)
+  const others = [...regs.words.keys()].filter(name => !name.includes('@') && !standard.includes(name)).sort()
+  return [...standard, ...others].find(name => { const may = regs.words.get(name)?.may ?? []; return may.length > 0 && may.every(has) }) ?? null
 }
 
-/**
- * Whether `principalHex` signs for a settlement policy's `roles` at `at`: on `target`, the topic that began the domain (`targetOfDomain`), it holds
- * `anchor` and every capability of one of the standard roles listed.
- */
-export function signsAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string, roles: readonly string[], target: string, at: number = regs.timeMs): boolean {
-  if (roles.length === 0) return false
-  const caps = capsOf(authorityStateOf(genesis, regs), deviceSubjectOf(principalHex), target, at)
-  return caps.includes('anchor') && roles.some(r => STANDARD_ROLES.find(d => d.name === r)?.caps.every(c => caps.includes(c)) ?? false)
+/** Whether `principalHex` signs for a settlement policy's `holders` at `at`: on `target`, the topic that began the domain (`targetOfDomain`), it has `anchor` and every one of these words. */
+export function signsAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string, words: readonly string[], target: string, at: number = regs.timeMs): boolean {
+  const state = authorityStateOf(genesis, regs), key = deviceSubjectOf(principalHex)
+  return words.length > 0 && ['anchor', ...words].every(word => can(state, key, word, target, at))
 }
 
-/** The person for whom `key` may validate where members vote while they are there: it holds `anchor` on `target`, the topic that began the domain, and has an account. What works for somebody never holds it. */
+/** The person for whom `key` may validate where members vote while they are there: it holds `anchor` on `target`, the topic that began the domain, and has an account. Nothing that works for somebody validates: it would be its person's second vote. */
 export function validatesFor(genesis: AuthorityGenesis, regs: AuthorityRegisters, key: PrincipalId, target: string, at: number): string | null {
   const account = regs.accounts.get(key)
-  return account !== undefined && capable(genesis, regs, key, 'anchor', target, at) ? accountSubject(account) : null
+  return account !== undefined && workerOf(regs, key) === undefined && capable(genesis, regs, key, 'anchor', target, at) ? accountSubject(account) : null
 }
 /** What a policy says about them. */
 export const rulesOf = ({ oneLiarIn, groups }: Pick<ResolvedSettlement, 'oneLiarIn' | 'groups'>): MemberRules => ({ oneLiarIn: oneLiarIn!, groups, periodMs: VOTING_PERIODS.periodMs })
@@ -218,45 +186,18 @@ export function votersFrom({ validators }: Pick<AuthorityRegisters, 'validators'
 }
 
 /**
- * Whether a key that has not joined may write anywhere on the page: some grant gives `write` to
- * `@anyone`, `@signed-in` or an organization group. Then a device without `write` of its own writes
- * as a guest (`guestStanding` decides each fact). A grant on the page itself opens nothing where
- * joins wait for approval.
+ * Whether a key that has not joined may write anywhere on the page: `write` was given to `@anyone`, `@signed-in` or an organization. Then a device without `write` of its own
+ * writes as a guest (`guestStanding` decides each fact). What was given on the page itself opens nothing where joins wait for approval.
  */
 export function opensWrites(regs: AuthorityRegisters, only?: typeof ANYONE): boolean {
-  return setGrants(regs).some(([subject, role, target]) =>
-    (target !== PAGE || !waitsToEnter(regs, false)) &&
-    (only === undefined ? isUnboundedSubject(subject) : subject === only) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))
-}
-
-/**
- * The assertions that admit a key and grant `role` on the page (`role: null`: no grant) and each of
- * `also` (a role on another target: `{ role: 'reader', target: 'keys:<g>' }`) to whoever acts with it:
- * the account `accountId` it is bound to, or the key itself without one. One fact's worth, for `initialAuthority` or `submitAuthority`.
- */
-/** A keyring's admission (`admitAs` with its scope in place of an account). */
-export function admitKeyringAs(principalHex: string, role: string | null, keyringScope: string, hostHeld?: false): AuthorityAssertion[] {
-  return [{ relation: 'admit', principalHex, keyringScope, ...(hostHeld === false ? { hostHeld } : {}) }, ...admitAs(principalHex, role).slice(1)]
-}
-
-export function admitAs(
-  principalHex: string,
-  role: string | null,
-  accountId?: string,
-  also: readonly { readonly role: string; readonly target: string }[] = [],
-): AuthorityAssertion[] {
-  const subject = accountId !== undefined ? accountSubject(accountId) : deviceSubjectOf(principalHex)
-  return [
-    { relation: 'admit', principalHex, ...(accountId !== undefined ? { accountId } : {}) },
-    ...(role !== null ? [{ relation: 'grant' as const, subject, role, target: PAGE }] : []),
-    ...also.map(g => ({ relation: 'grant' as const, subject, role: g.role, target: g.target })),
-  ]
+  return [...memberIndex(regs).leading.keys()].some(set => (only === undefined ? isUnboundedSubject(set) && set !== ALL_JOINED : set === only) &&
+    regs.powersOf(set).some(p => p.from === undefined && (p.at !== '/' || !waitsToEnter(regs, false)) && givesWord(regs.words, p, 'write')))
 }
 
 /** Every device key the page knows (admitted, joined or recovered) and has not removed. */
 export function authorityPrincipals(regs: MemberRegisters): Set<PrincipalId> {
   const out = new Set<PrincipalId>()
-  for (const key of regs.devices) if (!regs.revoked.has(key)) out.add(key)
+  for (const key of regs.devices.keys()) if (!regs.revoked.has(key)) out.add(key)
   return out
 }
 
@@ -316,7 +257,7 @@ const EPOCH_EXPIRIES = new WeakMap<AuthorityRegisters, Map<string, number>>()
  * Whether content authored at `t` under `group`'s epoch `epoch` reaches a reader whose read on the
  * group's keys expired before `t`. `regs` are the registers in force at `t`. Only the current epoch is judged (under an older one
  * nothing is written any more, a newer one started after `t`): it expired when some device that could read the keys when it started
- * cannot after a grant's or a membership's `until` that came since, however quiet the log was
+ * cannot after a power's or a membership's `until` that came since, however quiet the log was
  * meanwhile. Revocations mark the group stale instead (`staleGroups`). A writer starts the next
  * epoch first (any writer may, `group_epoch`), so content sealed under an expired epoch comes only
  * from a stale client: the service and peers refuse it (`EPOCH_EXPIRED`) and the writer rewraps it.

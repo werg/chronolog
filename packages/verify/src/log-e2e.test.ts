@@ -2,25 +2,7 @@ import { handIn, give, given } from '../../peer-session/src/entries.fixture.js'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { createSqliteCasDriver } from 'chronolog-db'
-import {
-  createLogIdentity,
-  generateEpochKey,
-  LogService,
-  LogSession,
-  groupEpoch,
-  sealGroupLockbox,
-  signHostRequest,
-  signJoinAttestation,
-  admitAs,
-  admitPrincipal,
-  deviceSubjectOf,
-  createAuthorityEntry,
-  createLog,
-  removeDeviceAndRotateGroup,
-  rotateGroupEpoch,
-  ProgramRejectedError,
-  stateRootOf,
-} from '@chronolog/peer-session'
+import { createLogIdentity, generateEpochKey, LogService, LogSession, groupEpoch, sealGroupLockbox, signHostRequest, signJoinAttestation, admitPrincipal, deviceSubjectOf, createAuthorityEntry, createLog, removeDeviceAndRotateGroup, rotateGroupEpoch, ProgramRejectedError, stateRootOf } from '@chronolog/peer-session'
 import { rootNamed } from '../../peer-session/src/signed-root.js'
 import { rootSaidBy } from '../../peer-session/src/votes.fixture.js'
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
@@ -32,6 +14,7 @@ import { computeCasHash, ContentAddressedStore, encodeCasNode, MemoryBytesStore 
 import { decodeAnyEntry, entryId, entryRoot } from '@chronolog/kernel'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /** Manual clock for the service and devices: tests set the time rather than pass it to each call. */
 const clock = { ms: 0, now: (): number => clock.ms, set(ms: number): void { clock.ms = ms } }
@@ -354,7 +337,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_000)
     expect((await handIn(host, genesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: genesis.logId, author: alice, authorTimeMs: 1_000,
-      assertions: [...admitAs(dana.publicKeyHex, null), { relation: 'grant', subject: deviceSubjectOf(dana.publicKeyHex), role: 'reader', target: 'page', untilMs: until }],
+      assertions: [...admitAs(dana.publicKeyHex, null), { relation: 'power', who: deviceSubjectOf(dana.publicKeyHex), may: ['role:reader'], at: '/', until }],
     }) })).ok).toBe(true)
     const aliceSession = new LogSession({
       now: clock.now,

@@ -10,7 +10,7 @@ import { actsFor, type AuthorityState } from './authority-rights.js'
 import { nameOf, pollOf, RegisterRows } from './authority-rows.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { isJoined } from './authority-asked.js'
-import type { AuthorityRegisters } from './authority-registers.js'
+import { sameValue, type AuthorityRegisters } from './authority-registers.js'
 
 /** As whom a key acts here, or null: it was not let in, or is out, or its person is. A keyring acts as the person it is kept for. */
 export function bodyOf(regs: AuthorityRegisters, key: PrincipalId): string | null {
@@ -28,7 +28,7 @@ const SEATED = new WeakMap<RegisterRows, Map<string, Rights>>()
 function asked({ genesis, regs, rows, rights }: AuthorityState, { id, at, may }: Asking, enough: Enough, atMs: number): readonly [Rights, Poll] {
   const row = id === undefined ? undefined : regs.rules.get(id), n = row === undefined ? -1 : agreesOf(row).indexOf(enough)
   if (n >= 0) return [rights, pollOf(regs, row!, n, atMs)]
-  const rule: RuleRow = { id: NOT_IN_FORCE, by: null, author: '', madeMs: 0, at, may, ways: [{ agree: enough }] }, names = JSON.stringify([enough.of, enough.stop, enough.fallback])
+  const rule: RuleRow = { id: NOT_IN_FORCE, made: { key: genesis.creator, atMs: 0, by: [] }, at, may, ways: [{ agree: enough }] }, names = JSON.stringify([enough.of, enough.stop, enough.fallback])
   let some = SEATED.get(rows)
   if (some === undefined) SEATED.set(rows, some = new Map<string, Rights>())
   let seated = some.get(names)
@@ -45,9 +45,9 @@ export function votersOf(state: AuthorityState, rule: Asking, enough: Enough, at
 }
 /** Whether all that is said is to let in a device that signed in as `account`, with no more than it asked for: what somebody comes back with when no device of theirs is left. */
 function letsBack(regs: AuthorityRegisters, account: string, [a, ...more]: readonly Said[]): boolean {
-  if (a?.relation !== 'approve_join' || more.length > 0) return false
-  const request = regs.joinRequests.get(a.principalHex)
-  return request?.accountId === account && (a.role === undefined || a.role === (request.role ?? regs.defaultRole))
+  if (a?.relation !== 'answer_join' || !a.yes || more.length > 0) return false
+  const request = regs.joinRequests.get(a.key)
+  return request?.accountId === account && request.agent === undefined && (a.gives === undefined || sameValue(a.gives, request.gives))
 }
 /** For whom a key speaks by this `agree` about what is said: itself or its person, if they count by it now. Null: for nobody. */
 export function speaksFor(state: AuthorityState, rule: Asking, enough: Enough, key: PrincipalId, said: readonly Said[], atMs: number): string | null {

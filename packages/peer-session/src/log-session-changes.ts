@@ -224,7 +224,7 @@ export class SessionChanges {
       }
       if (asks) this.asking_.add(id)
       // Whom it lets in has signed nothing here yet, so nobody has a key of theirs to give
-      for (const says of said.says) { const a = assertionOf(says); if (a?.relation === 'admit') this.#parts.keyring.keysAskedThere_.add(principalOf(a.principalHex)) }
+      for (const says of said.says) { const a = assertionOf(says); if (a?.relation === 'admit') this.#parts.keyring.keysAskedThere_.add(principalOf(a.key)) }
       try {
         // Once it is kept it is made. A program that isn't here and can't be fetched now keeps its domain waiting, not this change
         const fold = async (work: Promise<unknown>): Promise<void> => { try { await work } catch (err) { if (this.#parts.life.closed || this.#parts.entries.row(AUTHORITY_DOMAIN, id) === undefined) throw err } }

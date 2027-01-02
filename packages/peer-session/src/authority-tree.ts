@@ -15,7 +15,7 @@ import { hexToBytes } from '@chronolog/canonical'
 import { type Edit, type Seated, seatRecords, showRight, showSeat, Tree } from '@chronolog/state-tree'
 import type { ShownRight } from '@chronolog/state-tree/rights'
 import { registerRowChanges, registerRowPath } from './authority-index.js'
-import type { AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
+import { isOfAgents, type AudienceRegister, type CohortRegister, type SeatRegister } from './authority-seats.js'
 import { keysChanged } from './layered-map.js'
 import { seatDevices } from './authority-asked.js'
 import { withheldFrom, type AuthorityRegisters } from './authority-registers.js'
@@ -35,6 +35,8 @@ function bitsOf(cohorts: ReadonlyMap<string, CohortRegister>): ReadonlyMap<numbe
   }
   return out
 }
+/** The numbers of the cohorts that only agents are in. */
+const agentsOf = (cohorts: ReadonlyMap<string, CohortRegister>): ReadonlySet<number> => new Set([...cohorts].filter(([name]) => isOfAgents(name)).map(([, { number }]) => number))
 const listsOf = (bits: ReadonlyMap<number, number>): number => {
   let most = 0
   for (const bit of bits.values()) most = Math.max(most, bit)
@@ -81,12 +83,13 @@ export function seatHolds(registers: AuthorityRegisters, who: string, record: Ui
 }
 
 /** An audience's row (`AudienceRow`). */
-function audienceRow(audience: AudienceRegister, bits: ReadonlyMap<number, number>): AudienceRow {
+function audienceRow(audience: AudienceRegister, bits: ReadonlyMap<number, number>, agents: ReadonlySet<number>): AudienceRow {
   return {
-    caps: audience.caps,
-    target: audience.target,
+    may: audience.may,
+    at: audience.at,
     ...(audience.anyone !== undefined ? { anyone: audience.anyone } : {}),
     cohorts: Object.fromEntries(audience.cohorts),
+    agents: audience.cohorts.map(([n]) => n).filter(n => agents.has(n)),
     bits: Object.fromEntries(audience.cohorts.flatMap(([n]) => (bits.has(n) ? [[n, bits.get(n)!]] : []))),
     lost: audience.lost,
     left: encodeLeft(audience.left),
@@ -101,11 +104,11 @@ export class AuthorityTree {
 
   /** The tree of these registers. `given` are the seats' records by number, where they came with the registers: the root shows whether they are right. */
   static of(registers: AuthorityRegisters, given?: readonly Uint8Array[]): AuthorityTree {
-    const bits = bitsOf(registers.cohorts)
+    const bits = bitsOf(registers.cohorts), agents = agentsOf(registers.cohorts)
     const people = inOrder(registers, registers.seats.keys())
     const lists = Array.from({ length: listsOf(bits) }, (_, k) => k)
     const bare = Tree.of({
-      audience: Object.fromEntries([...registers.audiences].map(([name, a]) => [name, audienceRow(a, bits)])),
+      audience: Object.fromEntries([...registers.audiences].map(([name, a]) => [name, audienceRow(a, bits, agents)])),
       registers: Object.fromEntries(registerRowChanges(null, registers).filter(r => !SHAPED.has(r.field)).map(r => [registerRowPath(r), r.value])),
       ...Object.fromEntries(lists.map(k => [seatList(k), []])),
     })
@@ -124,9 +127,9 @@ export class AuthorityTree {
       const path = ['registers', registerRowPath(row)]
       edits.push(row.value === undefined ? { path, gone: true } : { path, value: row.value })
     }
-    const bits = bitsOf(registers.cohorts), had = bitsOf(before.cohorts)
+    const bits = bitsOf(registers.cohorts), had = bitsOf(before.cohorts), agents = agentsOf(registers.cohorts)
     for (const [name, audience] of registers.audiences) {
-      if (before.audiences.get(name) !== audience || audience.cohorts.some(([n]) => bits.get(n) !== had.get(n))) edits.push({ path: ['audience', name], value: audienceRow(audience, bits) })
+      if (before.audiences.get(name) !== audience || audience.cohorts.some(([n]) => bits.get(n) !== had.get(n))) edits.push({ path: ['audience', name], value: audienceRow(audience, bits, agents) })
     }
     for (const name of before.audiences.keys()) if (!registers.audiences.has(name)) edits.push({ path: ['audience', name], gone: true })
     const written = [...keysChanged(before.seats, registers.seats)].filter(who => before.seats.get(who) !== registers.seats.get(who))

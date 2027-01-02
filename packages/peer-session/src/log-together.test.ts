@@ -31,7 +31,7 @@ async function begun(over: (api: LogServiceApi) => Partial<LogServiceApi> = () =
   const make = async (member: LogPrincipalIdentity) => {
     for (const topic of ['a', 'b']) expect(await app.session.bindTopic({ topic, module, initialState: [] })).toMatchObject({ ok: true })
     await app.write('a', 'add', 'one'); await app.write('b', 'add', 'secret')
-    await app.admitMember({ principalHex: member.id, role: 'writer' })
+    await app.admit({ key: member.id, gives: [{ may: ['role:writer'] }] })
     one.calls.length = 0
   }
   const sent = () => one.calls.filter(call => WRITES.has(call))
@@ -64,7 +64,7 @@ it('a log that a host has gets what was written without it in one request', asyn
   p.app.setOnline(false)
   expect(await p.app.session.bindTopic({ topic: 'c', module: p.module, initialState: [] })).toMatchObject({ ok: true })
   await p.app.write('c', 'add', 'new'); await p.app.write('a', 'add', 'two')
-  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.admit({ key: cat.id, gives: [{ may: ['role:writer'] }] })
   p.one.calls.length = 0
   p.app.session.setOnline(true)
   expect(await p.app.session.publishTogether()).toBeGreaterThan(2)
@@ -234,7 +234,7 @@ it.each([
   ['not answered', new TypeError('fetch failed')],
 ])('content whose upload is %s does not keep the rest from going', async (how, failure) => {
   const p = await hosted(), cat = createLogIdentity(), { session } = p.app
-  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.admit({ key: cat.id, gives: [{ may: ['role:writer'] }] })
   await p.app.write('b', 'add', 'more')
   const content = await p.writeLarge('named')
   const upload = onPublish(roots => { if (roots.includes(content)) throw failure })
@@ -280,7 +280,7 @@ it.each([
   ['by itself', false, new TypeError('fetch failed')],
 ])('a change that went %s is taken back only where the host refused it', async (_, joint, failure) => {
   const { host, over } = handing(failure), p = await hosted(over), cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
-  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.admit({ key: cat.id, gives: [{ may: ['role:writer'] }] })
   if (joint) await p.app.write('a', 'add', 'two')
   const [refused] = p.changes()
   host.does = 'refuses'
@@ -288,7 +288,7 @@ it.each([
   await (joint ? session.publishTogether() : session.publishPending())
   expect(await session.takeBackChange(refused!)).toBe(true)
   session.setOnline(false)
-  await p.app.admitMember({ principalHex: dee.id, role: 'writer' })
+  await p.app.admit({ key: dee.id, gives: [{ may: ['role:writer'] }] })
   if (joint) await p.app.write('a', 'add', 'three')
   const [lost] = p.changes()
   host.does = 'loses the answer'
@@ -311,9 +311,9 @@ it('a change made while the host is known not to answer can still be taken back'
   const cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
   away = true
   p.app.setOnline(true)
-  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.admit({ key: cat.id, gives: [{ may: ['role:writer'] }] })
   const [first] = p.changes()
-  await p.app.admitMember({ principalHex: dee.id, role: 'writer' })
+  await p.app.admit({ key: dee.id, gives: [{ may: ['role:writer'] }] })
   const [, second] = p.changes()
   // Nor do they go together while it doesn't
   await p.app.write('a', 'add', 'two')
@@ -329,8 +329,8 @@ it('a change taken back while an earlier one goes out is not sent after it', asy
     submitTogether: async () => { throw new Error('FORBIDDEN: not all of it at once') },
     submitEntries: async (...given) => { await meanwhile(); return api.submitEntries(...given) },
   })), cat = createLogIdentity(), dee = createLogIdentity(), { session } = p.app
-  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
-  await p.app.admitMember({ principalHex: dee.id, role: 'writer' })
+  await p.app.admit({ key: cat.id, gives: [{ may: ['role:writer'] }] })
+  await p.app.admit({ key: dee.id, gives: [{ may: ['role:writer'] }] })
   const [, second] = p.changes(), back: boolean[] = []
   meanwhile = async () => { meanwhile = async () => undefined; back.push(await session.takeBackChange(second!)) }
   session.setOnline(true)
@@ -381,7 +381,7 @@ it.each([
   await bens.write('a', 'add', 'bens')
   await bens.sync()
   await p.bindNew('c')
-  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.admit({ key: cat.id, gives: [{ may: ['role:writer'] }] })
   await p.app.write('a', 'add', 'two')
   const [bind] = p.changes()
   failing = true
@@ -417,7 +417,7 @@ it.each([
 ])('a joint request answered %i %o leaves a change that %s', async (status, body, who) => {
   const failure = await answered(status, body), refused = who === 'nobody has'
   const p = await hosted(api => ({ submitTogether: async (...given) => { if (!refused) await api.submitTogether(...given); throw failure } })), cat = createLogIdentity(), { session } = p.app
-  await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
+  await p.app.admit({ key: cat.id, gives: [{ may: ['role:writer'] }] })
   await p.app.write('a', 'add', 'two')
   const [change] = p.changes()
   session.setOnline(true)

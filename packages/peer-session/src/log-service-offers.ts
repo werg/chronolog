@@ -1,4 +1,4 @@
-import type { SignedHostRequest } from './datalog-authority.js'
+import type { SignedHostRequest } from './authority-fold.js'
 import { settlementOf } from './log-anchors.js'
 import type { WholeKey } from './log-keys.js'
 import type { ServiceCallers } from './log-service-callers.js'
@@ -77,7 +77,7 @@ export class ServiceOffers {
     if (policy === undefined) return false
     if (isSequencePolicy(policy)) return sequenceMembers(policy).some(m => principalOf(m.key) === by)
     const settlement = settlementOf({ policy })
-    return settlement !== null && await this.#parts.voter.maySign_(log, settlement, by)
+    return settlement !== null && await this.#parts.voter.maySign_(log, domain, settlement, by)
   }
 
   /** Votes or a certificate name these: those that aren't here (`wants`) are taken when somebody brings them, whoever wrote them. */

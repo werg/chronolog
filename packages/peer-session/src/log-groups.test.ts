@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { admitAs } from './authority-asked.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import { anchorBinding } from './domain-records.js'
 import { give } from './entries.fixture.js'
@@ -17,6 +16,7 @@ import { loadCommitteeEngine } from './native.js'
 import { CALL_MS, VOTING_PERIODS } from './periods.js'
 import { said } from './votes.fixture.js'
 import { steppedClock } from './stepped-clock.fixture.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** Really it takes more than a hundred voters for two groups. */
 vi.mock('./group-size.js', async original => ({ ...await original<typeof GroupSize>(), piecesOf: (there: number) => ({ pieces: there >= 14 ? 2 : 1, liars: 1 }) }))
@@ -36,7 +36,7 @@ describe('a log whose voters are enough for two groups', () => {
     const { genesis, entries: first } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t - 1_000, finality: settles({}),
       settings: { '/': { order: settles({ settles: 'topics' }) } },
-      initialAuthority: [{ relation: 'role', name: 'voter', label: 'Voter', caps: ['read', 'write', 'anchor'] }],
+      initialAuthority: [{ relation: 'words', at: '/', name: 'voter', may: ['anchor', 'read', 'write'] }],
     })
     const admitted = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t - 500, assertions: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'voter', `person-${i}`)) })
     const sessions = await Promise.all(k.map(identity => LogSession.open({
@@ -83,7 +83,7 @@ describe('a log whose voters are enough for two groups', () => {
     }
     const all = await writes(sessions)
     // Who named something in a topic belongs to the group that decides it
-    const view = sessions[0]!.authority!, from = NEXT + LAST * HOUR, policy = settlementOf(anchorBinding(settles({ settles: 'topics' })))!, drawn = view.presentVoters(policy, from, from - noticeMs)
+    const view = sessions[0]!.authority!, from = NEXT + LAST * HOUR, policy = settlementOf(anchorBinding(settles({ settles: 'topics' })))!, drawn = view.presentVoters(AUTHORITY_DOMAIN, policy, from, from - noticeMs)
     const groups = groupsOf({ from, untilMs: from + HOUR - 1, policy }, drawn.seed, drawn.groups.map(g => ({ ...g, from }))), named = new Map<string, Set<string>>()
     expect(groups.all.flatMap(g => g.voters.signers).sort()).toEqual(k.map(x => x.id).sort())
     expect(groups.all).toHaveLength(2)

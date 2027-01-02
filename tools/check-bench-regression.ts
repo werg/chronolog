@@ -18,30 +18,10 @@ import './lib/contain-tmp.ts'
 import { readFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 import { createSqliteCasDriver } from 'chronolog-db'
-import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, principalOf, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { NegentropyReconciler } from '@chronolog/kernel/negentropy'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
-import {
-  genesisSigners,
-  ANYONE,
-  PAGE,
-  SIGNED_IN,
-  STANDARD_ROLES_REF,
-  admitAs,
-  LogApplicationSession,
-  LogService,
-  type LogSession,
-  generateEpochKey,
-  groupEpoch,
-  createLogIdentity,
-  notaryPolicy,
-  applyAuthorityEntry,
-  AuthorityRegisters,
-  createAuthorityEntry,
-  createLog,
-  replayAuthority,
-  QUICKJS_INTERPRETER_REF,
-} from '@chronolog/peer-session'
+import { genesisSigners, ANYONE, UNNAMED, STANDARD_WORDS_REF, LogApplicationSession, LogService, type LogSession, generateEpochKey, groupEpoch, createLogIdentity, notaryPolicy, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, createLog, replayAuthority, QUICKJS_INTERPRETER_REF } from '@chronolog/peer-session'
 import type { AuthorityAssertion, AuthorityGenesis } from '@chronolog/peer-session'
 import { encodeLogWire } from '../packages/peer-session/src/log-wire.js'
 import { LOG_BATCH_BYTES } from '../packages/peer-session/src/log-session-wire-limits.js'
@@ -56,6 +36,10 @@ import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { seedStandardModules } from '@chronolog/materializer'
 import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
+
+/** A key is let in, and given a role on the page. */
+const admitAs = (key: string, role: string): AuthorityAssertion[] =>
+  [{ relation: 'admit', key: principalOf(key), at: '/' }, { relation: 'power', who: `pid:${principalOf(key)}`, may: [`role:${role}`], at: '/' }]
 
 function assert(cond: boolean, message: string): void {
   if (!cond) throw new Error(`BENCH_REGRESSION: ${message}`)
@@ -157,9 +141,8 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
     creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     rights: RIGHTS_REF,
-    roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
-    grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }, { subject: ANYONE, role: 'reader', target: PAGE }],
-    trustedIssuers: [],
+    words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
+    powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: UNNAMED, may: ['role:writer'], at: '/' }, { who: ANYONE, may: ['role:reader'], at: '/' }],
     maxAttestationSkewMs: 300_000,
   }
   const device = (i: number): string => {

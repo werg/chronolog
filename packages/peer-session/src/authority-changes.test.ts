@@ -1,21 +1,21 @@
 import { describe, expect, it } from 'vitest'
 import { utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
-import { PAGE } from '@chronolog/authority'
+import { GUEST } from '@chronolog/authority'
 import * as Decides from './authority-decides.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import { readSources, settleSources } from './source-rules.js'
 import { domainRules, same, type DomainRules } from './authority-changes.fixture.js'
-import { admitAs } from './authority-asked.js'
 import { applyAuthorityEntry, createAuthorityEntry } from './authority-fold.js'
 import { AuthorityRegisters } from './authority-registers.js'
 import { deviceSubjectOf } from './authority-values.js'
-import { inviteIdOf, signInviteRedeem, signJoinAttestation } from './authority-credentials.js'
+import { signInviteRedeem, signJoinAttestation } from './authority-credentials.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { notaryPolicy } from './log-anchors.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { programRef } from './program-bodies.js'
 import { REDUCER_SANDBOX_PROFILE } from './program-registry.js'
+import { admitAs, inviteOf } from './authority-page.fixture.js'
 
 const T0 = 1_000_000, DAY = 86_400_000
 const LEDGER = '/'
@@ -42,8 +42,8 @@ class Log {
 
   constructor() {
     this.act(owner, [{ relation: 'bind', topics: ['ledger'], ...program(PROGRAM) }]).act(owner, [{ relation: 'bind', topics: ['games/chess'], ...program(PROGRAM) }])
-    this.act(owner, [...admitAs(second.publicKeyHex, null, 'ben'), { relation: 'grant', subject: 'acct:ben', role: 'owner', target: PAGE }])
-    this.act(owner, [...admitAs(tenant.publicKeyHex, null, 'cem'), { relation: 'grant', subject: 'acct:cem', role: 'owner', target: 'topic:games' }])
+    this.act(owner, [...admitAs(second.publicKeyHex, null, 'ben'), { relation: 'power', who: 'acct:ben', may: ['role:owner'], at: '/' }])
+    this.act(owner, [...admitAs(tenant.publicKeyHex, null, 'cem'), { relation: 'power', who: 'acct:cem', may: ['role:owner'], at: 'games' }])
     this.act(owner, admitAs(writer.publicKeyHex, 'writer'))
   }
 
@@ -70,7 +70,8 @@ const changed = (was: AuthorityRegisters, is: AuthorityRegisters, domain: string
   const [a, b] = [domainRules(was, domain), domainRules(is, domain)]
   return (Object.keys(a) as (keyof DomainRules)[]).filter(k => !same(a[k], b[k])).sort()
 }
-const subjects = (log: Log, domain: string) => [...new Set(log.of(domain).governors.map(g => g.subject))].sort()
+/** But for the service, which says everywhere whose a key is and is asked about by itself. */
+const subjects = (log: Log, domain: string) => [...new Set(log.of(domain).governors.map(g => g.subject))].filter(who => who !== pid(issuer)).sort()
 const together = (at: string, ...of: string[]): AuthorityAssertion => ({ relation: 'rule', at, may: ['*'], ways: [{ agree: { of, need: 2 } }] })
 
 describe('the rules that reach what a domain comes to', () => {
@@ -78,6 +79,13 @@ describe('the rules that reach what a domain comes to', () => {
     const log = new Log()
     expect([subjects(log, LEDGER), subjects(log, 'list'), subjects(log, 'games'), subjects(log, 'games/chess')])
       .toEqual([['acct:ann', 'acct:ben'], ['acct:ann', 'acct:ben'], ['acct:ann', 'acct:ben', 'acct:cem'], ['acct:ann', 'acct:ben', 'acct:cem']])
+  })
+
+  it('name the service that says whose a key is, whose word lets people in', () => {
+    const log = new Log(), was = log.regs, service = { subject: pid(issuer), words: ['vouch'], at: '/' }
+    for (const domain of [LEDGER, 'games/chess']) expect(log.of(domain).governors).toContainEqual(service)
+    log.act(owner, log.regs.powersOf(pid(issuer)).map(({ id }) => ({ relation: 'end', id })))
+    expect([changed(was, log.regs, 'games/chess'), log.of(LEDGER).governors.some(g => g.subject === pid(issuer))]).toEqual([['governors'], false])
   })
 
   it('have every rule on the way up, and those who agree by one have a say', () => {
@@ -119,11 +127,12 @@ describe('the rules that reach what a domain comes to', () => {
 
   it('tell whom a say of everybody signed in is not for', () => {
     for (const role of ['reader', 'owner']) {
-      const log = new Log().act(owner, [{ relation: 'role', name: 'cook', label: 'Cook', caps: ['bind', 'read', 'write'] }]).act(owner, [{ relation: 'grant', subject: '@signed-in', role: 'cook', target: PAGE }])
-      const inviteId = inviteIdOf(inviteKey.publicKeyHex), everybody = () => log.of(LEDGER).governors.find(g => g.subject === '@signed-in')?.except
-      log.act(owner, [{ relation: 'invite', publicKeyHex: inviteKey.publicKeyHex, role, maxUses: 1, expiresAtMs: T0 + 100_000 }])
+      const log = new Log().act(owner, [{ relation: 'words', at: '/', name: 'cook', may: ['bind', 'read', 'write'] }]).act(owner, [{ relation: 'power', who: '@signed-in', may: ['role:cook'], at: '/' }])
+      const everybody = () => log.of(LEDGER).governors.find(g => g.subject === '@signed-in')?.except
+      log.act(owner, [{ relation: 'invite', publicKeyHex: inviteKey.publicKeyHex, people: 1, until: T0 + 100_000, gives: [{ who: GUEST, may: [`role:${role}`], at: '/' }] }])
+      const inviteId = inviteOf(log.regs, inviteKey.publicKeyHex)
       expect(everybody()).toEqual(['acct:ann', 'acct:ben'])
-      log.act(phone, [{ relation: 'join', accountId: 'dave', ...log.attest(phone, 'dave') },
+      log.act(phone, [{ relation: 'join', attestation: { accountId: 'dave', ...log.attest(phone, 'dave') } },
         { relation: 'redeem', inviteId, signatureHex: signInviteRedeem(inviteKey.signingSeed, { logId: log.genesis.logId, inviteId, deviceHex: phone.publicKeyHex }) }])
       expect(everybody()).toEqual(['acct:ann', 'acct:ben', 'acct:dave'])
       expect(subjects(log, LEDGER).includes('acct:dave')).toBe(role === 'owner')
@@ -131,7 +140,7 @@ describe('the rules that reach what a domain comes to', () => {
   })
 
   it('have the logs whose rows the programs of this domain get, and of no other', () => {
-    const log = new Log(), of = (domain: string): AuthorityAssertion => ({ relation: 'source', name: 'bank', domain, rule: { of: [hex, 'app'] } })
+    const log = new Log(), of = (domain: string): AuthorityAssertion => ({ relation: 'source', at: '/', name: 'bank', domain, rule: { of: [hex, 'app'] } })
     const does = (a: AuthorityAssertion) => { const was = log.regs; log.act(owner, [a]); return changed(was, log.regs, LEDGER) }
     expect([does(of(LEDGER)), does(of('list')), does({ ...of(LEDGER), rule: null } as AuthorityAssertion)]).toEqual([['goesBy'], [], ['goesBy']])
     expect([log.say(owner, [of('list')]), log.say(owner, [of('nowhere')]), log.say(owner, [of(AUTHORITY_DOMAIN)]), log.say(writer, [of(LEDGER)])])
@@ -147,14 +156,14 @@ describe('nothing gets around whoever decides', () => {
   /** Something that somebody could try, at one of the two places. */
   function anything(log: Log, next: () => number): AuthorityAssertion {
     const pick = <T>(of: readonly T[]): T => of[Math.floor(next() * of.length)]!
-    const at = pick(PLACES), target = at === '/' ? PAGE : `topic:${at}`, domain = pick(DOMAINS), subject = pick(PEOPLE), role = pick(['owner', 'admin', 'writer', 'helper'])
+    const at = pick(PLACES), domain = pick(DOMAINS), subject = pick(PEOPLE), role = pick(['owner', 'admin', 'writer', 'helper'])
     const bound = log.regs.bindings.get(pick(['ledger', 'games/chess']))!, rule = pick([...log.regs.rules.keys(), hex])
     return pick<() => AuthorityAssertion>([
-      () => ({ relation: 'grant', subject, role, target }), () => ({ relation: 'revoke_grant', subject, role, target }),
-      () => ({ relation: 'group_member', group: 'grp:board', member: pick(['acct:cem', 'acct:dave', pid(writer)]), ...(next() < 0.3 ? { remove: true as const } : {}) }),
+      () => ({ relation: 'power', who: subject, may: [`role:${role}`], at }), () => ({ relation: 'end', id: pick([...log.regs.powers.keys()]) }),
+      () => ({ relation: 'group_member', at: '/', group: 'grp:board', member: pick(['acct:cem', 'acct:dave', pid(writer)]), ...(next() < 0.3 ? { remove: true as const } : {}) }),
       () => ({ relation: 'ban', subject: pick(PEOPLE.filter(who => !who.startsWith('grp:'))), banned: next() < 0.7 }),
-      () => ({ relation: 'remove_person', accountId: pick(['ann', 'ben', 'cem']) }),
-      () => ({ relation: 'role', name: pick(['helper', 'writer']), label: 'Helper', caps: pick([['read'], ['bind', 'read', 'write'], ['govern', 'read']]) }),
+      () => ({ relation: 'remove_person', at: '/', who: { account: pick(['ann', 'ben', 'cem']) } }),
+      () => ({ relation: 'words', at: '/', name: pick(['helper', 'writer']), may: [...pick([['read'], ['bind', 'read', 'write'], ['govern', 'read']])].sort() }),
       () => ({ relation: 'rule', at, may: [pick(['*', 'bind', 'govern'])], ways: pick([['here'], ['above'], [], [{ agree: { of: [subject], need: 1 } }]]), ...(next() < 0.5 && rule !== hex ? { instead: rule } : {}) }),
       () => ({ relation: 'end', id: rule }),
       () => ({ relation: 'bind', topics: [pick(['games/more', 'more'])], ...program(PROGRAM) }),
@@ -165,15 +174,15 @@ describe('nothing gets around whoever decides', () => {
       () => ({ relation: 'history_retention', at, retention: { keep: 'auto', minAgeMs: (1 + Math.floor(next() * 9)) * DAY } }),
       () => ({ relation: 'law_policy', at, policy: { liars: 0, checkers: [pick([owner, second]).publicKeyHex] } }),
       () => ({ relation: 'registry_entry', at, registry: 'interpreter', name: 'quickjs', ref: pick([PROGRAM, OTHER]), profile: REDUCER_SANDBOX_PROFILE }),
-      () => ({ relation: 'issuers', issuers: [] }),
-      () => ({ relation: 'source', name: 'bank', domain, rule: { of: [hex, 'app'] } }),
+      () => ({ relation: 'end', id: log.regs.powersOf(pid(issuer))[0]?.id ?? hex }),
+      () => ({ relation: 'source', at: '/', name: 'bank', domain, rule: { of: [hex, 'app'] } }),
     ])()
   }
   const NAMED = new Map([[owner, 'ann'], [second, 'ben'], [tenant, 'cem']])
   /** Whether somebody takes something from nobody but themselves. */
-  const leaves = (by: LogPrincipalIdentity, a: AuthorityAssertion): boolean => {
+  const leaves = (log: Log, by: LogPrincipalIdentity, a: AuthorityAssertion): boolean => {
     const own = [pid(by), `acct:${NAMED.get(by) ?? ''}`]
-    return (a.relation === 'remove_person' && a.accountId === NAMED.get(by)) || (a.relation === 'revoke_grant' && own.includes(a.subject)) || (a.relation === 'group_member' && a.remove === true && own.includes(a.member))
+    return (a.relation === 'remove_person' && 'account' in a.who && a.who.account === NAMED.get(by)) || (a.relation === 'end' && 'id' in a && own.includes(log.regs.powers.get(a.id)?.who ?? '')) || (a.relation === 'group_member' && a.remove === true && own.includes(a.member))
   }
   /** Tries `many` things by people who each have all words somewhere, and tells which of them changed the rules of a domain. */
   function tries(log: Log, seed: number, many: number): readonly string[] {
@@ -183,7 +192,7 @@ describe('nothing gets around whoever decides', () => {
       // What one person proposes is decided by nobody yet
       const says: AuthorityAssertion = next() < 0.8 ? a : { relation: 'propose', nonce: i.toString(16).padStart(32, '0'), expiresAtMs: log.time + DAY, assertions: [a] }
       // Everybody gives up what is theirs by themselves
-      if (leaves(by, a) || log.say(by, [says]) !== 'ok') continue
+      if (leaves(log, by, a) || log.say(by, [says]) !== 'ok') continue
       for (const domain of DOMAINS) for (const part of changed(was, log.regs, domain)) out.push(`${seed}/${i} ${says.relation}: ${part} of ${domain}`)
     }
     return out

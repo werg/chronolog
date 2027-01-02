@@ -53,9 +53,9 @@ export class LogEntering {
   #openJoin: Promise<void> | undefined
 
   /**
-   * On a page open to this device (a grant to `@anyone`, or to `@signed-in` with the sign-in it
+   * On a page open to this device (a power for `@anyone`, or for `@signed-in` with the sign-in it
    * writes under, gives it `write` on the page), its first write joins the page: the write is a
-   * member's at once (replicas judge it so from the grants), and the join goes out beside it, never
+   * member's at once (replicas judge it so from the powers), and the join goes out beside it, never
    * ahead of it, so the device is listed with its keys from then on. No approval, no wait.
    */
   joinOpenPage_(): void {
@@ -112,8 +112,8 @@ export class LogEntering {
   }
 
   /**
-   * Join the log as this device: with the host's sign-in attestation, an invitation's token, or an
-   * open role. The log decides; on success the device syncs as a member (its wrap key published, so
+   * Join the log as this device: with the host's sign-in attestation, an invitation's token, or as
+   * anyone where the page is open. The log decides; on success the device syncs as a member (its wrap key published, so
    * an online admitter seals it the group keys).
    */
   async join(how: LogJoin): Promise<void> {

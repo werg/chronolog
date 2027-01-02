@@ -139,7 +139,7 @@ For each affected row, describe the invariant, an accepting case, a case that mu
 | Change | Variants to compare |
 | --- | --- |
 | Interpretation, partitions and checkpoints | Reordered arrival, incremental work vs cold replay, trusted checkpoint vs trust off, missing resources and recovery |
-| Authority, groups and publication | Public and private, member and revoked reader, blind and full replicas, tree and flat grants, distinct epochs, delayed or duplicate delivery |
+| Authority, groups and publication | Public and private, member and revoked reader, blind and full replicas, tree and flat powers, distinct epochs, delayed or duplicate delivery |
 | Execution, verification and seals | QuickJS and WASM, concrete and salted inputs, dynamic and precompiled kernels, advisory and frozen bindings, successful and refuted verdicts, exhausted budgets |
 | Derivations, content reads and checkpoints | Lazy and eager: one log folded by an eager executing replica and by a lazy trusting one with no demand, whose costs (`session.costs()`) stay within the declared budget, then forced (observe, act, verify always) to the eager replica's state roots, outcomes, receipts and outputs, before and after reopening ([lazy replicas](LAZY_REPLICAS.md#verification)) |
 | Consensus and transport | Raft and BFT, native and WASI, browser and Node, public and partitioned state, crash before and after persistence, stale acknowledgments and cold reopen |
@@ -147,8 +147,8 @@ For each affected row, describe the invariant, an accepting case, a case that mu
 ### Guest commands, process snapshots and local branches
 
 - **Authority and claim reuse:** `DerivedCommands.tla` checks the current authority cut: only a
-  holder of `decide` claims, a grant that reaches a key only through its sign-in needs a verified
-  credential, and a ban wins over every grant. The cached result is not a grant. Layer 3 bans
+  holder of `decide` claims, a power that reaches a key only through its sign-in needs a verified
+  credential, and a ban wins over every power. The cached result is not a power. Layer 3 bans
   a claimant before a repeated invocation and compares a warm claims-only reader with a reader
   restored from a trusted checkpoint. Previously settled results stay intact; both readers wait
   for eligible evidence for the next invocation. `log-application-derive.test.ts` counts the real
@@ -170,7 +170,7 @@ For each affected row, describe the invariant, an accepting case, a case that mu
   `vfs-acl.property.test.ts` oracle distinguishes signed-in guests, anonymous guests and admins on
   a public page. Sandbox tests cover direct and staged ACLs, ancestor deletion/moves, conflict
   targets, UTF-8/padded base64, sparse growth and CAS size. These checks are reducer-local, not new
-  roles, replication paths or read grants. The page-log guest feature remains public-only; it does
+  roles, replication paths or powers to read. The page-log guest feature remains public-only; it does
   not alter private membership, group encryption or blind-host control.
 - **Process checkpoints and WASI reads:** `ProcCheckpointHistory.tla` abstracts the bounded
   checkpoint window and verifies that the fork selects a recorded identity, including after the

@@ -22,7 +22,7 @@ async function page(copies: readonly string[] = ['two']) {
   const ada = await p.open(p.owner, store)
   ada.session.setGroupKey(GROUP, p.key)
   await ada.caughtUp()
-  await ada.admitMember({ principalHex: writer.id, role: 'writer' })
+  await ada.admit({ key: writer.id, gives: [{ may: ['role:writer'] }] })
   const ben = await p.open(writer, theirs)
   await ben.sync(); await ada.sync(); await ben.sync()
   p.clock.t += 10
@@ -58,7 +58,7 @@ it('a host that is added fetches the page by itself, with its keys and all conte
   await expect.poll(() => p.two.service.copies!.of(p.logId), SOON).toMatchObject([{ address: p.one.listed.address, lacksHere: [], lacksThere: [], error: null }])
   // A new device opens the page there alone, programs and private list included
   const device = createLogIdentity()
-  const { token, also } = await p.ada.createInvite({ role: 'writer' })
+  const { token, also } = await p.ada.createInvite({ gives: [{ may: ['role:writer'], at: '/' }] })
   expect(also).toEqual([p.two.listed.address])
   p.clock.t += 1_000
   await p.equal()
@@ -239,7 +239,7 @@ it('a page whose program runs jobs from an image goes on at the second host: a n
   expect((await session.bindTopic({ topic: 'jobs', module: casRef(await cas.put(utf8(RUNNER), [], 'public')), config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await p.ada.sync()
   await p.ada.addHost(p.two.listed.address)
-  const { token } = await p.ada.createInvite({ role: 'writer' })
+  const { token } = await p.ada.createInvite({ gives: [{ may: ['role:writer'], at: '/' }] })
   p.clock.t += 1_000
   await p.equal()
   await expect.poll(async () => { p.two.service.copies!.look(); return (await p.ada.hostStates()).map(h => h.whole) }, SOON).toEqual([true, true])

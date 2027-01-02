@@ -7,7 +7,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogEntrance } from './log-entrance.js'
 import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLogIdentity, LogSession } from './log-session.js'
-import { both, closeAll, grant, log, says, service, SLACK, until } from './seats-between-logs.fixture.js'
+import { both, closeAll, grant, log, says, service, SLACK, takes, until } from './seats-between-logs.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
 import { SessionRoots } from './log-session-roots.js'
 
@@ -22,7 +22,7 @@ it('with nobody else there somebody comes in by their seat, and is out within se
   expect([await writes(a), await writes(b)]).toEqual([true, true])
   // The page's own people are away: only the Home's owner is there
   await page.owner.close()
-  await says(home.owner, { relation: 'revoke_grant', subject: `pid:${ann.id}`, role: 'writer', target: PAGE })
+  await takes(home.owner, `pid:${ann.id}`)
   const from = Date.now()
   await until(async () => { await home.owner.sync(); return [await writes(b), b.session.authority!.can(ann.id, 'write', PAGE, Date.now())] }, [true, false])
   expect(Date.now() - from).toBeLessThan(10_000)
@@ -33,7 +33,7 @@ it('the same between two services, by a device that has both logs open', async (
   await joins(ann)
   const a = await page.device(ann)
   expect(await writes(a)).toBe(true)
-  await says(home.owner, { relation: 'revoke_grant', subject: `pid:${ann.id}`, role: 'writer', target: PAGE })
+  await takes(home.owner, `pid:${ann.id}`)
   // Nobody has both yet
   for (let i = 0; i < 5; i++) { await home.owner.sync(); await new Promise(r => setTimeout(r, SLACK)) }
   expect(await writes(a)).toBe(true)
@@ -43,7 +43,7 @@ it('the same between two services, by a device that has both logs open', async (
 
 it('a log signs the changes of its rights once others go by it, and several in short order with one vote', async () => {
   const base = service(), votes: number[] = [], owner = createLogIdentity(), one = await log(base, owner), app = one.owner
-  const count = vi.spyOn(SessionRoots.prototype, 'voteRoot'), people = async (n: number) => { for (let i = 0; i < n; i++) await says(app, { relation: 'admit', principalHex: createLogIdentity().id }) }
+  const count = vi.spyOn(SessionRoots.prototype, 'voteRoot'), people = async (n: number) => { for (let i = 0; i < n; i++) await says(app, { relation: 'admit', key: createLogIdentity().id, at: '/' }) }
   const rest = async () => { for (let i = 0; i < 12; i++) { await app.sync(); await new Promise(r => setTimeout(r, 250)) } votes.push(count.mock.calls.filter(([domain]) => domain === 'authority').length); count.mockClear() }
   await rest()
   await people(3)
@@ -59,7 +59,7 @@ it('a log signs the changes of its rights once others go by it, and several in s
 it('nobody is refused because the Home goes on while they come', async () => {
   const { home, ann, joins } = await both()
   let on = true
-  const moving = (async () => { while (on) { await says(home.owner, { relation: 'admit', principalHex: createLogIdentity().id }); await new Promise(r => setTimeout(r, 150)) } })()
+  const moving = (async () => { while (on) { await says(home.owner, { relation: 'admit', key: createLogIdentity().id, at: '/' }); await new Promise(r => setTimeout(r, 150)) } })()
   const { came } = await joins(ann)
   on = false
   await moving
@@ -83,14 +83,14 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
   expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
   await setup.close()
   await says(page.owner, grant(fromSubject('home', 'writer'), 'writer'))
-  await says(home.owner, { relation: 'admit', principalHex: ann.id }, grant(`pid:${ann.id}`, 'writer'))
+  await says(home.owner, { relation: 'admit', key: ann.id, at: '/' }, grant(`pid:${ann.id}`, 'writer'))
   const own = await home.device(ann)
   await pass(0, home.owner, own, page.owner)
   expect(await own.session.seatFor('home', ['writer'])).toBeNull()
   await pass(0, home.owner, own)
   await new LogEntrance({ host, logId: page.genesis.logId, identity: ann, now }).join({ seatOf: own.session, source: 'home', audiences: ['writer'] }, own.session.seatSecrets)
   await pass(0, page.owner)
-  await page.owner.approveJoin(ann.id)
+  await page.owner.answerJoin(ann.id, true)
   const a = await page.device(ann)
   a.hearFrom(own)
   await pass(0, page.owner, a)
@@ -121,12 +121,12 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
 it('the other log hears of a change within two seconds also where the voters have just voted, at the pace pages have', async () => {
   const host = service(), ann = createLogIdentity(), { owner: home } = await log(host, createLogIdentity(), undefined, { finality: notaryPolicy(host.info().voterId) })
   await home.session.tellFollowed()
-  await says(home, { relation: 'admit', principalHex: ann.id })
+  await says(home, { relation: 'admit', key: ann.id, at: '/' })
   const voted = vi.spyOn(SessionRoots.prototype, 'voteRoot'), took: number[] = []
   for (let i = 0; i < 6; i++) {
     voted.mockClear()
     const from = Date.now()
-    await says(home, i % 2 === 0 ? grant(`pid:${ann.id}`, 'writer') : { relation: 'revoke_grant', subject: `pid:${ann.id}`, role: 'writer', target: PAGE })
+    await (i % 2 === 0 ? says(home, grant(`pid:${ann.id}`, 'writer')) : takes(home, `pid:${ann.id}`))
     await until(async () => { await home.sync(); return voted.mock.calls.some(([domain, { through }]) => domain === 'authority' && through >= from) }, true)
     took.push(Date.now() - from)
   }

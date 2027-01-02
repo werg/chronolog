@@ -1,13 +1,13 @@
 import { PAGE } from '@chronolog/authority'
-import { utf8 } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, utf8 } from '@chronolog/canonical'
 import { SET_REDUCER } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { admitAs, authorityPrincipals, signsAs } from './authority-asked.js'
+import { authorityPrincipals, signsAs } from './authority-asked.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import { introducing } from './authority-credentials.js'
 import type { AuthorityAssertion } from './authority-statements.js'
-import { grant, lend, page, pid, revoke } from './authority-page.fixture.js'
+import { admitAs, agentOf, grant, lend, loan, page, pid, revoke, saying, wordsIn, type Told } from './authority-page.fixture.js'
 import { handIn, written } from './entries.fixture.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogAuthorityView } from './log-authority-view.js'
@@ -222,7 +222,7 @@ describe('a writer gives a new topic a reducer of its own', () => {
     const { o, a, sync } = await setup()
     await a.set('duel', 1)
     await sync()
-    expect(await o.say({ relation: 'role', name: 'writer', label: 'Can edit', caps: ['decide', 'read', 'write'] })).toMatchObject({ ok: true })
+    expect(await o.say({ relation: 'words', at: '/', name: 'writer', may: ['decide', 'read', 'write'] })).toMatchObject({ ok: true })
     await sync()
     expect(await a.set('other', 1)).toBe('REDUCER_UNAUTHORIZED:other')
     expect(await a.set('duel', 2)).toBe('REDUCER_UNAUTHORIZED:duel')
@@ -287,11 +287,14 @@ describe('whose an introduced topic is', () => {
     expect(says(p, laptop, null, 'lists/1')).toMatchObject({ free: false })
   })
 
-  it('is the person for whom a key works, and that key may change only its own', () => {
+  it('is the agent that does it with what it was lent, or its person where the loan is tied, and its key may change only its own', () => {
     const p = start(), [laptop, agent] = [createLogIdentity(), createLogIdentity()]
     p.ok(p.owner, admitAs(laptop.publicKeyHex, 'writer', 'ann'))
     p.ok(laptop, lend(agent, 'ann', ['writer']))
-    expect(says(p, agent)).toMatchObject({ holds: true, owner: 'acct:ann', trusted: false, key: pid(agent) })
+    expect(says(p, agent)).toMatchObject({ holds: true, owner: `acct:${agentOf(agent)}`, trusted: false, key: pid(agent) })
+    const tied = createLogIdentity()
+    p.ok(laptop, [...lend(tied, 'ann'), loan(`acct:${agentOf(tied)}`, wordsIn('writer'), PAGE, { tied: true })])
+    expect(says(p, tied)).toMatchObject({ holds: true, owner: 'acct:ann', trusted: false, key: pid(tied) })
   })
 
   it('and somebody with no right here introduces nothing', () => {
@@ -303,20 +306,26 @@ describe('whose an introduced topic is', () => {
 
 it('who signs is the same as worked out for every fact, with topics introduced between rights that come, go and run out', () => {
   const owner = createLogIdentity(), [ada, ben] = [createLogIdentity(), createLogIdentity()], t = 1_800_000_000_000
-  const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: t, grants: [] })
-  const facts: readonly (readonly AuthorityAssertion[])[] = [
+  const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: t, powers: [] })
+  const facts: readonly (readonly Told[])[] = [
     [bind('a')], admitAs(ada.publicKeyHex, 'reader'), [bind('b')], [grant(pid(ada), 'admin', 'page', t + 65)], [bind('c')], [bind('d')], [bind('e')], [bind('f')],
     admitAs(ben.publicKeyHex, 'admin'), [bind('g')], [revoke(pid(ben), 'admin')], [bind('h')], [bind('i')],
   ]
   const view = new LogAuthorityView(genesis)
-  view.ingest(facts.map((assertions, i) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t + 10 * (i + 1), assertions }).said))
+  // What takes a role back names the ids of its powers: another view says them, entry by entry
+  const names = new LogAuthorityView(genesis)
+  view.ingest(facts.map((told, i) => {
+    const entry = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t + 10 * (i + 1), assertions: saying(names.latest().registers, told) }).said
+    names.ingest([entry])
+    return entry
+  }))
   expect(view.latest().registers.bindings.size).toBe(9)
-  const policy = { roles: ['owner', 'admin'] as const, keys: [], weights: new Map<string, number>(), roleWeight: 1, oneLiarIn: null }
-  const segments = view.signerSegments(policy, Number.NEGATIVE_INFINITY)
+  const policy = { holders: ['anchor'] as const, keys: [], weights: new Map<string, number>(), weight: 1, oneLiarIn: null }
+  const segments = view.signerSegments(AUTHORITY_DOMAIN, policy, Number.NEGATIVE_INFINITY)
   const rules = authorityGenesisOf(genesis)
   for (let i = 1; i <= facts.length; i++) {
     const at = t + 10 * i, regs = view.registersAt(at)
-    const signs = [...authorityPrincipals(regs)].filter(key => signsAs(rules, regs, key, policy.roles, PAGE, at)).sort()
+    const signs = [...authorityPrincipals(regs)].filter(key => signsAs(rules, regs, key, policy.holders, PAGE, at)).sort()
     expect([i, segments.findLast(s => s.from <= at + 1)!.signers]).toEqual([i, signs])
   }
   expect(segments.map(s => s.signers.length)).toEqual([1, 2, 1, 2, 1])

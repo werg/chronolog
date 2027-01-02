@@ -1,5 +1,8 @@
 import { openEnds } from './authority-ends.js'
-import { AUTHORITY_DOMAIN, domainFinalityAt, opensWrites, type SignedHostRequest, turnsPage } from './datalog-authority.js'
+import { opensWrites } from './authority-asked.js'
+import { type SignedHostRequest, turnsPage } from './authority-fold.js'
+import { domainFinalityAt } from './authority-registers.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import { DueWork } from './due-work.js'
 import { votesRecord } from './entry-log.js'
@@ -190,7 +193,7 @@ export class ServiceVoting {
     const waitMs = Math.max(0, ...domains.map(d => d.signs === null ? 0 : Math.max(d.signs.quietMs, d.signs.intervalMs)))
     const came = this.#came.get(logId) ?? { fromMs: now, untilMs: now }
     const held = await Promise.all(domains.map(async d => ({ ...d, before: await this.#parts.voter.dutyOf_(log, d.domain, voter.key) })))
-    const voting = new Set(domains.flatMap(d => policiesOf(log, d.domain).flatMap(p => p.roles)))
+    const voting = new Set(domains.flatMap(d => policiesOf(log, d.domain).flatMap(p => p.holders.length === 0 ? [] : ['anchor', ...p.holders])))
     const turns: number[] = [], seen = [] as (VotedDomain & { readonly before: VoteDuty; duty: VoteDuty; readonly told: ToldDeadlines | null; readonly deadlines: readonly OpenDate[] })[]
     for (const d of held) {
       const read = await this.#seeDates(log, d, d.before, waitMs, came, voting)

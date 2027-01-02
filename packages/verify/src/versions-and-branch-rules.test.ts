@@ -3,7 +3,7 @@ import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol/branch-policy'
+import { mayReadBranch, resolveBranch, type BranchReader, type BranchReads, type BranchStateLike } from '@chronolog/protocol/branch-policy'
 
 describe('Version, sandbox and branch rules (fast-check)', () => {
   it('a program gets each UTF-16 code unit, U+0000 and lone surrogates included', async () => {
@@ -68,55 +68,26 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
     }
   })
 
-  it('evaluateBranchRead and resolveBranchForPrincipal fail closed for unauthorized principals', async () => {
-    const pkAllowed = 'aa'.repeat(32)
-    const pkStranger = 'bb'.repeat(32)
-    const members: readonly BranchAdmissionMemberLike[] = [
-      { id: pkAllowed, accountId: 'acc-allowed', groups: ['team:core'] },
-      { id: pkStranger, accountId: 'acc-stranger', groups: ['team:other'] },
-    ]
-
-    await fc.assert(
-      fc.asyncProperty(
-        fc.constantFrom<'members' | 'restricted'>('members', 'restricted'),
-        fc.boolean(),
-        fc.boolean(),
-        async (mode, hidden, isAnonymous) => {
-          const state: BranchStateLike = {
-            defaultBranch: 'main',
-            branches: {
-              main: {
-                policy: {
-                  kind: 'shared',
-                  read: mode === 'members'
-                    ? { mode: 'members', hidden }
-                    : { mode: 'restricted', hidden, accounts: ['acc-allowed'], groups: ['team:core'], keys: [pkAllowed] },
-                },
-              },
-            },
-            routes: { 'acct:acc-stranger': 'main', [`pid:${pkStranger}`]: 'main' },
-          }
-          const stranger: BranchReadPrincipal = isAnonymous
-            ? { isAnonymous: true }
-            : { accountId: 'acc-stranger', keys: [pkStranger], isAnonymous: false }
-          const canRead = evaluateBranchRead(state, 'main', stranger, branchAdmissionFromMembers(members))
-          const resolved = resolveBranchForPrincipal(state, stranger, branchAdmissionFromMembers(members))
-
-          const shouldAllow = mode === 'members' && !isAnonymous
-          expect(canRead.allowed).toBe(shouldAllow)
-          if (!shouldAllow) {
-            // Fail-closed: never resolves a restricted/member-only default branch to an unpermitted viewer!
-            expect(resolved.branch).toBeNull()
-            expect(resolved.readable).toEqual([])
-          } else {
-            expect(resolved.branch).toBe('main')
-          }
-
-          // Unknown branch always fails closed and hidden.
-          expect(evaluateBranchRead(state, 'nonexistent', { isOwner: true }, branchAdmissionFromMembers(members))).toEqual({ allowed: false, hidden: true })
-        },
-      ),
-      { numRuns: 30 },
-    )
+  it('a branch, its default one too, is never read or given to somebody who has no `read` there', () => {
+    const names = ['main', 'next', 'own'] as const, who = { keys: ['aa'.repeat(32)], accountId: 'acc', linkId: 'l1', inviteIds: ['11'.repeat(16)] }
+    const subjects = [`pid:${who.keys[0]!}`, 'acct:acc', 'link:l1', '@anyone', `pid:${'bb'.repeat(32)}`, 'acct:other']
+    let none = 0, other = 0
+    fc.assert(fc.property(
+      fc.array(fc.tuple(fc.constantFrom(...subjects), fc.constantFrom(...names)), { maxLength: 6 }),
+      fc.array(fc.tuple(fc.constantFrom('acct:acc', `pid:${who.keys[0]!}`, `invite:${who.inviteIds[0]!}`, 'link:l1', 'acct:other'), fc.constantFrom(...names, 'nonexistent')), { maxLength: 4 }),
+      fc.boolean(),
+      (given, routes, unknown) => {
+        const state: BranchStateLike = { defaultBranch: 'main', branches: { main: {}, next: {}, own: {} }, routes: Object.fromEntries(routes) }
+        const reader: BranchReader | null = unknown ? null : who, reads: BranchReads = (subject, branch) => given.some(([to, at]) => to === subject && at === branch)
+        const readable = names.filter(name => given.some(([to, at]) => at === name && (unknown ? ['@anyone'] : subjects.slice(0, 4)).includes(to)))
+        for (const name of names) expect(mayReadBranch(state, name, reader, reads)).toBe(readable.includes(name))
+        const got = resolveBranch(state, reader, reads)
+        expect(got.readable).toEqual(readable)
+        if (got.branch === null) { none++; expect(readable).not.toContain('main') } else { if (got.branch !== 'main') other++; expect(readable).toContain(got.branch) }
+        // One that isn't there is nobody's, whoever asks
+        expect(mayReadBranch(state, 'nonexistent', reader, () => true)).toBe(false)
+      },
+    ), { numRuns: 300 })
+    expect(Math.min(none, other)).toBeGreaterThan(0)
   })
 })

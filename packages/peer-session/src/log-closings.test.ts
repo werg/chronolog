@@ -2,13 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { admitAs } from './authority-asked.js'
 import { give } from './entries.fixture.js'
 import { committeePolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * Closings in sessions (docs/FINALITY.md): four voters, one of whom may lie. Then an entry is in with four

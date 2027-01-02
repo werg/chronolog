@@ -1,4 +1,4 @@
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { signersOf as entrySigners } from './entry-log.js'
 import { type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import type { ServiceCallers } from './log-service-callers.js'

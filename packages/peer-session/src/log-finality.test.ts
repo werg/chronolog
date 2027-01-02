@@ -13,7 +13,6 @@ import { buildLogGenesis, createLog, createLogIdentity, groupEpoch, LogSession }
 import { LogService } from './log-service-runtime.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, TopicOptions } from './log-session-types.js'
-import { admitAs } from './authority-asked.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import { domainFactKey } from './authority-registers.js'
 import { anchorBinding, domainsOf } from './domain-records.js'
@@ -26,6 +25,7 @@ import { ANCHOR_QUORUM_PROFILE, STANDARD_USES } from './program-registry.js'
 import { giveVotes, said, signedVote, votesBy } from './votes.fixture.js'
 import { loadCommitteeEngine } from './native.js'
 import { votesDomain } from './entry-log.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * Order and finality with no trusted clock (docs/FINALITY.md): logs that run with no service at
@@ -39,7 +39,7 @@ const LIST: DomainProgram = {
   },
 }
 const SLACK = 1_000
-const POLICY = { signers: { roles: ['owner', 'admin'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { holders: ['anchor'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 
 interface Clock { t: number }
 

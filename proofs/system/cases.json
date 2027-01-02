@@ -14632,7 +14632,7 @@
    "packages": {},
    "executables": [
     {
-     "package": "cas:sha256-544eca2d293a839f8a8cddda65daef0c2101b8909f0c79b8b7385c5a6ad7625c",
+     "package": "cas:sha256-c780df38799361ee91fe0b8dc6e5c4e6f0b525b57940a758202dba411b24962b",
      "bin": "",
      "module": "../../../packages/peer-session/wasm/bound-code.wasm",
      "env": {}
@@ -14648,9 +14648,9 @@
    "answers": [],
    "users": []
   },
-  "run": "bb0e8f29359ac89b8657d836e371c674395026a247b150b7160b43cf8eb86c8f",
+  "run": "956f0b95f7d6f2f93a39e99995da1857a4961687d8232ad9e27532053cecce9e",
   "leaves": [
-   "05eb7569a9173782f41f7c6e9ed8571d466ec1aae609074c2b0569b01e978567",
+   "48ffedfb4e2811d0d9262b360eb6938bd617143da77fef7676079e57ff6e55b5",
    "213a2f59a877c919eaf644e3e9c95193a2fb17af96033294822be78fb3277a59",
    "ea2e459a8fea9dc5a8d68552246c8cd5698bb47ea8799c189a6fa42e9caff796",
    "adf5d4f04ad7d64288750dc0bbf3ac18637473dca5ee4c71e855557f7c7c0a2f",
@@ -14667,7 +14667,7 @@
    "949e287ea4e472663835d0c12debb7c069f6f7c60ba730d87dc805ccfc2e2286",
    "4e29a4849c32fa300823315e1e102a59b4cb7c3b134ef143b778387dfdb46ac0"
   ],
-  "hidden": "d8080047e2da796b10c4bf8c8e4ca6c45a63f9b074114516c2ee531bdc883abb"
+  "hidden": "5784aaa80d1af29b230615685ed0a804c61c52c29b0bcf4c98d63b2a1c9aeadf"
  },
  {
   "name": "private-balance",

@@ -106,7 +106,7 @@ export class SessionTimes {
     if (policy === null) return 0
     // Until a voter says something, a clock that is far from the service's is a first guess
     const guess = Math.abs(this.#parts.host.at_.skewMs) > FAR_CLOCK_MS ? this.#parts.host.at_.skewMs : 0
-    const voters = this.#voterOffsets.size === 0 && guess === 0 ? undefined : this.#votersNow(policy), margin = this.#margins.get(domain) ?? 0
+    const voters = this.#voterOffsets.size === 0 && guess === 0 ? undefined : this.#votersNow(domain, policy), margin = this.#margins.get(domain) ?? 0
     let lead = 0
     if (voters !== undefined) {
       const service = this.#voterOffsets.get(null) ?? guess, need = voteWeights(policy, voters).accept
@@ -129,10 +129,10 @@ export class SessionTimes {
     else this.#margins.set(domain, ms)
   }
 
-  /** Who votes under `policy` as of the latest authority held. */
-  #votersNow(policy: ResolvedSettlement): SignerSegment | undefined {
+  /** Who votes on `domain` under `policy` as of the latest authority held. */
+  #votersNow(domain: string, policy: ResolvedSettlement): SignerSegment | undefined {
     const view = this.#parts.authority.view_
-    return view?.signerSegments(policy, view.startsAtMs === Number.NEGATIVE_INFINITY ? view.startsAtMs : view.startsAtMs + 1).at(-1)
+    return view?.signerSegments(domain, policy, view.startsAtMs === Number.NEGATIVE_INFINITY ? view.startsAtMs : view.startsAtMs + 1).at(-1)
   }
 
   /** The voter `by` (null: a service without a vote) had `atMs` on its clock when this copy came, which went out from here. A little off is as good as right: voters wait longer for what is on its way. */

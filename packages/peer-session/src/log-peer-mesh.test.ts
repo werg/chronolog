@@ -1,15 +1,15 @@
 import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
-import { ANYONE, PAGE } from '@chronolog/authority'
+import { ANYONE } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLogIdentity, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
-import { admitAs } from './authority-asked.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { closePagesAfterEach, expectedLinks, meshPage, query, held, SECRET } from './log-peer-mesh-fixture.js'
 import { keptLockbox, keyNo } from './log-testing.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** The peer mesh of a page log (`peers` option) over an in-memory WebRTC network. */
 closePagesAfterEach()
@@ -161,9 +161,9 @@ describe('the peer mesh of a page log', () => {
     const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().voterId, { quietMs: 300, intervalMs: 0 }) })
     expect(page.apps.map(app => app.session.nextVoteDueAt())).toEqual([null, null, null])
     const [owner, member, admin] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
-    await owner.admitMember({ principalHex: admin.id, role: 'admin' })
+    await owner.admit({ key: admin.id, gives: [{ may: ['role:admin'] }] })
     // The admin admits to the secret group too (its keys are granted, not inherited)
-    expect(await owner.session.submitAuthority([{ relation: 'grant', subject: deviceSubjectOf(admin.id), role: 'admin', target: `keys:${SECRET}` }])).toMatchObject({ ok: true })
+    expect(await owner.session.submitAuthority([{ relation: 'power', who: deviceSubjectOf(admin.id), may: ['role:admin'], at: `keys ${SECRET}` }])).toMatchObject({ ok: true })
     await owner.sync()
     await admin.sync()
     await member.sync()
@@ -183,7 +183,7 @@ describe('the peer mesh of a page log', () => {
 
     // The admin's device makes the member a writer of the page, and delivers nothing itself (a bare
     // authority write). The fact reaches the member over a link: its page hears it may write now
-    const [writer, keys] = admitAs(member.publicKeyHex, 'writer', undefined, [{ role: 'reader', target: `keys:${SECRET}` }]).filter(a => a.relation === 'grant')
+    const [writer, keys] = admitAs(member.publicKeyHex, 'writer', undefined, [{ role: 'reader', target: `keys:${SECRET}` }]).filter(a => a.relation === 'power')
     expect(await admin.session.submitAuthority([writer!])).toMatchObject({ ok: true })
     await expect.poll(() => heard.includes(true), { timeout: 15_000 }).toBe(true)
     expect(keyNo(member.session, SECRET, 1)).toBeNull()
@@ -366,7 +366,7 @@ describe('the peer mesh of a page log', () => {
     const page = await meshPage(1)
     const owner = page.apps[0]!
     // Grant @anyone read + write on the public domain (like a public shared Chronolog OS room)
-    expect((await owner.session.submitAuthority([{ relation: 'grant', subject: ANYONE, role: 'writer', target: PAGE }])).ok).toBe(true)
+    expect((await owner.session.submitAuthority([{ relation: 'power', who: ANYONE, may: ['role:writer'], at: '/' }])).ok).toBe(true)
     await owner.write('notes', 'add', { text: 'owner-private' })
     await owner.sync()
     const genesis = await page.service.genesisOf(owner.logId)

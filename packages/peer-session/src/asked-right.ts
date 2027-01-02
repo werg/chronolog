@@ -28,6 +28,9 @@ export function askedRight(asking: AskingRight | undefined, self: string): Asked
 const unknownWord = (word: string): SessionError =>
   new SessionError('capability:unknown', `capability:unknown: ${JSON.stringify(word)} is no word of this log`)
 
+/** Whether somebody with these words on the whole page is in. `device` alone is no sign of that: everybody with an account has it for themselves, also with nothing left here. */
+export const isInWith = (words: readonly string[]): boolean => words.some(word => word !== 'device')
+
 /** What `whoMay` says to it. A word that the log doesn't know is a mistake of whoever asks, and never a no. */
 export function mayBy(whoMay: Pick<WhoMay, 'can'>, word: string, { at, who }: AskedRight): boolean {
   const held = whoMay.can(who, word, at)

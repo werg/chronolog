@@ -1,5 +1,5 @@
 import { gunzipSync, gzipSync } from 'node:zlib'
-import { admitAs, committeePolicy, createLogIdentity } from '@chronolog/peer-session'
+import { committeePolicy, createLogIdentity } from '@chronolog/peer-session'
 import { casRef, MemoryBytesStore } from '@chronolog/peer-session/kernel'
 import { createLog, LogApplicationSession, LogService } from '@chronolog/peer-session/log-service'
 import { afterEach, beforeAll, expect, it } from 'vitest'
@@ -12,6 +12,7 @@ import { keptInMemory } from './kept.js'
 import { chosen } from './local-verify.js'
 import { bindReleases, handIn, offer, offered, onlyItsWords, release, takeBack, type Asks, type Released } from './release.js'
 import { made, madeText } from './made.fixture.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 let first: Uint8Array, second: Uint8Array, spec: Uint8Array, other: Uint8Array, reducer: string
 const changed = (change: (spec: { pins: Record<string, string | null> }) => void): Uint8Array => { const is = JSON.parse(new TextDecoder().decode(spec)) as { pins: Record<string, string | null> }; change(is); return new TextEncoder().encode(JSON.stringify(is)) }

@@ -12,7 +12,7 @@
  */
 import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, HostFaultError, optionKeys, perfCount } from '@chronolog/canonical'
-import { TopicPage, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type TopicSource, type WhoMay } from '@chronolog/kernel'
+import { TopicPage, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, type ByPower, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type TopicSource, type WhoMay } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
@@ -177,7 +177,7 @@ export interface WireInvocation {
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
-  /** The author's words at the topic that runs (`whoMay`), or null: the call brought no rights. About anybody or anywhere else it asks (`can`). */
+  /** The author's words at the topic that runs (`whoMay`), or null: the call brought no rights. About anybody or anywhere else it asks (`can`), and always by which power (`via`). */
   readonly authorWords: readonly string[] | null
   readonly imports?: ReducerInvocationInput['imports']
   readonly builtins?: ReducerInvocationInput['builtins']
@@ -252,7 +252,7 @@ export type FromWorker =
  * - `topicState`: a topic the call's mirror doesn't hold. `topicList`: all of them, for a call that
  *   lists the topics (`chronolog_topics` in SQL).
  * - `can`: whether `who` holds `word` at `at` by the call's `whoMay`, or null for a word that the log doesn't know. `holders`:
- *   everybody who does, for a call that asks about many. `inCircle`: whether `who` is in `circle`.
+ *   everybody who does, for a call that asks about many. `inCircle`: whether `who` is in `circle`. `via`: by which power `who` has `word` at `at`, or null.
  * - `topicQuery`: a WASI derivation job's `chronolog_proc.log_query`, answered by the job's
  *   `queryTopic(topic, query)` (the asking reducer's view, through the topic's program).
  * - `programBuild`: a WASI derivation job's builds (`WasiProgramBuilds`): with `key` (and
@@ -275,6 +275,7 @@ export interface HostReadPayloads {
   readonly can: { readonly who: string; readonly word: string; readonly at: string }
   readonly holders: { readonly word: string; readonly at: string }
   readonly inCircle: { readonly who: string; readonly circle: string }
+  readonly via: { readonly who: string; readonly word: string; readonly at: string }
   readonly lawShown: { readonly program: string; readonly law: string }
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string; readonly own?: true } | { readonly key: string; readonly programRef: string; readonly format?: string }
@@ -382,6 +383,10 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
   inCircle: {
     offered: (context: HostReadContext): boolean => context.input?.whoMay !== undefined,
     async serve(context: HostReadContext, { who, circle }: HostReadPayloads['inCircle']): Promise<boolean> { return rightsOf(context).inCircle(who, circle) },
+  },
+  via: {
+    offered: (context: HostReadContext): boolean => context.input?.whoMay !== undefined,
+    async serve(context: HostReadContext, { who, word, at }: HostReadPayloads['via']): Promise<ByPower | null> { return rightsOf(context).via(who, word, at) },
   },
   lawShown: {
     offered: (context: HostReadContext): boolean => context.input?.lawShown !== undefined,

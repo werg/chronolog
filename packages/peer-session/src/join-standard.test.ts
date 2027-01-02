@@ -18,7 +18,7 @@ describe('a new device takes the standard programs from its own build', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: 2_500, intervalMs: 0 }), creator: owner,
-      trustedIssuers: [host.identity.publicKeyHex], grants: [{ subject: ANYONE, role: 'writer', target: 'page' }] })
+      trustedIssuers: [host.identity.publicKeyHex], powers: [{ who: ANYONE, may: ['role:writer'], at: '/' }] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
     const imports = await seedStandardModules(app.cas, ['chronolog/reducer'])

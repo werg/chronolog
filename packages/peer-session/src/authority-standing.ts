@@ -4,7 +4,7 @@
  * removed, what it may do, and what it needs for a step it has begun. Never another member, nor how many there are.
  */
 import { approvalByProposal } from './approval-by-proposal.js'
-import { accountSubject, ANYONE, PAGE, SIGNED_IN, type Signers, type SignersAsk } from '@chronolog/authority'
+import { accountSubject, ANYONE, PAGE, SIGNED_IN, type PowerRow, type Signers, type SignersAsk, UNNAMED } from '@chronolog/authority'
 import type { PrincipalId } from '@chronolog/canonical'
 import { subjectsOf, authorityStateOf } from './authority-rights.js'
 import { takenOver, type TakenOver } from './device-confirm.js'
@@ -12,7 +12,7 @@ import { workerOf } from './authority-members.js'
 import { capable, groupAdmits } from './authority-asked.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { isBannedSigner } from './authority-credentials.js'
-import { recoveryShareCount, type AuthorityRegisters, type GrantRegister, type RecoveryExchange, type WorksFor } from './authority-registers.js'
+import { recoveryShareCount, type AgentRegister, type AuthorityRegisters, type RecoveryExchange } from './authority-registers.js'
 import type { AuthorityGenesis, SealedRecoveryShare } from './authority-statements.js'
 
 export interface LogStanding {
@@ -24,10 +24,10 @@ export interface LogStanding {
   readonly banned: boolean
   /** The account the log has for it. */
   readonly accountId: string | null
-  /** The person it works for, and the page it is for, if it is no device of anybody's: it never has more than they do. */
-  readonly worksFor: Pick<WorksFor, 'person' | 'page'> | null
-  /** What was granted to it, its account or a group it is in. */
-  readonly grants: readonly Pick<GrantRegister, 'role' | 'target' | 'untilMs'>[]
+  /** Of an agent's key, and of one that a loan made: who answers for it (null: nobody, and it rests) and the page it is for. Null for a device of somebody's. */
+  readonly worksFor: Pick<AgentRegister, 'person' | 'page'> | null
+  /** What it, its account or a set they are in was given or lent. Who lent isn't said, and a loan stands here also where nobody has it to lend any more. */
+  readonly powers: readonly Omit<PowerRow, 'made' | 'lender'>[]
   /** The current epoch of each key group it holds. */
   readonly epochs: Readonly<Record<string, string>>
   /** While it waits and takes the agreement of several to come in: the proposal for it, and how many have to agree still. */
@@ -99,6 +99,7 @@ export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, 
   const state = authorityStateOf(genesis, regs), device = deviceSubjectOf(who), mine = new Set(subjectsOf(state, device, nowMs)), waits = regs.joinRequests.get(who)
   mine.delete(ANYONE)
   mine.delete(SIGNED_IN)
+  mine.delete(UNNAMED)
   const approval = approvalByProposal(state, who), g = regs.guardians, guard = g?.guardians.find(x => x.principalHex === who)
   const accountId = regs.accountOf(who) ?? waits?.accountId ?? null, worker = workerOf(regs, who)
   return {
@@ -107,8 +108,8 @@ export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, 
     removed: regs.revoked.has(who),
     banned: isBannedSigner(regs, who) || (accountId !== null && regs.banned.has(accountSubject(accountId))),
     accountId,
-    worksFor: worker === undefined ? null : { ...(worker.person !== undefined ? { person: worker.person } : {}), ...(worker.page !== undefined ? { page: worker.page } : {}) },
-    grants: [...regs.grants.values()].filter(x => mine.has(x.subject)).map(({ role, target, untilMs }) => ({ role, target, ...(untilMs !== undefined ? { untilMs } : {}) })),
+    worksFor: worker === undefined ? null : { person: worker.person, ...(worker.page !== undefined ? { page: worker.page } : {}) },
+    powers: [...mine].flatMap(set => regs.powersOf(set)).map(({ made: _, lender: __, ...power }) => power),
     epochs: Object.fromEntries([...regs.groups].filter(([group]) => groupAdmits(genesis, regs, group, who, nowMs))
       .map(([group, { currentEpoch }]) => [group, currentEpoch])),
     approval: approval && { proposalId: approval.proposalId, endorsements: approval.endorsements, threshold: approval.threshold, missing: approval.missing },

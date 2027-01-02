@@ -15,7 +15,7 @@ Chronolog structures its runtime around the CALM theorem (Consistency As Logical
 
 ### Sets, Registers, and Folds
 
-- **Sets** (grants, lockboxes, claims, seals, retention refs) are monotone and need only the fact set.
+- **Sets** (powers, lockboxes, claims, seals, retention refs) are monotone and need only the fact set.
 - **Registers** (revocations, releases, routes, bindings, policy settings) are non-monotone and are stabilized once by an on-log **clock** (a settlement contract), avoiding per-evaluation VM rollbacks.
 - **Folds** (`DomainFoldEngine`) retain total temporal ordering per domain for stateful application reducers, SQLite-CAS transactions, and CRDTs, plus a built-in atomic **`upgrade(topic, newProgramHash, migrationInput)`** command so binding activation, schema migration, and `verify(before, after, ctx)` postconditions commit or roll back together without creating a cycle with authority. Within a domain, `DomainFoldEngine` folds independent facts at once (and evaluates derivations concurrently with per-fact abort isolation in `DerivationTable`). A conflicting fact waits for its turn while later ones run. A trial whose reads or writes an earlier commit changed, or whose gas checks would not pass on the statement fuel at its turn, folds again at its turn. Order, state and fuel stay bit-identical to serial folding ([Parallel folds](PARALLEL_FOLDS.md)).
 

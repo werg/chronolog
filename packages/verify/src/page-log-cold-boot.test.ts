@@ -199,7 +199,7 @@ it('a private page whose authority alone has a checkpoint: a writer started from
     const settle = async () => {
       await publisher.caughtUp(); await host.vote(); clock.t += SLACK + 1; await host.vote(); await publisher.caughtUp(); await publisher.caughtUp()
     }
-    await publisher.admitMember({ principalHex: writer.id, role: 'writer' })
+    await publisher.admit({ key: writer.id, gives: [{ may: ['role:writer'] }] })
     await settle()
     // Nothing is written yet, so the domain owes no checkpoint: the authority's alone, as a page's owner publishes it
     expect((await publisher.publishCheckpoint(AUTHORITY_DOMAIN)).map(c => c.domain)).toEqual([AUTHORITY_DOMAIN])

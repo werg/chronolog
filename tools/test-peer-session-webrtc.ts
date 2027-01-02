@@ -10,14 +10,13 @@ import { ownedTempDir } from './lib/owned-temp.ts'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
-import {
-  admitAs, bytesToHex, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, MemoryBytesStore,
-} from '@chronolog/peer-session'
+import { bytesToHex, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, MemoryBytesStore } from '@chronolog/peer-session'
 import {
   connectLogService, createLogServiceHandler, LOG_SERVICE_MAX_BODY_BYTES, openLogServiceHost,
 } from '../packages/peer-session/src/log-service.js'
 import { NativeBytesStore } from '@chronolog/peer-session/native'
 import { createNativePeerConnection } from '@chronolog/transport-webrtc/native'
+import { principalOf } from '@chronolog/canonical'
 import { chromium } from '@playwright/test'
 import { build } from 'esbuild'
 import { serveLogSignalSockets } from './lib/log-signal-sockets.js'
@@ -131,7 +130,7 @@ try {
     creator: owner,
     settings: { '/': { readers: { group } } },
     // The group's keys go to whoever reads the page: here the owner and the browser
-    initialAuthority: admitAs(browserKey, 'writer'),
+    initialAuthority: [{ relation: 'admit', key: principalOf(browserKey), at: '/' }, { relation: 'power', who: `pid:${principalOf(browserKey)}`, may: ['role:writer'], at: '/' }],
     initialGroups: [groupEpoch(group, key)],
   })
   nativeStore = await NativeBytesStore.open(join(directory, 'native.sqlite'))

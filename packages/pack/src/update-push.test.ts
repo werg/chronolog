@@ -5,7 +5,6 @@
 import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { PAGE } from '@chronolog/authority'
 import { utf8 } from '@chronolog/canonical'
 import { casRef, MemoryBytesStore } from '@chronolog/records'
 import {
@@ -394,8 +393,8 @@ describe('Pushing updates, proof-carrying advisories, and agentic upgrades (issu
     const replicaB = await openTracked(appHost, appGenesis, owner)
     for (const peer of [peerAId, attackerId]) {
       await replicaB.session.submitAuthority([
-        { relation: 'admit', principalHex: peer.id },
-        { relation: 'grant', subject: `pid:${peer.id}`, role: 'writer', target: PAGE },
+        { relation: 'admit', key: peer.id, at: '/' },
+        { relation: 'power', who: `pid:${peer.id}`, may: ['role:writer'], at: '/' },
       ])
     }
     await replicaB.sync()
@@ -741,8 +740,8 @@ describe('Pushing updates, proof-carrying advisories, and agentic upgrades (issu
       })
       const nodeB = await openTracked(appHost, appGenesis, owner)
       await nodeB.session.submitAuthority([
-        { relation: 'admit', principalHex: peerCId.id },
-        { relation: 'grant', subject: `pid:${peerCId.id}`, role: 'writer', target: PAGE },
+        { relation: 'admit', key: peerCId.id, at: '/' },
+        { relation: 'power', who: `pid:${peerCId.id}`, may: ['role:writer'], at: '/' },
       ])
       await nodeB.sync()
       const nodeC = await openTracked(appHost, appGenesis, peerCId)

@@ -418,9 +418,9 @@ without touching anybody's device.
   everything else: writes and votes. It also reads, so in a private domain it
   must hold the group's key.
 - `ORDERING_KEY_IN_USE` refuses a genesis or an authority fact that would mix the two: a policy that names
-  a device of the log (also a removed one), a key with a role or in a group, a trusted issuer, or a key
+  a device of the log (also a removed one), a key that a power names or that is in a group, a trusted issuer, or a key
   that makes a domain in authored order final. It also refuses to admit a key that orders or has ordered,
-  to give it a role, or to remove it as a device: replace it in the policy instead.
+  to give it anything, or to remove it as a device: replace it in the policy instead.
 - It protects against a stolen key, not against a stolen machine: there both keys are gone, and the
   device has to be removed too.
 
@@ -589,7 +589,7 @@ list, and `settings.order` on a domain its binding.
 
 One WebAssembly module answers every question about rights in a log and judges every change of them
 ([authority model](AUTHORITY_MODEL.md) §5). The genesis names it by the hash of its content (`rights`), and a genesis that names another
-is refused (`RIGHTS_UNKNOWN`). Open, signed-in and invitation-only pages differ in their first grants, not in the program. A log binding a program
+is refused (`RIGHTS_UNKNOWN`). Open, signed-in and invitation-only pages differ in their first powers, not in the program. A log binding a program
 of rights of its own is to come, as an ordinary registry entry `rights`.
 
 ## 6. Privacy per domain

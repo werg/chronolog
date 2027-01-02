@@ -5,7 +5,7 @@ import { isWord, LOG_WORDS } from '@chronolog/protocol'
 import { casRef, contentResourceHashes, parseCasRef, plainCasTransferBodies, putBlobDag, readBlobDag } from '@chronolog/records'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, type PlaceKey, Tree } from '@chronolog/state-tree'
 import { placeOfDomain } from './authority-acts.js'
-import { exactNames, needsBindingSync, syncBinding, takesOver } from './binding-sync.js'
+import { exactNames, needsBindingSync, NOT_SAID, syncBinding, takesOver } from './binding-sync.js'
 import { type AuthorityRegisters, type BindRegister, domainFactKey, domainUsesAt, factsNamedIn } from './authority-registers.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { groupAdmits } from './authority-asked.js'
@@ -66,9 +66,9 @@ interface BroughtTo {
 }
 
 /** What stands beside a topic that somebody introduced, as a binding of the log's authority says it: programs are made of those. */
-export function bindingOfOwn({ programHash, program, revision }: Pick<OwnTopic, 'programHash' | 'program' | 'revision'>, domain: string): BindRegister {
+export function bindingOfOwn({ programHash, program, revision, owner = NOT_SAID.owner }: Pick<OwnTopic, 'programHash' | 'program' | 'revision'> & Partial<Pick<OwnTopic, 'owner'>>, domain: string): BindRegister {
   const { interpreterHash, ...named } = program as KeptProgram
-  return { topics: [], domain, ...named, interpreterRef: `cas:sha256-${interpreterHash}`, initialState: null, programHash, revision, boundMs: [], sinceMs: 0 }
+  return { topics: [], domain, ...named, interpreterRef: `cas:sha256-${interpreterHash}`, initialState: null, programHash, revision, boundMs: [], sinceMs: 0, made: NOT_SAID.made, owner }
 }
 
 /** Who may give a topic a reducer: loaded with the first `setReducer`. A device that can't load it stops there and goes on later: that says nothing of the entry. */
@@ -365,7 +365,7 @@ export class SessionPrograms {
     const view = this.#parts.authority.view_, unread = this.#parts.domains.readRules ? {} : { unread: true as const }
     const fuel = this.#factFuel(domain, view?.atTime(place.position, place.placeMs).registers)
     if (view === null) return {
-      ...unread, fuel: () => fuel, admit: () => ({}), standsAs: () => ({}), can: (_who, word) => (isWord(word) ? true : null), words: () => [...LOG_WORDS].sort(), holders: () => [], inCircle: () => false, domainOf: name => this.#parts.domains.domainOf(name),
+      ...unread, fuel: () => fuel, admit: () => ({}), standsAs: () => ({}), can: (_who, word) => (isWord(word) ? true : null), words: () => [...LOG_WORDS].sort(), holders: () => [], via: () => null, inCircle: () => false, domainOf: name => this.#parts.domains.domainOf(name),
       introduces: (author, account) => ({ holds: true, free: true, binds: false, owner: account === null ? deviceSubjectOf(author) : `acct:${account}`, trusted: true, key: deviceSubjectOf(author) }),
       interpreter: name => (name === DEFAULT_INTERPRETER ? this.#parts.genesis.interpreter : null),
     }

@@ -26,7 +26,7 @@ try {
   await bind(page, 'notes', notes(''), {
     follows: { source: 'desk', path: ['topic', 'releases', 'streams', stream, 'pkg/notes'], seq: first.seq, stateSchemaVersion: first.stateSchemaVersion ?? null },
   })
-  await page.admitMember({ principalHex: ann.id, role: 'writer' })
+  await page.admit({ key: ann.id, gives: [{ may: ['role:writer'] }] })
 
   // Ann writes here and administers nothing. Her app opens the release log beside the page
   const annsPage = await openLog(page.genesis, ann)

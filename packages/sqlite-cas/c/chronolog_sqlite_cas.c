@@ -97,6 +97,15 @@ EM_JS(int, js_chronolog_can, (const char* word, const char* who, const char* at)
   const fn = Module._casHooks && Module._casHooks.can;
   return fn ? (fn(UTF8ToString(word), UTF8ToString(who), at ? UTF8ToString(at) : undefined) ? 1 : 0) : 0;
 });
+EM_JS(char*, js_chronolog_via_head, (const char* word, const char* who, const char* at), {
+  const fn = Module._casHooks && Module._casHooks.viaHead;
+  const res = fn ? fn(UTF8ToString(word), UTF8ToString(who), at ? UTF8ToString(at) : undefined) : null;
+  if (res === null || res === undefined) return 0;
+  const len = lengthBytesUTF8(res) + 1;
+  const ptr = _malloc(len);
+  stringToUTF8(res, ptr, len);
+  return ptr;
+});
 EM_JS(int, js_chronolog_in_circle, (const char* circle, const char* who), {
   const fn = Module._casHooks && Module._casHooks.inCircle;
   return fn ? (fn(UTF8ToString(circle), UTF8ToString(who)) ? 1 : 0) : 0;
@@ -347,6 +356,18 @@ static void fnChronologCan(sqlite3_context* ctx, int argc, sqlite3_value** argv)
   }
   const char* word = (const char*)sqlite3_value_text(argv[0]);
   sqlite3_result_int(ctx, word ? js_chronolog_can(word, who, at) : 0);
+}
+/* chronolog_via_head(word[, who[, at]]), as chronolog_can: who is at the head of the power by which `who` has the word, or NULL. */
+static void fnChronologViaHead(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
+  const char* who;
+  const char* at;
+  if (argc < 1 || sqlite3_value_type(argv[0]) != SQLITE_TEXT ||
+      !optionalText(argc, argv, 1, g_actor, &who) || !optionalText(argc, argv, 2, NULL, &at)) {
+    sqlite3_result_null(ctx);
+    return;
+  }
+  const char* word = (const char*)sqlite3_value_text(argv[0]);
+  returnMallocTextOrNull(ctx, word ? js_chronolog_via_head(word, who, at) : NULL);
 }
 /* chronolog_in_circle(id[, who]): `who` defaults to the actor. */
 static void fnChronologInCircle(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
@@ -660,6 +681,9 @@ EMSCRIPTEN_KEEPALIVE sqlite3* chronolog_open(void) {
   sqlite3_create_function_v2(db, "chronolog_can", 1, detFlags, NULL, fnChronologCan, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_can", 2, detFlags, NULL, fnChronologCan, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_can", 3, detFlags, NULL, fnChronologCan, NULL, NULL, NULL);
+  sqlite3_create_function_v2(db, "chronolog_via_head", 1, detFlags, NULL, fnChronologViaHead, NULL, NULL, NULL);
+  sqlite3_create_function_v2(db, "chronolog_via_head", 2, detFlags, NULL, fnChronologViaHead, NULL, NULL, NULL);
+  sqlite3_create_function_v2(db, "chronolog_via_head", 3, detFlags, NULL, fnChronologViaHead, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_in_circle", 1, detFlags, NULL, fnChronologInCircle, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "chronolog_in_circle", 2, detFlags, NULL, fnChronologInCircle, NULL, NULL, NULL);
   sqlite3_create_function_v2(db, "random", 0, SQLITE_UTF8, NULL, fnDisabledRandom, NULL, NULL, NULL);

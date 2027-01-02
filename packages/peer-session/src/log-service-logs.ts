@@ -1,5 +1,7 @@
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, type SignedHostRequest } from './datalog-authority.js'
+import type { SignedHostRequest } from './authority-fold.js'
+import { AuthorityRegisters } from './authority-registers.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { assertGenesisRecords, domainsOf } from './domain-records.js'
 import { genesisBytes } from './genesis-parts.js'
 import type { ServiceCallers } from './log-service-callers.js'

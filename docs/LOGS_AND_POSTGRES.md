@@ -49,12 +49,12 @@ commit;
 
 ## 2. Permissions as paths
 
-Built. The authority's state holds an answer for each question that others may ask: a numbered seat for each person, and a row for each audience, "who holds all of these
-capabilities on this target?" ([Rights that others can check](AUTHORITY_MODEL.md#210-rights-that-others-can-check)). A page declares what it wants to be asked with `declareAudience`,
+Built. The authority's state holds an answer for each question that others may ask: a numbered seat for each person, and a row for each audience, "who was given all of these
+words here?" ([Rights that others can check](AUTHORITY_MODEL.md#210-rights-that-others-can-check)). A page declares what it wants to be asked with `declareAudience`,
 a device shows its right with `session.showRight`, and Namlu's worker checks it with `checkNamedRight`.
 
 - **What it takes:** a signed root, three paths (two slots of the seat and the audience's row), and the key's own signature over the question. The paths are under 1.5 KB.
-- **What Namlu learns:** the device, the number of its seat, and the one cohort that gives the right. No other member, group or grant.
+- **What Namlu learns:** the device, the number of its seat, and the one cohort that gives the right. No other member, group or power.
 - **An answer can't say more than the kernel allows:** the fold works out the rows with its own `can`. Cuts, bans, definitions of roles and rights from other logs are in it already.
 - **Until when.** The seat and the row carry their ends as whole minutes. Namlu compares them at the time of *use*, so a right runs out without anybody writing.
 - **From when.** The answer is "at the time of this root", never "last week": for that, ask for an older root.

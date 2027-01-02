@@ -644,7 +644,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     await setup.bootFromHost()
     expect((await setup.bindTopic({ topic: 'who', module: `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`, initialState: [] })).ok).toBe(true)
     const endsAtMs = now() + 3_600_000
-    expect((await setup.submitAuthority([{ relation: 'grant', subject: deviceSubjectOf(member.publicKeyHex), role: 'admin', target: 'page', untilMs: endsAtMs }])).ok).toBe(true)
+    expect((await setup.submitAuthority([{ relation: 'power', who: deviceSubjectOf(member.publicKeyHex), may: ['role:admin'], at: '/', until: endsAtMs }])).ok).toBe(true)
     const writer = await open(member)
     for (let i = 0; i < 6; i++) await writer.write('who', 'ask', { i })
     await settle(writer, there)
@@ -1063,7 +1063,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 10 } })
     app.session.setGroupKey(groupId, key)
     await app.caughtUp()
-    await app.admitMember({ principalHex: member.id, role: 'reader' })
+    await app.admit({ key: member.id, gives: [{ may: ['role:reader'] }] })
     for (let i = 0; i < 25; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     expect([...app.checkpointNotes]).toEqual([])
@@ -1114,7 +1114,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const app = await open(owner, 10)
     app.session.setGroupKey(groupId, key)
     await app.caughtUp()
-    await app.admitMember({ principalHex: member.id, role: 'reader' })
+    await app.admit({ key: member.id, gives: [{ may: ['role:reader'] }] })
     for (let i = 0; i < 25; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     const bundle = (await host.getLatestCheckpoint(genesis.logId, '/', app.session.reader('/')))!.bundle!.refs[0]
@@ -1269,7 +1269,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     app.session.setGroupKey(groupId, key, pseudonym.seed)
     await app.caughtUp()
-    await app.admitMember({ principalHex: member.id, role: 'reader' })
+    await app.admit({ key: member.id, gives: [{ may: ['role:reader'] }] })
     const m = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await m.caughtUp()
     await settle(app, m)
@@ -1286,7 +1286,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     clock.offsetMs += SLACK + CLOCK_NOISE_MS - 20
     await app.write('counter', 'inc', { next: true })
     // (and an admission, so the authority domain, which bounds the application domain's cut, has a vote then too)
-    await app.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+    await app.admit({ key: createLogIdentity().publicKeyHex, gives: [{ may: ['role:reader'] }] })
     clock.offsetMs += 20 // After both the command and admission author times.
     await app.caughtUp()
     await host.vote()
@@ -1340,7 +1340,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
 describe('checkpoints with no service: peers only', () => {
   const clock = { t: 10_000 }
   /** The owner device signs finality itself (docs/FINALITY.md): no service anywhere. */
-  const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const
+  const POLICY = { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 } as const
 
   /** An owner device with no host: it binds a topic, folds `n` writes and makes them final, all on this device. */
   async function hostlessOwner(n: number) {

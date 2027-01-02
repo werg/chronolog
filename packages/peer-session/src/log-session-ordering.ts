@@ -35,7 +35,7 @@ const STATE_KEY_RETRY_MAX_MS = 3_600_000
 
 /** What the authority says that no program can ask for, and that gives or takes no right. */
 const UNSEEN: ReadonlySet<string> = new Set<AuthorityAssertion['relation']>([
-  'stands', 'present', 'display_name', 'seat_secret', 'wrap_key', 'member_wrap_key', 'group_epoch', 'group_pseudonyms', 'invite', 'revoke_invite', 'decline_join', 'propose', 'withdraw_proposal',
+  'stands', 'present', 'display_name', 'seat_secret', 'wrap_key', 'member_wrap_key', 'group_epoch', 'group_pseudonyms', 'invite', 'propose', 'withdraw_proposal',
   'guardians', 'recovery_request', 'recovery_number', 'recovery_share', 'cancel_recovery', 'history_retention', 'hosts',
 ])
 

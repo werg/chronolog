@@ -7,12 +7,12 @@ import { catWasm, RUNNER } from './wasi-cat.fixture.js'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
-import { admitAs } from './authority-asked.js'
 import { encodeLogValue } from './log-wire.js'
 import { publicNames } from './public-name.js'
 import { LogSession, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from './authority-page.fixture.js'
 
 const PROGRAM = `export default {
   reduce(state, tx) { return { ok: true, state: (state ?? 0) + 1 }; },
@@ -170,7 +170,7 @@ describe('a run of a descriptor that names an image', () => {
   it('a device that votes opens the page with the requests and the bytes of one that does not', async () => {
     const { img, source } = await sharedImage()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [source] }), owner = createLogIdentity(), reader = createLogIdentity(), voter = createLogIdentity(), seen = traffic()
-    const finality = { signers: { roles: ['owner'] }, quietMs: 600_000, intervalMs: 0 } as const
+    const finality = { signers: { holders: ['govern'] }, quietMs: 600_000, intervalMs: 0 } as const
     const genesis = await createLog(host, { creator: owner, finality, settings: { '/': { order: finality } } })
     const { session, cas } = await device(host, genesis, owner, seen)
     await bindOs(session, cas, img.root)

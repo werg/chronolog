@@ -76,7 +76,7 @@ request, `-3` for a topic not named by `inputs.writes`, or `-4` when the run
 holds no more (`docs/WASI_PROCESSES.md`). Staging neither folds the command nor grants
 standing to write: the reducer sends it on in `applies`, and the target authorizes it as the author's own ([derived applies](PARALLEL_FOLDS.md#derived-applies)).
 
-On page logs, a guest's write (`write` on topics granted to `@anyone` or `@signed-in`) admits
+On page logs, a guest's write (`write` on topics given to `@anyone` or `@signed-in`) admits
 commands, not capabilities. Standard data commands accept the kernel-supplied `tx.guest`;
 `ctx.can` answers for a guest by what the log gave to everybody, so a program that wants members only
 looks at `tx.guest`, and the standard ones that govern keys, disputes and releases refuse guests unless

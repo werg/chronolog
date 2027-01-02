@@ -358,7 +358,7 @@ export class SessionBatchLanes {
     const order = this.#parts.decisions.sequencePolicy_(domain), policy = this.#parts.decisions.settlement_(domain)
     if (order !== null) return [this.#parts.orderingKey?.publicKeyHex ?? '', sequenceMembers(order).map(m => m.key).sort()]
     if (policy === null) return ['', []]
-    const segments = this.#parts.authority.view_?.signerSegments(policy, Number.POSITIVE_INFINITY) ?? staticSignerSegments(policy)
+    const segments = this.#parts.authority.view_?.signerSegments(domain, policy, Number.POSITIVE_INFINITY) ?? staticSignerSegments(policy)
     return [this.#parts.identity.id, [...segments.at(-1)?.signers ?? []].sort()]
   }
 

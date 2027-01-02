@@ -6,15 +6,7 @@ import '../tools/lib/contain-tmp.ts'
 import assert from 'node:assert/strict'
 import { cpus } from 'node:os'
 import process from 'node:process'
-import {
-  admitAs,
-  createLog,
-  createLogIdentity,
-  LogApplicationSession,
-  LogService,
-  MemoryBytesStore,
-  type LogPrincipalIdentity,
-} from '@chronolog/peer-session'
+import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore, type LogPrincipalIdentity } from '@chronolog/peer-session'
 import { seedStandardModules } from '@chronolog/peer-session/kernel'
 
 interface CountResult {
@@ -37,7 +29,7 @@ for (let run = 0; run < repeats; run++) {
   const genesis = await createLog(host, {
     creator: owner,
     finality: 'none',
-    initialAuthority: [tailAuthor, lateAuthor].flatMap(a => admitAs(a.publicKeyHex, 'writer')),
+    initialAuthority: [tailAuthor, lateAuthor].flatMap(({ id }) => [{ relation: 'admit' as const, key: id, at: '/' }, { relation: 'power' as const, who: `pid:${id}`, may: ['role:writer'], at: '/' }]),
   })
   const open = (identity: LogPrincipalIdentity) => LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const base = await open(owner)

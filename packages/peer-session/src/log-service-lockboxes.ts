@@ -1,8 +1,8 @@
 import { worksForPersonOf } from './authority-members.js'
 import { isSeatGroup } from './authority-seats.js'
 import { inCircle } from './circles.js'
-import type { AuthorityRegisters} from './datalog-authority.js';
-import type { SignedHostRequest } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
+import type { SignedHostRequest } from './authority-fold.js'
 import { isLogHost } from './log-hosts.js'
 import type { ServiceCallers } from './log-service-callers.js'
 import type { ServiceCallQueue } from './log-service-calls.js'

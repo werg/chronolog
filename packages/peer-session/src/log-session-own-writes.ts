@@ -327,7 +327,7 @@ export class SessionOwnWrites {
     if (allowance === null) return this.#writeEnded(domain, entry, anew ? this.#parts.times.nextTime_(domain) : entry.head.at!, anew) ? Number.POSITIVE_INFINITY : 0
     // It was written in somebody's name, and isn't sent as nobody's where anyone may write
     if (credential !== null && (allowance === 'none' || credential.expiresAtMs < this.#parts.times.nextTime_(domain))) return Number.POSITIVE_INFINITY
-    // A grant that is gone comes back by nothing its author does: written again, it says so
+    // A power that is gone comes back by nothing its author does: written again, it says so
     return allowance === 'none' || allowance.left > 0 ? 0 : allowance.again
   }
 

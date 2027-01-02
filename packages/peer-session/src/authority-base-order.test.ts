@@ -8,6 +8,7 @@ import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { StoredLogEntry } from './log-session-types.js'
 import { keyNo } from './log-testing.js'
+import { endGiven } from './authority-page.fixture.js'
 
 /**
  * A device starting from checkpoints against one replaying the log, where the authority's
@@ -38,7 +39,7 @@ async function log(byRoles = false) {
   const now = () => clock.ms
   const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
   const group = 'ab'.repeat(32), key = generateEpochKey()
-  const rule = (quietMs: number) => byRoles ? { signers: { roles: ['owner', 'admin'] }, quietMs, intervalMs: 0 } as const : notaryPolicy(notary.publicKeyHex, { quietMs, intervalMs: 0 })
+  const rule = (quietMs: number) => byRoles ? { signers: { holders: ['anchor'] }, quietMs, intervalMs: 0 } as const : notaryPolicy(notary.publicKeyHex, { quietMs, intervalMs: 0 })
   const genesis = await createLog(host, {
     creator: owner,
     signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } },
@@ -67,7 +68,7 @@ async function log(byRoles = false) {
   }
   /** Admit `who` and open its first device, which holds the private domain's key from then on. */
   const admit = async (who: Identity, name: string, options: Parameters<typeof open>[1] = {}) => {
-    await own.admitMember({ principalHex: who.id, role: name })
+    await own.admit({ key: who.id, gives: [{ may: [`role:${name}`] }] })
     const app = await open(who, options)
     await own.caughtUp()
     await app.caughtUp()
@@ -75,10 +76,10 @@ async function log(byRoles = false) {
   }
   await admit(reader, 'reader')
   // Another device that signs states: one key can't do it from two stores
-  await own.admitMember({ principalHex: second.id, role: 'writer', wrapKeyHex: bytesToHex(second.wrapPublicKey) })
+  await own.admit({ key: second.id, gives: [{ may: ['role:writer'] }], wrapKeyHex: bytesToHex(second.wrapPublicKey) })
   /** Say what a helper may do, dated `agoMs` back: refused as late where the authority is final past that. */
   const helpers = async (mayWrite: boolean, agoMs = 0) => {
-    const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: Math.max(genesis.createdAtMs, clock.ms - agoMs), assertions: [{ relation: 'role', name: 'helper', label: 'Helper', caps: mayWrite ? ['read', 'write'] : ['read'] }] })
+    const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: Math.max(genesis.createdAtMs, clock.ms - agoMs), assertions: [{ relation: 'words', at: '/', name: 'helper', may: [...mayWrite ? ['read', 'write'] : ['read']].sort() }] })
     expect(await handIn(host, genesis.logId, { domain: 'authority', ...fact })).toMatchObject({ ok: true })
     for (const app of apps) await app.caughtUp()
   }
@@ -106,8 +107,8 @@ async function log(byRoles = false) {
     // No key votes twice at one date
     step(1)
   }
-  const role = (who: Identity, name: string, on: boolean) => on ? own.grant({ subject: deviceSubjectOf(who.publicKeyHex), role: name })
-    : own.revokeGrant({ subject: deviceSubjectOf(who.publicKeyHex), role: name })
+  const role = (who: Identity, name: string, on: boolean) => on ? own.give({ who: deviceSubjectOf(who.publicKeyHex), may: [`role:${name}`], at: '/' })
+    : endGiven(own, { who: deviceSubjectOf(who.publicKeyHex), may: [`role:${name}`], at: '/' })
   const written: { readonly domain: Domain; readonly factId: string }[] = []
   const write = async (app: LogApplicationSession, domain: Domain, what: string) => {
     const op = await app.write(topicOf(domain), 'add', what)
@@ -172,7 +173,7 @@ function through(host: LogService, pull: (args: Parameters<LogService['pullAfter
 /** A write of `member` under a checkpoint of `domain`, three past it, the member's removal, and the authority's checkpoint past all of it. */
 async function removedBetween(domain: Domain, covered = true) {
   const l = await log(), member = createLogIdentity(), admin = createLogIdentity()
-  await l.own.admitMember({ principalHex: admin.id, role: 'admin' })
+  await l.own.admit({ key: admin.id, gives: [{ may: ['role:admin'] }] })
   const m = await l.admit(member, 'writer')
   await l.write(m, domain, 'first')
   await l.settle()
@@ -249,7 +250,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     expect(shown(app, 'p')).toEqual([])
     const seen: (readonly string[])[] = []
     app.session.onChange(() => { seen.push(shown(app, 'p')) })
-    await l.own.admitMember({ principalHex: later.id, role: 'reader' })
+    await l.own.admit({ key: later.id, gives: [{ may: ['role:reader'] }] })
     for (let i = 0; i < 3; i++) { await app.caughtUp(); await l.own.caughtUp() }
     await app.caughtUp()
     const all = shown(l.own, 'p')
@@ -431,7 +432,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     await l.own.caughtUp()
     const fact = held(l.own.session, 'b', old.id)!
     await l.settle()
-    await l.own.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+    await l.own.admit({ key: createLogIdentity().publicKeyHex, gives: [{ may: ['role:reader'] }] })
     await l.settle()
     await l.publishAuthority(l.own)
     // The service has lost it too: only another device brings it
@@ -522,7 +523,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     const old = await l.own.write('p', 'add', 'old', { authorTimeMs: l.clock.ms }), at = l.own.session.knownFact('p', old.id)!.head.at
     await l.own.caughtUp()
     await l.settle()
-    await l.own.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+    await l.own.admit({ key: createLogIdentity().publicKeyHex, gives: [{ may: ['role:reader'] }] })
     await l.settle()
     await l.publishAuthority(l.own)
     const partial = withoutHistory(l.host)
@@ -554,7 +555,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     const store = new MemoryBytesStore()
     const from = await l.open(l.admin, { store }), whole = l.own
     const base = from.session.checkpointBaseOf(AUTHORITY_DOMAIN)!
-    await l.own.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+    await l.own.admit({ key: createLogIdentity().publicKeyHex, gives: [{ may: ['role:reader'] }] })
     await l.settle()
     expect(await l.publishAuthority(l.own)).toBe(true)
     const bundle = (await l.own.session.exportCheckpoint(AUTHORITY_DOMAIN))!
@@ -571,7 +572,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     expect(from.session.checkpointBaseOf(AUTHORITY_DOMAIN)?.throughMs).toBe(base.throughMs)
     const had = shown(from, '/')
     await from.close()
-    await l.own.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+    await l.own.admit({ key: createLogIdentity().publicKeyHex, gives: [{ may: ['role:reader'] }] })
     const bare = through(l.host, async (args, answer) => {
       const page = await answer()
       return args[1] === AUTHORITY_DOMAIN ? { ...page, entries: page.entries.map(({ entry: _, ...e }) => e) } : page
@@ -621,7 +622,7 @@ describe('random writes, authority changes and checkpoints', () => {
     const members = [createLogIdentity(), createLogIdentity()]
     const sessions = new Map<Identity, LogApplicationSession>()
     /** Whether helpers may write: a member that may not leaves the write to the owner. */
-    const mayWrite = () => l.own.session.authority!.latest().registers.roleDefs.get('helper')!.caps.includes('write')
+    const mayWrite = () => l.own.session.authority!.latest().registers.words.get('helper')!.may.includes('write')
     const trace: string[] = []
     const same = (whole?: LogApplicationSession) => agree(l, whole).catch((err: unknown) => { throw new Error(`seed ${seed}:\n${trace.join('\n')}`, { cause: err }) })
     for (const who of members) sessions.set(who, await l.admit(who, 'helper'))
@@ -639,12 +640,12 @@ describe('random writes, authority changes and checkpoints', () => {
       } else if (roll < 0.52) {
         if (joined) await l.own.removeDevice(who.publicKeyHex)
         else {
-          if (sessions.has(who)) await l.own.admitMember({ principalHex: who.id, role: 'helper' })
+          if (sessions.has(who)) await l.own.admit({ key: who.id, gives: [{ may: ['role:helper'] }] })
           else sessions.set(who, await l.admit(who, 'helper'))
         }
         trace.push(`${name} ${joined ? 'removed' : 'added'}`)
       } else if (roll < 0.56 && joined) {
-        const on = !l.own.grants().some(g => g.subject === deviceSubjectOf(who.publicKeyHex) && g.role === 'admin')
+        const on = !l.own.powers({ who: who.id }).some(({ may }) => may.includes('role:admin'))
         await l.role(who, 'admin', on)
         trace.push(`${name} ${on ? 'made' : 'no longer'} admin`)
       } else if (roll < 0.59) {

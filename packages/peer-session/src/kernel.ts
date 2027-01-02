@@ -70,7 +70,7 @@ export {
   type DerivationSaltKeys,
   type DerivationInputSpec,
 } from '@chronolog/materializer'
-export { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmission, type ResolvedBranch, type BranchReadPrincipal, type BranchPolicyRead, type BranchPolicyLike, type BranchStateLike, type BranchAdmissionMemberLike } from '@chronolog/protocol/branch-policy'
+export { branchReadsOf, mayReadBranch, mayWriteBranch, resolveBranch, type BranchContext, type BranchReader, type BranchReads, type BranchStateLike, type ResolvedBranch } from '@chronolog/protocol/branch-policy'
 export {
   ContentAddressedStore,
   MemoryBytesStore,

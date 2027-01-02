@@ -4,13 +4,13 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { rulesAt } from './authority-acts.js'
-import { expectReplay, grant, page, START, wholeCheck, type Page } from './authority-page.fixture.js'
+import { admitAs, agent, agentOf, expectReplay, grant, loan, page, powerId, rekey, START, wholeCheck, type Page } from './authority-page.fixture.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { readStatement } from './authority-relations.js'
 import { isBindSealed } from './authority-rights.js'
 import { lawCommit, lawId, signLawClaim, signLawRefutation, type Law } from './laws.js'
 import { AuthorityRegisters, lawCommitsAt, lawPolicyAt, lawShownAt, proposalIdOf } from './authority-registers.js'
-import { admitAs, historyRetentionOf, signsAs } from './authority-asked.js'
+import { historyRetentionOf, signsAs } from './authority-asked.js'
 import { registryAt } from './authority-names.js'
 import type { AuthorityAssertion, AuthorityGenesis } from './authority-statements.js'
 import { agree, approvedFirst, ruleStatement } from './log-session-rules.js'
@@ -87,15 +87,33 @@ describe('a place that governs itself', () => {
       expect(w.submit(w.ben, says)).toMatchObject({ ...refused('AUTHORITY_RULE_ASKS'), rules: [old] })
   })
 
-  it('names the rules that it decided on by the proposal, and by whose decision they stand', () => {
+  it('names the rules that it decided on by the proposal, and by whose power they stand', () => {
     const w = world()
     w.ok(w.owner, [rule('games', ['govern'], [both])])
     const old = w.at('games')[0]!.id, asked = w.propose(w.ben, keeps('games', 3), rule('games', ['moderate'], ['above', both]))
     expect(w.voice(w.cem, asked.id).ok).toBe(true)
-    expect(w.at('games').find(r => r.id !== old)).toMatchObject({ id: rowIdOf(asked.id, 1), by: old, author: w.ben.id, may: ['moderate'] })
+    // To write a rule is decided by the old one, and is nobody's power. That its voters have `moderate` from now on is ben's to give: the old rule says nothing of it
+    expect(w.at('games').find(r => r.id !== old)).toMatchObject({ id: rowIdOf(asked.id, 1), made: { key: w.ben.id, by: [powerId(w.regs(), 'acct:ben', 'owner', GAMES)] }, may: ['moderate'] })
     expectSameFromStore(w)
     expectReplay(w.p)
   })
+})
+
+it('what some lines of somebody are good for is asked of those, whatever another line of theirs meets', () => {
+  const w = world(RUNS), law = 'c'.repeat(64), key = createLogIdentity(), bot = agentOf(key), binds = (topic: string, more: object = {}): AuthorityAssertion => ({ relation: 'bind', topics: [topic], ...program('one'), ...more })
+  // Ben binds anything under a law, and has all there is in `games`, where those from above decide or both who own it
+  w.ok(w.owner, [{ relation: 'power', who: 'acct:ben', may: ['bind'], at: '/', laws: [law] }, rule('games', ['bind'], ['above', both])])
+  w.ok(w.ben, [agent(bot, 'ben'), rekey(bot, 'ben', key), loan(`acct:${bot}`, ['bind'])])
+  const [asked] = w.at('games')
+  // The one from above meets the rule and has the law; the other one has no law, and takes Cem
+  for (const who of [w.ben, key]) {
+    expect(w.submit(who, [binds('games/x')])).toMatchObject({ ...refused('AUTHORITY_RULE_ASKS'), rules: [asked!.id] })
+    expect(w.submit(who, [binds('games/x', { laws: [law] })])).toMatchObject(refused('AUTHORITY_LAW_NOT_SHOWN'))
+    expect(w.submit(who, [binds('shop')])).toMatchObject(refused('AUTHORITY_LAWS_DROPPED'))
+  }
+  const { res, id } = w.propose(w.ben, binds('games/x'))
+  expect([res.ok, w.voice(w.cem, id).ok, w.regs().bindingOf('games/x')?.made.by]).toEqual([true, true, [powerId(w.regs(), 'acct:ben', 'owner', GAMES)]])
+  expectReplay(w.p)
 })
 
 describe('a name that stands for many topics', () => {
@@ -161,14 +179,16 @@ describe('a rule', () => {
 
   it('can be in the genesis, and holds from the first entry on', () => {
     const w = page({ rules: [{ at: '/', may: ['laws'], ways: [] }, { at: 'games', may: ['retention'], ways: [] }] })
-    expect([...w.regs().rules.values()].map(({ id, at, by, author }) => [id, at, by, author])).toEqual([[rowIdOf(w.genesis.logId, 0), '/', null, w.owner.id], [rowIdOf(w.genesis.logId, 1), 'games', null, w.owner.id]])
+    expect([...w.regs().rules.values()].map(({ id, at, made }) => [id, at, made.by, made.key])).toEqual([[rowIdOf(w.genesis.logId, 0), '/', [], w.owner.id], [rowIdOf(w.genesis.logId, 1), 'games', [], w.owner.id]])
     expect(w.submit(w.owner, [{ relation: 'law_policy', at: 'games', policy: null }])).toMatchObject(refused('AUTHORITY_SEALED'))
     expect([w.submit(w.owner, [keeps('games/7', 2)]), w.submit(w.owner, [keeps('/', 2)]).ok]).toMatchObject([refused('AUTHORITY_SEALED'), true])
   })
 
   it('is ended and replaced by its id, and a place has sixteen at most', () => {
     const w = world(), nobody = digest('no rule')
-    for (const change of [{ relation: 'end', id: nobody } as const, rule('games', ['moderate'], ['here'], { instead: nobody })]) expect(w.submit(w.owner, [change])).toMatchObject(refused('AUTHORITY_RULE_UNKNOWN'))
+    // (what `end` names may be a power or an invitation as well)
+    expect(w.submit(w.owner, [{ relation: 'end', id: nobody }])).toMatchObject(refused('AUTHORITY_ROW_UNKNOWN'))
+    expect(w.submit(w.owner, [rule('games', ['moderate'], ['here'], { instead: nobody })])).toMatchObject(refused('AUTHORITY_RULE_UNKNOWN'))
     const one = rule('games', ['moderate'], ['here', 'above'])
     w.ok(w.owner, Array.from({ length: 16 }, () => one))
     expect(w.submit(w.owner, [one])).toMatchObject(refused('AUTHORITY_MALFORMED'))
@@ -201,11 +221,11 @@ describe('a rule', () => {
 
 describe('a rule about coming in', () => {
   it('is met by somebody with `admit`, and with it goes whoever waited', () => {
-    const w = world({ grants: [{ subject: '@signed-in', role: 'writer', target: PAGE }] }), [fay, gus] = [createLogIdentity(), createLogIdentity()]
+    const w = world({ powers: [{ who: '@signed-in', may: ['role:writer'], at: '/' }] }), [fay, gus] = [createLogIdentity(), createLogIdentity()]
     w.ok(w.owner, [ruleStatement(approvedFirst('unnamed'))])
     expect([w.join(fay, 'fay').ok, w.join(gus, 'gus').ok, w.regs().joinRequests.size]).toEqual([true, true, 2])
-    expect(w.submit(w.ben, [{ relation: 'approve_join', principalHex: fay.id }]).ok).toBe(false)
-    expect(w.submit(w.owner, [{ relation: 'approve_join', principalHex: fay.id }]).ok).toBe(true)
+    expect(w.submit(w.ben, [{ relation: 'answer_join', key: fay.id, yes: true }]).ok).toBe(false)
+    expect(w.submit(w.owner, [{ relation: 'answer_join', key: fay.id, yes: true }]).ok).toBe(true)
     expect([w.regs().devices.has(fay.id), w.regs().joinRequests.size]).toEqual([true, 1])
     // Another rule in its place still has them wait
     w.ok(w.owner, [ruleStatement({ ...approvedFirst('every'), instead: w.at('/')[0]!.id })])
@@ -223,7 +243,7 @@ describe('what is said at a place', () => {
     expect(w.submit(w.ben, [keeps('games', 4)]).ok).toBe(true)
     expect(w.submit(w.ben, [keeps('/', 4)])).toMatchObject(refused('AUTHORITY_UNAUTHORIZED'))
     expect(['/', 'games', 'games/7', 'shop'].map(at => historyRetentionOf(w.regs(), at).minAgeMs / DAY)).toEqual([9, 4, 4, 9])
-    expect([GAMES, 'topic:games/7', 'topic:shop', PAGE].map(target => signsAs(w.genesis, w.regs(), w.ben.publicKeyHex, ['owner'], target))).toEqual([true, true, false, false])
+    expect([GAMES, 'topic:games/7', 'topic:shop', PAGE].map(target => signsAs(w.genesis, w.regs(), w.ben.publicKeyHex, ['govern'], target))).toEqual([true, true, false, false])
     expect(w.submit(w.ben, [{ relation: 'history_retention', at: 'games', retention: null }]).ok).toBe(true)
     expect(historyRetentionOf(w.regs(), 'games').minAgeMs).toBe(9 * DAY)
     expectSameFromStore(w)

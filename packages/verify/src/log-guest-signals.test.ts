@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest'
+import { rowIdOf } from '@chronolog/authority'
 import { KEY_SCHEME, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
@@ -9,6 +10,7 @@ import {
 } from '@chronolog/peer-session/log-service'
 import { handIn } from '../../peer-session/src/entries.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { endGiven } from '../../peer-session/src/authority-page.fixture.js'
 
 it('public guest signal writes, but not watches, follow policy changes made over HTTP, on the relay and on a cold one, without granting membership; a guest that never signed in stays refused where only signed-in guests write', async () => {
   const options = { origins: ['https://signals.test'], identity: createLogIdentity(), store: new MemoryBytesStore() }
@@ -19,19 +21,21 @@ it('public guest signal writes, but not watches, follow policy changes made over
   })
   const owner = createLogIdentity()
   const guest = createLogIdentity()
-  const { logId } = await createLog(client, { creator: owner, grants: [] })
+  const { logId } = await createLog(client, { creator: owner, powers: [] })
   let seq = 0
-  // Who writes without joining is a grant of `write` to `@anyone` or `@signed-in`; one replaces the last
+  // Who writes without joining has `write` by a power of `@anyone` or `@signed-in`; each goes as the next one comes
   let held: string | null = null
   for (const [who, allowed] of [['@anyone', true], ['@signed-in', false], ['@anyone', true], [null, false]] as const) {
-    const result = await handIn(client, logId, { domain: 'authority', ...createAuthorityEntry({
+    const entry = createAuthorityEntry({
       logId, author: owner, authorTimeMs: Date.now(),
       assertions: [
-        ...(held !== null ? [{ relation: 'revoke_grant' as const, subject: held, role: 'writer', target: 'page' }] : []),
-        ...(who !== null ? [{ relation: 'grant' as const, subject: who, role: 'writer', target: 'page' }] : []),
+        ...(held !== null ? [{ relation: 'end' as const, id: held }] : []),
+        ...(who !== null ? [{ relation: 'power' as const, who: who, may: ['role:writer'], at: '/' }] : []),
       ],
-    }) })
-    held = who
+    })
+    const result = await handIn(client, logId, { domain: 'authority', ...entry })
+    // The id of a power is made of its entry and of its place among the statements there
+    held = who === null ? null : rowIdOf(entry.said.id, held === null ? 0 : 1)
     expect(result.ok).toBe(true)
     const poll = () => signHostRequest({ to: host.address, action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
     const cold = openLogServiceHost(options).service
@@ -61,7 +65,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   const now = () => clock.t
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), stranger = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, grants: [] })
+  const genesis = await createLog(host, { creator: owner, powers: [] })
   const logId = genesis.logId
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId, identity: owner, host, now, genesis, modules: { cas, sandbox: createInProcessSandbox() } })
@@ -76,7 +80,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   }
   const owned = await open(owner)
   // Guest writes: `write` on the topic for keys that have not joined (the page itself stays closed)
-  await owned.grant({ subject: '@signed-in', role: 'writer', target: 'topic:book' })
+  await owned.give({ who: '@signed-in', may: ['role:writer'], at: 'book' })
   const guest = await open(visitor)
   let seq = 0
   const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {
@@ -116,7 +120,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   await guest.write('book', 'sign', { hi: 2 })
   await guest.sync()
   await expect(relay(visitor)).resolves.toHaveProperty('seq')
-  await owned.revokeGrant({ subject: '@signed-in', role: 'writer', target: 'topic:book' })
+  await endGiven(owned, { who: '@signed-in', may: ['role:writer'], at: 'book' })
   await guest.sync()
   expect(guest.signals.canSend).toBe(false)
   await expect(relay(visitor)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
@@ -125,7 +129,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
 it('a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member\'s device drops its presence', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoVote: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), other = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, grants: [] })
+  const genesis = await createLog(host, { creator: owner, powers: [] })
   const logId = genesis.logId
   const open = async (identity: LogPrincipalIdentity) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -134,7 +138,7 @@ it('a banned key sends no signals on a page anyone may write: the relay refuses 
     return app
   }
   const owned = await open(owner)
-  await owned.grant({ subject: '@anyone', role: 'writer', target: 'topic:book' })
+  await owned.give({ who: '@anyone', may: ['role:writer'], at: 'book' })
   const guest = await open(visitor)
   let seq = 0
   const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {
@@ -169,7 +173,7 @@ it.each([false, true])('batched push matches individual checks before and after 
   const options = { identity: createLogIdentity(), store: new MemoryBytesStore() }
   const host = new LogService(options)
   const owner = createLogIdentity(), member = createLogIdentity(), guest = createLogIdentity()
-  const { logId } = await createLog(host, { creator: owner, grants: [], settings: { '/': { ...(privateLog ? { readers: { group: 'default' } } : {}) } } })
+  const { logId } = await createLog(host, { creator: owner, powers: [], settings: { '/': { ...(privateLog ? { readers: { group: 'default' } } : {}) } } })
   await admitPrincipal(host, logId, { admitter: owner, principalHex: member.id, role: 'reader' })
   const listeners = [member.id, guest.id, owner.id, member.id]
   const signal = { topic: 'ping', from: 'sender', to: null, seq: 1, sentAtMs: 1, payload: 'hello' }

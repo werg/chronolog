@@ -222,7 +222,7 @@ const QUIET = 500, TOPICS = ['home', 'friends'] as const
 async function page() {
   const clock = { t: START }, now = () => clock.t, [ann, eve, cas, dan] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(service, { creator: ann, createdAtMs: clock.t, grants: [], finality: notaryPolicy(service.info().voterId, { quietMs: QUIET, intervalMs: 10_000 }) })
+  const genesis = await createLog(service, { creator: ann, createdAtMs: clock.t, powers: [], finality: notaryPolicy(service.info().voterId, { quietMs: QUIET, intervalMs: 10_000 }) })
   for (const who of [eve, cas, dan]) await admitPrincipal(service, genesis.logId, { admitter: ann, principalHex: who.publicKeyHex, role: 'writer' })
   const store = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: ann, host: service, genesis, modules: { cas: store, sandbox: createInProcessSandbox() }, now })
   await setup.bootFromHost()

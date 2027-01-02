@@ -44,7 +44,7 @@ describe('open fast-path optimizations', () => {
       await app.sync()
       counts.listLockboxes = 0
       counts.storeLockboxes = 0
-      const enrolled = await app.enrollKeyring(keyring, { scope: 'home.recovery', role: 'admin' })
+      const enrolled = await app.enrollKeyring(keyring, { scope: 'home.recovery', may: ['role:admin'] })
       expect(enrolled.created).toBe(true)
       expect(enrolled.sent).toBe(true)
       // Fresh keyring skips pre-delivery listLockboxes (1 post-delivery verification call instead of 2)
@@ -54,7 +54,7 @@ describe('open fast-path optimizations', () => {
       // Calling enrollKeyring again on an already-enrolled keyring verifies lockboxes without re-storing
       counts.listLockboxes = 0
       counts.storeLockboxes = 0
-      const second = await app.enrollKeyring(keyring, { scope: 'home.recovery', role: 'admin' })
+      const second = await app.enrollKeyring(keyring, { scope: 'home.recovery', may: ['role:admin'] })
       expect(second.created).toBe(false)
       expect(second.repaired).toBe(false)
       expect(counts.storeLockboxes).toBe(0)

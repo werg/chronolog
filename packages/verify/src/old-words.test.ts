@@ -79,6 +79,7 @@ describe('the words that are asked for', () => {
     ['in a program inside of a text', 'const SOURCE = `export default {\n  reduce(state, tx, ctx) { return ctx.can("writer") ? state : null },\n}`', [`a.ts:2 can('writer')`]],
     ['in a policy of a table inside of a program inside of a text', 'const SOURCE = `applyRls(db, { notes: { insert: "chronolog_can(\'administrator\')" } })`', [`a.ts:1 chronolog_can('administrator')`]],
     ['in names that are gone', `const spec = { requiredScope: 'x', adminOnly: true }\nif (app.isWriter()) write()`, ['a.ts:1 requiredScope', 'a.ts:1 adminOnly', 'a.ts:2 .isWriter(']],
+    ['in names of roles and grants, where there are powers now', `import { STANDARD_ROLES, inviteIdOf } from '@chronolog/peer-session'\nawait app.setIssuers([])`, ['a.ts:1 STANDARD_ROLES', 'a.ts:1 inviteIdOf', 'a.ts:2 setIssuers']],
   ])('are found %s', (_, source, expected) => {
     expect(said(source).sort()).toEqual([...expected].sort())
   })
@@ -89,7 +90,7 @@ describe('the words that are asked for', () => {
   })
 
   it.each([
-    ['names of roles that are given', `await page.admitMember({ principalHex: ann.id, role: 'writer' })\nawait page.grant({ subject, role: 'reader', target: 'page' })\nadmitAs(key, 'admin')\nconst signers = { roles: ['owner', 'admin'] }`],
+    ['names of roles that are given', `await admitPrincipal(host, logId, { admitter, principalHex: ann.id, role: 'writer' })\nawait page.give({ who: 'acct:ann', may: ['role:reader'], at: '/' })\nadmitAs(key, 'admin')\nconst words = { relation: 'words', at: '/', name: 'reader', may: ['read'] }`],
     ['people who are called so', `const people = { writer: ann }\nfor (const [who, role] of [[ann, 'writer']]) expect(app.can('write', { who })).toBe(true)\nconst reader = await open('reader')\napp.can('read', { who: reader.id })`],
     ['words, wherever they are asked', `ctx.can('bind', { at: 'writer' }); ctx.need('crm.sales'); ctx.can('do:retire', { at: '/' }); db.query("SELECT chronolog_can('moderate', NULL, '/')")\nconst spec = { retire: { needs: 'bind', run } }`],
   ])('are not mistaken for %s', (_, source) => {

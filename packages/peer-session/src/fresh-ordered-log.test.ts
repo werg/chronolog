@@ -3,10 +3,10 @@ import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
 import { journalIn } from './committee-network.fixture.js'
-import { admitAs } from './authority-asked.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, sequencerPolicy, type LogPrincipalIdentity } from './index.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
+import { admitAs } from './authority-page.fixture.js'
 
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...state, tx.payload] } }, query(state) { return state } }'
 

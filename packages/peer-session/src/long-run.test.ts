@@ -83,6 +83,8 @@ it('a run three times as long as the voters wait is in the log from its start, l
   await settle(A, B)
   const began = clock.t
   run.during = async () => {
+    // It goes out while this runs. The clock stands until then: voters whose time only this test moves would else close its date before it had a turn to get there
+    await vi.waitFor(async () => { await B.caughtUp(); expect(B.session.heldEntries('/')!.some(({ said }) => said.commands.some(c => c.command === 'run'))).toBe(true) })
     // Others go on meanwhile, and the voters close past the date the run began at
     for (let k = 0; k < 3; k++) { await B.write('notes', 'add', k); await settle(B) }
     there = B.session.heldEntries('/')!.filter(({ said }) => said.commands.some(c => c.command === 'run')).length

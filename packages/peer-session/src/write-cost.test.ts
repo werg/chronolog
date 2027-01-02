@@ -2,12 +2,12 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
-import { admitAs } from './authority-asked.js'
 import { said } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { createLog, createLogIdentity, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
 import type { WholeKey } from './log-keys.js'
 import { decodeLogValue, encodeLogValue } from './log-wire.js'
+import { admitAs } from './authority-page.fixture.js'
 
 const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5)
 

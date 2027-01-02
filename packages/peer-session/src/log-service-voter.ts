@@ -1,5 +1,8 @@
-import { AuthorityRegisters, capable, createAuthorityEntry, signsAs } from './datalog-authority.js'
+import { capable, signsAs } from './authority-asked.js'
+import { createAuthorityEntry } from './authority-fold.js'
+import { AuthorityRegisters } from './authority-registers.js'
 import { entryRow, outerEntry, votesDomain, votesRecord } from './entry-log.js'
+import { targetOfDomain } from './authority-acts.js'
 import type { ResolvedSettlement } from './log-anchors.js'
 import type { ServiceAuthorityChanges } from './log-service-authority-changes.js'
 import type { ServiceAuthority } from './log-service-authority.js'
@@ -15,7 +18,6 @@ import { decodeRecord } from './log-session-storage.js'
 import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
 import { type Vote, voteOf } from './vote-book.js'
 import type { Rush } from './vote-due.js'
-import { PAGE } from '@chronolog/authority'
 import { bytesToHex, hexToBytes, KEY_SCHEME, NO_STEP, type PrincipalId, utf8 } from '@chronolog/canonical'
 import { hkdfSha256 } from '@chronolog/crypto'
 import { decodeEntry } from '@chronolog/kernel'
@@ -100,20 +102,21 @@ export class ServiceVoter {
   }
 
   /**
-   * Whether `signer` may vote on a domain under `policy`: a key it names, or a holder of
-   * one of its roles at some authority state of the log (replicas decide for which times it counts).
+   * Whether `signer` may vote on `domain` under `policy`: a key it names, or somebody who has `anchor` and the words it
+   * names there at some authority state of the log (replicas decide for which times it counts).
    */
-  async maySign_(log: HostLogState, policy: ResolvedSettlement, signer: PrincipalId): Promise<boolean> {
+  async maySign_(log: HostLogState, domain: string, policy: ResolvedSettlement, signer: PrincipalId): Promise<boolean> {
     if (policy.keys.includes(signer)) return true
-    if (policy.roles.length === 0 && policy.oneLiarIn === null) return false
+    if (policy.holders.length === 0 && policy.oneLiarIn === null) return false
     const fold = await this.#parts.authority.authorityFold_(log)
-    const known = fold.signers.get(signer)
+    const target = targetOfDomain(domain), key = `${target}\0${policy.oneLiarIn === null ? policy.holders.join() : 'oneLiarIn'}\0${signer}`
+    const known = fold.signers.get(key)
     if (known !== undefined) return known
     const genesis = authorityGenesisOf(log.genesis)
     // Where members vote while they are there, whoever may do so says that they are
-    const holds = (r: AuthorityRegisters) => policy.oneLiarIn !== null ? capable(genesis, r, signer, 'anchor', PAGE) : signsAs(genesis, r, signer, policy.roles, PAGE)
+    const holds = (r: AuthorityRegisters) => policy.oneLiarIn !== null ? capable(genesis, r, signer, 'anchor', target) : signsAs(genesis, r, signer, policy.holders, target)
     const result = holds(AuthorityRegisters.initial(genesis)) || fold.registers.some(holds)
-    if (fold.signers.size < 4096) fold.signers.set(signer, result)
+    if (fold.signers.size < 4096) fold.signers.set(key, result)
     return result
   }
 

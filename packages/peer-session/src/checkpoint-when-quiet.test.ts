@@ -111,7 +111,7 @@ it('an invitation waits for no quiet', async () => {
   await settle(a)
   await a.sync()
   expect((await published())[1]).toBeUndefined()
-  await a.createInvite({ role: 'writer' })
+  await a.createInvite({ gives: [{ may: ['role:writer'], at: '/' }] })
   await a.sync()
   expect((await published())[1]).toBeDefined()
   await a.close()

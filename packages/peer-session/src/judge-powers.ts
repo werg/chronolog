@@ -1,37 +1,52 @@
-/** Who may do what, and by which rules: roles, grants, rules, invitations, audiences, and what is proposed. One of the four judges of what an entry of the authority says (`authority-fold.ts`). */
-import { isAtOrBelow, MAX_AUDIENCES, MAX_RULES_AT, PAGE, rowIdOf, subjectKind, wayTo, type Rule, type RuleRow } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, type PrincipalId } from '@chronolog/canonical'
-import { asksFor, proposed, type Acting } from './authority-acting.js'
-import { placeOfDomain, settingsAt } from './authority-acts.js'
-import { approverKey, isJoined, wrongGrant } from './authority-asked.js'
-import { inviteIdOf } from './authority-credentials.js'
+/** Who may do what, and by which rules: powers, roles, rules, invitations, audiences, and what is proposed. One of the four judges of what an entry of the authority says (`authority-fold.ts`). */
 import {
-  grantKey, latest, MAX_PROPOSAL_TTL_MS, MAX_PROPOSALS, MAX_PROPOSALS_BELOW, MAX_PROPOSALS_PER_ACCOUNT, oldestFirst, proposalIdOf, reject, sameValue,
-  wrongRule, type AuthorityRegisters, type AuthorityRejected, type ProposalRegister,
+  accountSubject, fromOf, isAtOrBelow, MAX_AUDIENCES, MAX_RULES_AT, nameAt, PAGE, placeOfNamed, powerProblem, roleMay, rowIdOf, sealed, wayTo, wordsProblem, type EndRow, type Made, type Place,
+  type Power, type RowId, type Rule, type RuleRow,
+} from '@chronolog/authority'
+import { AUTHORITY_DOMAIN, type PrincipalId } from '@chronolog/canonical'
+import { isWord } from '@chronolog/protocol'
+import { asksFor, proposed, type Acting } from './authority-acting.js'
+import { placeOfDomain, settingsAt, targetOf } from './authority-acts.js'
+import { approverKey, isJoined } from './authority-asked.js'
+import {
+  admissionOf, founderPower, latest, MAX_PROPOSAL_TTL_MS, MAX_PROPOSALS, MAX_PROPOSALS_BELOW, MAX_PROPOSALS_PER_ACCOUNT, oldestFirst, proposalIdOf, reject, sameValue,
+  wrongRule, type AuthorityRegisters, type AuthorityRejected, type AuthorityRejection, type ProposalRegister,
 } from './authority-registers.js'
 import type { Said } from './authority-relations.js'
 import { actsAs } from './authority-rights.js'
+import { workerOf } from './authority-members.js'
 import { SETTING_NAMES } from './authority-values.js'
+
+/** Why somebody can't do what somebody else may: because of what they have, or what they have it by. */
+const NOT_THEIRS: ReadonlySet<AuthorityRejection> = new Set(['AUTHORITY_UNAUTHORIZED', 'AUTHORITY_LENT', 'AUTHORITY_TIED', 'AUTHORITY_LAWS_DROPPED'])
 
 const MAX_GUEST_PROPOSALS = 16, MAX_PROPOSALS_PER_GUEST = 2
 
 /**
  * Drop lapsed proposals, then open `proposal`. Each place has room of its own for those of the people who count there, and some more for those of others.
- * All places below one have room together too. Who has the most of them loses their oldest: so nobody keeps anybody else from proposing.
+ * All places below one have room together too. Who has the most of them loses their oldest: so nobody keeps anybody else from proposing. An agent, or a device that a loan made, has its
+ * room with the person for whom it works: else whoever makes more of them would have more. What such a one proposed goes before what its person did.
  */
-function queueProposal({ proposals, settings }: Pick<AuthorityRegisters, 'proposals' | 'settings'>, id: string, proposal: ProposalRegister, nowMs: number): void {
+function queueProposal(regs: Pick<AuthorityRegisters, 'proposals' | 'settings' | 'accounts' | 'agents' | 'deputies'>, id: string, proposal: ProposalRegister, nowMs: number): void {
+  const { proposals, settings } = regs
+  const personOf = (p: ProposalRegister): string | undefined => workerOf(regs, p.proposer)?.person ?? undefined
+  const of = (p: ProposalRegister): string => { const person = personOf(p); return person === undefined ? p.proposerKey : accountSubject(person) }
+  const workersFirst = (some: readonly (readonly [string, ProposalRegister])[]): string[] => {
+    const others = some.filter(([k]) => k !== id)
+    return [...others.filter(([, p]) => personOf(p) !== undefined), ...others.filter(([, p]) => personOf(p) === undefined)].map(([k]) => k)
+  }
   for (const [k, p] of proposals) if (lapsesMs(p) < nowMs) proposals.delete(k)
   proposals.set(id, proposal)
   const atMost = (most: number, each: number, among: (p: ProposalRegister) => boolean): void => {
     // What has passed is of those who decided, and gives way to nothing
     const open = () => latest(id, oldestFirst(proposals, p => p.proposedAtMs)).filter(([, p]) => p.passed === undefined && among(p))
-    const mine = open().filter(([, p]) => p.proposerKey === proposal.proposerKey)
-    for (const [k] of mine.slice(0, Math.max(0, mine.length - each))) proposals.delete(k)
+    const mine = open().filter(([, p]) => of(p) === of(proposal))
+    for (const k of workersFirst(mine).slice(0, Math.max(0, mine.length - each))) proposals.delete(k)
     for (let all = open(); all.length > most; all = open()) {
       const counts = new Map<string, number>()
-      for (const [, p] of all) counts.set(p.proposerKey, (counts.get(p.proposerKey) ?? 0) + 1)
-      const top = Math.max(...counts.values())
-      proposals.delete(all.find(([, p]) => counts.get(p.proposerKey) === top)![0])
+      for (const [, p] of all) counts.set(of(p), (counts.get(of(p)) ?? 0) + 1)
+      const top = Math.max(...counts.values()), whose = of(all.find(([, p]) => counts.get(of(p)) === top)![1])
+      proposals.delete(workersFirst(all.filter(([, p]) => of(p) === whose))[0] ?? id)
     }
   }
   const guest = proposal.guest === true
@@ -41,8 +56,104 @@ function queueProposal({ proposals, settings }: Pick<AuthorityRegisters, 'propos
 /** After this nobody can go on with a proposal. */
 const lapsesMs = (p: ProposalRegister): number => (p.passed === undefined ? p.expiresAtMs : p.passed.dueMs + MAX_PROPOSAL_TTL_MS)
 
-/** Whoever takes an invitation, for the form of what it gives: a key not yet known. */
-const INVITEE = `pid:${'0'.repeat(64)}`
+/** What was made by a power or a key, by what these made again, and so on (`end` with `madeBy`): the keys of their rows in the registers. */
+export interface MadeSince {
+  readonly powers: ReadonlySet<RowId>
+  readonly rules: ReadonlySet<RowId>
+  readonly invites: ReadonlySet<RowId>
+  /** By `groupMemberKey` and by `admissionKey`. */
+  readonly members: ReadonlySet<string>
+  readonly admissions: ReadonlySet<string>
+  /** Keys of any kind, those of a loan (`deputies`) too. */
+  readonly devices: ReadonlySet<PrincipalId>
+  /** Agents, by account, and those whose next person was asked by what goes (`AgentRegister.offer`). */
+  readonly agents: ReadonlySet<string>
+  readonly offers: ReadonlySet<string>
+}
+/** A row that somebody made: its key among those of its kind, and the name by which others were made in turn. */
+interface MadeRow { readonly into: keyof MadeSince; readonly key: string; readonly atMs: number; readonly makes: string | null }
+/** The rows of the registers by the key that made each and by the powers and invitations that it did so by: read once, however many hands and questions there are. */
+const MAKERS = new WeakMap<AuthorityRegisters, ReadonlyMap<string, readonly MadeRow[]>>()
+function makersOf(regs: AuthorityRegisters): ReadonlyMap<string, readonly MadeRow[]> {
+  const known = MAKERS.get(regs)
+  if (known !== undefined) return known
+  const index = new Map<string, MadeRow[]>()
+  const put = (into: keyof MadeSince, rows: Iterable<readonly [string, { readonly made: Made }]>, makes: (key: string) => string | null = () => null): void => {
+    for (const [key, { made }] of rows) {
+      const row: MadeRow = { into, key, atMs: made.atMs, makes: makes(key) }
+      for (const by of new Set<string>([made.key, ...made.by])) { const others = index.get(by); if (others === undefined) index.set(by, [row]); else others.push(row) }
+    }
+  }
+  put('powers', regs.powers, id => id)
+  put('rules', regs.rules)
+  // Who comes by an invitation signs for it themselves, and what it gives them names it (`Acting.giveGuest`)
+  put('invites', regs.invites, id => id)
+  put('members', regs.groupMembers)
+  put('admissions', regs.admissions)
+  put('devices', regs.devices, key => key)
+  put('devices', regs.deputies, key => key)
+  put('agents', regs.agents, account => regs.agents.get(account)!.key)
+  put('offers', [...regs.agents].flatMap(([account, { offer }]) => (offer === undefined ? [] : [[account, offer] as const])))
+  MAKERS.set(regs, index)
+  return index
+}
+/**
+ * All that came about since a time by a power or a key, by whoever had it from there. Programs and settings aren't undone, and stand in their `made` for whoever wants a list.
+ */
+export function madeSince(regs: AuthorityRegisters, { madeBy, since }: Extract<EndRow, { readonly madeBy: unknown }>): MadeSince {
+  const out = { powers: new Set<RowId>(), rules: new Set<RowId>(), invites: new Set<RowId>(), members: new Set<string>(), admissions: new Set<string>(), devices: new Set<PrincipalId>(), agents: new Set<string>(), offers: new Set<string>() }
+  // Powers, invitations and keys by which something was made that goes: an id of one is never that of another
+  const index = makersOf(regs), makers: string[] = [madeBy]
+  for (const maker of makers) for (const { into, key, atMs, makes } of index.get(maker) ?? []) {
+    const found = out[into] as Set<string>
+    // (the key that it began with was there before)
+    if (atMs < since || found.has(key) || (into === 'devices' && key === madeBy)) continue
+    found.add(key)
+    if (makes !== null) makers.push(makes)
+  }
+  return out
+}
+/** End all of that (`madeSince`), as far as its author governs the places where it stands. Only what they could end by itself is judged then, so this looks at nothing but where. */
+function endMade(act: Acting, a: Extract<EndRow, { readonly madeBy: unknown }>): AuthorityRejected | null {
+  const { next, regs } = act, made = madeSince(regs, a), known = new Map<Place, boolean>(), own = act.ownerOf(act.author)
+  // Also where the author may only once the rules agree: a decision ends what was stolen as it ends anything else
+  const governs = (at: Place): boolean => { let is = known.get(at); if (is === undefined) known.set(at, is = act.need('govern', targetOf(at) ?? PAGE, 'ending what was made') === null); return is }
+  /** Whether a key is a device or a loan's device of the author's own person: it goes wherever it was let in. */
+  const mine = (key: PrincipalId): boolean => own !== undefined && (regs.accounts.get(key) === own || regs.deputies.get(key)?.account === own)
+  let ended = 0
+  const did = (is: boolean): void => { if (is) ended += 1 }
+  const first = founderPower(act.genesis)
+  for (const id of made.powers) { const row = next.powers.get(id); if (row !== undefined && id !== first && governs(row.at)) did(act.endPower(id)) }
+  for (const id of made.rules) {
+    const row = next.rules.get(id)
+    // One that holds fast is for who decides above it: it stays, and is ended by its id
+    if (row !== undefined && !sealed(row) && row.fixed !== true && governs(row.at)) did(act.endRule(id))
+  }
+  for (const id of made.invites) if (next.invites.get(id)?.gives.every(power => governs(power.at)) === true) did(next.invites.delete(id))
+  for (const key of made.members) {
+    const row = next.groupMembers.get(key)
+    if (row !== undefined && governs(placeOfNamed(fromOf(row.group)?.source ?? row.group).at)) did(next.groupMembers.delete(key))
+  }
+  // An agent is where it was let in, and goes where its author governs all of that. So does the question who is to answer for it: a yes to that would still hand it over
+  const governsAgent = (account: string): boolean => { const places = act.admittedAt(accountSubject(account)); return (places.length === 0 ? ['/'] : places).every(governs) }
+  for (const account of made.offers) {
+    const agent = next.agents.get(account)
+    if (agent?.offer === undefined || !governsAgent(account)) continue
+    const { offer: _, ...rest } = agent
+    did(true)
+    next.agents.set(account, rest)
+  }
+  for (const account of made.agents) {
+    const agent = next.agents.get(account)
+    if (agent === undefined || !governsAgent(account)) continue
+    if (agent.key !== null && !next.revoked.has(agent.key)) act.removeDevice(agent.key)
+    act.takeAll(accountSubject(account))
+    did(next.agents.delete(account))
+  }
+  for (const key of made.admissions) if (governs(admissionOf(key).at)) did(next.admissions.delete(key))
+  for (const key of made.devices) if (key !== act.author && !next.revoked.has(key) && (mine(key) || governs(regs.powers.get(regs.deputies.get(key)?.loan ?? '')?.at ?? '/'))) { act.removeDevice(key); did(true) }
+  return ended > 0 ? null : reject('AUTHORITY_ROW_UNKNOWN', 'nothing that was made by this since then stands at a place that its author governs')
+}
 
 /** Where a part of a domain's settings is sealed, its topic says itself what holds there, so nothing above reaches it. */
 function hold(act: Acting, rule: Rule): void {
@@ -50,56 +161,50 @@ function hold(act: Acting, rule: Rule): void {
   for (const part of SETTING_NAMES) if (rule.may.includes(part)) for (const domain of [...act.next.domainFinality.keys()]) if (domain !== AUTHORITY_DOMAIN && isAtOrBelow(placeOfDomain(domain), rule.at)) act.decides().holdSettings(act.next, part, domain, act.nowMs + 1, { decided: act.entry.id })
 }
 
+/** What the founder began with is theirs until they end it or put something else in its place: no rule and no agreement takes it from them. */
+function onlyFounders(act: Acting, id: RowId): AuthorityRejected | null {
+  const row = id === founderPower(act.genesis) ? act.next.powers.get(id) : undefined
+  return row === undefined || row.who === act.me || row.who === act.holderOf(act.me) ? null : reject('AUTHORITY_FOUNDER', 'only the founder of the log ends the power that they began with')
+}
+
 /** The statements that are judged here. */
 export type PowersSaid =
-  | 'grant' | 'revoke_grant' | 'role' | 'capability' | 'default_role' | 'branch_policy' | 'rule' | 'end' | 'invite' | 'revoke_invite' | 'audience'
-  | 'propose' | 'voice' | 'carry_out' | 'withdraw_proposal'
+  | 'power' | 'words' | 'rule' | 'end' | 'invite' | 'audience' | 'propose' | 'voice' | 'carry_out' | 'withdraw_proposal'
 
-/** Who may do what, and by which rules: roles, grants, rules, invitations, audiences, and what is proposed: why `a` can't be, null once it is done, and undefined for a statement of another judge. */
+/** Who may do what, and by which rules: powers, roles, rules, invitations, audiences, and what is proposed: why `a` can't be, null once it is done, and undefined for a statement of another judge. */
 export function judgePowers(act: Acting, a: Said, index: number): AuthorityRejected | null | undefined {
-  const { next, declared, entry, nowMs, decided, author, made, genesis, regs, check, me, before } = act
+  const { next, declared, entry, nowMs, decided, author, made, genesis, regs, check, me, before } = act, ownRow = (): RowId => rowIdOf(decided?.proposal ?? entry.id, index)
   switch (a.relation) {
-    case 'grant':
-    case 'revoke_grant': {
-      const revoke = a.relation === 'revoke_grant'
-      const subject = act.holderOf(a.subject)
-      const key = grantKey(subject, a.role, a.target)
-      if (revoke && !next.grants.has(key)) return reject('AUTHORITY_MALFORMED', `no grant of ${a.role} on ${a.target} to ${a.subject}`)
-      const wrong = revoke ? null : wrongGrant(next, { subject, role: a.role, target: a.target })
-      if (wrong !== null) return wrong
-      if (!revoke && subjectKind(a.subject) === 'device' && !/^pid:[0-9a-f]{64}$/u.test(a.subject)) {
-        return reject('AUTHORITY_MALFORMED', `not a device key: ${a.subject}`)
+    case 'power': {
+      const { relation: _, instead, ...said } = a, power = act.inFull(said)
+      if ('code' in power) return power
+      const old = instead === undefined ? undefined : next.powers.get(instead)
+      if (instead !== undefined) {
+        if (old === undefined) return reject('AUTHORITY_ROW_UNKNOWN', `there is no power ${instead} whose place this could take`)
+        if (act.hangsOn(power, instead)) return reject('AUTHORITY_LOOP', 'this would hang on the power in whose place it is put: nobody would have anything by it')
+        const founders = onlyFounders(act, instead)
+        if (founders !== null) return founders
+        act.endPower(instead)
       }
-      if (revoke) next.grants.delete(key)
-      else { act.welcome(subject); act.putGrant(subject, a.role, a.target, a.relation === 'grant' ? a.untilMs : undefined) }
-      break
+      return act.givePower(power, ownRow(), old === undefined ? {} : { instead: old })
     }
-    case 'role': {
-      const refused = act.takes(a, 'defining a role')
+    case 'words': {
+      const refused = act.takes(a, 'saying what a role stands for')
       if (refused !== null) return refused
-      if (!next.roleDefs.has(a.name) && (declared.get(a.name) ?? (declared.has(a.name) ? undefined : next.audiences.get(a.name))) !== undefined) {
-        return reject('AUTHORITY_MALFORMED', `${a.name} is an audience of this page`)
-      }
-      if (a.name === 'owner') return reject('AUTHORITY_MALFORMED', 'the owner role holds every runtime capability, always')
-      if (a.caps === null) {
-        if ([...next.grants.values()].some(g => g.role === a.name)) return reject('AUTHORITY_MALFORMED', `grants still name ${a.name}: revoke them first`)
-        next.roleDefs.delete(a.name)
+      const { at, may } = a, name = nameAt(a.name, at), audience = declared.has(name) ? declared.get(name) : next.words.has(name) ? undefined : next.audiences.get(name)
+      if (may === null) {
+        if (!next.words.has(name)) return reject('AUTHORITY_MALFORMED', `there is no role ${name}`)
+        // (a power that is over names it still, and could be given anew in its place)
+        if ([...next.powers.values()].some(power => power.may.includes(roleMay(name))) || [...next.invites.values()].some(invite => invite.gives.some(power => power.may.includes(roleMay(name))))) {
+          return reject('AUTHORITY_MALFORMED', `powers or invitations still name ${name}: end them first`)
+        }
+        next.words.delete(name)
         break
       }
-      next.roleDefs.set(a.name, { name: a.name, label: a.label, caps: [...a.caps].sort() })
-      break
-    }
-    case 'capability': {
-      const refused = act.takes(a, 'declaring a capability')
-      if (refused !== null) return refused
-      for (const r of a.defaultRoles ?? []) {
-        const def = next.roleDefs.get(r)
-        if (def === undefined) return reject('AUTHORITY_MALFORMED', `no role ${r}`)
-        if (!def.caps.includes(a.name)) {
-          next.roleDefs.set(r, { ...def, caps: [...def.caps, a.name].sort() })
-        }
-      }
-      next.capabilities.set(a.name, { label: a.label, ...(a.description !== undefined ? { description: a.description } : {}) })
+      const problem = wordsProblem({ at, name: a.name, may })
+      if (problem !== null) return reject('AUTHORITY_MALFORMED', problem)
+      if (audience !== undefined) return reject('AUTHORITY_MALFORMED', `${name} is an audience of this log`)
+      next.words.set(name, { may, made })
       break
     }
     case 'rule': {
@@ -107,46 +212,29 @@ export function judgePowers(act: Acting, a: Said, index: number): AuthorityRejec
       if (problem !== null) return reject('AUTHORITY_MALFORMED', problem)
       if (instead !== undefined && !act.endRule(instead)) return reject('AUTHORITY_RULE_UNKNOWN', `there is no rule ${instead}`)
       if ((next.ruleAt.get(rule.at)?.length ?? 0) >= MAX_RULES_AT) return reject('AUTHORITY_MALFORMED', `${rule.at} has ${MAX_RULES_AT} rules: end one, or put this in the place of one`)
-      const row: RuleRow = { ...rule, id: rowIdOf(decided?.proposal ?? entry.id, index), by: null, author, madeMs: nowMs }
+      const row: RuleRow = { ...rule, id: ownRow(), made }
       next.setRule(row)
-      made.push(row.id)
       hold(act, row)
       break
     }
     case 'end': {
-      if (!act.endRule(a.id)) return reject('AUTHORITY_RULE_UNKNOWN', `there is no rule ${a.id}`)
-      break
-    }
-    case 'default_role': {
-      const refused = act.takes(a, 'setting the default role')
-      if (refused !== null) return refused
-      if (a.role !== null && !next.roleDefs.has(a.role)) return reject('AUTHORITY_MALFORMED', `no role ${a.role}`)
-      next.defaultRole = a.role
-      break
-    }
-    case 'branch_policy': {
-      const refused = act.takes(a, 'setting who reads a branch')
-      if (refused !== null) return refused
-      if (a.policy === null) next.branchPolicies.delete(a.branch)
-      else next.branchPolicies.set(a.branch, a.policy)
+      if ('madeBy' in a) return endMade(act, a)
+      if (act.endRule(a.id)) break
+      const founders = onlyFounders(act, a.id)
+      if (founders !== null) return founders
+      if (!act.endPower(a.id) && !next.invites.delete(a.id)) return reject('AUTHORITY_ROW_UNKNOWN', `there is no power, rule or invitation ${a.id}`)
       break
     }
     case 'invite': {
-      const wrong = wrongGrant(next, { subject: INVITEE, role: a.role, target: PAGE })
-      if (wrong !== null) return wrong
-      if (a.expiresAtMs <= nowMs) return reject('AUTHORITY_MALFORMED', 'this invitation is over already')
-      const id = inviteIdOf(a.publicKeyHex)
-      if (next.invites.has(id)) return reject('AUTHORITY_MALFORMED', 'this invite key is already used')
-      next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, madeAtMs: nowMs, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [], waiting: [], ...(a.accountDigest !== undefined ? { accountDigest: a.accountDigest } : {}) })
-      break
-    }
-    case 'revoke_invite': {
-      const inv = next.invites.get(a.inviteId)
-      if (inv === undefined) return reject('AUTHORITY_MALFORMED', 'no such invite')
-      // One that is over gives nothing any more
-      const refused = inv.expiresAtMs <= nowMs ? act.need('admit', PAGE, 'withdrawing an invite') : null
-      if (refused !== null) return refused
-      next.invites.set(a.inviteId, { ...inv, revoked: true })
+      if (a.until <= nowMs) return reject('AUTHORITY_MALFORMED', 'this invitation is over already')
+      if ([...next.invites.values()].some(invite => invite.publicKeyHex === a.publicKeyHex)) return reject('AUTHORITY_MALFORMED', 'this invite key is already used')
+      const gives: Power[] = []
+      for (const said of a.gives) {
+        const problem = powerProblem(said, 'gives'), power = problem === null ? act.inFull(said) : reject('AUTHORITY_MALFORMED', problem)
+        if ('code' in power) return power
+        gives.push(power)
+      }
+      next.invites.set(ownRow(), { publicKeyHex: a.publicKeyHex, gives, people: a.people, until: a.until, made, uses: 0, redeemers: [], waiting: [], ...(a.accountDigest !== undefined ? { accountDigest: a.accountDigest } : {}) })
       break
     }
     case 'propose': {
@@ -168,7 +256,7 @@ export function judgePowers(act: Acting, a: Said, index: number): AuthorityRejec
       }
       // Anybody who is let in may propose. If they may not do it themselves, somebody has to be able to who has a voice in it: it is done in the name of one who said yes (`doersOf`)
       let opens = opened(author)
-      if (!opens.ok && opens.code === 'AUTHORITY_UNAUTHORIZED') for (const key of act.decides().doersOf(before, { proposer: author, assertions: a.assertions })) {
+      if (!opens.ok && NOT_THEIRS.has(opens.code)) for (const key of act.decides().doersOf(before, { proposer: author, assertions: a.assertions })) {
         const as = key === author ? opens : opened(key)
         if (as.ok && act.decides().voiceRefused(before, as.p, key, nowMs) === null) { opens = as; break }
       }
@@ -222,13 +310,19 @@ export function judgePowers(act: Acting, a: Said, index: number): AuthorityRejec
     case 'audience': {
       const refused = act.takes(a, 'declaring an audience')
       if (refused !== null) return refused
-      if (next.roleDefs.has(a.name)) return reject('AUTHORITY_MALFORMED', `${a.name} is a role, which asks for itself`)
-      const held = declared.has(a.name) ? declared.get(a.name) : next.audiences.get(a.name)
-      if (a.question === null && held === undefined) return reject('AUTHORITY_MALFORMED', `no audience ${a.name}`)
-      declared.set(a.name, a.question ?? undefined)
-      const names = new Set([...next.audiences.keys()].filter(name => !next.roleDefs.has(name)))
-      for (const [name, question] of declared) { if (question === undefined) names.delete(name); else names.add(name) }
-      if (names.size > MAX_AUDIENCES) return reject('AUTHORITY_MALFORMED', `a page declares at most ${MAX_AUDIENCES} audiences`)
+      const name = nameAt(a.name, a.at)
+      if (next.words.has(name)) return reject('AUTHORITY_MALFORMED', `${name} is a role, which asks for itself`)
+      if (a.may === null) {
+        if ((declared.has(name) ? declared.get(name) : next.audiences.get(name)) === undefined) return reject('AUTHORITY_MALFORMED', `no audience ${name}`)
+        declared.set(name, undefined)
+        break
+      }
+      const bare = a.may.find(may => !isWord(may))
+      if (bare !== undefined) return reject('AUTHORITY_MALFORMED', `an audience asks for words, and ${bare} is none`)
+      declared.set(name, { may: a.may, at: a.at })
+      const names = new Set([...next.audiences.keys()].filter(other => !next.words.has(other)))
+      for (const [other, question] of declared) { if (question === undefined) names.delete(other); else names.add(other) }
+      if (names.size > MAX_AUDIENCES) return reject('AUTHORITY_MALFORMED', `a log declares at most ${MAX_AUDIENCES} audiences`)
       break
     }
     default: return void (a.relation satisfies Exclude<Said['relation'], PowersSaid>)

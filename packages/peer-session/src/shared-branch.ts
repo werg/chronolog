@@ -1,6 +1,7 @@
 /**
  * Branches that several share: a log of their own, forked from what this one shows (`LogApplicationSession.branch({ shared: true })`, `joinBranch`). Loaded with the first one.
  */
+import { roleMay } from '@chronolog/authority'
 import { isTemplate, principalOf, ROOT_TOPIC, templateOf } from '@chronolog/canonical'
 import { SET_REDUCER, type DomainFoldEngine, type OwnTopic } from '@chronolog/kernel'
 import { contentResourceHashes } from '@chronolog/records'
@@ -77,6 +78,7 @@ export async function openSharedBranch(parent: SharedBranchParent, domain: strin
         builtins: await builtinsIn(child.session, b),
         initialState: sealed || state === undefined ? b.initialState : structuredClone(state),
         ...(b.config !== undefined ? { config: b.config } : {}),
+        ...(b.words !== undefined ? { words: b.words } : {}),
       })
       if (!res.ok) throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${topic}:${res.code}`)
     }
@@ -323,7 +325,7 @@ function wrapSharedBranch(parent: SharedBranchParent, domain: string, child: Log
     admit: async (principalHex, role = 'writer') => {
       if (closed || parent.closed()) throw new SessionError('BRANCH_CLOSED')
       const registers = parent.app.session.authority?.latest().registers, id = principalOf(principalHex), wrapKeyHex = registers?.wrapKeys.get(id), accountId = registers?.accounts.get(id)
-      await child.admitMember({ principalHex, role, ...(accountId === undefined ? {} : { accountId }), ...(wrapKeyHex === undefined ? {} : { wrapKeyHex }) })
+      await child.admit({ key: id, gives: [{ may: [roleMay(role)] }], ...(accountId === undefined ? {} : { as: { account: accountId } }), ...(wrapKeyHex === undefined ? {} : { wrapKeyHex }) })
     },
     rollback: async () => {
       throw new SessionError('BRANCH_SHARED_ROLLBACK_UNSUPPORTED')

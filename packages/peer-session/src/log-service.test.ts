@@ -8,7 +8,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { notaryPolicy } from './log-anchors.js'
-import { admitAs, createAuthorityEntry } from './datalog-authority.js'
+import { createAuthorityEntry } from './authority-fold.js'
+import { admitAs, grant, openTo } from './authority-page.fixture.js'
 import { ANYONE, PAGE, SIGNED_IN } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import { contentInStore } from './content-host.js'
@@ -868,7 +869,7 @@ describe('hosted log service', () => {
     const { logId } = await createLog(host, {
       creator: owner,
       // Anyone writes to `app` (a write grant on the topic); the page itself grants signed-in writers
-      initialAuthority: [{ relation: 'grant', subject: ANYONE, role: 'writer', target: 'topic:app' }],
+      initialAuthority: [grant(ANYONE, 'writer', 'topic:app')],
     })
     let seq = 0
     const send = (signer: LogPrincipalIdentity, text: string) => {
@@ -950,7 +951,7 @@ describe('hosted log service', () => {
     const topic = privateDefault ? 'topic:feed' : 'topic:app'
     const { logId } = await createLog(host, {
       creator: owner, creatorAccountId: 'owner',
-      grants: who === null ? [] : [{ subject: who === 'anyone' ? ANYONE : SIGNED_IN, role: 'writer', target: topic }],
+      powers: who === null ? [] : [openTo(who === 'anyone' ? ANYONE : SIGNED_IN, 'writer', topic)],
       ...(privateDefault ? { settings: { '/': { readers: { group: 'ee'.repeat(32) } }, feed: { readers: 'public' } } } : {}),
     })
     const poll = () => signHostRequest({ to: HERE, action: 'signal_poll', logId, signer, issuedAtMs: Date.now(), body: {} })
@@ -1059,7 +1060,7 @@ describe('hosted log service', () => {
     const change = (signer = phone) => createAuthorityEntry({ logId, author: signer, authorTimeMs: at + n++, assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
     const vote = async (signer = phone) => signedVote(signer, { logId, domain: 'authority', at: at + n++ })
     const attestation = host.service.issueJoinAttestation(logId, { deviceHex: laptop.publicKeyHex, accountId: 'agent:a1', issuedAtMs: at })
-    const join = () => createAuthorityEntry({ logId, author: laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'join', accountId: 'agent:a1', ...attestation }] })
+    const join = () => createAuthorityEntry({ logId, author: laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'join', attestation: { ...attestation, accountId: 'agent:a1' } }] })
     suspended.add('agent:a1')
     const refused = { ok: false, code: 'PRINCIPAL_SUSPENDED' }
     expect(await handIn(service, logId, { domain: 'authority', ...change() })).toMatchObject(refused)

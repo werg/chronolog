@@ -11,8 +11,8 @@ describe('the memory of the module of rights', () => {
       .exports as unknown as Calls
     const part = (): readonly [number, number] => { const both = BigInt.asUintN(64, x.untouched()); return [Number(both >> 32n), Number(both & 0xffff_ffffn)] }
     const image = new Uint8Array(x.memory.buffer).slice(), [whole, end] = part()
-    // Until when a key may write on the page: a small question, then one with a row of its own that is long
-    const small = Uint8Array.of(1, 3, ...new Uint8Array(32).fill(7), 2, 0, 0, 0, 1, 0, 47)
+    // Until when a key may write on the page, by any power (none is named): a small question, then one with a row of its own that is long
+    const small = Uint8Array.of(1, 3, ...new Uint8Array(32).fill(7), 0, 0, 1, 0, 0, 0, 1, 0, 47)
     for (const size of [small.length, 100_000]) {
       const at = x.alloc(size)
       new Uint8Array(x.memory.buffer).set(small, at)

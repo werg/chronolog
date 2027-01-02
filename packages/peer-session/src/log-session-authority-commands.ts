@@ -2,12 +2,13 @@ import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { createAuthorityEntry, type AuthoredEntry } from './authority-fold.js'
 import type { AuthorityAssertion } from './authority-statements.js'
-import { admitAs } from './authority-asked.js'
+import { lettingIn, type Gift } from './authority-lets-in.js'
+import { deviceSubjectOf } from './authority-values.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, CreateDomainLogOptions, EntryReceipt } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { assertGenesisRecords, settingsOf } from './domain-records.js'
-import { PAGE, SIGNED_IN, STANDARD_ROLES_REF } from '@chronolog/authority'
+import { accountSubject, roleMay, STANDARD_WORDS_REF, type Power, UNNAMED } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -32,12 +33,12 @@ async function settleAuthority(
 
 /**
  * Build a log's genesis and the creator's first entries of the authority, with no service: what its topics
- * set, its rule set, a fresh seed and the log id over all of it. `issuerPublicKeyHex` is the default trusted
- * guest-attestation issuer. Members pass the genesis to `LogSession` (`genesis`) and exchange the
+ * set, the powers it starts with, a fresh seed and the log id over all of it. `issuerPublicKeyHex` is the service that says whose a key is
+ * where `trustedIssuers` names none. Members pass the genesis to `LogSession` (`genesis`) and exchange the
  * entries over the peer fabric (`ingestPeerEntries`), or open it on a service (`openLog`).
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
-  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'settings', 'builtins', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
+  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'settings', 'builtins', 'trustedIssuers', 'powers', 'maxAttestationSkewMs',
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'signers',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
@@ -60,18 +61,23 @@ export function buildLogGenesis(
   assertKnownOptions(info, GENESIS_INFO_OPTIONS, 'buildLogGenesis info')
   assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
+  const issuers = options.trustedIssuers ?? (info.issuerPublicKeyHex === undefined ? [] : [info.issuerPublicKeyHex])
+  const powers: readonly Power[] = [
+    { who: options.creatorAccountId === undefined ? deviceSubjectOf(options.creator.id) : accountSubject(options.creatorAccountId), may: ['*'], at: '/' },
+    ...[...new Set(issuers.map(deviceSubjectOf))].map(who => ({ who, may: ['vouch'], at: '/' })),
+    ...(options.powers ?? [{ who: UNNAMED, may: [roleMay('writer')], at: '/' }]),
+  ]
   const body: Omit<DomainLogGenesis, 'logId'> = {
     seed: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
     creator: options.creator.id,
     createdAtMs,
     rights: RIGHTS_REF,
-    roles: STANDARD_ROLES_REF,
+    words: STANDARD_WORDS_REF,
     interpreter: QUICKJS_INTERPRETER_REF,
     builtins: options.builtins ? { ...options.builtins } : { [DEFAULT_SQLITE_BUILTIN]: SQLITE_BUILTIN_REF },
-    grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
+    powers,
     signers: genesisSigners(options.creator.publicKeyHex, info.voterId, options.signers),
     settings: settingsOf(options.settings ?? {}, options.finality ?? DEFAULT_SETTLEMENT),
-    trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
     ...(options.creatorAccountId !== undefined ? { creatorAccountId: options.creatorAccountId } : {}),
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
     ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
@@ -118,8 +124,8 @@ export async function createLog(
 }
 
 /**
- * `admitter` signs a fact admitting `principalHex` and granting it `role` on the page (by name: a
- * standard or page-defined role); the service sequences it with any lockboxes.
+ * `admitter` signs an entry that lets `principalHex` in and gives it `role` at `/` (a standard role or one of the page's),
+ * or its account, if it is a device of one; the service sequences it with any lockboxes.
  */
 export async function admitPrincipal(
   service: LogServiceApi,
@@ -129,8 +135,8 @@ export async function admitPrincipal(
     readonly principalHex: string
     readonly role: string
     readonly accountId?: string
-    /** Grants on other targets in the same entry (`admitAs`): `{ role: 'reader', target: 'keys:<g>' }`. */
-    readonly also?: readonly { readonly role: string; readonly target: string }[]
+    /** What it is given elsewhere in the same entry: `{ may: ['read'], at: 'keys <g>' }`. */
+    readonly also?: readonly Gift[]
     readonly lockboxes?: readonly GroupLockbox[]
     /** The admitter's author time; defaults to the service clock. */
     readonly authorTimeMs?: number
@@ -140,7 +146,7 @@ export async function admitPrincipal(
     logId,
     author: params.admitter,
     authorTimeMs: await authorTimeOf(service, params.authorTimeMs),
-    assertions: admitAs(params.principalHex, params.role, params.accountId, params.also),
+    assertions: lettingIn(params.principalHex, [{ may: [roleMay(params.role)], at: '/' }, ...(params.also ?? [])], params.accountId === undefined ? undefined : { account: params.accountId }),
   })
   const res = await settleAuthority(service, logId, authored, params.lockboxes)
   return { authorityTimeMs: res.entry.at }

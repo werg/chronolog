@@ -216,7 +216,7 @@ describe('signals on the mesh and the relay', () => {
   }, 60_000)
 
   it('a signer closes a window once it passes, though nothing is written after it', async () => {
-    const page = await meshPage(2, { mesh: false, finality: () => ({ signers: { roles: ['owner'] }, quorum: 'majority', quietMs: 1_500, intervalMs: 0 }) })
+    const page = await meshPage(2, { mesh: false, finality: () => ({ signers: { holders: ['govern'] }, quorum: 'majority', quietMs: 1_500, intervalMs: 0 }) })
     const [signer, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
     const before = Date.now()
     void writer.write('feed', 'add', 'the last write')
@@ -412,7 +412,7 @@ describe('signals on the mesh and the relay', () => {
       watchSignals: service.watchSignals.bind(service),
     } as unknown as LogServiceApi
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, initialAuthority: [{ relation: 'grant', subject: ANYONE, role: 'writer', target: 'topic:feed' }] })
+    const genesis = await createLog(host, { creator: owner, initialAuthority: [{ relation: 'power', who: ANYONE, may: ['role:writer'], at: 'feed' }] })
     const open = () => LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, presence: { ttlMs: 1_500 } })
     const first = await open(), second = await open()
     try {
@@ -559,7 +559,7 @@ it('pushes one signal asking once for each listener, isolating listener failures
   })
   const owner = createLogIdentity()
   const guest = createLogIdentity()
-  const { logId } = await createLog(host, { creator: owner, creatorAccountId: 'owner', grants: [] })
+  const { logId } = await createLog(host, { creator: owner, creatorAccountId: 'owner', powers: [] })
   const signal: RelayedSignal = { topic: LOG_CHANGED_SIGNAL, from: 'host', to: null, seq: 1, sentAtMs: 1,
     payload: { mark: 'mark', entries: ['public'], sealed: [['private', ['hidden']]], lockboxes: ['box'] } }
   const filtered = { ...signal, payload: { mark: 'mark', entries: ['public'] } }

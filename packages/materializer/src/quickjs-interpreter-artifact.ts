@@ -4,4 +4,4 @@
  * one after a change of any of them.
  */
 // PIN_AFTER_RUN: the prelude has `ctx.need` and `ctx.inCircle`
-export const QUICKJS_INTERPRETER_REF = 'cas:sha256-fe8b914126695f058fb64c125b2bb7e70729d5c729c00ed0ad67c0f649510cc1'
+export const QUICKJS_INTERPRETER_REF = 'cas:sha256-2f31121c97067a5d99c3cc006aff7b5d63ff9d18d6c1675252ed55402c330c68'

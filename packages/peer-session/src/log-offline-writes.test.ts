@@ -35,7 +35,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   const groupId = 'b2'.repeat(32), key = generateEpochKey(), pseudonym = createPseudonym(), sealed = privacy === 'sealed'
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t,
-    finality: signers === 'one' ? notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }) : { signers: { roles: ['owner', 'admin'] }, quorum: 2, quietMs: SLACK, intervalMs: 0 },
+    finality: signers === 'one' ? notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }) : { signers: { holders: ['anchor'] }, quorum: 2, quietMs: SLACK, intervalMs: 0 },
     settings: { '/': { ...(sealed ? { readers: { group: groupId }, authorTime: 'sealed' as const } : {}) } },
     ...(sealed ? { initialGroups: [groupEpoch(groupId, key, [pseudonym.publicKey])] } : {}),
   })

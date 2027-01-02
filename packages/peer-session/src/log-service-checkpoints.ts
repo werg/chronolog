@@ -1,5 +1,7 @@
 import { contentRootOf } from './content-bytes.js'
-import { AUTHORITY_DOMAIN, capable, type SignedHostRequest } from './datalog-authority.js'
+import { capable } from './authority-asked.js'
+import type { SignedHostRequest } from './authority-fold.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { isLogHost } from './log-hosts.js'
 import type { ServiceAdmission } from './log-service-admission.js'
 import type { ServiceCallers } from './log-service-callers.js'

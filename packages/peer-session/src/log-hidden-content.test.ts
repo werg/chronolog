@@ -2,7 +2,6 @@ import { handIn, give, given } from './entries.fixture.js'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { admitAs } from './authority-asked.js'
 import { createAuthorityEntry, signHostRequest } from './authority-fold.js'
 import { domainFactKey } from './authority-registers.js'
 import { LogApplicationSession } from './log-application.js'
@@ -11,6 +10,7 @@ import { LogService } from './log-service-runtime.js'
 import type { TopicSettings } from './log-session-types.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { sequencerPolicy } from './settled-sequence.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * What a log does with content it no longer wants handed out (docs/FINALITY.md#bans-and-withdrawal):
@@ -24,7 +24,7 @@ const LENGTHS = `export default {
 }`
 const GROUP = '7'.repeat(64), KEY = generateEpochKey()
 const SLACK = 1_000, WINDOW = 1_000
-const FINALITY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const
+const FINALITY = { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 } as const
 
 async function page(root: Pick<TopicSettings, 'readers'> | 'authored' = {}) {
   const sealed = root !== 'authored' && root.readers !== undefined

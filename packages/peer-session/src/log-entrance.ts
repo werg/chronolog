@@ -4,10 +4,11 @@
  * nothing public tells such a key about itself and no more (`standing`).
  */
 import { bytesToHex, hexToBytes, principalOf } from '@chronolog/canonical'
-import { importSigningPrivateKey } from '@chronolog/protocol'
+import type { Place } from '@chronolog/authority'
 import type { LogStanding, StandingGuard } from './authority-standing.js'
 import { createAuthorityEntry, signHostRequest, type HostRequestAction } from './authority-fold.js'
-import { inviteIdOf, signInviteRedeem } from './authority-credentials.js'
+import { agentKeyOf, signInviteRedeem } from './authority-credentials.js'
+import { readInviteToken } from './authority-lets-in.js'
 import { PROPOSAL_TTL_MS } from './authority-registers.js'
 import { validDisplayName } from './authority-values.js'
 import type { AuthorityAssertion, JoinAttestation } from './authority-statements.js'
@@ -23,8 +24,11 @@ import type { NumberAttempts } from './short-number.js'
 
 /** How a device not yet a member joins a log. */
 export type LogJoin = (
-  /** The page host's sign-in attestation for the device's account (attested admission). */
-  | { readonly accountId: string; readonly attestation: JoinAttestation }
+  /**
+   * The page host's sign-in attestation for the device's account (attested admission). Or for a key that is to be an agent's of that person: then the attestation
+   * says what they lend it (`AgentSignIn`), and `agent` names it, with an id that begins with `agent:` or `mcp:`, and where it comes in (`/`).
+   */
+  | { readonly accountId: string; readonly attestation: JoinAttestation; readonly agent?: { readonly id: string; readonly at?: Place } }
   /**
    * An invitation's token. An invite bound to an account (`createInvite({ accountId })`) also needs
    * the host's sign-in attestation for that account.
@@ -34,7 +38,7 @@ export type LogJoin = (
       readonly accountId?: string
       readonly attestation?: JoinAttestation
     }
-  /** An open page (one that grants `@anyone`): the device makes its key known and holds what anyone holds. */
+  /** A page that is open to `@anyone`: the device makes its key known and has what anyone has. */
   | { readonly open: true }
   /** A right this device's person has in another log: that log's session (`LogSession.seatFor`), what this one calls it, and the audiences it may go by. */
   | { readonly seatOf: { seatFor(source: string, audiences: readonly string[], whole?: boolean): Promise<SaidWithRows | null> }; readonly source: string; readonly audiences: readonly string[] }
@@ -94,7 +98,7 @@ export class LogEntrance {
   }
 
   /**
-   * Join with the host's sign-in attestation, an invitation's token or an open role. The log decides. `seat` makes the
+   * Join with the host's sign-in attestation, an invitation's token, or as anyone. The log decides. `seat` makes the
    * secrets for its person's seat, kept on the device before anybody hears of them: `seatSecretsIn` its store.
    * `boot` (`LogSession.prepareBootRequest`): the answer brings the first boot answer too.
    */
@@ -112,14 +116,14 @@ export class LogEntrance {
     const { host, logId, identity } = this.#o, said = 'seatOf' in how ? await how.seatOf.seatFor(how.source, how.audiences, whole) : undefined
     if (said === null) throw refused('SEAT_NOT_SIGNED', 'no state its signers signed has this device in one of these audiences')
     const assertions = [
-      ...said?.says ?? await this.#admission(how),
+      ...said?.says ?? this.#admission(how),
       // The join carries this device's wrap key: an admitter's next sync (or an approval) seals it
       // the group keys without waiting for this device to come back and publish it
       { relation: 'wrap_key' as const, wrapKeyHex: bytesToHex(identity.wrapPublicKey) },
       // then a secret for its seat, which counts where its person has none yet, so that they can show
       // rights without a name from their first minute, and, last, the name its person confirmed, so the others know it by name from its first fact
-      // A key that only works for its person has no seat, and gives them no secret
-      ...('attestation' in how && how.attestation?.limit !== undefined ? [] : [{ relation: 'seat_secret' as const, ...await seat.make() }]),
+      // An agent's key gives its person no secret
+      ...('attestation' in how && how.attestation?.agent !== undefined ? [] : [{ relation: 'seat_secret' as const, ...await seat.make() }]),
       ...(how.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: how.displayName }] : []),
     ]
     let signed!: { readonly given: GivenEntry; readonly id: string }
@@ -131,14 +135,21 @@ export class LogEntrance {
     return { res, signed }
   }
 
-  async #admission(how: LogJoin): Promise<AuthorityAssertion[]> {
+  #admission(how: LogJoin): AuthorityAssertion[] {
     if ('seatOf' in how) return []
-    if ('open' in how) return [{ relation: 'open_join' }]
+    if ('open' in how) return [{ relation: 'join' }]
     const { logId, identity } = this.#o
-    const join: AuthorityAssertion[] = how.accountId === undefined || how.attestation === undefined ? [] : [{ relation: 'join', accountId: how.accountId, ...how.attestation }]
-    if (!('inviteToken' in how)) return join
-    const seed = hexToBytes(how.inviteToken), key = await importSigningPrivateKey(seed), inviteId = inviteIdOf(bytesToHex(key.publicKey()))
-    key.destroy()
+    const join: AuthorityAssertion[] = how.accountId === undefined || how.attestation === undefined ? [] : [{ relation: 'join', attestation: { accountId: how.accountId, ...how.attestation } }]
+    if (!('inviteToken' in how)) {
+      const signIn = how.attestation.agent
+      if (signIn === undefined) return join
+      if (how.agent === undefined) throw refused('AGENT_ID', 'this sign-in makes an agent, so say which one')
+      const { id, at = '/' } = how.agent
+      return [...join, { relation: 'agent', id, person: how.accountId, at, ...(signIn.page === undefined ? {} : { page: signIn.page }) }, { relation: 'rekey', id, key: agentKeyOf(identity, logId, id, how.accountId) }]
+    }
+    const token = readInviteToken(how.inviteToken)
+    if (token === null) throw refused('INVITE_TOKEN_INVALID', 'this is no token of an invitation')
+    const { inviteId, seed } = token
     return [...join, { relation: 'redeem', inviteId, signatureHex: signInviteRedeem(seed, { logId, inviteId, deviceHex: identity.id }) }]
   }
 
@@ -148,7 +159,7 @@ export class LogEntrance {
    * person's vote: not `applied` while they have to confirm (`LogStanding.approval`).
    */
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean; readonly standing: LogStanding }> {
-    const approve = { relation: 'approve_join', principalHex: this.#o.identity.id } as const
+    const approve = { relation: 'answer_join', key: this.#o.identity.id, yes: true } as const
     const res = await this.#submit(keyring, () => [approve])
     if (!res.ok && res.code !== 'AUTHORITY_RULE_ASKS') throw refusal(res)
     if (!res.ok) await this.#endorse(keyring, approve)

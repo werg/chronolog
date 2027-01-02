@@ -118,32 +118,11 @@ export { agree, approvedFirst, onlyHere, ruleStatement, ruleWarnings, type Decid
 export type { AskedFirst } from './session-approvals.js'
 /** A right that was missing (`LogMaterialized.lacks`), and how a refusal says it. */
 export { AUTHORITY_ASK, askReason, lacksIn, type Lacks, type WhoMay } from '@chronolog/kernel'
-export {
-  // Grants: what a principal holds where (docs/AUTHORITY_MODEL.md)
-  capable,
-  membersOf,
-  isMember,
-  deviceSubjectOf,
-  opensWrites,
-  groupAdmits,
-  parseBranchPolicy,
-  type BranchPolicy,
-  type AuthorityAssertion,
-  // Writes without joining, bans and withdrawals
-  DEFAULT_GUEST_LIMITS,
-  canDecideDerivation,
-  credentialOf,
-  guestLimitsOf,
-  guestStanding,
-  parseGuestLimits,
-  // How much settled history the service keeps
-  DEFAULT_HISTORY_RETENTION,
-  historyRetentionOf,
-  parseHistoryRetention,
-  type HistoryRetention,
-  signHostRequest,
-  type SignedHostRequest,
-} from './datalog-authority.js'
+export { capable, membersOf, isMember, opensWrites, groupAdmits, guestLimitsOf, historyRetentionOf } from './authority-asked.js'
+export { canDecideDerivation, credentialOf, guestStanding } from './authority-credentials.js'
+export { signHostRequest, type SignedHostRequest } from './authority-fold.js'
+export { type AuthorityAssertion, DEFAULT_HISTORY_RETENTION, type HistoryRetention } from './authority-statements.js'
+export { deviceSubjectOf, DEFAULT_GUEST_LIMITS, parseGuestLimits, parseHistoryRetention } from './authority-values.js'
 export { decodeLogValue, decodeLogWire, encodeLogValue, encodeLogWire } from './log-wire.js'
 
 // ---------------------------------------------------------------------------

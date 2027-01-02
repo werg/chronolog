@@ -105,7 +105,7 @@ async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
     for (let i = 0; i < 3; i++, writes++) await app.write('counter', 'inc', { i })
     const before = p.clock.t
     p.clock.t += 10
-    await app.admitMember({ principalHex: p.writer.id, role: 'writer' })
+    await app.admit({ key: p.writer.id, gives: [{ may: ['role:writer'] }] })
     p.clock.t += 10
     // Dated before it was given the right to write: refused for good, also by who knows of the right alone
     const member = await p.open(p.writer)
@@ -251,7 +251,7 @@ describe('publishing the authority\'s checkpoint', () => {
 })
 
 describe('a change of rights the log refused as late', () => {
-  const role = (...caps: string[]): AuthorityAssertion => ({ relation: 'role', name: 'helper', label: 'Helper', caps })
+  const role = (...caps: string[]): AuthorityAssertion => ({ relation: 'words', at: '/', name: 'helper', may: [...caps].sort() })
   const changer = (p: Awaited<ReturnType<typeof page>>) => async (a: AuthorityAssertion, at = p.clock.t) => {
     expect((await handIn(p.host, p.genesis.logId, { domain: 'authority', ...createAuthorityEntry({ logId: p.genesis.logId, author: p.owner, authorTimeMs: at, assertions: [a] }) })).ok).toBe(true)
   }
@@ -372,7 +372,7 @@ describe('a change of rights the log refused as late', () => {
 
   it('keeps nothing of a fold going on under a forged authority checkpoint when that is dropped', async () => {
     const p = await page(), app = await p.open(p.owner)
-    await app.admitMember({ principalHex: p.writer.id, role: 'writer' })
+    await app.admit({ key: p.writer.id, gives: [{ may: ['role:writer'] }] })
     const member = await p.open(p.writer)
     await member.write('counter', 'inc', {})
     await p.settle(app, member)

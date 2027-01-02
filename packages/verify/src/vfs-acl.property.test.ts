@@ -31,7 +31,7 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
     accountsTopic: 'accounts', homePrefix: '/home', adminPaths: ['/system'], lockedPaths: [{ prefix: '/demo', topic: 'flags', flag: 'locked' }], maxFileBytes: 4,
   } } })).toMatchObject({ ok: true })
   // Anyone writes the VFS as a guest, without joining: a write grant to @anyone on its topic
-  await admin.grant({ subject: '@anyone', role: 'writer', target: 'topic:vfs' })
+  await admin.give({ who: '@anyone', may: ['role:writer'], at: 'vfs' })
   await admin.setGuestLimits({ perAccount: 256, perKey: 256 })
   const guestId = createLogIdentity()
   const guest = await open(guestId)

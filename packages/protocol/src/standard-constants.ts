@@ -13,13 +13,28 @@ export const MLDSA65_SEED_BYTES = 32
 export const MLKEM768_PUBLIC_KEY_BYTES = 1184
 export const MLKEM768_ENCAPSULATED_KEY_BYTES = 1088
 
-/** What the runtime judges by, in the order of the rights module (`rust/core/rights/src/rows.rs`). */
+/**
+ * What the runtime judges by (docs/POWERS.md §4). A word's place in this list is its number in the rights module (`rust/core/rights/src/rows.rs`): `read` is 0,
+ * `device` 4, `vouch` 12, `enter` 13 and `host` 14.
+ */
 export const LOG_WORDS = Object.freeze([
-  'read', 'write', 'introduce', 'admit', 'courier', 'bind', 'govern', 'seal', 'anchor', 'decide', 'moderate',
+  'read', 'write', 'introduce', 'admit', 'device', 'courier', 'bind', 'govern', 'seal', 'anchor', 'decide', 'moderate', 'vouch', 'enter', 'host',
 ] as const)
 export type LogWord = (typeof LOG_WORDS)[number]
 /** A word that a program declares: `<ns>.<name>`. */
 export const PROGRAM_WORD = /^[a-z][a-z0-9]{0,31}\.[a-z][a-z0-9_.-]{0,63}$/u
+/** What a program says of a word that it declares (`describe().words`), and a binding keeps of it, since the log's rules run no program. */
+export interface DeclaredWord {
+  /** For people to read. At most 64 characters. */
+  readonly label?: string
+  /**
+   * `never`: only who was given the word by its name has it, and no agent. So it is no part of `*`, and no device has it that a loan made. `once`: what is
+   * lent of it is lent no further. Without it the word is lent like any other.
+   */
+  readonly lend?: 'never' | 'once'
+}
+/** By name, each `<ns>.<name>`. */
+export type DeclaredWords = Readonly<Record<string, DeclaredWord>>
 /** One command of a topic: `do:<command>`. */
 export const COMMAND_WORD = /^do:[A-Za-z][A-Za-z0-9_./-]{0,127}$/u
 export const isLogWord = (word: string): word is LogWord => (LOG_WORDS as readonly string[]).includes(word)

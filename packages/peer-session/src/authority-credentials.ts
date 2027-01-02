@@ -1,16 +1,18 @@
-/** What a sign-in service, an invitation or a job signs for a key that the log doesn't know yet, and what somebody may do who has not joined. */
+/** What a sign-in service, an invitation or an agent's new key signs for a key that the log doesn't know yet, and what somebody may do who has not joined. */
 import { accountSubject, ANYONE, PAGE, topicTarget } from '@chronolog/authority'
-import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, templateOf, utf8 } from '@chronolog/canonical'
+import { placeOf } from '@chronolog/authority/rights'
+import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, templateOf, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor, type EntryStatement, type Introducing, type LogEntry } from '@chronolog/kernel'
 import { countsVoices, entersNamed, isJoined, opensWrites, waitsToEnter } from './authority-asked.js'
-import { withheldFrom, type AuthorityRegisters, type AuthorityRegistersRecord } from './authority-registers.js'
-import { credential, guestName, isWritten, keyLimit } from './authority-relations.js'
-import { actsAs, authorityStateOf, bossOf, can, guestState, holdsWithin, namesSubject, waitingState, type AuthorityState } from './authority-rights.js'
-import type { AuthorityGenesis, JoinAttestation, JoinAttestationBody } from './authority-statements.js'
-import { deviceSubjectOf } from './authority-values.js'
+import { withheldFrom, type AuthorityRegisters } from './authority-registers.js'
+import { agentSignIn, credential, guestName, isWritten } from './authority-relations.js'
+import { actsAs, authorityStateOf, can, guestState, holdersOf, holdsWithin, namesSubject, waitingState, type AuthorityState } from './authority-rights.js'
+import { nameOf, partyOf, wordOf } from './authority-rows.js'
+import type { AgentKey, AuthorityGenesis, JoinAttestation, JoinAttestationBody } from './authority-statements.js'
+import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
 
-const JOIN_ATTESTATION_DOMAIN = utf8('chronolog/join-attestation/v6:')
+const JOIN_ATTESTATION_DOMAIN = utf8('chronolog/join-attestation/v7:')
 
 /** What a host signs in a join attestation. */
 export function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
@@ -22,7 +24,7 @@ export function joinAttestationMessage(body: JoinAttestationBody): Uint8Array {
     expiresAtMs: body.expiresAtMs,
     groups: [...(body.groups ?? [])],
     invite: body.inviteId ?? null,
-    limit: body.limit === undefined ? null : keyLimit.write(body.limit),
+    agent: body.agent === undefined ? null : agentSignIn.write(body.agent),
   })
   const out = new Uint8Array(JOIN_ATTESTATION_DOMAIN.length + encoded.length)
   out.set(JOIN_ATTESTATION_DOMAIN, 0)
@@ -61,51 +63,35 @@ const guestNameOf = (entry: Pick<LogEntry, 'notes'>): string | null => guestName
 /** The credential an entry carries (`credentialNote`), unverified; null when it carries none (or two). */
 export const credentialOf = (entry: Pick<LogEntry, 'notes'>): ({ readonly accountId: string } & JoinAttestation) | null => credential.read(noteOf(entry, 'credential')) ?? null
 
-/** `genesis` with those who confirm accounts now: whom the log's rules name, or else whom its genesis does. */
-export const trusting = <G extends Pick<AuthorityGenesis, 'trustedIssuers'>>(genesis: G, { issuers }: Pick<AuthorityRegistersRecord, 'issuers'>): G => (issuers === null ? genesis : { ...genesis, trustedIssuers: issuers })
-
-/** The whole key of an issuer the log trusts: a statement names it by its id. */
-export const issuerKey = (genesis: Pick<AuthorityGenesis, 'trustedIssuers'>, issuer: string): string | undefined => genesis.trustedIssuers.find(key => principalOf(key) === principalOf(issuer))
+/** Whether the log takes the word of this service for who somebody is: its key has `vouch`. A sign-in names the whole key, which the log knows by its id. */
+export const vouches = (state: AuthorityState, issuerHex: string, at: number): boolean => can(state, deviceSubjectOf(issuerHex), 'vouch', PAGE, at)
 
 // A guest writes many entries under one credential: its signature is checked once (bounded)
 const VERIFIED_CREDENTIALS = new Map<string, boolean>()
-function credentialVerifies(genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>, authorHex: string, c: { readonly accountId: string } & JoinAttestation): boolean {
-  const issuer = issuerKey(genesis, c.issuerHex)
-  if (issuer === undefined) return false
+function credentialVerifies({ logId }: Pick<AuthorityGenesis, 'logId'>, authorHex: string, c: { readonly accountId: string } & JoinAttestation): boolean {
   // Keyed by everything the signature covers (and the issuer): a credential is valid only as signed
-  const key = bytesToHex(sha256Sync(encodeKernelCbor([genesis.logId, authorHex, c.accountId, c.issuerHex, c.issuedAtMs, c.expiresAtMs, c.groups ?? [], c.signatureHex])))
+  const key = bytesToHex(sha256Sync(encodeKernelCbor([logId, authorHex, c.accountId, c.issuerHex, c.issuedAtMs, c.expiresAtMs, c.groups ?? [], c.signatureHex])))
   let ok = VERIFIED_CREDENTIALS.get(key)
   if (ok === undefined) {
-    ok = verifyJoinAttestation(issuer, { logId: genesis.logId, deviceHex: authorHex, accountId: c.accountId, issuedAtMs: c.issuedAtMs, expiresAtMs: c.expiresAtMs, groups: c.groups ?? [] }, c.signatureHex)
+    ok = verifyJoinAttestation(c.issuerHex, { logId, deviceHex: authorHex, accountId: c.accountId, issuedAtMs: c.issuedAtMs, expiresAtMs: c.expiresAtMs, groups: c.groups ?? [] }, c.signatureHex)
     if (VERIFIED_CREDENTIALS.size >= 4096) VERIFIED_CREDENTIALS.delete(VERIFIED_CREDENTIALS.keys().next().value!)
     VERIFIED_CREDENTIALS.set(key, ok)
   }
   return ok
 }
 
-/**
- * Whether `fact`'s author may write a command to `topic` as a guest under `regs` (a `write` grant to `@signed-in`, `@anyone` or an org group on the topic),
- * at authority time `timeMs`: the account its credential names, `null` for anyone's write, or
- * `undefined` when it may not. Replicas decide this from the fact itself; the service only checks first.
- */
 /** Clock-skew tolerance on guest attestation `issuedAtMs` across stateless edge PoPs (expiry remains strict). */
 const GUEST_ATTESTATION_CLOCK_SKEW_MS = 30_000
 
-/** A credential a guest's fact or upload carries, if it verifies at `timeMs` for `authorHex`. */
-function guestCredential(
-  genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>,
-  authorHex: string,
-  c: ({ readonly accountId: string } & JoinAttestation) | null,
-  timeMs: number,
-): string | null {
+/** The account that a credential names which a guest's entry or upload carries, if it holds at `timeMs` for `authorHex`. */
+function guestCredential(state: AuthorityState, authorHex: string, c: ({ readonly accountId: string } & JoinAttestation) | null, timeMs: number): string | null {
   if (c === null) return null
   if (timeMs + GUEST_ATTESTATION_CLOCK_SKEW_MS < c.issuedAtMs || timeMs > c.expiresAtMs) return null
-  return credentialVerifies(genesis, authorHex, c) ? c.accountId : null
+  return vouches(state, c.issuerHex, timeMs) && credentialVerifies(state.genesis, authorHex, c) ? c.accountId : null
 }
 
 /** The account that the author of `entry` signed in as with the entry itself, or null. */
-export const signedInAs = (genesis: Pick<AuthorityGenesis, 'logId' | 'trustedIssuers'>, entry: GuestEntry, timeMs: number): string | null =>
-  guestCredential(genesis, entry.by, credentialOf(entry), timeMs)
+export const signedInAs = (state: AuthorityState, entry: GuestEntry, timeMs: number): string | null => guestCredential(state, entry.by, credentialOf(entry), timeMs)
 
 /** A guest's sign-in as one of its accepted guest facts carried it (`guestStanding` gave an account). */
 export interface SignedInGuest {
@@ -158,7 +144,7 @@ export function signedInGuestMaySignal(
 }
 
 /**
- * Whether a guest `signerHex` may send signals under `regs`: never where no grant opens writes to
+ * Whether a guest `signerHex` may send signals under `regs`: never where no power opens writes to
  * keys that have not joined (`opensWrites`), or where a ban holds it back (`isBannedSigner`); then anyone where `@anyone` holds `write`, else a signed-in guest within its
  * sign-in's window (`signedInGuestMaySignal`). The ban comes first: a page anyone may write
  * refuses a banned key's presence, drafts and live input too.
@@ -180,8 +166,7 @@ export function guestMaySignal(
  * account waits, or the page has no sign-in service), a device that came back with a keyring stands above
  * the ones before it (`ReturnRegister.atMs`): nothing else would keep an old one from shutting it out.
  */
-export const signsInAgain = (genesis: Pick<AuthorityGenesis, 'trustedIssuers'>, regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt' | 'issuers'>): boolean =>
-  trusting(genesis, regs).trustedIssuers.length > 0 && entersNamed(regs)
+export const signsInAgain = (state: AuthorityState, at: number): boolean => entersNamed(state.regs) && holdersOf(state, 'vouch', PAGE, at).length > 0
 
 /** Whether a join of `device` waits for an approval, in the state `signedIn` it would have as its account. */
 export const joinWaits = (regs: AuthorityRegisters, signedIn: AuthorityState, device: string, at: number): boolean =>
@@ -191,7 +176,7 @@ export const joinWaits = (regs: AuthorityRegisters, signedIn: AuthorityState, de
  * The authority state a key that has not joined acts in, signed in as `account` (null: as none). One whose join
  * would wait for approval has the standing of a guest: nothing of what its account holds, and
  * nothing but `read` of what the whole page gives `@signed-in` or `@anyone`, since those are what
- * its approval lets it have. What is granted to them below the page is open to guests, and what
+ * its approval lets it have. What they are given below the page is open to guests, and what
  * names the key itself is an admitter's own decision.
  */
 function visitorState(regs: AuthorityRegisters, state: AuthorityState, device: string, account: string | null, at: number): AuthorityState {
@@ -199,20 +184,34 @@ function visitorState(regs: AuthorityRegisters, state: AuthorityState, device: s
   return joinWaits(regs, signedIn, device, at) ? waitingState(state, device, account) : signedIn
 }
 
+/** Whether a key is an agent's or a loan's device, and so no device of a person. */
+export const worksForSomebody = ({ accounts, agents, deputies }: Pick<AuthorityRegisters, 'accounts' | 'agents' | 'deputies'>, key: PrincipalId): boolean => {
+  const account = accounts.get(key)
+  return deputies.has(key) || (account !== undefined && agents.has(account))
+}
+/**
+ * Whose something is that `key` begins at a place by this word: of the account it acts for, a person's or an agent's, or the key's own. What a loan's device begins is its
+ * person's, and so is what is begun by a tied loan, of whom it came from first.
+ */
+function beginsFor(state: AuthorityState, key: string, person: string | null, word: string, target: string, at: number): string {
+  const loaned = state.regs.deputies.get(principalOfSubject(key))
+  const [line] = state.guest === undefined && person !== null ? state.rights.via(partyOf(key), wordOf(word), placeOf(target), at) : []
+  return line?.tied === true && line.head !== null ? nameOf(line.head) : loaned !== undefined ? accountSubject(loaned.account) : person ?? key
+}
+
 /** What somebody may do with reducers that aren't the log's own (`LogRules.introduces`). */
 export function introducing(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string, account: string | null, topic: string, domain: string, at: number): Introducing {
   const joined = authorityStateOf(genesis, regs), key = deviceSubjectOf(principalHex), member = isJoined(regs, principalHex)
   const state = member ? joined : visitorState(regs, joined, key, account, at), target = topicTarget(topic)
   const person = member ? actsAs(joined, key) : account === null ? key : accountSubject(account)
-  // What a key introduces that works for somebody is theirs
-  const boss = member ? bossOf(joined, key) : undefined
   const family = templateOf(topic, domain), known = family === undefined ? undefined : regs.bindingOf(family), bound = known?.domain === domain ? known : undefined
-  const owner = boss ? accountSubject(boss) : person ?? key, by = regs.settings.get(topic)?.by
+  const owner = beginsFor(state, key, person, 'introduce', target, at), by = regs.settings.get(topic)?.by
   // The topic that a domain goes by is for whoever began it
   const free = (by === undefined || by === owner) && !countsVoices(regs, family) && !regs.isClaimed(topic, domain) && (bound === undefined || (bound.config as { readonly introduce?: unknown } | null | undefined)?.introduce === true)
   return {
     holds: can(state, key, 'introduce', target, at), free, binds: can(state, key, 'bind', target, at),
-    owner, trusted: member && !boss && withheldFrom(regs, key) === null, key,
+    // (not by what works for somebody, whose person looks at it first)
+    owner, trusted: member && !worksForSomebody(regs, principalOf(principalHex)) && withheldFrom(regs, key) === null, key,
   }
 }
 
@@ -226,19 +225,19 @@ export type GuestEntry = Pick<LogEntry, 'by' | 'head' | 'notes' | 'family'>
 export function visitorOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: GuestEntry, timeMs: number): { readonly account: string | null; readonly state: AuthorityState } | undefined {
   // What its family may take over is its members' to write
   if (entry.family !== null || bytesToHex(entry.head.log) !== genesis.logId || isJoined(regs, entry.by)) return undefined
-  const account = signedInAs(trusting(genesis, regs), entry, timeMs)
-  return { account, state: visitorState(regs, authorityStateOf(genesis, regs), deviceSubjectOf(entry.by), account, timeMs) }
+  const joined = authorityStateOf(genesis, regs), account = signedInAs(joined, entry, timeMs)
+  return { account, state: visitorState(regs, joined, deviceSubjectOf(entry.by), account, timeMs) }
 }
 
 /**
  * How a key that has not joined may write `topic` at authority time `timeMs` (a joined device gets
- * `undefined`: it writes as itself), judged from the grants: by its key, the account its credential
+ * `undefined`: it writes as itself), judged from the powers: by its key, the account its credential
  * signs it in as (`@signed-in`), or `@anyone`. Where its join would wait for approval, it is a
  * guest and no more (`visitorState`).
  * - Where the page is open to it (one of those holds `write` on the page itself: an open page), its
- *   write joins the page (`joins`): it writes as a member under what its role gives it there, with no
+ *   write joins the page (`joins`): it writes as a member under what it is given there, with no
  *   guest budget.
- * - Where only `write` on the topic is granted (guest writes), it writes as a guest.
+ * - Where only `write` on the topic is given (guest writes), it writes as a guest.
  * Returns `{ account, displayName?, joins? }` (`account: null` without a credential) or `undefined`.
  */
 export function guestStanding(
@@ -272,9 +271,9 @@ export function guestContentStanding(
   timeMs: number,
 ): { readonly account: string | null } | undefined {
   const c = isWritten(credential, rawCredential) ? rawCredential : null
-  const account = guestCredential(trusting(genesis, regs), authorHex, c, timeMs)
+  const joined = authorityStateOf(genesis, regs), account = guestCredential(joined, authorHex, c, timeMs)
   const device = deviceSubjectOf(authorHex)
-  const state = visitorState(regs, authorityStateOf(genesis, regs), device, account, timeMs)
+  const state = visitorState(regs, joined, device, account, timeMs)
   return holdsWithin(state, device, 'write', timeMs) ? { account } : undefined
 }
 
@@ -287,11 +286,6 @@ export function inviteRedeemMessage(body: { readonly logId: string; readonly inv
   out.set(INVITE_REDEEM_DOMAIN, 0)
   out.set(encoded, INVITE_REDEEM_DOMAIN.length)
   return out
-}
-
-/** An invite's id: the sha256 of its public key. */
-export function inviteIdOf(invitePublicKeyHex: string): string {
-  return bytesToHex(sha256Sync(hexToBytes(invitePublicKeyHex)))
 }
 
 /** The holder of an invite's secret seed signs a device into the log. */
@@ -312,6 +306,7 @@ export function verifyJoinAttestation(issuerHex: string, body: JoinAttestationBo
     return false
   }
 }
+
 /**
  * Whether `signerHex` may decide derivations at authority time `timeMs`: it holds `decide` on the
  * page (as a member, or with the credential its entry carries when it has not joined, `visitorState`).
@@ -329,7 +324,7 @@ export function canDecideDerivation(
   let account: string | null = null
   if (opts?.entry !== undefined) {
     if (opts.entry.by !== key || opts.entry.family !== null || bytesToHex(opts.entry.head.log) !== genesis.logId) return false
-    if (!regs.accounts.has(key)) account = guestCredential(trusting(genesis, regs), key, credentialOf(opts.entry), timeMs)
+    if (!regs.accounts.has(key)) account = guestCredential(state, key, credentialOf(opts.entry), timeMs)
   }
   if (!isJoined(regs, key)) state = visitorState(regs, state, device, account, timeMs)
   else if (account !== null) {
@@ -340,19 +335,28 @@ export function canDecideDerivation(
   return can(state, device, 'decide', PAGE, timeMs)
 }
 
-/** What whoever holds a job's new key sends the person who answers for it (`LogApplicationSession.acceptJob`): the key, and its word for them and this job. */
-export function offerForJob(key: { readonly publicKeyHex: string; readonly signingSeed: Uint8Array }, logId: string, job: string, person: string): { readonly keyHex: string; readonly signatureHex: string } {
-  return { keyHex: key.publicKeyHex, signatureHex: bytesToHex(signMLDSA65Sync(key.signingSeed, acceptMessage(logId, job, person, key.publicKeyHex))) }
+/** What whoever holds an agent's new key sends the person who answers for it, for `rekey`: the key, and its word for them and this agent. */
+export function agentKeyOf(key: { readonly publicKeyHex: string; readonly signingSeed: Uint8Array }, logId: string, agent: string, person: string): AgentKey {
+  return { keyHex: key.publicKeyHex as KeyHex, signatureHex: bytesToHex(signMLDSA65Sync(key.signingSeed, acceptMessage(logId, agent, person, key.publicKeyHex))) }
 }
 
-/** What a job's new key signs, to show that somebody holds it: the job, who answers for it, that key, and the log. */
-export function acceptMessage(logId: string, job: string, person: string, keyHex: string): Uint8Array {
-  return concatBytes(utf8('chronolog/accept/v1'), encodeKernelCbor([logId, job, person, KEY_SCHEME, hexToBytes(keyHex)]))
+/** What an agent's new key signs, to show that somebody holds it: the agent's account, that of who answers for it, that key, and the log. */
+export function acceptMessage(logId: string, agent: string, person: string, keyHex: string): Uint8Array {
+  return concatBytes(utf8('chronolog/accept/v1'), encodeKernelCbor([logId, agent, person, KEY_SCHEME, hexToBytes(keyHex)]))
+}
+/** Whether an agent's new key signed that it is to be that, with this person to answer for it. */
+export function acceptedBy(logId: string, agent: string, person: string, { keyHex, signatureHex }: AgentKey): boolean {
+  try {
+    return verifyMLDSA65Sync(hexToBytes(keyHex), acceptMessage(logId, agent, person, keyHex), hexToBytes(signatureHex))
+  } catch (error) {
+    throwHostFault(error)
+    return false
+  }
 }
 
 /**
  * Whether the page is open to key `principalHex` that has not joined, signed in as `account` (`null`:
- * anonymous): a grant gives it `write` on the page itself and no join waits for approval, so its
+ * anonymous): a power gives it `write` on the page itself and no join waits for approval, so its
  * first write joins the page.
  */
 export function pageOpensTo(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string, account: string | null, at: number = regs.timeMs): boolean {

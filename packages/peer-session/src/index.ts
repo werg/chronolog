@@ -260,45 +260,46 @@ export type {
 } from './effect-delivery.js'
 export type { Stated } from './authority-acting.js'
 export {
-  admitAs, admitKeyringAs, approverKey, authorityPrincipals, capable, confirmersOf, endsOf, entersNamed, epochReaderExpired, groupAdmits, guestLimitsOf,
+  AGENT_ACCOUNT, approverKey, authorityPrincipals, capable, confirmersOf, endsOf, entersNamed, epochReaderExpired, groupAdmits, guestLimitsOf,
   historyRetentionOf, isAgentAccount, isHostedAccount, isJoined, isMember, keyringKind, mayAgree, mayRestore, membersOf, opensWrites, orderingKeys,
   ordersDomain, pageRoleOf, rulesOf, seatDevices, signsAs, stopsVoting, validatesFor, voterName, votersFrom, waitsToEnter, type Confirmers,
 } from './authority-asked.js'
 export {
-  acceptMessage, canDecideDerivation, credentialNote, credentialOf, guestContentStanding, guestMaySignal, guestNameNote, guestStanding, introducing,
-  inviteIdOf, isBannedSigner, joinAttestationMessage, laterSignedInGuest, offerForJob, pageOpensTo, signedInAs, signedInGuestMaySignal, signedInGuestOf,
-  signInviteRedeem, signJoinAttestation, trusting, visitorOf, type GuestEntry, type SignedInGuest,
+  acceptedBy, acceptMessage, agentKeyOf, canDecideDerivation, credentialNote, credentialOf, guestContentStanding, guestMaySignal, guestNameNote, guestStanding, introducing,
+  isBannedSigner, joinAttestationMessage, laterSignedInGuest, pageOpensTo, signedInAs, signedInGuestMaySignal, signedInGuestOf,
+  signInviteRedeem, signJoinAttestation, visitorOf, vouches, type GuestEntry, type SignedInGuest,
 } from './authority-credentials.js'
+export { inviteToken, lettingIn, readInviteToken, type Gift } from './authority-lets-in.js'
 export {
   applyAuthorityEntry, assertionOf, createAuthorityEntry, holdsOrder, isReadRefused, mayRemove, needsMore, replayAuthority, said, setsMore, setsOrder,
   signHostRequest, turnsPage, verifyHostRequestSignature, type AuthoredEntry, type FoldsOnto, type HostRequestAction, type SignedHostRequest,
 } from './authority-fold.js'
 export { beginsUnder, builtinRefusal, interpreterRefusal, registryAt } from './authority-names.js'
 export {
-  ASKED_ANEW_MS, AuthorityRegisters, cameInThrough, displayNameKey, domainFactKey, domainFinalityAt, domainPrivacyAt, domainSourceKey, domainUsesAt,
-  earlierBindings, epochsByNumber, factsNamedIn, genesisRoles, genesisRulesProblem, grantKey, groupMemberKey, inviteAccountDigest, lawCommitsAt,
+  admissionKey, admissionOf, ASKED_ANEW_MS, AuthorityRegisters, cameInThrough, displayNameKey, domainFactKey, domainFinalityAt, domainPrivacyAt, domainSourceKey, domainUsesAt,
+  earlierBindings, epochsByNumber, factsNamedIn, founderPower, genesisPowersProblem, genesisRulesProblem, givesWord, groupMemberKey, inviteAccountDigest, lawCommitsAt,
   lawPolicyAt, lawShownAt, MAX_BALLOTS, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSAL_TTL_MS, MAX_PROPOSALS, MAX_PROPOSALS_BELOW,
   MAX_PROPOSALS_PER_ACCOUNT, MAX_RECOVERY_REQUESTS, memberIndex, oldestFirst, PROPOSAL_TTL_MS, proposalIdOf, RECOVERY_REQUEST_TTL_MS,
-  recoveryShareCount, sealsAt, shownAt, withheldFrom, type AuthorityApplyResult, type AuthorityRegistersRecord, type AuthorityRejected,
-  type AuthorityRejection, type BindRegister, type CapabilityRegister, type FinalitySegment, type GrantRegister, type GroupEpochRegister,
-  type GroupMemberRegister, type InviteRegister, type JoinRequest, type KeyringOwner, type LogGuardiansRegister, type PrivacySegment,
+  recoveryShareCount, sealsAt, shownAt, withheldFrom, type AdmissionRegister, type AgentRegister, type AuthorityApplyResult, type AuthorityRegistersRecord, type AuthorityRejected,
+  type AuthorityRejection, type BindRegister, type DeputyRegister, type FinalitySegment, type GroupEpochRegister,
+  type GroupMemberRegister, type InviteRegister, type JoinRequest, type KeyRegister, type KeyringOwner, type LogGuardiansRegister, type PrivacySegment,
   type ProposalBallot, type ProposalRegister, type RecoveryExchange, type RecoveryRequestRegister, type ReleaseRegister, type RemovedKey,
   type RemovedKeyring, type ReturnRegister, type RulesOrder, type SegmentMade, type SettingsOfTopic, type StopRegister, type Takeover, type UsesSegment,
-  type WorksFor,
+  type WordsRegister,
 } from './authority-registers.js'
 export { authorityStateOf, type AuthorityState } from './authority-rights.js'
 export {
-  DEFAULT_HISTORY_RETENTION, type AuthorityAssertion, type AuthorityGenesis, type BranchPolicy, type GenesisGrant, type HistoryRetention,
-  type JoinAttestation, type JoinAttestationBody, type KeyLimit, type LogGuardian, type LogGuardiansConfig, type ReleaseFile, type SealedRecoveryShare,
+  DEFAULT_HISTORY_RETENTION, type AdmittedAs, type AgentKey, type AgentSignIn, type AuthorityAssertion, type AuthorityGenesis, type HistoryRetention,
+  type JoinAttestation, type JoinAttestationBody, type LogGuardian, type LogGuardiansConfig, type ReleaseFile, type Removed, type SealedRecoveryShare,
   type SignersRule, type WithdrawnRequest, type WithdrawnSealings,
 } from './authority-statements.js'
 export {
   canonicalOrgGroups, DEFAULT_GUEST_LIMITS, deviceSubjectOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, MAX_ATTESTED_GROUPS,
-  MAX_BIND_TOPICS, parseBranchPolicy, parseGuestLimits, parseHistoryRetention, principalOfSubject, validDisplayName, validOrgGroups,
+  MAX_BIND_TOPICS, parseGuestLimits, parseHistoryRetention, principalOfSubject, validDisplayName, validOrgGroups,
 } from './authority-values.js'
 export type { RegistryKind, RegistrySegment } from './program-registry.js'
 export { AUTHORITY_DOMAIN } from '@chronolog/canonical'
-export { can, capsOf, holdersOf, holdsWithin, lacksOf, withinUntil } from './authority-rights.js'
+export { can, capsOf, holdersOf, holdsWithin, lacksOf, viaOf, withinUntil } from './authority-rights.js'
 export { bindingProgramHash, programBytes, releaseBytes, releaseDigest } from './named-bytes.js'
 export * from './program-registry.js'
 export * from './negentropy-index.js'
@@ -317,7 +318,7 @@ export { sequencerPolicy, bftPolicy, crashQuorumPolicy, isSequencePolicy, sequen
 export { AuthorityRoots, authorityRoot, programsRoot } from './authority-roots.js'
 export { idOfKey, keysBeside, type KeyOf, type WholeKey, wholeKeys } from './log-keys.js'
 export type { TakeOptions, WholeEntry } from './entry-log.js'
-export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
+export type { AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
 export { checkNamedRight } from './check-named-right.js'
 export { signRight, type NamedRight } from './shown-rights.js'
 export { applySigners, genesisSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'

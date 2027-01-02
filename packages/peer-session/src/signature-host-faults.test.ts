@@ -98,7 +98,7 @@ describe('the authority view', () => {
       const guest = createLogIdentity(), body = { accountId: `account-${n}`, issuedAtMs: t, expiresAtMs: t + 60_000 }
       return createAuthorityEntry({
         logId: genesis.logId, author: guest, authorTimeMs: t + n,
-        assertions: [{ relation: 'join', issuerHex: issuer.publicKeyHex, ...body, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: genesis.logId, deviceHex: guest.publicKeyHex, ...body }) }],
+        assertions: [{ relation: 'join', attestation: { issuerHex: issuer.publicKeyHex, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: genesis.logId, deviceHex: guest.publicKeyHex, ...body }), ...body } }],
       }).said
     }
     const joins = [join(1), join(2), join(3)]

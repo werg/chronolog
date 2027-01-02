@@ -32,10 +32,9 @@ import {
 } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, bytesToHex, principalOf, hexToBytes, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
-import type { AuthorityRegisters, FinalitySegment } from './authority-registers.js'
+import type { AuthorityRegisters, FinalitySegment, SettingsOfTopic } from './authority-registers.js'
 import { keepsSetting } from './authority-acts.js'
-import { workerOf } from './authority-members.js'
-import type { LogSettings, TopicSettings, VerifierBinding } from './log-session-types.js'
+import type { LogSettings, VerifierBinding } from './log-session-types.js'
 import { domainsOf, finalityFrom, hasOrder, LogDomains, sameFinality, settlesTopics, verifierBindingProblem, whoOrders, withSegment } from './domain-records.js'
 import { settlementOf } from './log-anchors.js'
 import { liarsAmong } from './member-draw.js'
@@ -99,12 +98,12 @@ function equals(rules: string, keys: readonly string[], quorum: SignerList['sett
   return list
 }
 
-/** Who closes the times of one finality at the log's start, or null: nobody does, or whoever orders. Its owner is the creator. */
+/** Who closes the times of one finality at the log's start, or null: nobody does, or whoever orders. Nobody but the creator has the words yet by which others sign without being named. */
 function firstClosers(finality: VerifierBinding, creator: string): SignerList | null {
   const policy = settlementOf(finality)
   if (policy === null) return null
   const signers = Object.fromEntries([
-    ...(policy.roles.includes('owner') ? [[creator, policy.roleWeight] as const] : []),
+    ...(policy.holders.length > 0 ? [[creator, policy.weight] as const] : []),
     ...policy.keys.map(key => [key, policy.weights.get(key)!] as const),
   ].map(([key, weight]) => [key, { weight, until: NO_END, since: 0 }]))
   const list = signerList(finality.verifier, { ...USUAL_LIST, quorum: policy.quorum, liars: policy.oneLiarIn !== null ? liarsAmong(policy.oneLiarIn, policy.keys.length) : policy.equivocators ?? 0 }, signers)
@@ -144,10 +143,12 @@ export const startHash = (genesis: FirstOfLog): string => { const { now, lists }
 export function applySigners(log: string, regs: AuthorityRegisters, id: string, author: string, a: SignersAssertion, at: number, vouched: Vouched | null = null, older?: ReadonlySet<string>, confirms?: boolean): SignersOutcome | SignersRefusal {
   const state: SignersState = { signers: regs.signers, lists: regs.signerLists, steps: regs.signerSteps, asks: regs.signersAsks, before: regs.signersBefore }
   const orders = orderingIds(regs)
+  // An agent's key may be named like any other. But who answers for the agent has it in reach, so beside one of theirs it is theirs again, and while the agent rests it is nobody's
+  const personBehind = (id: PrincipalId): string | null | undefined => { const account = regs.accounts.get(id), agent = account === undefined ? undefined : regs.agents.get(account); return agent === undefined ? account : agent.person }
   const kindOf: KeyKind = (key, beside = []) => {
-    const id = principalOf(key), account = regs.accounts.get(id)
-    return orders.has(id) ? 'orders' : !regs.devices.has(id) || regs.revoked.has(id) ? null : regs.keyringScopes.has(id) ? (regs.keyringOwners.get(id)?.hostHeld === false ? 'keyring' : 'held') : workerOf(regs, id) !== undefined ? null
-      : account !== undefined && beside.some(other => regs.accounts.get(principalOf(other)) === account) ? 'again' : 'device'
+    const id = principalOf(key), person = personBehind(id)
+    return orders.has(id) ? 'orders' : !regs.devices.has(id) || regs.revoked.has(id) ? null : regs.keyringScopes.has(id) ? (regs.keyringOwners.get(id)?.hostHeld === false ? 'keyring' : 'held') : regs.deputies.has(id) || person === null ? null
+      : person !== undefined && beside.some(other => personBehind(principalOf(other)) === person) ? 'again' : 'device'
   }
   const out = a.relation === 'signers_ask'
     ? askSigners(log, state, id, author, a.changes, a.step, at, kindOf, vouched, older)
@@ -193,12 +194,12 @@ export function orderProblem(regs: AuthorityRegisters, { now, ever }: Ordering, 
  * each batch, so a step that keeps them counts too.
  */
 export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<string, string>>, step: StepName, nowMs: number): {
-  readonly settings: ReadonlyMap<string, TopicSettings>
+  readonly settings: ReadonlyMap<string, SettingsOfTopic>
   readonly finality: ReadonlyMap<string, readonly FinalitySegment[]>
   readonly changed: readonly string[]
 } | SignersRefusal {
   const refuse = (reason: string): SignersRefusal => ({ code: 'SIGNERS_INVALID', reason })
-  const finality = new Map<string, readonly FinalitySegment[]>(), settings = new Map<string, TopicSettings>(regs.settings), changed: string[] = []
+  const finality = new Map<string, readonly FinalitySegment[]>(), settings = new Map<string, SettingsOfTopic>(regs.settings), changed: string[] = []
   const ordering = orderingNow(regs)
   for (const [topic, hex] of Object.entries(orders)) {
     const own = regs.settings.get(topic)

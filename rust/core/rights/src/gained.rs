@@ -3,24 +3,27 @@
 //! A change is judged by its effect and not by its kind. Three steps lead from the rights before it to those after, and each is looked at alone:
 //!
 //! 1. *Rules* that are gone or new, under the old rows. Whoever ends one meets it, and has what it kept from others.
-//! 2. *Rows* that are gone or new, under the new rules. For each set, person or key with another row: what it has now by all that leads from it, and had not.
-//!    That is enough for everybody: somebody who got a right got it along a chain of sets, and the first of them whose row changed got it too.
+//! 2. *Rows* that are gone or new, under the new rules. For each set, person or key with another row or another power: what it has now by all that leads from it,
+//!    and had not. That is enough for everybody: somebody who got a right got it along a chain of sets, and the first of them whose row changed got it too.
+//!    What is lent gives nobody anything that its lender hasn't, so it is enough that they may lend it (`lend`).
 //! 3. *Voices*: who counts where several have to agree, or may stop it. To let somebody in among them or to take somebody out is a change of the rule, and takes what it asks.
 //!
 //! A keyring that takes the place of one of the same person, and is no more than it, gives nothing and is no new voice (`heirs`).
 //!
 //! The author is always judged by the rows and rules from before the change, so nothing that it does helps it along. A right that a rule holds back from
 //! its author until others agree is none that they can give: then the answer names that rule (`Verdict::asks`). Who has agreed is counted elsewhere. The
-//! change says which rules are met by it, and each of them gives what it is about, at its place and below, and nothing anywhere else.
+//! change says which rules are met by it, and each of them gives what it is about, at its place and below, and nothing anywhere else. By which powers the author may
+//! make it is said too (`Verdict::used`).
 //!
 //! What a change costs doesn't grow with the number of places that govern themselves: what is given high up is judged there (`covers`), and whose voice
 //! counts where is found by the index (`heard`). `walked` looks at all places instead, for the tests to compare.
-use crate::index::{self, empty, go_through, on_the_way, signs_in, untaken, IN};
-use crate::may::{named, reads, Asking, Counting, Given, Has, Question, Reach, Seat};
+use crate::index::{self, empty, go_through, held_at, is_held, on_the_way, signs_in, untaken, IN};
+use crate::lines::{Chain, Sought};
+use crate::may::{in_at, latest, named, reads, Asking, Counting, Found, Given, Has, Question, Reach, Seat, Use};
 use crate::rows::*;
 use crate::state::{Edits, Side, State};
 use crate::voters::{uses, voice, Seen};
-use alloc::{collections::BTreeSet, vec, vec::Vec};
+use alloc::{collections::BTreeSet, rc::Rc, vec, vec::Vec};
 use chronolog_grants as grants;
 use core::cell::RefCell;
 
@@ -33,10 +36,15 @@ pub enum Fact {
     Asked { key: [u8; 32], person: [u8; 32] },
     /// They showed what brings them into this set: an invitation's secret, or a seat in another log.
     Shown { who: Who, set: u32 },
+    /// This person was asked to answer for this agent, and now says yes. The rows don't say who was asked.
+    Answers { agent: [u8; 32], person: [u8; 32] },
 }
 
+#[derive(Clone)]
 pub struct Change {
     pub author: [u8; 32],
+    /// The powers that the author goes by, and no others. None: by any.
+    pub by: Vec<Id>,
     pub at: i64,
     /// Keys that signed along. Which rules their signatures meet is said in `met`.
     pub along: Vec<[u8; 32]>,
@@ -63,8 +71,6 @@ pub enum Why {
     Rule,
     /// Somebody would count where people have to agree, or not count any more.
     Voice,
-    /// A part of a limit was given that the author didn't give up.
-    Limit,
     /// This is its person's, or the founder's, to do.
     Theirs,
     /// Somebody would come in whom a rule holds back.
@@ -75,6 +81,12 @@ pub enum Why {
     Few,
     /// A rule without `above` is for whoever governs above to write.
     Above,
+    /// The author has it as a loan, or as what may not be passed on, and that is no way to give it.
+    Lent,
+    /// By a tied loan something would stay.
+    Tied,
+    /// The author has it under laws that the gift leaves out.
+    Laws,
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Refusal {
@@ -90,6 +102,8 @@ pub struct Refusal {
 pub struct Verdict {
     pub refused: Option<Refusal>,
     pub asks: Vec<Id>,
+    /// The powers by which the author may make it, of each the whole line, ascending. None for what is somebody's own to do.
+    pub used: Vec<Id>,
 }
 
 struct Judge<'a> {
@@ -104,12 +118,13 @@ struct Judge<'a> {
     lifted: RefCell<Vec<Id>>,
     /// Look at all places, as the tests do to compare.
     everywhere: bool,
-    /// Limits given out of the author's own, to be weighed against what they gave up.
-    shares: Vec<Power>,
+    used: RefCell<BTreeSet<Id>>,
     /// Keyrings that stand in the place of one which goes by this change, each with how that one came in.
     heirs: Vec<Heir>,
 }
 
+/// Where somebody was let in, each with the loan that it hangs on.
+type Places = Vec<(Vec<u8>, Id)>;
 /// A keyring that stands in another one's place, with how that one came in.
 type Heir = (Who, Option<([u8; 32], i64)>);
 
@@ -122,27 +137,65 @@ pub fn walked(state: &dyn State, c: &Change) -> Verdict {
     judged(state, c, true)
 }
 fn judged(state: &dyn State, c: &Change, everywhere: bool) -> Verdict {
-    let (before, after) = (Side::new(state, None), Side::new(state, Some(&c.edits)));
-    let me = before.reach(&Who::Key(c.author));
-    let mut j = Judge { c, before, after, me, met: RefCell::new(c.met.clone()), asks: RefCell::default(), lifted: RefCell::default(), everywhere, shares: Vec::new(), heirs: Vec::new() };
-    match j.judge(state) {
-        Err(refused) => Verdict { refused: Some(refused), asks: Vec::new() },
-        Ok(()) => Verdict { refused: None, asks: j.asks.into_inner().into_iter().map(|s| s.id).collect() },
+    // (with what follows from the new rows, or nobody would find them)
+    let mut all = index::follow(state, &c.edits).0;
+    all.extend(c.edits.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let under = |met: Vec<Id>| -> Result<(BTreeSet<Seat>, BTreeSet<Id>), Refusal> {
+        let (before, after) = (Side::new(state, None), Side::new(state, Some(&all)));
+        let me = Reach::clone(&before.reach(&Who::Key(c.author))).limited(&c.by);
+        let mut j = Judge { c, before, after, me, met: RefCell::new(met), asks: RefCell::default(), lifted: RefCell::default(), everywhere, used: RefCell::default(), heirs: Vec::new() };
+        j.judge().map(|()| (j.asks.take(), j.used.take()))
+    };
+    let met = |asks: &BTreeSet<Seat>| -> Vec<Id> { c.met.iter().copied().chain(asks.iter().map(|s| s.id)).collect() };
+    let worked_out = || -> Result<(BTreeSet<Seat>, BTreeSet<Id>), Refusal> {
+        let (mut asks, mut used) = under(c.met.clone())?;
+        // What one row asks for is met for the next, and the rows of sets stand in the order of numbers that each device gives by itself. So whatever hangs on that order goes: first
+        // the rules that the others make needless, those from above first (as `find` prefers the nearest), and then the powers that one row used before another one asked
+        if asks.len() > 1 {
+            let mut order: Vec<Seat> = asks.iter().cloned().collect();
+            order.sort_by(|a, b| (Some(&a.place) == c.from.as_ref(), a.depth, b.id).cmp(&(Some(&b.place) == c.from.as_ref(), b.depth, a.id)));
+            for seat in order {
+                let mut others = asks.clone();
+                others.remove(&seat);
+                if under(met(&others)).is_ok_and(|(more, _)| more.is_empty()) {
+                    asks = others
+                }
+            }
+        }
+        if !asks.is_empty() {
+            used = under(met(&asks))?.1
+        }
+        Ok((asks, used))
+    };
+    match worked_out() {
+        Err(refused) => Verdict { refused: Some(refused), asks: Vec::new(), used: Vec::new() },
+        Ok((asks, used)) => Verdict { refused: None, asks: asks.into_iter().map(|s| s.id).collect(), used: used.into_iter().collect() },
     }
 }
 
-/// Whether a keyring with the row `new` is the same person's and no more than one with the row `old`: nothing given that the old one hadn't,
-/// or for longer, in no set that it wasn't in (also not one of another scope), held back at least as much, and standing no higher.
-fn like(new: &Row, old: &Row) -> bool {
-    let mut may = old.may.clone();
-    new.whose == old.whose
-        // Whatever holds the old one back holds the new one back
-        && old.flags & !new.flags == 0
-        && new.flags & !old.flags & !(KEPT | UNCONFIRMED) == 0
-        // What goes with a keyring of theirs goes on doing so
-        && (old.came.is_none() || new.came == old.came)
-        && new.sets.iter().all(|s| old.sets.iter().any(|o| o.0 == s.0 && o.1 >= s.1))
-        && new.may.iter().all(|p| may.iter().position(|o| o.same_but_end(p) && o.until >= p.until).map(|i| may.swap_remove(i)).is_some())
+/// Somebody's or a set's own powers alone.
+fn alone(has: impl IntoIterator<Item = Has>) -> Reach {
+    Reach { has: has.into_iter().collect(), ..Reach::default() }
+}
+/// Whether the first power counts as the same under another name, as far as its words and its end go: nothing else makes it less than the second.
+fn stands_for(o: &Has, p: &Has) -> bool {
+    o.power.loan == p.power.loan && o.power.lends >= p.power.lends && o.power.laws.iter().all(|l| p.power.laws.contains(l))
+}
+/// For what the same power would be given or lent once more.
+fn use_of(p: &Power) -> Use<'_> {
+    if p.given() { Use::Give(&p.laws) } else { Use::Lend(None) }
+}
+/// The words that a power gives and that one of these rules is about. Of all that it has of apps by `*` those that a rule names are told too.
+fn held_back(rules: &[Rule], w: Word, p: &Power) -> Vec<Word> {
+    let mut all: Vec<Word> = rules.iter().any(|r| r.about(w)).then_some(w).into_iter().collect();
+    if w == EVERY {
+        for r in rules.iter().filter(|r| r.to == 0) {
+            if let Apps::These(some) = &r.apps {
+                all.extend(some.iter().filter(|x| p.gives(**x) && !p.names(**x)))
+            }
+        }
+    }
+    all
 }
 
 fn changed_in(old: &Row, new: &Row) -> u16 {
@@ -153,16 +206,10 @@ fn no<T>(why: Why, who: Option<&Who>, word: Word, place: &[u8]) -> Result<T, Ref
 }
 
 impl Judge<'_> {
-    fn judge(&mut self, state: &dyn State) -> Result<(), Refusal> {
+    fn judge(&mut self) -> Result<(), Refusal> {
         let c = self.c;
-        let (mut who, mut places) = (Vec::new(), Vec::new());
-        for key in c.edits.keys() {
-            if let Some(w) = Who::read(key) {
-                who.push(w)
-            } else if key[0] == CONDITION {
-                places.push(&key[1..])
-            }
-        }
+        let mut who = index::touched(&c.edits, &self.before, &self.after);
+        let places: Vec<&[u8]> = c.edits.keys().filter(|k| k[0] == CONDITION).map(|k| &k[1..]).collect();
         self.heirs = self.heirs(&who);
         for name in c.edits.keys().filter(|k| k[0] == TOPIC) {
             self.topic(&name[1..])?
@@ -173,11 +220,11 @@ impl Judge<'_> {
         for w in &who {
             self.row(w)?
         }
-        self.split()?;
+        let all = who.clone();
         who.retain(|w| !self.heirs.iter().any(|h| h.0 == *w));
         self.voices(&who)?;
         self.receivers(&who, &places)?;
-        match index::shuts_out(state, &c.edits, c.at) {
+        match index::shuts_out(&self.before, &self.after, &all, c.at) {
             Some((why, place)) => no(why, None, GOVERN, &place),
             None => Ok(()),
         }
@@ -191,59 +238,112 @@ impl Judge<'_> {
         self.met.borrow_mut().push(seat.id);
         self.asks.borrow_mut().insert(seat);
     }
-    fn find(&self, q: &Question) -> (i64, BTreeSet<Seat>) {
+    fn find(&self, r: &Reach, q: &Question) -> Found {
         let mut q = q.clone();
         q.but.extend(self.lifted.borrow().iter());
-        self.before.find(&self.me, &q, &Given { met: &self.met.borrow(), from: self.c.from.as_deref(), proposed: self.c.proposed }, self.c.at)
+        self.before.find(r, &q, &Given { met: &self.met.borrow(), from: self.c.from.as_deref(), proposed: self.c.proposed }, self.c.at)
     }
     /// Whether the author has one of these now, by the rules that are met.
     fn surely(&self, any: &[Question]) -> bool {
-        any.iter().any(|q| self.find(q).0 >= q.least)
+        self.has_now(&self.me, any)
+    }
+    fn has_now(&self, r: &Reach, any: &[Question]) -> bool {
+        let found = any.iter().map(|q| (q.least, self.find(r, q))).find(|(least, f)| f.until >= *least);
+        found.map(|(_, f)| self.used.borrow_mut().extend(f.links)).is_some()
     }
     /// Whether the author has one of these, or would if some rules were met: then they are asked.
     fn has(&self, any: &[Question]) -> bool {
-        if self.surely(any) {
+        self.has_as(&self.me, any)
+    }
+    fn has_as(&self, r: &Reach, any: &[Question]) -> bool {
+        if self.has_now(r, any) {
             return true;
         }
-        let Some(asks) = any.iter().map(|q| self.find(q).1).find(|asks| !asks.is_empty()) else { return false };
-        for seat in asks {
+        let Some(found) = any.iter().map(|q| self.find(r, q)).find(|f| !f.asks.is_empty()) else { return false };
+        self.used.borrow_mut().extend(found.links);
+        for seat in found.asks {
             self.ask(seat)
         }
         true
     }
-    /// What it takes to give a word at a place. An app's words, and what acts are called, are for whoever governs there to give, who need not have them:
-    /// nobody has a new one yet. Who somebody is, and who comes in, is said for the whole log.
-    fn to_give<'q>(&self, w: Word, at: &'q [u8], least: i64) -> Vec<Question<'q>> {
+    /// What it takes to give a word at a place, or to lend it. An app's words, and what acts are called, are for whoever governs there to give, who need not have
+    /// them: nobody has a new one yet. Who somebody is, who keeps the log and who comes in, is said for the whole log. `apps`: what is left out of `EVERY`.
+    fn to_give<'q>(&self, w: Word, at: &'q [u8], least: i64, by: Use<'q>, apps: &'q [Word]) -> Vec<Question<'q>> {
+        let of = |w: Word, at: &'q [u8]| Question { by, apps, ..Question::of(w, at, least) };
         match w {
-            VOUCH => vec![Question::of(w, at, least), Question::of(GOVERN, ROOT, least)],
-            ENTER => vec![Question::of(ADMIT, at, least)],
-            RENEW => vec![Question::of(GOVERN, at, least)],
-            w if w >= FIRST_APP => vec![Question::of(w, at, least), Question::of(GOVERN, at, least)],
-            w => vec![Question::of(w, at, least)],
+            _ if matches!(by, Use::Lend(_)) => vec![of(w, at)],
+            VOUCH | HOST => vec![of(w, at), of(GOVERN, ROOT)],
+            ENTER => vec![of(ADMIT, at)],
+            RENEW => vec![of(GOVERN, at)],
+            w if w >= EVERY => vec![of(w, at), of(GOVERN, at)],
+            w => vec![of(w, at)],
         }
     }
-    fn gives(&self, w: Word, at: &[u8], least: i64) -> bool {
-        self.has(&self.to_give(w, at, least))
+    /// Whether the author may say that a vote has this word from now on, or whoever a rule kept it from. No tied loan is enough.
+    fn lets_have(&self, w: Word, at: &[u8], least: i64) -> bool {
+        self.has(&self.to_give(w, at, least, Use::Decide, &[]))
     }
     /// The same, also (`below`) at a place further down than where it is given: there it is enough to stand as those do who get it, under `rules`. What the
-    /// author has to have is looked at where it is given, and what becomes of a rule down there where that is changed.
-    fn hands(&self, rules: &Side, w: Word, at: &[u8], least: i64, below: bool) -> bool {
+    /// author has to have is looked at where it is given, and what becomes of a rule down there where that is changed. `any`: what is else enough.
+    fn hands(&self, rules: &Side, w: Word, at: &[u8], least: i64, below: bool, any: &[Question]) -> bool {
         let stands = |w: Word| {
             let (asked, met) = (rules.asked(w, at), self.met.borrow());
             let counting = Counting::BelowOr(&met);
             rules.under(&self.me, w, at, &asked, &counting) >= least
                 || asked.rules.iter().any(|(place, r)| r.counts() && met.contains(&r.id) && asked.passes(depth(place), r.about(GOVERN), &counting))
         };
-        (below && (stands(w) || ((w == VOUCH || w >= FIRST_APP) && stands(GOVERN)))) || self.gives(w, at, least)
+        (below && (stands(w) || ((w == VOUCH || w == HOST || w >= EVERY) && stands(GOVERN)))) || self.has(any)
     }
+    /// Why something isn't enough that the author has: they haven't got it at all (`otherwise`), or not in a way that is good for this.
+    fn why_not(&self, otherwise: Why, r: &Reach, q: &Question) -> Why {
+        let had = self.find(r, &Question { by: Use::Act, ..q.clone() });
+        if had.until < q.least && had.asks.is_empty() {
+            return otherwise;
+        }
+        match q.by {
+            Use::Give(_) => {
+                let mut lines: Vec<Chain> = q.words.iter().flat_map(|w| self.before.lines(r, &Sought { but: q.apps, ..Sought::of(*w, q.at) })).collect();
+                lines.retain(|c| c.line.until >= q.least);
+                if lines.iter().any(|c| grants::may_give(c.line)) {
+                    Why::Laws
+                } else if lines.iter().any(|c| c.line.loans == 0 && c.line.left > 0) {
+                    // (they were let in by a tied loan, and have it by being in)
+                    Why::Tied
+                } else {
+                    Why::Lent
+                }
+            }
+            Use::Lend(_) => Why::Lent,
+            Use::Decide => Why::Tied,
+            _ => otherwise,
+        }
+    }
+    fn refused<T>(&self, otherwise: Why, who: Option<&Who>, w: Word, place: &[u8], any: &[Question]) -> Result<T, Refusal> {
+        let why = any.iter().map(|q| self.why_not(otherwise, &self.me, q)).find(|why| *why != otherwise).unwrap_or(otherwise);
+        no(why, who, w, place)
+    }
+    /// Whether the author may do one of these there, by a power on which nothing rests that would go with it.
     fn door(&self, words: &[Word], at: &[u8], who: Option<&Who>) -> Result<(), Refusal> {
-        let any: Vec<Question> = words.iter().map(|w| Question::of(*w, at, self.c.at)).collect();
-        if self.has(&any) { Ok(()) } else { no(Why::Door, who, words[0], at) }
+        self.door_by(Use::Decide, words, at, who)
+    }
+    fn door_by(&self, by: Use, words: &[Word], at: &[u8], who: Option<&Who>) -> Result<(), Refusal> {
+        let any: Vec<Question> = words.iter().map(|w| Question { by, ..Question::of(*w, at, self.c.at) }).collect();
+        if self.has(&any) { Ok(()) } else { self.refused(Why::Door, who, words[0], at, &any) }
+    }
+    /// To take a word from somebody at a place: whoever could give it may, and whoever governs there and passes what is asked for the word.
+    fn to_take<'q>(&self, w: Word, at: &'q [u8], least: i64, p: &'q Power, lent: bool) -> Vec<Question<'q>> {
+        let mut any = if lent { Vec::new() } else { self.to_give(w, at, least, use_of(p), &p.but_apps) };
+        any.push(Question { also: vec![w], ..Question::of(GOVERN, at, self.c.at) });
+        any
+    }
+    /// Whether an app's power `EVERY` or any other word is had, and until when, by somebody else or under other rules.
+    fn until(rules: &Side, r: &Reach, w: Word, at: &[u8], p: &Power, counting: &Counting) -> i64 {
+        latest(&rules.lines(r, &Sought { but: &p.but_apps, ..Sought::of(w, at) }), &rules.asked(w, at), counting)
     }
     /// Whether the author meets a rule, for a change of what it is about or of who counts in it: by its own agreement, which is enough whatever it is about,
     /// or with this word at `at` by another of its ways.
     fn takes(&self, w: Word, at: &[u8], place: &[u8], rule: &Rule) -> bool {
-        let any = [Question { too: Some((place, rule)), ..Question::of(w, at, self.c.at) }];
+        let any = [Question { too: Some((place, rule)), by: Use::Decide, ..Question::of(w, at, self.c.at) }];
         if self.is_met(place, rule) || self.surely(&any) {
             return true;
         }
@@ -270,7 +370,9 @@ impl Judge<'_> {
         }
         let met = self.met.borrow();
         let has = |r: &Reach, w: Word, asked: &Asking, decided: bool, counting: &Counting, least: i64| {
-            r.lent.is_none() && r.has.iter().any(|o| o.power.limit == Limit::None && (decided || o.power.gives(GOVERN)) && rules.by(r, o, w, &p.place, asked, counting) >= least)
+            let mut lines = rules.lines(r, &Sought { but: &p.but_apps, ..Sought::of(w, &p.place) });
+            lines.retain(|c| decided || c.line.governs);
+            latest(&lines, asked, counting) >= least
         };
         let mine = |w: Word| {
             let (asked, counting) = (rules.asked(w, &p.place), Counting::BelowOr(&met));
@@ -278,49 +380,50 @@ impl Judge<'_> {
             has(&self.me, w, &asked, decided, &counting, least)
                 || asked.rules.iter().any(|(at, r)| r.counts() && met.contains(&r.id) && (decided || r.about(GOVERN)) && asked.passes(depth(at), r.about(GOVERN), &counting))
         };
-        mine(w) || ((w == VOUCH || w >= FIRST_APP) && mine(GOVERN)) || shown.iter().any(|s| has(s, w, &rules.asked(w, &p.place), false, &Counting::Below, p.until))
+        mine(w) || ((w == VOUCH || w == HOST || w >= EVERY) && mine(GOVERN)) || shown.iter().any(|s| has(s, w, &rules.asked(w, &p.place), false, &Counting::Below, p.until))
     }
 
-    /// What `is` has and `was` hadn't, or not for as long, under these rules: `(word, place, until, below)` without a limit, and the rows with one. `below`:
-    /// the row was given further up. `least`: how long the author has to have what somebody has until then. `shown`: who has it too.
+    /// What `is` has and `was` hadn't, or not for as long, under these rules: by which power, `(word, place, until, below)`. `below`: it was given further up.
+    /// `least`: how long the author has to have what somebody has until then. `shown`: who has it too.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)] // what changed and what to do with it, for one caller's two sides
     fn more(
         &self, rules: &Side, was: &Reach, is: &Reach, shown: &[Reach], least: &dyn Fn(i64) -> i64,
-        free: &mut dyn FnMut(Word, &[u8], i64, bool) -> Result<(), Refusal>, limited: &mut dyn FnMut(&Has) -> Result<(), Refusal>,
+        each: &mut dyn FnMut(&Has, Word, &[u8], i64, bool) -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        let all = was.lacks & !is.lacks != 0 || was.lent.is_some() != is.lent.is_some() || was.gone != is.gone || is.lent.is_some();
-        let mut new = |w: Word, place: &[u8], below: bool| {
-            let asked = rules.asked(w, place);
-            let until = rules.under(is, w, place, &asked, &Counting::Below);
-            if until >= self.c.at && until > rules.under(was, w, place, &asked, &Counting::Below) { free(w, place, until, below) } else { Ok(()) }
+        let all = was.lacks & !is.lacks != 0 || was.agent != is.agent || was.gone != is.gone;
+        let mut new = |h: &Has, w: Word, place: &[u8], below: bool| {
+            let (asked, s) = (rules.asked(w, place), Sought { but: &h.power.but_apps, ..Sought::of(w, place) });
+            let until = |r: &Reach| latest(&rules.lines(r, &s), &asked, &Counting::Below);
+            let now = until(is);
+            if now >= self.c.at && now > until(was) { each(h, w, place, now, below) } else { Ok(()) }
         };
         let (mut governing, mut others) = (Vec::new(), Vec::new());
         for h in &is.has {
             let p = &h.power;
-            if !all && was.has.iter().any(|o| o.power.same_but_end(p) && o.power.until >= p.until) {
-                continue;
-            }
-            if p.limit != Limit::None {
-                if p.until >= self.c.at && !was.has.iter().any(|o| o.power.same_but_end(p) && o.via == h.via && o.power.until >= p.until) {
-                    limited(h)?
-                }
+            if !all && was.has.iter().any(|o| p.within(&o.power) && o.until >= h.until) {
                 continue;
             }
             for w in p.each() {
-                new(w, &p.place, false)?
+                new(h, w, &p.place, false)?;
+                if w == EVERY {
+                    for x in way(&p.place).iter().flat_map(|q| held_back(&rules.rules(q), EVERY, p)).filter(|x| *x != EVERY) {
+                        new(h, x, &p.place, false)?
+                    }
+                }
             }
-            if p.gives(GOVERN) { governing.push(p) } else { others.push(p) }
+            if p.gives(GOVERN) { governing.push(h) } else { others.push(h) }
         }
         // Without `govern` beside it nothing passes a rule that stands below it
         if !self.everywhere {
             others.clear()
         }
-        for p in governing.into_iter().chain(others) {
+        for h in governing.into_iter().chain(others) {
+            let p = &h.power;
             let mut places: Option<Vec<Vec<u8>>> = None;
-            for w in p.each().filter(|w| !self.covers(rules, shown, *w, p, least(p.until))) {
-                for place in places.get_or_insert_with(|| rules.ruled(&p.place)).iter() {
-                    if *place != p.place && rules.rules(place).iter().any(|r| r.about(w)) {
-                        new(w, place, true)?
+            for w in p.each().filter(|w| !self.covers(rules, shown, *w, p, least(h.until))) {
+                for place in places.get_or_insert_with(|| rules.ruled(&p.place)).iter().filter(|place| **place != p.place) {
+                    for x in held_back(&rules.rules(place), w, p) {
+                        new(h, x, place, true)?
                     }
                 }
             }
@@ -368,35 +471,262 @@ impl Judge<'_> {
         }
         !self.others()
     }
-    /// What a row says now that it didn't, whatever they have besides: what went, what came in place of it, and what is new by its new sets. What stands in
-    /// place of something else is new as far as it is more.
-    fn said(&self, side: &Side, old: &Row, new: &Row) -> (Reach, Reach, Reach) {
-        let (mut went, mut came) = (old.may.clone(), Vec::new());
-        for p in &new.may {
-            // The same row once more is a second one
-            match went.iter().position(|o| o == p) {
+    /// The powers that name somebody no more, and those that do so now. Each goes by its id: one that says the same under another id is another power, on which nothing hangs
+    /// that hung on the first, and which its author made. So that one went and one came, and whoever puts it in the place of the other may do both.
+    fn exchanged(&self, who: &Who) -> (Vec<Has>, Vec<Has>) {
+        let own = |(id, power): (Id, Rc<Power>)| Has { id, until: power.until, via: 0, power, tie: NO_TIE };
+        let (mut gone, mut come) = (self.before.powers_of(who), Vec::new());
+        for (id, p) in self.after.powers_of(who) {
+            match gone.iter().position(|(was, o)| *was == id && (o.same(&p) || self.follows(o, &p))) {
                 Some(i) => {
-                    went.swap_remove(i);
+                    gone.swap_remove(i);
                 }
-                None => came.push(p.clone()),
+                None => come.push((id, p)),
             }
         }
-        let alone = |may: Vec<Power>| Reach { has: may.into_iter().filter(|p| p.limit == Limit::None).map(|power| Has { via: 0, row_until: power.until, power }).collect(), ..Reach::default() };
-        let mut sets = Reach::default();
-        for (set, end) in new.sets.iter().filter(|s| !old.sets.iter().any(|o| o.0 == s.0 && o.1 >= s.1)) {
-            sets.has.extend(side.reach(&Who::Set(*set)).has.into_iter().map(|h| Has { power: Power { until: h.power.until.min(*end), ..h.power }, ..h }))
-        }
-        // (what a set gave once and is over nobody gets by coming into it)
-        sets.has.retain(|h| h.power.until >= self.c.at);
-        (alone(went), alone(came), sets)
+        gone.retain(|(id, o)| !self.after.power(id).is_some_and(|p| self.goes_along(o, &p)));
+        come.retain(|(id, p)| !self.before.power(id).is_some_and(|o| self.goes_along(&o, p)));
+        (gone.into_iter().map(own).collect(), come.into_iter().map(own).collect())
+    }
+    /// Whether a loan only hangs on another power now, which takes the place of the one that is gone. Where nothing does, it names one that isn't there and gives
+    /// nothing: no id is used twice.
+    fn follows(&self, o: &Power, p: &Power) -> bool {
+        let (Some(a), Some(b)) = (&o.loan, &p.loan) else { return false };
+        let (LentFrom::Row(was), LentFrom::Row(is)) = (a.from, b.from) else { return false };
+        let same = o.same(&Power { loan: Some(Loan { from: a.from, ..b.clone() }), ..p.clone() });
+        same && self.before.power(&was).is_some() && self.after.power(&was).is_none() && self.before.power(&is).is_none()
+    }
+    /// Whether a power goes along with a key that is known now to be this person's.
+    fn goes_along(&self, o: &Power, p: &Power) -> bool {
+        let (Who::Key(k), Who::Person(n)) = (&o.who, &p.who) else { return false };
+        o.same(p) && self.c.facts.iter().any(|f| matches!(f, Fact::Vouched { key, person } | Fact::Asked { key, person } if key == k && person == n))
+    }
+
+    /// Whether it is shown of somebody that they are in this set until then, or not any more: by what they showed, or since a key that was in it, and was nobody's, is theirs now.
+    fn shows(&self, who: &Who, (set, until): (u32, i64)) -> bool {
+        self.c.facts.iter().any(|f| match f {
+            Fact::Shown { who: w, set: s } => w == who && *s == set,
+            Fact::Vouched { key, person } if *who == Who::Person(*person) => {
+                let key = self.before.row(&Who::Key(*key));
+                key.flags & ACTS == 0 && key.sets.iter().any(|s| s.0 == set && s.1 >= until)
+            }
+            _ => false,
+        })
+    }
+    /// Of the powers that somebody has now, those that were given and that come neither from an invitation of theirs nor from a key that is theirs now and has them no more: each
+    /// that is there lets them have one.
+    fn given_besides(&self, who: &Who, come: &[Has]) -> Vec<Has> {
+        let taken = self.c.facts.iter().filter_map(|f| match f {
+            Fact::Shown { who: w, set } if w == who && self.before.row(&Who::Set(*set)).flags & INVITATION != 0 => Some(self.before.powers_of(&Who::Set(*set))),
+            _ => None,
+        });
+        let moved = self.c.facts.iter().filter_map(|f| match f {
+            Fact::Vouched { key, person } if *who == Who::Person(*person) => Some(self.before.powers_of(&Who::Key(*key)).into_iter().filter(|(id, _)| self.after.power(id).is_none()).collect::<Vec<_>>()),
+            _ => None,
+        });
+        let mut left: Vec<Rc<Power>> = taken.flatten().chain(moved.flatten()).map(|(_, p)| p).collect();
+        let brought = |h: &Has, left: &mut Vec<Rc<Power>>| {
+            let fits = |o: &Rc<Power>| h.power.within(o) && o.until >= h.until;
+            left.iter().position(|o| h.power.same(o)).or_else(|| left.iter().position(fits)).map(|i| left.swap_remove(i)).is_some()
+        };
+        come.iter().filter(|h| h.power.given() && !brought(h, &mut left)).cloned().collect()
+    }
+    /// Whether nothing changes about somebody but what is shown of them. Then nobody is asked who they are; whatever else the same entry says of them is judged as if nothing
+    /// were shown. `key`: what is shown is whose this key is, and what it had goes to them.
+    fn is_shown_alone(&self, who: &Who, key: bool) -> bool {
+        let (old, new) = (self.before.row(who), self.after.row(who));
+        let (gone, come) = self.exchanged(who);
+        let moved = |a: &Row, b: &Row| a.sets.iter().filter(|s| !b.sets.contains(s)).all(|s| self.shows(who, *s));
+        new.flags & GONE == 0
+            && (old.flags ^ new.flags) & BANNED == 0
+            && moved(&new, &old)
+            && (key || (moved(&old, &new) && gone.iter().all(|h| !h.power.given() || h.power.ends)))
+            && self.given_besides(who, &come).is_empty()
     }
 
     fn is_mine(&self, person: Option<[u8; 32]>) -> bool {
-        person.is_some() && person.map(Who::Person) == self.me.person && self.me.lent.is_none() && !self.me.gone
+        person.is_some() && person.map(Who::Person) == self.me.person && !self.me.gone
+    }
+    fn is_confirmed(&self) -> bool {
+        self.me.flags & UNCONFIRMED == 0
+    }
+    /// Whether the author speaks for their person about the agents that these answer for. Where a sign-in is enough to come in it is enough for that too:
+    /// an agent that they make or give a key has no more by it than such a device (`row`).
+    fn is_believed(&self) -> bool {
+        self.is_confirmed() || signs_in(&self.before)
+    }
+    /// Who the author lends as: their person, or the key itself where nobody confirmed yet that it is theirs, or it is a keyring of theirs.
+    fn as_lender(&self) -> Who {
+        match &self.me.person {
+            Some(person) if self.is_confirmed() => person.clone(),
+            _ => Who::Key(self.c.author),
+        }
+    }
+    /// Whether a sign-in begins this agent, whose key signed along: as somebody's who signs in by this very change (`true`), or who asked before and is let in now.
+    fn is_signed_for(&self, agent: &Who) -> Option<bool> {
+        let Who::Person(id) = agent else { return None };
+        let boss = self.after.row(agent).whose.filter(|_| self.is_new_agent(agent))?;
+        let its = |key: &[u8; 32]| self.after.row(&Who::Key(*key)).whose == Some(*id);
+        self.c.facts.iter().find_map(|f| match f {
+            Fact::Vouched { key, person } if *person == boss && *key == self.c.author && its(key) => Some(true),
+            Fact::Asked { key, person } if *person == boss && its(key) => Some(false),
+            _ => None,
+        })
+    }
+    /// Whether nobody knew of this agent before.
+    fn is_new_agent(&self, agent: &Who) -> bool {
+        let old = self.before.row(agent);
+        self.after.row(agent).flags & AGENT != 0 && old.flags & !KINDS == 0 && old.whose.is_none() && old.may.is_empty() && old.sets.is_empty() && old.inside.is_empty()
+    }
+    /// Whether the author answers for this agent, or now begins to, which `row` judges.
+    fn answers_for(&self, agent: &Who) -> bool {
+        let boss = |s: &Side| Some(s.row(agent)).filter(|r| r.flags & AGENT != 0).and_then(|r| r.whose);
+        let (was, is) = (self.is_mine(boss(&self.before)), self.is_mine(boss(&self.after)));
+        (self.is_believed() && (was || is)) || (is && self.is_new_agent(agent)) || self.is_signed_for(agent) == Some(true)
+    }
+    /// Whether somebody lends only what the author answers for: it is them, an agent of theirs, or a device that one of these made by a loan, as far down as loans go.
+    fn is_under_me(&self, who: &Who, steps: u8) -> bool {
+        let row = self.before.row(who);
+        *who == Who::Key(self.c.author)
+            || *who == self.as_lender()
+            || (row.flags & AGENT != 0 && self.answers_for(who))
+            || (row.flags & DEPUTY != 0
+                && steps > 0
+                && ((self.is_confirmed() && self.is_mine(row.whose))
+                    || self.before.powers_of(who).iter().any(|(_, p)| p.loan.as_ref().is_some_and(|l| self.is_under_me(&l.lender, steps - 1)))))
+    }
+    /// Whether an agent comes in here where whoever answers for it is: then nobody is asked.
+    fn comes_along(&self, agent: &Who, place: &[u8]) -> bool {
+        let row = self.after.row(agent);
+        let Some(boss) = row.whose.filter(|_| row.flags & AGENT != 0 && self.answers_for(agent)) else { return false };
+        // (by a sign-in both come in at `/`, if that is enough there: `enter`)
+        in_at(&self.after.reach(&Who::Person(boss)).inside, place).is_some_and(|i| i.1 >= self.c.at) || (place == ROOT && self.is_signed_for(agent) == Some(true))
+    }
+    /// Whether nobody changes at this place what anybody has. Whoever lifts it from above may.
+    fn is_frozen(&self, place: &[u8]) -> bool {
+        let lifted = self.lifted.borrow();
+        way(place).iter().any(|p| self.before.rules(p).iter().any(|r| r.sealed() && r.about(ADMIT) && !lifted.contains(&r.id)))
+    }
+    /// Whether the author may end a power whatever it says: it names nobody but them, or they have one above it on its line. What ends with who answers for an agent
+    /// goes along with them.
+    fn ends_freely(&self, h: &Has) -> bool {
+        let p = &h.power;
+        // (a set that takes in everybody makes nobody stand above anything, and neither does what is over, or what the author doesn't go by)
+        let mine = |id: &Id| self.me.has.iter().any(|o| o.id == *id && o.until >= self.c.at && (self.me.only.is_empty() || self.me.only.contains(id)) && !index::is_open(o.via));
+        let on_its_line = |w: Word| self.before.lines_of(&h.id, &Sought::of(w, &p.place)).iter().any(|c: &Chain| c.links.iter().any(|id| *id != h.id && mine(id)));
+        let above = p.loan.as_ref().is_some_and(|l| self.is_under_me(&l.lender, grants::MAX_LOANS) || p.each().any(on_its_line));
+        let boss = || self.before.row(&p.who).whose.map(Who::Person);
+        let along = p.ends && boss().is_some_and(|b| in_at(&self.after.reach(&b).inside, &p.place).is_none());
+        let itself = p.who == Who::Key(self.c.author) || p.who == self.as_lender();
+        along || (grants::may_end_power(itself, above, false, false) && !self.is_frozen(&p.place))
     }
 
-    /// A set, person or key whose row is another one.
-    fn row(&mut self, who: &Who) -> Result<(), Refusal> {
+    /// A power that is lent (docs/POWERS.md §2.2): whoever lends it has each word that it names, and may pass it on. Its end, its laws and the rules are looked at
+    /// whenever it is used, since the line of its lender goes with it.
+    fn lend(&self, who: &Who, h: &Has) -> Result<(), Refusal> {
+        let (p, at) = (&h.power, self.c.at);
+        let Some(loan) = &p.loan else { return Ok(()) };
+        // By a sign-in somebody lends to an agent that they make with it. Nobody confirmed that it is them, so it is as little as such a device of theirs has
+        let signed = self.is_signed_for(who).is_some() && self.after.row(who).whose.map(Who::Person).as_ref() == Some(&loan.lender);
+        let me = if signed {
+            let mut r = Reach::clone(&self.before.reach(&loan.lender));
+            r.lacks |= UNCONFIRMED_LACKS;
+            r
+        } else if loan.lender == self.as_lender() {
+            self.me.clone()
+        } else {
+            return no(Why::Theirs, Some(who), p.each().next().unwrap_or(READ), &p.place);
+        };
+        let plain = match who {
+            Who::Set(n) => *n >= FIRST_SET && self.after.row(who).flags & (ORG | INVITATION | ELSEWHERE) == 0,
+            _ => true,
+        };
+        if !plain {
+            return no(Why::Door, Some(who), ADMIT, &p.place);
+        }
+        let deputy = matches!(who, Who::Key(_)) && self.after.row(who).flags & DEPUTY != 0 && self.before.row(who).flags & DEPUTY == 0;
+        if !signed && !self.answers_for(who) && !deputy && !self.has_as(&me, &[Question::of(ADMIT, &p.place, at)]) {
+            return no(Why::Door, Some(who), ADMIT, &p.place);
+        }
+        let from = match &loan.from {
+            LentFrom::Me => None,
+            LentFrom::Row(id) => Some(id),
+        };
+        let q = |w: Word| Question { by: Use::Lend(from), apps: &p.but_apps, ..Question::of(w, &p.place, at) };
+        let may = |w: Word| {
+            let first = |c: &Chain| c.line.loans == 0 && grants::may_lend(c.line);
+            match self.before.lend(w, &p.place) {
+                grants::Lend::Any => true,
+                grants::Lend::Once => self.before.lines(&me, &Sought::of(w, &p.place)).iter().any(first),
+                grants::Lend::Never => false,
+            }
+        };
+        // `*` is whatever there is to lend, now and later: one word is enough
+        if p.all {
+            if p.each().filter(|w| may(*w)).any(|w| self.has_now(&me, &[q(w)])) || p.each().filter(|w| may(*w)).any(|w| self.has_as(&me, &[q(w)])) {
+                return Ok(());
+            }
+            return no(Why::Lent, Some(who), p.each().next().unwrap_or(EVERY), &p.place);
+        }
+        for w in p.each() {
+            if !may(w) {
+                return no(Why::Lent, Some(who), w, &p.place);
+            }
+            if !self.has_as(&me, &[q(w)]) {
+                return no(self.why_not(Why::Gives, &me, &q(w)), Some(who), w, &p.place);
+            }
+        }
+        Ok(())
+    }
+
+    /// Who answers for an agent: whoever says so for themselves, by a new one or where they were asked. `true`: it is theirs to say.
+    fn answerer(&self, who: &Who, old: &Row, new: &Row) -> Result<bool, Refusal> {
+        let Who::Person(agent) = who else { return Ok(false) };
+        if (old.flags | new.flags) & AGENT == 0 || new.flags & GONE != 0 {
+            return Ok(false);
+        }
+        let newly = self.is_new_agent(who);
+        // Nobody becomes an agent who was somebody, and no agent ceases to be one
+        if new.flags & AGENT == 0 || (old.flags & AGENT == 0 && !newly) {
+            return no(Why::Theirs, Some(who), ADMIT, ROOT);
+        }
+        if !newly && old.whose == new.whose {
+            return Ok(false);
+        }
+        let Some(person) = new.whose else {
+            // Whoever answers lets it rest, and it does when they are gone. Whoever lets people in begins one that nobody answers for yet
+            let left = || old.whose.is_some_and(|p| self.after.row(&Who::Person(p)).flags & (GONE | BANNED) != 0);
+            // (so does whoever lets people in and could give it all that it was given)
+            return if self.answers_for(who) { Ok(true) } else if newly || left() || self.could_give_all(who, old) { Ok(false) } else { no(Why::Theirs, Some(who), ADMIT, ROOT) };
+        };
+        let asked = self.c.facts.contains(&Fact::Answers { agent: *agent, person }) && self.is_mine(new.whose) && self.is_believed();
+        if self.after.row(&Who::Person(person)).flags & AGENT == 0 {
+            if asked || (newly && self.answers_for(who)) {
+                return Ok(true);
+            }
+            // (they asked for it when they signed in, and whoever lets people in says yes)
+            if newly && self.is_signed_for(who).is_some() {
+                return Ok(false);
+            }
+        }
+        no(Why::Theirs, Some(who), ADMIT, ROOT)
+    }
+    /// Whether the author could give somebody all that they were given, by name or by the sets that they are in, also while it rests.
+    fn could_give_all(&self, who: &Who, row: &Row) -> bool {
+        let mut sets = row.sets.clone();
+        self.before.go_up(&mut sets);
+        let all = [who.clone()].into_iter().chain(sets.iter().map(|s| Who::Set(s.0))).flat_map(|w| self.before.powers_of(&w));
+        all.filter(|(_, p)| p.given() && p.until >= self.c.at)
+            .all(|(_, p)| p.each().all(|w| self.has(&self.to_give(w, &p.place, p.until, use_of(&p), &p.but_apps))))
+    }
+    /// Where somebody is let in by this row, or isn't any more.
+    fn places_of(old: &Row, new: &Row) -> (Places, Places) {
+        let left = |a: &Row, b: &Row| a.inside.iter().filter(|i| !b.inside.contains(i)).cloned().collect();
+        (left(new, old), left(old, new))
+    }
+
+    /// A set, person or key whose row is another one, or whom another power names.
+    fn row(&self, who: &Who) -> Result<(), Refusal> {
         let (old, new) = (self.before.row(who), self.after.row(who));
         let (was, is) = (self.before.reach(who), self.after.reach(who));
         let at = self.c.at;
@@ -406,22 +736,22 @@ impl Judge<'_> {
                 return Ok(());
             }
         }
-        // What this key or person shows for themselves
+        // What this key or person shows for themselves. It says that they are in these sets, or not any more, and lets them in by it. For whatever else the entry makes of them
+        // it stands for nothing
         let mut shown: Vec<Reach> = Vec::new();
         let (mut vouched, mut asked) = (false, false);
         for f in &self.c.facts {
             match f {
-                Fact::Vouched { key, person } if *who == Who::Key(*key) && new.whose == Some(*person) => vouched = true,
-                Fact::Vouched { key, person } if *who == Who::Person(*person) => shown.push(self.before.reach(&Who::Key(*key))),
+                Fact::Vouched { key, person } if *who == Who::Key(*key) && new.whose == Some(*person) => vouched = new.flags & ACTS != 0,
+                Fact::Vouched { key, person } if *who == Who::Person(*person) => shown.push(Reach::clone(&self.before.reach(&Who::Key(*key)))),
                 Fact::Asked { key, person } if *who == Who::Key(*key) && new.whose == Some(*person) => asked = true,
-                Fact::Shown { who: w, set } if w == who => shown.push(self.before.reach(&Who::Set(*set))),
+                Fact::Shown { who: w, set } if w == who => shown.push(Reach::clone(&self.before.reach(&Who::Set(*set)))),
                 _ => {}
             }
         }
-        let evidence = vouched || !shown.is_empty();
         // What a key lacks until somebody confirms it, it will have: whoever gives it that has it now. (Not where a sign-in is
         // enough to come in, or a keyring that a host has lets it in: these say only who it is, and whoever confirms it later is judged then.)
-        let (mut had, mut will) = (was.clone(), is.clone());
+        let (mut had, mut will) = (Reach::clone(&was), Reach::clone(&is));
         let sure = vouched || (asked && signs_in(&self.before));
         if !sure && self.me.flags & KEPT == 0 {
             if was.lacks & !is.lacks == 0 {
@@ -429,19 +759,31 @@ impl Judge<'_> {
             }
             will.lacks = 0
         }
-        // One's own: a key of the same person, or what works for them
-        let confirmed = self.me.flags & UNCONFIRMED == 0;
-        let theirs = old.whose.or(new.whose);
+        let confirmed = self.is_confirmed();
         let key = matches!(who, Who::Key(_));
         let itself = *who == Who::Key(self.c.author);
         let ends = new.flags & GONE != 0;
-        let my_key = key && old.flags & (ACTS | KEYRING) != 0 && (old.whose == new.whose || ends) && self.is_mine(old.whose) && (confirmed || old.flags & UNCONFIRMED != 0);
-        let one = old.whose == new.whose || old.whose.is_none() || new.whose.is_none();
-        // A job is a person's too, and so is its key
-        let job = theirs.map(|p| [&self.before, &self.after].map(|s| s.row(&Who::Person(p)))).filter(|j| key && j.iter().all(|j| j.flags & LENT != 0));
-        let my_worker = one && (((old.flags | new.flags) & LENT != 0 && self.is_mine(theirs)) || job.is_some_and(|j| j.iter().all(|j| self.is_mine(j.whose))));
+        // The key of an agent is changed by itself, and by whoever answers for it. Nobody else makes one, or they would be that agent
+        let agent_of = |r: &Row| r.whose.filter(|_| key && r.flags & ACTS != 0).map(Who::Person).filter(|p| [&self.before, &self.after].iter().any(|s| s.row(p).flags & AGENT != 0));
+        let agents = agent_of(&old).or_else(|| agent_of(&new));
+        // (whom only a sign-in service vouches for confirms none by it)
+        let as_sure = confirmed || ends || new.flags & UNCONFIRMED != 0 || old.flags & (ACTS | UNCONFIRMED) == ACTS;
+        let agents_key = as_sure && agents.as_ref().is_some_and(|a| self.answers_for(a) || (self.is_believed() && self.me.person.as_ref() == Some(a)));
+        let signed = agents.as_ref().is_some_and(|a| self.is_signed_for(a).is_some());
+        if agents.is_some() && !ends && old.whose != new.whose && (old.whose.is_some() || !(agents_key || signed || vouched)) {
+            return no(Why::Theirs, Some(who), ADMIT, ROOT);
+        }
+        let begun = self.answerer(who, &old, &new)?;
+        // One's own: a key of the same person, their agents and the keys that those let in for them
+        let my_key = key && old.flags & (ACTS | KEYRING | DEPUTY) != 0 && (old.whose == new.whose || ends) && self.is_mine(old.whose) && (confirmed || old.flags & UNCONFIRMED != 0);
+        let my_agent = old.flags & AGENT != 0 && matches!(who, Who::Person(_)) && self.is_believed() && self.is_mine(old.whose) && (old.whose == new.whose || ends || begun);
+        // (a device that a loan made is for whoever lent it that to take away)
+        let my_deputy = old.flags & DEPUTY != 0 && ends && self.is_under_me(who, grants::MAX_LOANS);
         let my_self = matches!(who, Who::Person(p) if self.is_mine(Some(*p))) && ends && confirmed;
-        let own = my_key || my_worker || my_self || (itself && ends);
+        let own = my_key || my_agent || my_deputy || my_self || agents_key || begun || (itself && ends);
+        // An agent is another user, also to whoever answers for it: what it is given takes what it takes for anybody
+        let agent = (old.flags | new.flags) & AGENT != 0;
+        let owned = own && !agent;
         if key && old.flags & GONE == 0 && (ends || (old.whose.is_some() && old.whose != new.whose)) && self.came_back(who, &old) {
             return no(Why::Theirs, Some(who), ADMIT, ROOT);
         }
@@ -469,19 +811,7 @@ impl Judge<'_> {
         if heir.is_none_or(|h| h.1 != new.came) && new.came != old.came && new.came.is_some_and(|c| (c.1 > at || !through(&c.0) || !new_here) && !passed_on(c)) {
             return no(Why::Theirs, Some(who), ADMIT, ROOT);
         }
-        // A key that works for a person speaks in their name: they let it in themselves, it shows that they signed in with it, or it is let in by who
-        // has all that they have
-        if key && !evidence && !asked && new.flags & LENT != 0 && (old.flags & LENT == 0 || old.whose != new.whose) && !self.is_mine(new.whose) {
-            if let Some(p) = new.whose.map(Who::Person) {
-                let all = self.before.reach(&p);
-                self.more(
-                    &self.before, &Reach::default(), &all, &[], &|_| at,
-                    &mut |w, place, _, below| if self.hands(&self.before, w, place, at, below) { Ok(()) } else { no(Why::Theirs, Some(who), w, place) },
-                    &mut |_| Ok(()),
-                )?
-            }
-        }
-        // Nobody who was removed gets keys or jobs
+        // Nobody who was removed gets keys or agents
         let out = |p: &[u8; 32]| self.after.row(&Who::Person(*p)).flags & (GONE | BANNED) != 0;
         if new.whose != old.whose && !ends && new.whose.is_some_and(|p| out(&p) || self.after.row(&Who::Person(p)).whose.is_some_and(|p| out(&p))) {
             return no(Why::Door, Some(who), ADMIT, ROOT);
@@ -491,117 +821,187 @@ impl Judge<'_> {
             return self.enter(who, &is, vouched || asked);
         }
 
+        // What an invitation gives is no gift of the author's
+        let (gone, come) = self.exchanged(who);
+        let lent: Vec<Has> = come.iter().filter(|h| !h.power.given()).cloned().collect();
+        let given = self.given_besides(who, &come);
+        let evidence = vouched || !shown.is_empty();
+        // Whoever was removed and shows what brings them back has again what everybody has by signing in: nobody gives them that
+        let brings = |set: u32| new.sets.iter().any(|s| s.0 == set) || self.before.row(&Who::Set(set)).flags & INVITATION != 0;
+        let returns = old.flags & (GONE | BANNED) == GONE && self.c.facts.iter().any(|f| matches!(f, Fact::Shown { who: w, set } if w == who && brings(*set)));
+        let freely: Vec<Id> = gone.iter().filter(|h| self.ends_freely(h)).map(|h| h.id).collect();
+        let (comes, leaves) = Self::places_of(&old, &new);
+
         // Whether the author may touch it at all
         let changed = (old.flags ^ new.flags) & !KINDS;
-        if !own && !evidence {
-            if changed & BANNED != 0 {
-                self.door(&[ADMIT, MODERATE], ROOT, Some(who))?
+        // A device of one's own person takes no leave, and one that an agent makes is for whoever lent it that
+        // (nor does one that a keyring of theirs lets in: it has that word as they do)
+        let author = self.before.row(&Who::Key(self.c.author));
+        let my_ring = author.flags & KEYRING != 0 && !self.me.gone && author.whose.is_some() && author.whose == new.whose;
+        let device = key && new.flags & (ACTS | KEYRING) == ACTS && old.whose.is_none() && agents.is_none();
+        let my_new = device && self.is_mine(new.whose) && !self.me.agent;
+        let deputy = key && new.flags & DEPUTY != 0 && (old.flags & DEPUTY == 0 || old.whose != new.whose);
+        if deputy {
+            let person = new.whose.map(Who::Person);
+            let may = |place: &[u8]| self.has(&[Question { by: Use::Device(person.as_ref()), ..Question::of(DEVICE, place, at) }]);
+            // (it is let in nowhere by itself: then the loan may stand at any place)
+            let there: Vec<&[u8]> = self.me.has.iter().filter(|h| !h.power.given() && h.power.gives(DEVICE)).map(|h| &h.power.place[..]).collect();
+            let fits = old.whose.is_none() && new.flags & (ACTS | KEYRING) == 0 && person.is_some();
+            if !fits || !(if comes.is_empty() { there.into_iter().any(may) } else { comes.iter().all(|i| may(&i.0)) }) {
+                return no(Why::Theirs, Some(who), DEVICE, comes.first().map_or(ROOT, |i| &i.0[..]));
             }
+        }
+        // Nobody lifts a ban from themselves, their keys or their agents, whatever they show: it would hold nobody back
+        if old.flags & BANNED > new.flags & BANNED || (changed & BANNED != 0 && !own) {
+            self.door(&[ADMIT, MODERATE], ROOT, Some(who))?
+        }
+        // Who was removed was removed from the whole log, and comes back to the whole of it: no place below decides that by giving them something
+        if old.flags & GONE > new.flags & GONE && !returns {
+            self.door_by(Use::Act, &[ADMIT], ROOT, Some(who))?
+        }
+        if !own {
             // Coming in by oneself is a rule's to hold back, below
             let alone = itself && old.whose == new.whose && changed & !JOINED == 0;
-            if !alone && (changed & !BANNED != 0 || old.whose != new.whose) {
-                self.door(&[ADMIT], ROOT, Some(who))?
-            }
-            // Whoever is out of the page has nothing anywhere: taking what stands there out of their row changes nothing more.
-            // Who is in a set is said for the whole log
-            if old.sets.iter().any(|s| !ends && !new.sets.contains(s)) || new.sets.iter().any(|s| !old.sets.contains(s)) {
-                self.door(&[ADMIT], ROOT, Some(who))?
-            }
-            for p in old.may.iter().filter(|p| !ends && !new.may.contains(p)).chain(new.may.iter().filter(|p| !old.may.contains(p))) {
-                // Everybody may give up a limit of their own, in part or all
-                if p.limit != Limit::None && Some(who) == self.me.person.as_ref() {
-                    continue;
+            let comes_by_it = !ends && (vouched || (evidence && old.whose == new.whose));
+            if !alone && !deputy && !comes_by_it && (changed & !BANNED != 0 || old.whose != new.whose) {
+                // Whose a key is, is said for the whole log. A key that is somebody by itself, a person by one of their keys, and an agent come in where they are let in
+                let person = [&self.before, &self.after].map(|s| new.whose.map(|p| s.row(&Who::Person(p))));
+                let theirs: Vec<(Vec<u8>, Id)> = match &person {
+                    [Some(a), Some(b)] if key && old.whose == new.whose && changed & !BANNED == JOINED => Self::places_of(a, b).0,
+                    _ => Vec::new(),
+                };
+                // (by a tied loan somebody lets in for as long as it lasts)
+                let into = comes.iter().chain(&theirs).map(|(place, tie)| (&place[..], if *tie == NO_TIE { Use::Decide } else { Use::Tie(tie) }));
+                let mut doors: Vec<(&[u8], Use)> = into.chain(given.iter().map(|h| (&h.power.place[..], Use::Decide))).collect();
+                if doors.is_empty() || ends || (key && old.whose != new.whose) {
+                    doors = vec![(ROOT, Use::Decide)]
                 }
+                let words: &[Word] = if my_new || (device && my_ring) { &[ADMIT, DEVICE] } else { &[ADMIT] };
+                for (place, by) in doors {
+                    self.door_by(by, words, place, Some(who))?
+                }
+            }
+            // Whoever is out of the page has nothing anywhere: taking what stands there out of their row changes nothing more
+            // (and what a key had that is somebody's now is theirs)
+            if !matches!(who, Who::Set(_)) && !vouched {
+                for (place, _) in leaves.iter().filter(|l| !ends && !new.inside.iter().any(|i| i.0 == l.0)) {
+                    let any = [Question::of(ADMIT, place, at), Question { also: vec![ADMIT], ..Question::of(GOVERN, place, at) }];
+                    if Some(who) != self.me.person.as_ref() && !self.has(&any) {
+                        return no(Why::Door, Some(who), ADMIT, place);
+                    }
+                }
+            }
+            for (set, _) in old.sets.iter().filter(|s| !ends && !vouched && !new.sets.contains(s) && !self.shows(who, **s)) {
+                self.door(&[ADMIT], &self.stands_at(*set), Some(who))?
+            }
+            for h in gone.iter().filter(|h| !ends && !freely.contains(&h.id)) {
+                let p = &h.power;
                 // What is over is cleared away by whoever lets people in on the page, also behind a cut
                 if p.until < at && self.has(&[Question::of(ADMIT, ROOT, at)]) {
                     continue;
                 }
-                // (whether somebody gets more by it to whom a rule holds giving back is looked at at the end)
-                self.door(&[ADMIT], &p.place, Some(who))?
+                if !self.has(&self.to_take(ADMIT, &p.place, p.until.max(at), p, !p.given())) {
+                    return no(if p.given() { Why::Door } else { Why::Takes }, Some(who), ADMIT, &p.place);
+                }
             }
         }
-        if changed & new.flags & JOINED != 0 {
+        if !owned {
+            // By what they show somebody comes in at `/`, and wherever a key of theirs was in that was nobody's
+            let was_in = |i: &(Vec<u8>, Id)| {
+                self.c.facts.iter().any(|f| matches!(f, Fact::Vouched { key, person } if *who == Who::Person(*person) && self.before.row(&Who::Key(*key)).inside.contains(i)))
+            };
+            let by_it = |i: &(Vec<u8>, Id)| evidence && (i.0 == ROOT || was_in(i));
+            for (place, tie) in comes.iter().filter(|i| !deputy && !matches!(who, Who::Set(_)) && !by_it(i)) {
+                let by = if *tie == NO_TIE { Use::Decide } else { Use::Tie(tie) };
+                let any = [Question { by, ..Question::of(ADMIT, place, at) }];
+                if !(itself && *place == ROOT || self.comes_along(who, place) || self.has(&any)) {
+                    return self.refused(Why::Door, Some(who), ADMIT, place, &any);
+                }
+            }
+            // Who is in a set is for whoever lets people in where its name stands
+            for (set, _) in new.sets.iter().filter(|s| !old.sets.contains(s) && !self.shows(who, **s)) {
+                self.door(&[ADMIT], &self.stands_at(*set), Some(who))?
+            }
+            for h in &given {
+                let p = &h.power;
+                if p.until < at && self.has(&[Question::of(ADMIT, ROOT, at)]) {
+                    continue;
+                }
+                // (whether somebody gets more by it to whom a rule holds giving back is looked at at the end)
+                let any = self.to_give(ADMIT, &p.place, at, Use::Give(&p.laws), &[]);
+                if !self.has(&any) {
+                    return self.refused(Why::Door, Some(who), ADMIT, &p.place, &any);
+                }
+            }
+        }
+        for h in &lent {
+            self.lend(who, h)?
+        }
+        // Whom somebody lets in below `/` comes in there alone
+        let person = self.after.row(&if key && new.flags & ACTS != 0 { Who::Person(new.whose.unwrap_or_default()) } else { who.clone() });
+        let below = !itself && !evidence && !asked && !signed && !person.inside.is_empty() && !person.inside.iter().any(|i| i.0 == ROOT);
+        if changed & new.flags & JOINED != 0 && !below {
             self.enter(who, &is, vouched || asked)?
         }
 
         // What it has now and hadn't
         let banned = changed == BANNED;
-        let mut shares = Vec::new();
-        // What works for the author ends with what they have themselves, whatever the row says
-        let lends = new.flags & LENT != 0 && self.is_mine(new.whose);
         if !vouched {
-            let least = |until: i64| if asked || lends { at } else { until };
-            let covered = |w: Word, place: &[u8], until: i64| -> bool { shown.iter().any(|s| self.after.until(s, w, place, &Counting::Aside) >= until) };
-            let mut free = |w: Word, place: &[u8], until: i64, below: bool| -> Result<(), Refusal> {
-                if covered(w, place, until) {
+            let least = |until: i64| if asked { at } else { until };
+            let covered = |h: &Has, w: Word, place: &[u8], until: i64| shown.iter().any(|s| Self::until(&self.after, s, w, place, &h.power, &Counting::Aside) >= until);
+            let mut each = |h: &Has, w: Word, place: &[u8], until: i64, below: bool| -> Result<(), Refusal> {
+                let (p, is) = (&h.power, |some: &[Has]| some.iter().any(|o| o.id == h.id));
+                // (a loan to them is looked at by itself, and what is given has to be theirs as it is, and not only its words)
+                // What everybody has who is let in stands for that alone, and what a loan gives more that was there is for whoever gives it to the lender
+                if is(&lent)
+                    || (!p.given() && h.via == 0 && !is(&come))
+                    || (h.via == JOINED_HERE && !matches!(who, Who::Set(_)))
+                    || (returns && matches!(h.via, ANYONE | SIGNED_IN | VISITORS))
+                    || (is(&come) && !is(&given))
+                    || (!is(&given) && covered(h, w, place, until))
+                {
                     return Ok(());
                 }
                 // A key has nothing that its person hasn't: who lets it in lets in nobody at the places where they have something
                 let acts = key && will.person.as_ref().is_some_and(|p| p != who);
                 // (letting in is asked for where something is given, and not at each place below that it reaches)
-                if !own && !banned && !acts && !below {
-                    self.door(&[ADMIT], place, Some(who))?
+                if !owned && !banned && !acts && !below {
+                    let any = self.to_give(ADMIT, place, at, use_of(p), &[]);
+                    if !self.has(&any) {
+                        return self.refused(Why::Door, Some(who), ADMIT, place, &any);
+                    }
                 }
+                let any = self.to_give(w, place, least(until), use_of(p), &p.but_apps);
                 // That takes who has it too, and the vote it takes, unless the key is their own, or was that person's before and is only confirmed
-                let has = if acts && (own || old.whose == new.whose) {
-                    self.before.until(&self.me, w, place, &Counting::Aside) >= least(until)
+                let has = if acts && (own || my_new || old.whose == new.whose) {
+                    Self::until(&self.before, &self.me, w, place, p, &Counting::Aside) >= least(until)
                 } else {
-                    self.hands(&self.after, w, place, least(until), below)
+                    self.hands(&self.after, w, place, least(until), below, &any)
                 };
-                if has { Ok(()) } else { no(Why::Gives, Some(who), w, place) }
+                if has { Ok(()) } else { self.refused(Why::Gives, Some(who), w, place, &any) }
             };
-            self.more(
-                &self.after,
-                &had,
-                &will,
-                &shown,
-                &least,
-                &mut free,
-                &mut |h| {
-                    let p = &h.power;
-                    if shown.iter().any(|s| s.has.iter().any(|o| o.power.same_but_end(p))) {
-                        return Ok(());
-                    }
-                    if !own {
-                        self.door(&[ADMIT], &p.place, Some(who))?
-                    }
-                    // Whoever has it without a limit gives any. Whoever is among those who share one lets others share it
-                    let all = matches!(p.limit, Limit::Tries { all: true, .. } | Limit::Times { all: true, .. });
-                    if p.each().all(|w| self.surely(&self.to_give(w, &p.place, p.until))) || (all && self.me.has.iter().any(|o| o.via == h.via && h.via != 0 && o.power.same_but_end(p) && o.power.until >= p.until)) {
-                        return Ok(());
-                    }
-                    match p.limit {
-                        // For each of a set it would be as many shares as there are people
-                        Limit::Tries { all, .. } if all || (h.via == 0 && !matches!(who, Who::Set(_))) => {
-                            shares.push(p.clone());
-                            Ok(())
-                        }
-                        _ if p.each().all(|w| self.gives(w, &p.place, p.until)) => Ok(()),
-                        _ => no(Why::Limit, Some(who), p.each().next().unwrap_or(0), &p.place),
-                    }
-                },
-            )?;
-            // Somebody who has it already would keep it by this row when the other one is taken away
-            let (went, came, sets) = self.said(&self.after, &old, &new);
-            self.more(&self.after, &went, &came, &shown, &least, &mut free, &mut |_| Ok(()))?;
-            self.more(&self.after, &Reach::default(), &sets, &shown, &least, &mut free, &mut |_| Ok(()))?
-        }
-        self.shares.extend(shares);
-        // Whoever lets a key work for them with their sign-in gives it what they have, too
-        if let (true, Some(p)) = (vouched && new.flags & LENT != 0, new.whose.map(Who::Person)) {
-            let (theirs, (went, came, sets)) = ([self.before.reach(&p)], self.said(&self.after, &old, &new));
-            let mut has = |w: Word, place: &[u8], _: i64, below: bool| {
-                let rules = if below { &self.after } else { &self.before };
-                if rules.until(&theirs[0], w, place, &Counting::Aside) >= at { Ok(()) } else { no(Why::Gives, Some(who), w, place) }
-            };
-            self.more(&self.after, &went, &came, &theirs, &|_| at, &mut has, &mut |_| Ok(()))?;
-            self.more(&self.after, &Reach::default(), &sets, &theirs, &|_| at, &mut has, &mut |_| Ok(()))?
+            // (whether what an agent was given rests is nobody's gift, and its key has what it has)
+            // (nor what a key has whose person the log names, where a sign-in is enough to come in: they would have it by signing in once more, as a device that nobody confirmed)
+            let anyway = asked && new.flags & UNCONFIRMED != 0 && signs_in(&self.before) && new.whose.is_some_and(|p| self.named(&Who::Person(p)));
+            if !agent && !agents_key && !signed && !anyway {
+                self.more(&self.after, &had, &will, &shown, &least, &mut each)?
+            }
+            // Somebody who has it already would keep it by this power when the other one is taken away. What stands in place of something else is new as far as it is more
+            for h in &given {
+                self.more(&self.after, &alone(gone.iter().filter(|o| stands_for(o, h)).cloned()), &alone([h.clone()]), &shown, &least, &mut each)?
+            }
+            self.more(&self.after, &Reach::default(), &self.by_new_sets(&self.after, &old, &new), &shown, &least, &mut each)?
         }
 
         // What it had and hasn't any more
-        if own || (itself && evidence) {
+        if own || (itself && vouched) {
             return Ok(());
         }
+        // What goes with a set that it is shown they left, and what those have whom the log doesn't name, once an invitation or a key of theirs brings them something there
+        let mut left: Vec<(u32, i64)> = old.sets.iter().filter(|s| !new.sets.contains(s) && self.shows(who, **s)).copied().collect();
+        self.before.go_up(&mut left);
+        let named: Vec<Rc<Power>> = self.after.powers_of(who).into_iter().filter(|(id, p)| evidence && p.given() && !old.may.contains(id) && !given.iter().any(|h| h.id == *id)).map(|(_, p)| p).collect();
+        let follows = |h: &Has| left.iter().any(|s| s.0 == h.via) || (h.via == VISITORS && named.iter().any(|p| above(&p.place, &h.power.place)));
         // The founder's rights are theirs: by the key that made the log, and once that is gone by any other of theirs
         let made = |k: &[u8; 32]| self.before.row(&Who::Key(*k)).flags & (FOUNDER | GONE) == FOUNDER;
         let heir = || made(&self.c.author) || (Some(who) == self.me.person.as_ref() && matches!(who, Who::Person(p) if confirmed && !index::theirs(&self.before, p).iter().any(|k| matches!(k, Who::Key(k) if made(k)))));
@@ -612,8 +1012,9 @@ impl Judge<'_> {
         }
         let anothers = |r: &Row| r.flags & KEYRING != 0 && r.whose.is_some() && !self.is_mine(r.whose);
         let keyring = anothers(&old);
-        let mut free = |w: Word, place: &[u8], _: i64, below: bool| -> Result<(), Refusal> {
-            if founder && w == GOVERN && place == ROOT {
+        let mut each = |h: &Has, w: Word, place: &[u8], _: i64, below: bool| -> Result<(), Refusal> {
+            let p = &h.power;
+            if founder && p.given() && w == GOVERN && place == ROOT {
                 return no(Why::Theirs, Some(who), w, place);
             }
             // By it its person comes back: whoever takes that away governs
@@ -630,24 +1031,45 @@ impl Judge<'_> {
                     return no(Why::Theirs, Some(who), w, place);
                 }
             }
-            if evidence || self.hands(&self.before, w, place, at, below) { Ok(()) } else { no(Why::Takes, Some(who), w, place) }
+            let itself = !ends && gone.iter().any(|o| o.id == h.id);
+            let stays = !p.given() && h.via == 0 && !gone.iter().any(|o| o.id == h.id);
+            if stays || freely.contains(&h.id) || (h.via == JOINED_HERE && !matches!(who, Who::Set(_))) {
+                return Ok(());
+            }
+            // Whoever could give it takes it back, for as long as it was given. What was lent ends by who stands above it or governs there, and along with more by
+            // whoever could take the same from them
+            let least = if itself { p.until.max(at) } else { at };
+            let any = self.to_take(w, place, least, p, itself && !p.given());
+            if self.hands(&self.before, w, place, at, below, &any) { Ok(()) } else { no(Why::Takes, Some(who), w, place) }
         };
         // Also what they keep by something else: once that is gone, they would have lost it by whom it was never to take
-        let (less, more, sets) = self.said(&self.before, &new, &old);
-        self.more(&self.before, &less, &more, &[], &|_| at, &mut free, &mut |_| Ok(()))?;
-        self.more(&self.before, &Reach::default(), &sets, &[], &|_| at, &mut free, &mut |_| Ok(()))?;
-        self.more(
-            &self.before,
-            &is,
-            &was,
-            &[],
-            &|_| at,
-            &mut free,
-            &mut |h| {
-                let p = &h.power;
-                if Some(who) == self.me.person.as_ref() || evidence || p.each().all(|w| self.gives(w, &p.place, at)) { Ok(()) } else { no(Why::Takes, Some(who), p.each().next().unwrap_or(0), &p.place) }
-            },
-        )
+        for h in &gone {
+            self.more(&self.before, &alone(come.iter().filter(|o| stands_for(o, h)).cloned()), &alone([h.clone()]), &[], &|_| at, &mut each)?
+        }
+        let unshown = Row { sets: old.sets.iter().filter(|s| new.sets.contains(s) || !self.shows(who, **s)).copied().collect(), ..Row::default() };
+        self.more(&self.before, &Reach::default(), &self.by_new_sets(&self.before, &new, &unshown), &[], &|_| at, &mut each)?;
+        // (an agent may rest since somebody else is gone)
+        if agent && !is.gone {
+            return Ok(());
+        }
+        self.more(&self.before, &is, &was, &[], &|_| at, &mut |h: &Has, w: Word, place: &[u8], until: i64, below: bool| {
+            if !ends && follows(h) { Ok(()) } else { each(h, w, place, until, below) }
+        })
+    }
+    /// Where the name of a set stands.
+    fn stands_at(&self, set: u32) -> Vec<u8> {
+        let place = |s: &Side| s.row(&Who::Set(set)).inside.first().map(|i| i.0.clone());
+        place(&self.before).or_else(|| place(&self.after)).unwrap_or_else(|| ROOT.to_vec())
+    }
+    /// What a row has by the sets that the other one isn't in, or not for as long.
+    fn by_new_sets(&self, side: &Side, old: &Row, new: &Row) -> Reach {
+        let mut all = Reach::default();
+        for (set, end) in new.sets.iter().filter(|s| !old.sets.iter().any(|o| o.0 == s.0 && o.1 >= s.1)) {
+            all.has.extend(side.reach(&Who::Set(*set)).has.iter().map(|h| Has { until: h.until.min(*end), ..h.clone() }))
+        }
+        // (what a set gave once and is over nobody gets by coming into it)
+        all.has.retain(|h| h.until >= self.c.at);
+        all
     }
 
     /// The keyrings of this change that take the place of another one of their person's, like for like: each new one with one that goes, which nothing else
@@ -657,8 +1079,8 @@ impl Judge<'_> {
     fn heirs(&self, changed: &[Who]) -> Vec<Heir> {
         let mut heirs = Vec::new();
         let ring = |r: &Row| r.flags & (KEYRING | JOINED | GONE | BANNED) == KEYRING | JOINED;
-        let confirmed = self.me.flags & UNCONFIRMED == 0;
-        let mut gone: Vec<(&Who, alloc::rc::Rc<Row>)> = changed
+        let confirmed = self.is_confirmed();
+        let mut gone: Vec<(&Who, Rc<Row>)> = changed
             .iter()
             .filter_map(|w| match w {
                 Who::Key(k) => {
@@ -674,7 +1096,7 @@ impl Judge<'_> {
             if *self.before.row(who) != Row::default() || !ring(&new) {
                 continue;
             }
-            if let Some(i) = gone.iter().position(|(_, old)| like(&new, old)) {
+            if let Some(i) = gone.iter().position(|(w, old)| self.is_like(who, &new, w, old)) {
                 heirs.push((who.clone(), gone.swap_remove(i).1.came));
             }
         }
@@ -685,14 +1107,31 @@ impl Judge<'_> {
         heirs
     }
 
+    /// Whether a keyring with the row `new` is the same person's and no more than one with the row `old`: nothing given that the old one hadn't,
+    /// or for longer, in no set and at no place that it wasn't in (also not one of another scope), held back at least as much, and standing no higher.
+    fn is_like(&self, who: &Who, new: &Row, was: &Who, old: &Row) -> bool {
+        let mut may = self.before.powers_of(was);
+        new.whose == old.whose
+            // Whatever holds the old one back holds the new one back
+            && old.flags & !new.flags == 0
+            && new.flags & !old.flags & !(KEPT | UNCONFIRMED) == 0
+            // What goes with a keyring of theirs goes on doing so
+            && (old.came.is_none() || new.came == old.came)
+            && new.inside.iter().all(|i| old.inside.contains(i))
+            && new.sets.iter().all(|s| old.sets.iter().any(|o| o.0 == s.0 && o.1 >= s.1))
+            && self.after.powers_of(who).iter().all(|(_, p)| p.given() && may.iter().position(|(_, o)| p.within(o) && o.until >= p.until).map(|i| may.swap_remove(i)).is_some())
+    }
+
     /// Whether a rule holds back whoever comes in.
     fn enter(&self, who: &Who, is: &Reach, signed_in: bool) -> Result<(), Refusal> {
         for rule in self.before.rules(ROOT).iter().filter(|r| r.about(ENTER)) {
             let named = || {
-                let person = is.lent.as_deref().unwrap_or(is).person.clone();
+                // (an agent, or a device that a loan made, is known by its person)
+                let boss = || Some(self.after.row(is.person.as_ref()?)).filter(|r| r.flags & (AGENT | DEPUTY) != 0)?.whose.map(Who::Person);
+                let person = boss().or(is.person.clone());
                 // Another log shows who they are, and names them by it
                 let shown = self.c.facts.iter().any(|f| matches!(f, Fact::Shown { who: w, set } if (w == who || Some(w) == person.as_ref()) && reads(&self.before, *set, self.c.at)));
-                shown || ((signed_in || is.lent.is_some()) && person.is_some_and(|p| self.named(&p)))
+                shown || ((signed_in || is.agent) && person.is_some_and(|p| self.named(&p)))
             };
             if self.is_met(ROOT, rule) || (rule.ways.contains(&Way::Named) && named()) {
                 continue;
@@ -708,36 +1147,6 @@ impl Judge<'_> {
         named(&self.before, &self.before.row(who), self.c.at)
     }
 
-    /// The parts of limits that were given, against what the author gave up of their own.
-    fn split(&mut self) -> Result<(), Refusal> {
-        if self.shares.is_empty() {
-            return Ok(());
-        }
-        let mut left: Vec<Power> = Vec::new();
-        if let Some(me) = &self.me.person {
-            let (old, new) = (self.before.row(me), self.after.row(me));
-            // What they keep of it for themselves is one of the shares
-            left.extend(old.may.iter().filter(|p| matches!(p.limit, Limit::Tries { .. }) && !new.may.contains(p)).cloned())
-        }
-        for s in &self.shares {
-            let Limit::Tries { n: want, per, .. } = s.limit else { continue };
-            let from = left.iter_mut().find(|p| {
-                matches!(p.limit, Limit::Tries { n, per: x, .. } if n >= want && x <= per)
-                    && s.words & !p.words == 0 && (s.app == 0 || s.app == p.app) && above(&p.place, &s.place) && p.until >= s.until
-                    && s.each().all(|w| self.before.asked(w, &s.place).rules.is_empty())
-            });
-            match from {
-                Some(p) => {
-                    if let Limit::Tries { n, .. } = &mut p.limit {
-                        *n -= want
-                    }
-                }
-                None => return no(Why::Limit, None, s.each().next().unwrap_or(0), &s.place),
-            }
-        }
-        Ok(())
-    }
-
     /// The words that a rule is about, as far as anybody was given one on the way there.
     fn words_of(&self, r: &Rule, place: &[u8]) -> Vec<Word> {
         let mut words: Vec<Word> = (0..32).filter(|w| r.about(*w)).collect();
@@ -746,24 +1155,19 @@ impl Judge<'_> {
             Apps::These(some) => words.extend(some),
             Apps::All => {
                 for p in way(place) {
-                    words.extend(self.given_at(&p).filter(|w| *w >= FIRST_APP))
+                    words.extend(held_at(&self.before, &p).into_iter().filter(|w| *w >= EVERY))
                 }
             }
         }
-        words.retain(|w| way(place).iter().any(|p| self.before.get(&index::held(p, *w)).is_some()));
+        words.retain(|w| way(place).iter().any(|p| is_held(&self.before, p, *w)));
         words.sort_unstable();
         words.dedup();
         words
     }
-    /// The words that were given at a place.
-    fn given_at(&self, place: &[u8]) -> impl Iterator<Item = Word> {
-        let group = [&[HELD], place, &[0]].concat();
-        let size = group.len();
-        self.before.list(&group).into_iter().filter_map(move |k| Some(u32::from_le_bytes(k[size..].try_into().ok()?)))
-    }
-    /// The words that a rule names. For all of an app's goes `govern`, by which they are given.
+    /// The words that a rule names, as far as they are given: everybody has `device` for themselves, by no decision. For all of an app's goes `govern`, by which they
+    /// are given.
     fn named_by(r: &Rule) -> Vec<Word> {
-        let mut words: Vec<Word> = (0..32).filter(|w| r.names(*w)).collect();
+        let mut words: Vec<Word> = (0..EVERY).filter(|w| *w != DEVICE && r.names(*w)).collect();
         match &r.apps {
             Apps::These(some) => words.extend(some),
             Apps::All if !words.contains(&GOVERN) => words.push(GOVERN),
@@ -781,24 +1185,29 @@ impl Judge<'_> {
         let (d, fast) = (depth(place), grants::holds_fast(r.sealed(), r.fixed));
         let here = if ends { grants::may_end(d, d, fast) } else { grants::may_write(d, d, r.ways.contains(&Way::Above), r.sealed()) };
         // (who stands above a rule that holds fast isn't asked to meet it)
-        Question { under: (!here).then_some(d), but: if ends && fast { vec![r.id] } else { Vec::new() }, ..Question::of(GOVERN, place, self.c.at) }
+        Question { by: Use::Decide, under: (!here).then_some(d), but: if ends && fast { vec![r.id] } else { Vec::new() }, ..Question::of(GOVERN, place, self.c.at) }
     }
 
     /// A topic that begins, ends or gets another program. That it begins gets it out of no rule: a rule about `govern` there would, and is judged as such.
     fn topic(&self, name: &[u8]) -> Result<(), Refusal> {
-        let read = |s: &Side| s.get(&[&[TOPIC], name].concat()).map(|b| Topic::read(&b).expect("a topic"));
-        let (old, new) = (read(&self.before), read(&self.after));
-        if name.is_empty() || name.contains(&b' ') || matches!((old, new), (Some(a), Some(b)) if a.own != b.own) {
+        let (old, new) = (self.before.topic(name), self.after.topic(name));
+        if name.is_empty() || name.contains(&b' ') || matches!((&old, &new), (Some(a), Some(b)) if a.own && !b.own) {
             return no(Why::Rule, None, BIND, name);
         }
-        // Whoever puts a program there or takes one away, or ends the topic, decides about all that is in it
-        let runs = |t: Option<Topic>| t.and_then(|t| t.program);
-        if new.is_some_and(|t| t.sets) && !old.is_some_and(|t| t.sets) {
-            self.door(&[GOVERN], name, None)?
-        } else if runs(old) != runs(new) || new.is_none() {
-            self.door(&[BIND], name, None)?
+        // Whoever puts a program there or takes one away, says what its words are, or ends the topic, decides about all that is in it. By a tied loan too: it is its person's then
+        let runs = |t: &Option<Rc<Topic>>| t.as_ref().map(|t| (t.program, t.words.clone())).unwrap_or_default();
+        if new.as_ref().is_some_and(|t| t.sets) && !old.as_ref().is_some_and(|t| t.sets) {
+            self.door_by(Use::Act, &[GOVERN], name, None)?
         } else {
-            self.door(&[INTRODUCE, BIND], name, None)?
+            let words: &[Word] = if runs(&old) != runs(&new) || new.is_none() { &[BIND] } else { &[INTRODUCE, BIND] };
+            let any: Vec<Question> = words.iter().map(|w| Question::of(*w, name, self.c.at)).collect();
+            if !self.has(&any) {
+                return no(Why::Door, None, words[0], name);
+            }
+        }
+        let owner = |t: &Option<Rc<Topic>>| t.as_ref().and_then(|t| t.owner.clone());
+        if owner(&old) != owner(&new) {
+            self.owns(name, owner(&old), owner(&new))?
         }
         if new.is_none() {
             // With it goes what its rules keep
@@ -811,6 +1220,19 @@ impl Judge<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whose a topic is: whoever begins it, or whoever lent them that first, and always by a tied loan. Else whoever governs there says so, and whose it was gives it up.
+    fn owns(&self, name: &[u8], old: Option<Who>, new: Option<Who>) -> Result<(), Refusal> {
+        let words = [INTRODUCE, BIND];
+        let lasting = || self.surely(&words.map(|w| Question { by: Use::Decide, ..Question::of(w, name, self.c.at) }));
+        // (so is what those begin who are here by a tied loan alone, and go with it)
+        let lent = |who: &Who| {
+            let lines = |w: &Word| self.before.lines(&self.me, &Sought::of(*w, name));
+            words.iter().flat_map(lines).any(|c| grants::lives(c.line, self.c.at) && self.before.head(&c, name).as_ref() == Some(who))
+        };
+        let begins = old.is_none() && new.as_ref().is_some_and(|who| (*who == self.as_lender() && lasting()) || lent(who));
+        if begins || (new.is_none() && old == Some(self.as_lender())) { Ok(()) } else { self.door(&[GOVERN], name, None) }
     }
 
     /// Other rules at a place (docs/POWERS.md §2.3).
@@ -834,8 +1256,11 @@ impl Judge<'_> {
             let word = if tighter(r) { ADMIT } else { GOVERN };
             if word == ADMIT {
                 self.door(&[ADMIT], ROOT, None)?
-            } else if !self.has(&[self.governing(place, r, true)]) {
-                return no(if fast(r) { Why::Rule } else { Why::Door }, None, r.first(), place);
+            } else {
+                let any = [self.governing(place, r, true)];
+                if !self.has(&any) {
+                    return self.refused(if fast(r) { Why::Rule } else { Why::Door }, None, r.first(), place, &any);
+                }
             }
             if !self.ends(word, place, r) {
                 return no(Why::Rule, None, r.first(), place);
@@ -853,22 +1278,27 @@ impl Judge<'_> {
                 self.door(&[ADMIT], ROOT, None)?
             } else {
                 let govern = self.governing(place, r, false);
-                let any = if r.sealed() { vec![Question::of(SEAL, place, at), govern.clone()] } else { vec![govern.clone()] };
+                let any = if r.sealed() { vec![Question { by: Use::Decide, ..Question::of(SEAL, place, at) }, govern.clone()] } else { vec![govern.clone()] };
                 if !self.has(&any) {
-                    let (until, asks) = self.find(&Question { under: None, ..govern.clone() });
-                    let here = until >= at || !asks.is_empty();
-                    return no(if here && govern.under.is_some() { Why::Above } else { Why::Door }, None, GOVERN, place);
+                    let found = self.find(&self.me, &Question { under: None, ..govern.clone() });
+                    let here = found.until >= at || !found.asks.is_empty();
+                    return if here && govern.under.is_some() { no(Why::Above, None, GOVERN, place) } else { self.refused(Why::Door, None, GOVERN, place, &any) };
                 }
             }
-            // Whoever agrees by it will have these words, for good: nobody gives them to a vote who hasn't got them
+            // Whoever agrees by it will have these words, for good and under no law: nobody gives them to a vote who hasn't got them, or couldn't give them
             if r.counts() {
-                if let Some(w) = Self::named_by(r).into_iter().find(|w| !self.gives(*w, place, NEVER)) {
-                    return no(Why::Gives, None, w, place);
+                for w in Self::named_by(r) {
+                    // (who comes in, and whose keyring is renewed, is decided and nobody has it)
+                    let by = if matches!(w, ENTER | RENEW) { Use::Decide } else { Use::Give(&[]) };
+                    let any = self.to_give(w, place, NEVER, by, &[]);
+                    if !self.has(&any) {
+                        return self.refused(Why::Gives, None, w, place, &any);
+                    }
                 }
             }
             // Where nobody gives anything any more, nobody takes it away either: whoever freezes what is given there has all of it
             if r.sealed() && r.about(ADMIT) {
-                if let Some(w) = self.given_at(place).find(|w| !self.gives(*w, place, at)) {
+                if let Some(w) = held_at(&self.before, place).into_iter().find(|w| *w != DEVICE && !self.lets_have(*w, place, at)) {
                     return no(Why::Takes, None, w, place);
                 }
             }
@@ -880,7 +1310,7 @@ impl Judge<'_> {
         if governs(&new) && !governs(&old) {
             for p in way(place).into_iter().filter(|p| p != place && depth(p) >= own) {
                 for r in self.before.rules(&p).iter().filter(|r| !r.sealed() && !r.ways.contains(&Way::Here)) {
-                    if let Some(w) = Self::named_by(r).into_iter().find(|w| !matches!(*w, ENTER | RENEW) && !self.gives(*w, place, NEVER)) {
+                    if let Some(w) = Self::named_by(r).into_iter().find(|w| !matches!(*w, ENTER | RENEW) && !self.lets_have(*w, place, NEVER)) {
                         return no(Why::Rule, None, w, &p);
                     }
                 }
@@ -896,22 +1326,21 @@ impl Judge<'_> {
         }
         words.sort_unstable();
         words.dedup();
-        words.retain(|w| !self.surely(&self.to_give(*w, place, NEVER)));
+        words.retain(|w| !self.surely(&self.to_give(*w, place, NEVER, Use::Decide, &[])));
         if words.is_empty() {
             return Ok(());
         }
-        let given = on_the_way(&self.before, place, at);
         for w in words {
             let (was, is) = (self.before.asked(w, place), self.after.asked(w, place));
-            for p in given.iter().filter(|p| p.gives(w)) {
-                let by = |counting: Counting| [&was, &is].map(|a| a.passes(depth(&p.place), p.gives(GOVERN), &counting));
+            for (first, governs, until) in on_the_way(&self.before, w, place, at) {
+                let by = |counting: Counting| [&was, &is].map(|a| a.passes(first, governs, &counting));
                 let [passed, passes] = by(Counting::Met(&[]));
-                // Also what they have once others agree, as it is looked at where something is given (`more`): a grant here would take that vote too
+                // Also what they have once others agree, as it is looked at where something is given (`more`): a power here would take that vote too
                 let more = (!passed && passes) || by(Counting::Below) == [false, true];
-                if more && !self.gives(w, place, p.until) {
+                if more && !self.lets_have(w, place, until) {
                     return no(Why::Gives, None, w, place);
                 }
-                if passed && !passes && !self.gives(w, place, at) {
+                if passed && !passes && !self.lets_have(w, place, at) {
                     return no(Why::Takes, None, w, place);
                 }
             }
@@ -936,8 +1365,9 @@ impl Judge<'_> {
         for (set, _) in was.sets.iter().chain(&is.sets).filter(|s| other || !was.sets.contains(s) || !is.sets.contains(s)) {
             places.extend(index::counting_set(&self.before, *set))
         }
-        let same = |r: &Reach, h: &Has| r.has.iter().any(|o| o.power == h.power);
-        let moved = was.has.iter().filter(|h| other || !same(is, h)).chain(is.has.iter().filter(|h| other || !same(was, h)));
+        // (what is lent is no voice)
+        let same = |r: &Reach, h: &Has| r.has.iter().any(|o| o.until == h.until && o.power.same(&h.power));
+        let moved = was.has.iter().filter(|h| other || !same(is, h)).chain(is.has.iter().filter(|h| other || !same(was, h))).filter(|h| h.power.given());
         let given: BTreeSet<(Word, &[u8])> = moved.flat_map(|h| h.power.each().map(move |w| (w, &h.power.place[..]))).collect();
         for (w, place) in given {
             places.extend(index::counting_word(&self.before, w, place))
@@ -962,10 +1392,12 @@ impl Judge<'_> {
         // Where a sign-in is enough to come in it is enough to speak; where somebody lets each key in, they would choose who speaks
         let sure = signs_in(&self.before);
         for who in changed {
+            // (and that only for what is shown: who comes into a group besides, by the same entry, is one more who counts)
             let evidence = self.c.facts.iter().any(|f| match f {
-                Fact::Vouched { key, .. } => *who == Who::Key(*key),
-                Fact::Asked { key, .. } => sure && *who == Who::Key(*key),
-                Fact::Shown { who: w, .. } => w == who,
+                Fact::Vouched { key, .. } => *who == Who::Key(*key) && self.is_shown_alone(who, true),
+                Fact::Asked { key, .. } => sure && *who == Who::Key(*key) && self.is_shown_alone(who, true),
+                Fact::Shown { who: w, .. } => w == who && self.is_shown_alone(who, false),
+                Fact::Answers { agent, .. } => *who == Who::Person(*agent) && self.is_shown_alone(who, false),
             });
             let (old, new) = (self.before.row(who), self.after.row(who));
             // What kind of account it is changes nobody: one that is new here has been of that kind before
@@ -977,7 +1409,7 @@ impl Judge<'_> {
             // One that goes is still what it was: neither its person nor its mark stays on what is left of it
             let (ring, going) = if new.flags & GONE == 0 { (&new, false) } else { (&old, true) };
             let keyring = ring.flags & KEYRING != 0 && ring.whose.is_some();
-            let confirmed = self.me.flags & UNCONFIRMED == 0;
+            let confirmed = self.is_confirmed();
             // Everybody may leave, and take back a key or a keyring of their own; so may that key itself. Whether there are enough without them is looked at
             // at the end
             let theirs = old.flags & (ACTS | KEYRING) != 0 && (*who == Who::Key(self.c.author) || (confirmed && self.is_mine(old.whose)));
@@ -989,7 +1421,7 @@ impl Judge<'_> {
             let untaken = matches!(who, Who::Set(n) if untaken(&self.before, *n));
             // A key that is somebody else's now takes one voice and gives another
             let (a, b) = (&was.reach, &is.reach);
-            let other = passed || a.gone != b.gone || a.lacks != b.lacks || a.lent.is_some() || b.lent.is_some();
+            let other = passed || a.gone != b.gone || a.lacks != b.lacks || a.agent || b.agent;
             // The person whose key it was and is
             let person = (!passed && is.voice != *who).then(|| Seen::of(&self.before, &is.voice));
             for place in self.heard(who, &was, &is, other) {
@@ -1024,7 +1456,7 @@ impl Judge<'_> {
         let at = self.c.at;
         for who in changed {
             let (was, is) = (self.before.reach(who), self.after.reach(who));
-            for h in is.has.iter().filter(|h| h.power.limit == Limit::None && h.power.until >= at && !was.has.iter().any(|o| o.power.same_but_end(&h.power) && o.power.until >= h.power.until)) {
+            for h in is.has.iter().filter(|h| h.until >= at && !was.has.iter().any(|o| h.power.within(&o.power) && o.until >= h.until)) {
                 let place = &h.power.place;
                 let itself = h.via == 0 || *who == Who::Set(h.via);
                 for (q, rule) in self.about_giving(place) {
@@ -1033,9 +1465,14 @@ impl Judge<'_> {
                     }
                     // What everybody has already is nothing new to them
                     let all = everybody(rule.to);
-                    for w in h.power.each().filter(|w| rule.names(ADMIT) || rule.names(*w)) {
-                        let had = all.iter().map(|n| self.before.reach(&Who::Set(*n))).chain([was.clone()]).map(|r| self.before.until(&r, w, place, &Counting::Below)).max();
-                        if Some(self.after.until(&is, w, place, &Counting::Below)) > had && !self.takes(ADMIT, place, &q, &rule) {
+                    let apps = match &rule.apps {
+                        Apps::These(some) => &some[..],
+                        Apps::All => &[],
+                    };
+                    let words: BTreeSet<Word> = h.power.each().filter(|w| rule.names(ADMIT) || rule.names(*w)).chain(apps.iter().copied().filter(|w| h.power.gives(*w))).collect();
+                    for w in words {
+                        let had = all.iter().map(|n| self.before.reach(&Who::Set(*n))).chain([was.clone()]).map(|r| Self::until(&self.before, &r, w, place, &h.power, &Counting::Below)).max();
+                        if Some(Self::until(&self.after, &is, w, place, &h.power, &Counting::Below)) > had && !self.takes(ADMIT, place, &q, &rule) {
                             return no(Why::Voice, Some(who), w, place);
                         }
                     }
@@ -1054,10 +1491,10 @@ impl Judge<'_> {
                 for set in self.such(rule.to, None) {
                     let who = Who::Set(set);
                     let [was, is] = [&self.before, &self.after].map(|s| everybody(rule.to).iter().map(|n| s.reach(&Who::Set(*n))).chain([s.reach(&who)]).collect::<Vec<_>>());
-                    let most = |s: &Side, all: &[Reach], w: Word| all.iter().map(|r| s.until(r, w, place, &Counting::Below)).max();
+                    let most = |s: &Side, all: &[Rc<Reach>], w: Word| all.iter().map(|r| s.until(r, w, place, &Counting::Below)).max();
                     let words: BTreeSet<Word> = is.iter().flat_map(|r| &r.has).filter(|h| above(&h.power.place, place)).flat_map(|h| h.power.each()).collect();
                     let more = |w: &Word| (rule.names(ADMIT) || rule.names(*w)) && most(&self.after, &is, *w) > most(&self.before, &was, *w);
-                    let some = is.last().is_some_and(|r| r.has.iter().any(|h| h.power.until >= at));
+                    let some = is.last().is_some_and(|r| r.has.iter().any(|h| h.until >= at));
                     if ((open && some) || words.iter().any(more)) && !self.takes(ADMIT, place, &q, &rule) {
                         return no(Why::Voice, Some(&who), if open { ENTER } else { rule.first() }, place);
                     }

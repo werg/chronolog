@@ -4,7 +4,7 @@ import type { LogDraft, LogDraftOptions, LogDraftsApi } from './log-drafts.js'
 import { errorDetails, operationError, SessionError, unknownTopic } from './operation-error.js'
 import { otherBuild } from './port-protocol.js'
 import { assertKnownOptions, bytesToHex, domainLookup, optionKeys, ROOT_TOPIC, type PrincipalId, type StepName } from '@chronolog/canonical'
-import { askedRight, type AskingRight, mayByWire, mayWithout } from './asked-right.js'
+import { askedRight, type AskingRight, isInWith, mayByWire, mayWithout } from './asked-right.js'
 import type { BlobReference } from './content.js'
 import type {
   LogApplicationSession,
@@ -841,7 +841,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       }),
     },
     can: (word, asking) => mayIn(rights, false, word, asking),
-    isMember: who => rights !== null && Object.hasOwn(rights.page, askedRight(who === undefined ? {} : { who }, first.publicKeyHex).who),
+    isMember: principalHex => {
+      const { who } = askedRight(principalHex === undefined ? {} : { who: principalHex }, first.publicKeyHex)
+      return rights !== null && Object.hasOwn(rights.page, who) && isInWith(rights.page[who]!)
+    },
     exportHistory: request => call('exportHistory', request),
     simulate: submission => abortableCall<LogTrial>('simulate', submission),
     whoSigns: () => call('whoSigns'),

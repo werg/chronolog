@@ -1,16 +1,18 @@
 /** Who counts where enough have to agree: what the rights module answers, by the names of a log, and which rules it lets nobody write since nobody could meet them. */
 import { describe, expect, it } from 'vitest'
 import { agreesOf, type Enough, type RuleRow } from '@chronolog/authority'
-import { grant, HOUR, lend, page, pid, quorumRule, revoke } from './authority-page.fixture.js'
+import { bytesToHex } from '@chronolog/canonical'
+import { signMLDSA65Sync } from '@chronolog/crypto'
+import { acceptMessage } from './authority-credentials.js'
+import { admitAs, grant, HOUR, LOG, page, quorumRule, revoke } from './authority-page.fixture.js'
 import { genesisSigners } from './authority-signers.js'
 import { speaksFor, votersOf } from './authority-voters.js'
-import { admitAs } from './authority-asked.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { agree, ruleStatement } from './log-session-rules.js'
 
 const keys = (n: number): LogPrincipalIdentity[] => Array.from({ length: n }, createLogIdentity)
-const role = (name: string, ...caps: string[]): AuthorityAssertion => ({ relation: 'role', name, label: name, caps })
+const role = (name: string, ...caps: string[]): AuthorityAssertion => ({ relation: 'words', at: '/', name, may: caps.sort() })
 
 describe('who counts by a word', () => {
   it('has it by the same power by which they pass what is asked there', () => {
@@ -70,9 +72,9 @@ describe('a rule about governing the page that nobody could meet', () => {
     const { p, owner } = setUp(), [ring, hosted] = keys(2) as [LogPrincipalIdentity, LogPrincipalIdentity], byPasskey = ruleStatement(quorumRule(1, { keys: ['passkey'] }))
     expect(p.submit(owner, [byPasskey])).toMatchObject(LOCKS)
     // One whose secret a host may have too speaks for nobody
-    p.ok(owner, [{ relation: 'admit', principalHex: hosted.id, keyringScope: 'approval' }])
+    p.ok(owner, [{ relation: 'admit', key: hosted.id, at: '/', as: { keyring: 'approval' } }])
     expect(p.submit(owner, [byPasskey])).toMatchObject(LOCKS)
-    p.ok(owner, [{ relation: 'admit', principalHex: ring.id, keyringScope: 'approval', hostHeld: false }])
+    p.ok(owner, [{ relation: 'admit', key: ring.id, at: '/', as: { keyring: 'approval', hostHeld: false } }])
     p.ok(owner, [byPasskey])
     expect(p.submit(owner, [{ relation: 'revoke_keyring', principalHex: ring.id, keeps: [] }])).toMatchObject(LOCKS)
   })
@@ -87,11 +89,15 @@ describe('a rule about governing the page that nobody could meet', () => {
 
   it('is taken where agents count by the head, and there are enough with them', () => {
     const { p, owner } = setUp(), agents = keys(2)
-    for (const key of agents) p.ok(owner, lend(key, 'owner', ['reader']))
+    for (const [i, key] of agents.entries()) {
+      const id = `agent:bot-${i}`, signatureHex = bytesToHex(signMLDSA65Sync(key.signingSeed, acceptMessage(LOG, id, 'owner', key.publicKeyHex)))
+      p.ok(owner, [{ relation: 'agent', id, person: 'owner', at: '/' }])
+      p.ok(owner, [{ relation: 'rekey', id, key: { keyHex: key.publicKeyHex, signatureHex } }])
+    }
     const heads = (need: number) => ruleStatement(quorumRule(need, { each: 'agent' }))
     expect(p.submit(owner, [heads(4)])).toMatchObject(LOCKS)
     p.ok(owner, [heads(3)])
     const [rule] = [...p.regs().rules.values()] as [RuleRow]
-    expect(votersOf(p.state(), rule, agreesOf(rule)[0]!, p.now())).toEqual(['acct:owner', ...agents.map(pid)].sort())
+    expect(votersOf(p.state(), rule, agreesOf(rule)[0]!, p.now())).toEqual(['acct:agent:bot-0', 'acct:agent:bot-1', 'acct:owner'])
   })
 })

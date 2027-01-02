@@ -22,17 +22,14 @@ import {
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
 import { lyingAbout } from '../../peer-session/src/checkpoint-state-fixture.js'
-import {
-  admitAs, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
-  LogApplicationSession, LogService, LogSession, notaryPolicy, removeDeviceAndRotateGroup,
-  sealGroupLockbox, type LogPrincipalIdentity,
-} from '@chronolog/peer-session'
+import { admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, removeDeviceAndRotateGroup, sealGroupLockbox, type LogPrincipalIdentity } from '@chronolog/peer-session'
 import { DstCluster } from './dst.js'
 import { rootSaidBy } from '../../peer-session/src/votes.fixture.js'
 import { runTlaTraceValidation, type TraceRecorder } from './tla.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { newestNo, epochNo, keyNo } from '@chronolog/peer-session/testing'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const spec = (name: string) => readFile(join(REPO_ROOT, `specs/tla/${name}.tla`), 'utf8')

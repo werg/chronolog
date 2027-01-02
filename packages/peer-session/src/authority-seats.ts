@@ -4,13 +4,16 @@
  * what those lead to; an audience's row has, for each cohort, until when it leads there. So a role
  * for a group of any size, a cut or a changed role writes audience rows and nobody's seat.
  *
- * Both follow from the rows that rights are judged by, before a fact and after it, by the
- * `cohortsOf` and `cohortUntil` of `authority-rights.ts`: there is no second rule for who may do what.
+ * A cohort is a set that somebody is in, or everybody who was given the same: the same words at the same place under the same laws (`Gives`). A thousand people with
+ * `role:writer` at one place are in one. What is lent makes none, so no other log is told that a right is a loan, or takes it for one that lasts.
+ *
+ * Where a cohort leads says `cohortUntil` of `authority-rights.ts`, by the rows that rights are judged by: there is no second rule for who may do what.
  */
 import {
-  ACCOUNT_COHORT, AGENT_COHORT, ANYONE, COHORT_BITS, MAX_LEFT, MAX_SLOTS, MINUTE, NEVER, NOT_HELD, PAGE, SIGNED_IN, UNNAMED, UNNAMED_COHORT, directGrant, endMinute,
-  isSomebody, jobCohort, jobOf, startMinute, type LeftSeats, type RoleDefinition,
+  ACCOUNT_COHORT, AGENT_COHORT, ALL_JOINED, ANYONE, COHORT_BITS, JOINED_COHORT, MAX_LEFT, MAX_SLOTS, MINUTE, NEVER, NOT_HELD, PAGE, PAGE_WORDS, placeOfNamed, RUNTIME_CAPABILITIES,
+  SIGNED_IN, UNNAMED, UNNAMED_COHORT, accountSubject, endMinute, isSomebody, startMinute, topicTarget, wayTo, type LeftSeats, type May, type Place, type Power, type PowerRow,
 } from '@chronolog/authority'
+import { bytesToHex, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
 import { memberCommitment, vacantSeat } from '@chronolog/crypto'
 import type { Members } from './authority-members.js'
 import { cohortsOf, cohortUntil, type AuthorityState } from './authority-rights.js'
@@ -23,7 +26,10 @@ export const isSeatGroup = (group: string): boolean => group.startsWith(SEAT_GRO
 /** `[number, end]` of cohorts, by number; ends in minutes, `NO_END` for none. */
 export type CohortEnds = readonly (readonly [number: number, until: number])[]
 
-/** A person's seat, or that of a key without an account. The records in the state's lists are made from it and the person's devices. */
+/**
+ * A person's seat, that of a key without an account, or an agent's. An agent has one as long as it has a key, also where it was given nothing and only has loans: who has
+ * no seat has no voice where the voices stand in a domain of their own. The records in the state's lists are made from it and the person's devices.
+ */
 export interface SeatRegister {
   /** Its number in the list, for good: whoever comes back gets their old one. */
   readonly seat: number
@@ -41,14 +47,15 @@ export interface SeatRegister {
   readonly secretSince: number
 }
 
-/** A question others may ask of the log: who holds all of `caps` on `target`. */
-export interface AudienceQuestion {
-  readonly caps: readonly string[]
-  readonly target: string
+/** A question others may ask of the log: who was given all of these words there. */
+interface Question {
+  readonly may: readonly string[]
+  /** Where the audience's name stands. */
+  readonly at: Place
 }
 
 /** A question and its answer (`AudienceRow`). */
-export interface AudienceRegister extends AudienceQuestion {
+export interface AudienceRegister extends Question {
   /** Until when any key at all holds it; not there where only cohorts do. */
   readonly anyone?: number
   /** The cohorts that lead to it. */
@@ -59,9 +66,14 @@ export interface AudienceRegister extends AudienceQuestion {
   readonly left: LeftSeats
 }
 
+/** What a power gives, whoever has it and until when. */
+export type Gives = Pick<Power, 'may' | 'at' | 'except' | 'laws'>
+
 /** A cohort's number, for good. */
 export interface CohortRegister {
   readonly number: number
+  /** Of a cohort of those who were given the same: what. It is there also when nobody has it any more. */
+  readonly gives?: Gives
   /** Its bit in the records without a name, where that is not its number. */
   readonly bit?: number
 }
@@ -74,27 +86,35 @@ export interface SeatRegisters {
 
 /** The cohort of agents' accounts. No subject: rights are not given to all agents. */
 const AGENTS = 'agents'
-/** The cohorts every page has without anybody making them. */
+/** The cohorts every log has without anybody making them. All others get their numbers as soon as somebody is in them. */
 export const firstCohorts = (): readonly (readonly [string, CohortRegister])[] =>
-  [[SIGNED_IN, { number: ACCOUNT_COHORT }], [AGENTS, { number: AGENT_COHORT }], [UNNAMED, { number: UNNAMED_COHORT }]]
+  [[SIGNED_IN, { number: ACCOUNT_COHORT }], [AGENTS, { number: AGENT_COHORT }], [UNNAMED, { number: UNNAMED_COHORT }], [ALL_JOINED, { number: JOINED_COHORT }]]
 
-/** A number for each of these that has none yet, the same on every replica. Returns the new ones. */
-export function numberCohorts(cohorts: Map<string, CohortRegister>, names: Iterable<string>): readonly string[] {
-  const fresh = [...new Set(names)].filter(name => name !== ANYONE && !isSomebody(name) && !cohorts.has(name)).sort()
-  for (const name of fresh) cohorts.set(name, { number: cohorts.size })
-  return fresh
+const OF_AGENTS = 'agents:'
+/**
+ * The cohort of those who were given the same. Agents have one of their own: a proof opens one cohort, or says "one of these", so an agent in a person's cohort could
+ * not be told from them.
+ */
+function givenCohort({ may, at, except = [], laws = [] }: Gives, agents: boolean): string {
+  return `${agents ? OF_AGENTS : 'given:'}${bytesToHex(sha256Sync(encodeCanonicalCbor(['chronolog/given-cohort/v1', [...may], at, [...except], [...laws]])))}`
 }
+/** Whether only agents are in a cohort that leads somewhere. */
+export const isOfAgents = (cohort: string): boolean => cohort.startsWith(OF_AGENTS)
+const givesOf = ({ may, at, except, laws }: Power): Gives => ({ may, at, ...(except === undefined ? {} : { except }), ...(laws === undefined ? {} : { laws }) })
 
 /** The keys on one side of a fact. */
 export interface SeatSide {
   /** The keys of an account, and whom a key acts as; null: it was removed or banned. */
   readonly devicesOf: (account: string) => readonly string[]
   readonly actsAs: (device: string) => string | null
-  /** Whether a key belongs to the page: it joined, or a list names it. */
+  /** Whether a key is somebody by itself: it joined, or was given something by name. Never a keyring, nor a key that counts as somebody else by a loan (`deputies`). */
   readonly knows: (device: string) => boolean
   /** Whether nothing but a host's word stands behind a key. Its seat says so. */
   readonly onSignIn: (device: string) => boolean
 }
+
+/** The side after it, with the rights that follow. */
+interface Settled extends SeatSide { readonly state: AuthorityState }
 
 /** The keys a person acts with, those removed or banned left out. */
 export function liveDevices({ devicesOf, actsAs, knows }: SeatSide, who: string): readonly string[] {
@@ -122,13 +142,12 @@ export interface SeatFact {
   readonly offered: ReadonlyMap<string, SeatDigests>
   /** Who gets a seat as if they were new here. */
   readonly anew: ReadonlySet<string>
-  /** Whether cohorts may lead elsewhere now: roles, cuts, groups in groups, grants to sets, a topic's domain, what a list gives. */
+  /** Whether cohorts may lead elsewhere now: roles, rules, groups in groups, what sets are given, a topic's domain. */
   readonly ways: boolean
-  /** Cohorts made in this fact. */
-  readonly fresh: readonly string[]
-  /** What the page's owners declared (undefined: taken back). The page's roles are asked about without that. */
-  readonly declared: ReadonlyMap<string, AudienceQuestion | undefined>
-  readonly roles: ReadonlyMap<string, RoleDefinition>
+  /** The audiences that were declared, by full name (undefined: taken back). Roles are asked about without that. */
+  readonly declared: ReadonlyMap<string, Question | undefined>
+  /** Every role, by its full name. */
+  readonly words: ReadonlyMap<string, { readonly may: readonly May[] }>
 }
 
 const NO_ONE = new Uint8Array(32)
@@ -137,11 +156,11 @@ const byNumber = (a: readonly [number, number], b: readonly [number, number]): n
 const endIn = (cohorts: CohortEnds, number: number): number => cohorts.find(c => c[0] === number)?.[1] ?? NOT_HELD
 
 /**
- * Bring seats and audiences in `next` up to date with a fact, once its cohorts have their numbers.
+ * Bring seats, cohorts and audiences in `next` up to date with a fact.
  * Returns somebody who has more devices and cohorts than a seat has room for, if there is one.
  */
-export function settleSeats(next: SeatRegisters, before: SeatSide, after: SeatSide & { readonly state: AuthorityState }, members: Members, fact: SeatFact): string | null {
-  const now = Math.floor(fact.atMs / MINUTE)
+export function settleSeats(next: SeatRegisters, before: SeatSide, after: Settled, members: Members, fact: SeatFact): string | null {
+  const now = Math.floor(fact.atMs / MINUTE), known = next.cohorts.size
   const losses: Loss[] = []
   for (const who of [...fact.people].sort()) {
     const devices = liveDevices(after, who), stood = next.seats.get(who)
@@ -156,7 +175,7 @@ export function settleSeats(next: SeatRegisters, before: SeatSide, after: SeatSi
     const had = old === undefined || old.since === 0 ? [] : liveDevices(before, who), confirmed = had.some(d => before.onSignIn(d) !== after.onSignIn(d))
     if (old === undefined && devices.length === 0) continue
     const gone = had.some(d => !devices.includes(d))
-    const cohorts = devices.length === 0 ? [] : ownCohorts(next.cohorts, after.state, who, fact.atMs)
+    const cohorts = devices.length === 0 ? [] : ownCohorts(next.cohorts, after, who, fact.atMs)
     if (devices.length + cohorts.length > MAX_SLOTS) return who
     const emptied = old === undefined || gone
     const given = devices.length === 0 ? undefined : fact.secrets.get(who) ?? (emptied || old.secretSince === 0 ? fact.offered.get(who) : undefined)
@@ -177,46 +196,67 @@ export function settleSeats(next: SeatRegisters, before: SeatSide, after: SeatSi
       secretSince: changing !== undefined ? Math.max(startMinute(fact.atMs), old?.lasting === undefined ? 0 : since + 1) : emptied ? 0 : old.secretSince,
     })
   }
-  settleAudiences(next, after.state, members, fact, losses, now)
+  settleAudiences(next, after.state, members, fact, losses, now, [...next.cohorts].filter(([, { number }]) => number >= known).map(([name]) => name))
   return null
 }
 
-/** The cohorts somebody is in themselves that have not ended; the latest end where one is there twice. */
-function ownCohorts(numbers: ReadonlyMap<string, CohortRegister>, state: AuthorityState, who: string, atMs: number): CohortEnds {
-  // A job has one cohort, its own: what its person and its grants give it is worked out in the audiences' rows
-  if (who.startsWith('acct:') && state.regs.worksFor.has(who)) return [[numbers.get(jobCohort(who.slice(5)))!.number, endMinute(NEVER)]]
+/** What somebody was given by name, and not lent. */
+const givenTo = (regs: AuthorityState['regs'], who: string): readonly PowerRow[] => (regs.powerOf.get(who) ?? []).map(id => regs.powers.get(id)!).filter(p => p.from === undefined)
+/** Until when somebody is in at a place or above it: they were let in there, or given something. Who is in by a tied loan isn't counted, since nothing of that is to be seen elsewhere. */
+function inUntil(regs: AuthorityState['regs'], who: string, place: Place): number {
+  const way = wayTo(place)
+  if (way.some(at => { const came = regs.admissions.get(`${who}\0${at}`); return came !== undefined && came.tie === undefined })) return NEVER
+  return givenTo(regs, who).reduce((until, p) => (way.includes(p.at) ? Math.max(until, p.until ?? NEVER) : until), NOT_HELD)
+}
+/** Until when somebody answers for an agent at a place. While nobody does, what it was given there rests (docs/POWERS.md §6.1). */
+function answeredUntil({ actsAs, state: { regs } }: Settled, account: string, place: Place): number {
+  const agent = regs.agents.get(account)
+  // (one that only its issuer calls an agent has nobody yet, and doesn't rest)
+  if (agent === undefined) return NEVER
+  return agent.person === null || actsAs(accountSubject(agent.person)) === null ? NOT_HELD : inUntil(regs, accountSubject(agent.person), place)
+}
+
+/** The cohorts somebody is in themselves that have not ended; the latest end where one is there twice. One that is new gets its number. */
+function ownCohorts(numbers: Map<string, CohortRegister>, after: Settled, who: string, atMs: number): CohortEnds {
+  const { state } = after, account = who.startsWith('acct:') ? who.slice(5) : undefined, agent = account !== undefined && isAgentAccount(state.regs, account)
+  // An agent is in no set here: what it has is what it was given itself
+  const own: (readonly [name: string, until: number, gives?: Gives])[] = agent ? [[AGENTS, NEVER]] : cohortsOf(state, who).filter(([set]) => set !== ANYONE && !isSomebody(set))
+  const given = givenTo(state.regs, who).map(p => {
+    const gives = givesOf(p), until = p.until ?? NEVER
+    return [givenCohort(gives, agent), agent ? Math.min(until, answeredUntil(after, account, p.at)) : until, gives] as const
+  })
   const out = new Map<number, number>()
-  const put = (cohort: string, until: number): void => {
-    const { number } = numbers.get(cohort)!
-    out.set(number, Math.max(endMinute(until), out.get(number) ?? NOT_HELD))
+  for (const [name, until, gives] of [...own, ...given].filter(([, end]) => end >= atMs).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    let cohort = numbers.get(name)
+    if (cohort === undefined) numbers.set(name, cohort = { number: numbers.size, ...(gives === undefined ? {} : { gives }) })
+    out.set(cohort.number, Math.max(endMinute(until), out.get(cohort.number) ?? NOT_HELD))
   }
-  for (const [cohort, until] of cohortsOf(state, who)) if (cohort !== ANYONE && !isSomebody(cohort) && until >= atMs) put(cohort, until)
-  if (who.startsWith('acct:') && isAgentAccount(state.regs, who.slice(5))) put(AGENTS, NEVER)
   return [...out].sort(byNumber)
 }
 
-function settleAudiences(next: SeatRegisters, state: AuthorityState, members: Members, fact: SeatFact, losses: readonly Loss[], now: number): void {
-  const questions = new Map<string, AudienceQuestion>()
-  for (const [name, { caps }] of fact.roles) if (caps.length > 0) questions.set(name, { caps, target: PAGE })
+/** Every word that `*` has and no program declares. */
+const EVERY_WORD: readonly string[] = RUNTIME_CAPABILITIES.filter(word => !PAGE_WORDS.has(word))
+/** What a role asks: who was given all that it stands for. */
+const askedBy = (may: readonly May[]): readonly string[] => [...new Set(may.flatMap(word => (word === '*' ? EVERY_WORD : [word])))].sort()
+
+/** `fresh`: the cohorts that are new with this fact. */
+function settleAudiences(next: SeatRegisters, state: AuthorityState, members: Members, fact: SeatFact, losses: readonly Loss[], now: number, fresh: readonly string[]): void {
+  const questions = new Map<string, Question>()
+  for (const [name, { may }] of fact.words) if (may.length > 0) questions.set(name, { may: askedBy(may), at: placeOfNamed(name).at })
   // A name is a role's or was declared, never both
-  for (const [name, row] of next.audiences) if (!fact.roles.has(name) && !fact.declared.has(name)) questions.set(name, row)
-  for (const [name, question] of fact.declared) if (question !== undefined) questions.set(name, question)
+  for (const [name, row] of next.audiences) if (!fact.words.has(name) && !fact.declared.has(name)) questions.set(name, row)
+  for (const [name, asked] of fact.declared) if (asked !== undefined) questions.set(name, asked)
   for (const name of [...next.audiences.keys()]) if (!questions.has(name)) next.audiences.delete(name)
 
-  let all: readonly string[] | undefined
-  // Jobs whose own rights, or whose person's, may be others now
-  const jobs = [...fact.people].flatMap(who => (who.startsWith('acct:') && next.cohorts.has(jobCohort(who.slice(5))) ? [jobCohort(who.slice(5))] : []))
-  const anew = [...new Set([...fact.fresh, ...jobs])]
   for (const [name, question] of [...questions].sort(([a], [b]) => (a < b ? -1 : 1))) {
     const old = next.audiences.get(name)
-    const other = old === undefined || old.target !== question.target || old.caps.join() !== question.caps.join()
-    // A cohort leads somewhere only by a grant of its own, or through a group it is in
-    const row = other || fact.ways ? answer(next.cohorts, all ??= [...next.cohorts.keys()].filter(c => members.leading.has(c) || directGrant(c) !== null || jobOf(c) !== null || c === UNNAMED), state, question, now)
-      : anew.length > 0 ? merged(old, answer(next.cohorts, anew, state, question, now), new Set(jobs.map(c => next.cohorts.get(c)!.number))) : old
+    const other = old === undefined || old.may.join() !== question.may.join()
+    const row = other || fact.ways ? answer(next.cohorts, next.cohorts.keys(), state, members, question, now)
+      : fresh.length > 0 ? merged(old, answer(next.cohorts, fresh, state, members, question, now)) : old
     // Passes under another question of this name end too
     const wide = other || (old.anyone ?? NOT_HELD) >= now && (row.anyone ?? NOT_HELD) < old.anyone! || old.cohorts.some(([number, until]) => until >= now && endIn(row.cohorts, number) < until)
     const gone = wide ? [] : whoLost(losses, old.cohorts, row.cohorts, now), taken = wide || gone.length > 0
-    if (!fact.roles.has(name)) giveBits(next.cohorts, row.cohorts)
+    if (!fact.words.has(name)) giveBits(next.cohorts, row.cohorts)
     if (taken || !same(row.cohorts, old.cohorts) || row.anyone !== old.anyone) next.audiences.set(name, { ...row, ...(taken ? { lost: fact.atMs, left: leftAfter(old?.left, gone, fact.atMs) } : { lost: old.lost, left: old.left }) })
   }
 }
@@ -245,17 +285,30 @@ function leftAfter(old: LeftSeats | undefined, gone: readonly number[], atMs: nu
 
 type Answer = Omit<AudienceRegister, 'lost' | 'left'>
 
-/** Until when each of `among` leads to `question`, by the rows. */
-function answer(numbers: ReadonlyMap<string, CohortRegister>, among: readonly string[], state: AuthorityState, { caps, target }: AudienceQuestion, now: number): Answer {
-  const until = (cohort: string): number => {
-    const ms = cohortUntil(state, cohort, caps, target)
+/** Where whoever is in this cohort was let in, or null: it isn't one of these (`@joined`, `@joined@games`). */
+const joinedAt = (cohort: string): Place | null => (cohort === ALL_JOINED ? '/' : cohort.startsWith(`${ALL_JOINED}@`) ? cohort.slice(ALL_JOINED.length + 1) : null)
+
+/** Until when each of `among` leads to what is asked, by the rows. */
+function answer(numbers: ReadonlyMap<string, CohortRegister>, among: Iterable<string>, state: AuthorityState, { leading }: Members, { may, at }: Question, now: number): Answer {
+  const target = at === '/' ? PAGE : topicTarget(at === '*' ? '/*' : at), way = new Set(wayTo(at))
+  const until = (cohort: string | Gives): number => {
+    const ms = cohortUntil(state, cohort, may, target)
     return ms === NOT_HELD ? NOT_HELD : endMinute(ms)
   }
-  const anyone = until(ANYONE)
-  const cohorts = among.map(c => [numbers.get(c)!.number, until(c)] as const).filter(c => c[1] >= now).sort(byNumber)
-  return { caps, target, ...(anyone >= now ? { anyone } : {}), cohorts }
+  // What was given at a place leads to nothing above or beside it, and a set leads somewhere only if it was given something, or is in one that was
+  const leads = (cohort: string, gives: Gives | undefined): boolean => {
+    const joined = joinedAt(cohort)
+    return gives !== undefined ? way.has(gives.at) : joined !== null ? way.has(joined) && leading.has(ALL_JOINED) : leading.has(cohort)
+  }
+  const anyone = until(ANYONE), cohorts: (readonly [number, number])[] = []
+  for (const name of among) {
+    const { number, gives } = numbers.get(name)!, end = leads(name, gives) ? until(gives ?? name) : NOT_HELD
+    if (end >= now) cohorts.push([number, end])
+  }
+  return { may, at, ...(anyone >= now ? { anyone } : {}), cohorts: cohorts.sort(byNumber) }
 }
-const merged = (old: AudienceRegister, more: Answer, anew: ReadonlySet<number>): Answer => ({ ...old, cohorts: [...old.cohorts.filter(([n]) => !anew.has(n)), ...more.cohorts].sort(byNumber) })
+/** The row with what the new cohorts add to it. */
+const merged = (old: AudienceRegister, more: Answer): Answer => ({ ...old, cohorts: [...old.cohorts, ...more.cohorts].sort(byNumber) })
 
 /** A bit for each of these cohorts that has none: the first ones have that of their number, a later one the next free one. */
 function giveBits(cohorts: Map<string, CohortRegister>, asked: CohortEnds): void {

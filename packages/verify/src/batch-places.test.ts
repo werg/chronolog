@@ -1,7 +1,7 @@
 // docs/FINALITY.md, "Histories by topic", with a batch program: four voters settle the topics that the program names, in the turns it names them.
 import { readFileSync } from 'node:fs'
 import { utf8 } from '@chronolog/canonical'
-import { admitAs, batchConfig, buildLogGenesis, committeePolicy, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
+import { batchConfig, buildLogGenesis, committeePolicy, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, describe, expect, it } from 'vitest'
 import { chase, config, genesis as rows, give as pays, pay } from '../../materializer/src/batch-program.test-support.js'
@@ -10,6 +10,7 @@ import { loadCommitteeEngine } from '../../peer-session/src/native.js'
 import { steppedClock } from '../../peer-session/src/stepped-clock.fixture.js'
 import { giveVotes } from '../../peer-session/src/votes.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 const DOMAIN = '/', TOPICS = ['t0', 't1', 't2', 't3', 't4', 't5'], START = 1_766_400_000_000, HOUR = 3_600_000
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))

@@ -231,9 +231,16 @@ declare module 'chronolog/reducer' {
   }
   /** What somebody may do: a word that every log has, `do:` with a command's name for that one alone, or a word that the log declares, such as `escrow.arbiter`. */
   export type Word =
-    | 'read' | 'write' | 'introduce' | 'admit' | 'courier' | 'bind' | 'govern' | 'seal' | 'anchor' | 'decide' | 'moderate'
+    | 'read' | 'write' | 'introduce' | 'admit' | 'device' | 'courier' | 'bind' | 'govern' | 'seal' | 'anchor' | 'decide' | 'moderate' | 'vouch' | 'enter' | 'host'
     | `do:${string}`
     | `${string}.${string}`
+  /** What a program says of a word of its own. */
+  export interface WordDescription {
+    /** For people to read, at most 64 characters. */
+    readonly label?: string
+    /** `never`: only who was given the word by its name has it, and no agent. `once`: what is lent of it is lent no further. Without it the word is lent like any other. */
+    readonly lend?: 'never' | 'once'
+  }
   /** Where a right is asked about, and whose it is. */
   export interface Asking {
     /** A topic by its name, `/` for the whole page, or `topic:`, `branch:` or `keys:` with a name. Default: the topic that runs. */
@@ -295,6 +302,8 @@ declare module 'chronolog/reducer' {
     readonly above?: readonly { readonly topic: string; readonly given: unknown }[]
     /** The author's account is an agent's. Absent where it isn't. */
     readonly agent?: true
+    /** Who answers for that agent, by account. Absent for everybody else, and for an agent that nobody answers for. */
+    readonly answers?: string
     /** More than a sign-in says that the author's device is its person's. Absent where nothing does. */
     readonly confirmed?: true
     /** The fuel this command may spend here, the same on every device. Past it the whole entry is refused. */
@@ -335,7 +344,7 @@ declare module 'chronolog/reducer' {
       }
     }[]
     /**
-     * Present when the author wrote without joining (a guest: a grant to `@anyone`, `@signed-in` or its key gives it `write`): the account its
+     * Present when the author wrote without joining (a guest: a power for `@anyone`, `@signed-in` or its key gives it `write`): the account its
      * sign-in credential names, or `null` for anyone's write, and the name a signed-in guest chose to
      * write under (`displayName`; absent when it stays anonymous). Absent: the author is a member.
      */
@@ -368,6 +377,12 @@ declare module 'chronolog/reducer' {
     need(word: Word, asking?: Asking): void
     /** Whether somebody is in a circle, by its id (`circle:…`). `who`: a principal id, by default the author. */
     inCircle(id: string, who?: string): boolean
+    /**
+     * By which power somebody has a right somewhere, the first of several as the log goes by them: its id, and who is at the head of its line (`acct:…`, or `pid:…`
+     * for a key without a person), which is whoever lent the first loan on it. `head` is null where the power was given and not lent. Null: they don't have the right.
+     * So a program that keeps something for a person asks for whom an agent acts.
+     */
+    via(word: Word, asking?: Asking): { readonly power: string; readonly head: string | null } | null
     reject(code: string, detail?: string): never
     /** Inside a write, as before it. Page log: a fact id (compare with `tx.factId`). */
     topicLastOpId(topic: string): string | null
@@ -460,6 +475,8 @@ declare module 'chronolog/reducer' {
     TQueries extends Readonly<Record<string, QueryHandler<TState, never, unknown>>> = Readonly<Record<string, QueryHandler<TState, Record<string, unknown>, unknown>>>,
   > {
     readonly initialState?: TState
+    /** The words of its own that people are given, each `<ns>.<name>`, at most 64. The topic's binding says the same, or the log refuses every command. */
+    readonly words?: Readonly<Record<string, WordDescription>>
     readonly commands?: TCommands
     readonly queries?: TQueries
     readonly pre?: unknown
@@ -477,6 +494,7 @@ declare module 'chronolog/reducer' {
     describe(): {
       readonly commands: readonly { readonly name: string; readonly description: string; readonly input: InputSchema; readonly needs?: Word }[]
       readonly queries: readonly { readonly name: string; readonly description: string; readonly input: InputSchema }[]
+      readonly words?: Readonly<Record<string, WordDescription>>
     }
   }
   export type ReducerCommandInput<H> =
@@ -502,7 +520,7 @@ declare module 'chronolog/reducer' {
     reduce?(state: unknown, tx: ReducerTx, ctx: ReducerContext): unknown
     query?(state: unknown, input: unknown, ctx: ReducerContext): unknown
     /** `input` is an `InputSchema`; typed `object` so plain JavaScript literals (`type: string`) fit. What a command needs may rest on `ctx.config`; `ctx` is missing where only names and inputs are read. */
-    describe(state?: unknown, ctx?: ReducerContext): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object; readonly needs?: string }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object }[] }
+    describe(state?: unknown, ctx?: ReducerContext): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object; readonly needs?: string }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object }[]; readonly words?: Readonly<Record<string, { readonly label?: string; readonly lend?: string }>> }
   }): BuiltReducer
   export default defineReducer
 }

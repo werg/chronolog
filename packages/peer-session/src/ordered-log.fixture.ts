@@ -1,6 +1,5 @@
 import { bytesToHex, sha256Sync, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
-import { admitAs } from './authority-asked.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { notaryPolicy, type SettlementPolicy } from './log-anchors.js'
 import { give } from './entries.fixture.js'
@@ -10,6 +9,7 @@ import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import type { LogSessionOptions } from './log-session-types.js'
 import { sequencerPolicy } from './settled-sequence.js'
+import { admitAs } from './authority-page.fixture.js'
 
 export const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),

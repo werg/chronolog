@@ -63,7 +63,7 @@ it.each([
   const member = createLogIdentity()
   if (!open) {
     await apps[0]!.caughtUp()
-    await apps[0]!.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
+    await apps[0]!.admit({ key: member.publicKeyHex, gives: [{ may: ['role:reader'] }] })
     const first = await device(member)
     apps.push(first)
     await settle()

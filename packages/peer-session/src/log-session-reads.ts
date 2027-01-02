@@ -127,7 +127,7 @@ export class SessionReads {
 
   /**
    * Capture an immutable point-in-time snapshot of all active domains, dynamic + genesis topics,
-   * topic bindings, authority grants, and registered local Prolly view roots.
+   * topic bindings, the powers, and registered local Prolly view roots.
    */
   captureSnapshot(): LogSessionSnapshot {
     this.#parts.life.assertOpen_()
@@ -293,7 +293,7 @@ export class SessionReads {
 
   /**
    * What a read hands a topic's program besides its state: the topic's results, the domain's topics, the program each
-   * topic runs and the latest grants, the surfaces a write's fold context hands it
+   * topic runs and the latest rights, the surfaces a write's fold context hands it
    * (`ProgramReadContext`), so nested reads and SQL `chronolog_*` functions answer alike.
    */
   programReadContext_(engine: DomainFoldEngine, topic: string, { states = engine.topicStates(), topicPrograms = engine.topicPrograms(), authorityTimeMs = Number.MAX_SAFE_INTEGER, finalOnly = false }: {

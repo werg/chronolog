@@ -6,9 +6,12 @@ import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,
   QUICKJS_INTERPRETER_REF,
-  STANDARD_ROLES_REF,
+  STANDARD_WORDS_REF,
   AuthorityRegisters,
   applyAuthorityEntry,
+  authorityStateOf,
+  capsOf,
+  deviceSubjectOf,
   createAuthorityEntry,
   createLogIdentity,
   capable,
@@ -21,6 +24,7 @@ import {
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import { createGuardians, deriveRecoveryKeyring, openRecoveryShare } from '@chronolog/peer-session/entrance'
+import { loan } from '../../peer-session/src/authority-page.fixture.js'
 import { onlyHere, ruleStatement } from '../../peer-session/src/log-session-rules.js'
 
 const LOG = 'c'.repeat(64)
@@ -88,8 +92,8 @@ const step: fc.Arbitrary<Step> = fc.oneof(
  * a device exactly when its uncancelled request holds shares of at least the threshold of the current
  * guardians, answered after the delay, and the current keyring signs it; every other fact is refused
  * with the model's code and changes nothing. A recovered device takes the guarded identity (the
- * owner's account, or the owner key's grants when it has none): it governs the page and reads its
- * restricted key group. The current keyring reads the page and governs nothing, retired keyrings are
+ * owner's account, or the owner key's powers when it has none): it governs the page and reads its
+ * restricted key group. What the owner's account lent stands through all of it. The current keyring reads the page and governs nothing, retired keyrings are
  * removed and hold nothing, guardians hold nothing, and replay reaches the same registers.
  */
 describe('guardian recovery (Layer 3)', () => {
@@ -101,8 +105,9 @@ describe('guardian recovery (Layer 3)', () => {
       // With an account, the owner's guardians recover it: only a device signed in as it asks
       const genesis: AuthorityGenesis = {
         logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),
-        rights: RIGHTS_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants: [],
-        trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
+        rights: RIGHTS_REF, words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
+        powers: [{ who: withAccount ? 'acct:acct:owner' : deviceSubjectOf(owner.publicKeyHex), may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }],
+        maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
       const history: { entry: LogEntry; timeMs: number }[] = []
@@ -121,6 +126,8 @@ describe('guardian recovery (Layer 3)', () => {
       }
       // The model
       let current: number | null = 0
+      // Who speaks for the guardians: the owner, and with no account whoever recovery moved the owner to
+      let setter = owner
       const used = new Set<number>([0])
       const pending = new Map<number, { at: number; shares: Set<string> }>()
       const recovered = new Set<number>()
@@ -128,8 +135,10 @@ describe('guardian recovery (Layer 3)', () => {
       // A restricted key group: only what is given there counts, and that is given to a named group
       expect(submit(owner, [
         ruleStatement(onlyHere(`keys ${OPS}`)),
-        { relation: 'grant', subject: 'grp:ops', role: 'reader', target: `keys:${OPS}` },
+        { relation: 'power', who: 'grp:ops', may: ['role:reader'], at: `keys ${OPS}` },
       ])).toBe('ok')
+
+      if (withAccount) expect(submit(owner, [loan('acct:helper', ['write'], 'topic:notes')])).toBe('ok')
 
       // Every run starts with the first device asking
       for (const s of [{ kind: 'request', device: 0, signIn: 'acct:owner' } as const, ...steps]) {
@@ -166,7 +175,7 @@ describe('guardian recovery (Layer 3)', () => {
             break
           }
           case 'cancel': {
-            const by = s.by === 'owner' ? owner : s.by === 'device' ? devices[s.device]! : stranger
+            const by = s.by === 'owner' ? setter : s.by === 'device' ? devices[s.device]! : stranger
             const got = submit(by, [{ relation: 'cancel_recovery', principalHex: devices[s.device]!.id }])
             const expected = !pending.has(s.device) ? 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' : s.by === 'stranger' ? 'AUTHORITY_UNAUTHORIZED' : 'ok'
             expect(got).toBe(expected)
@@ -174,7 +183,7 @@ describe('guardian recovery (Layer 3)', () => {
             break
           }
           case 'replace': {
-            const got = submit(owner, [{ relation: 'guardians', guardians: s.set === null ? null : sets[s.set]!.config }])
+            const got = submit(setter, [{ relation: 'guardians', guardians: s.set === null ? null : sets[s.set]!.config }])
             // A keyring is a fresh key: a set used before (its keyring retired, or current) is refused
             const expected = s.set !== null && used.has(s.set) ? 'AUTHORITY_MALFORMED' : 'ok'
             expect(got).toBe(expected)
@@ -200,6 +209,7 @@ describe('guardian recovery (Layer 3)', () => {
             if (expected === 'ok') {
               pending.delete(s.device)
               recovered.add(s.device)
+              if (!withAccount) setter = devices[s.device]!
             }
             break
           }
@@ -224,11 +234,15 @@ describe('guardian recovery (Layer 3)', () => {
         expect(groupAdmits(genesis, regs, OPS, d.id)).toBe(recovered.has(i))
         if (recovered.has(i) && withAccount) expect(regs.accounts.get(d.id)).toBe('acct:owner')
       }
+      if (withAccount) expect(capsOf(authorityStateOf(genesis, regs), 'acct:helper', 'topic:notes', t)).toContain('write')
       for (const g of guardianKeys) expect(capable(genesis, regs, g.id, 'read', 'page', t)).toBe(false)
       const replayed = replayAuthority(genesis, history)
       expect(replayed.rejected).toBe(0)
       expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(regs.toRecord()))
-    }), { numRuns: 60 })
+    }), { numRuns: 60, examples: [
+      // After recovery without an account, the new key says who the guardians are
+      [false, [{ kind: 'share', guardian: 0, device: 0 }, { kind: 'share', guardian: 0, device: 0 }, { kind: 'tick', dt: 0 }, { kind: 'share', guardian: 2, device: 0 }, { kind: 'request', device: 0, signIn: 'acct:owner' }, { kind: 'recover', set: 'current', device: 0 }, { kind: 'replace', set: null }, { kind: 'share', guardian: 0, device: 0 }]],
+    ] })
     // The runs did recover devices, not only refuse
     expect(recoveries).toBeGreaterThan(0)
   }, 300_000)

@@ -8,7 +8,7 @@ import {
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import { createLog, createLogIdentity, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
-import { admitAs } from './authority-asked.js'
+import { admitAs } from './authority-page.fixture.js'
 import type { DerivePolicy } from '@chronolog/materializer/derivation-table'
 
 /** The descriptor's host: a "run" adds its input to what the `kv` topic holds, and says what it read. */

@@ -2,7 +2,7 @@
  * How a log's rights follow another log's (docs/SHOWN.md §1): people are in here because they are in an audience there.
  *
  *     source  home  { of: [<Home>, "authority"], … }        the authority says that it goes by Home, under this name
- *     grant   from:home/admins  owner                       and what whoever is in Home's audience `admins` may do here
+ *     power   { who: 'from:home/admins', may, at }          and what whoever is in Home's audience `admins` may do here
  *     seated  home/admins  { device, seat, cohort, … }      somebody shows their seat there: they are in
  *
  * `from:<source>/<audience>` is a group like any other, only that nobody is put into it by name. A member keeps the seat's record as it was
@@ -14,6 +14,7 @@
  *
  * Here stands what every page's authority holds of it. What judges an entry that shows other logs is in `source-rules.ts`.
  */
+import type { Place } from '@chronolog/authority'
 import type { PrincipalId } from '@chronolog/canonical'
 import type { ShownCheck } from '@chronolog/kernel'
 import type { AuthorityRegisters } from './authority-registers.js'
@@ -64,6 +65,8 @@ export const needsLawProof = ({ says }: { readonly says: readonly { readonly rel
   says.some(s => s.relation === 'law_show' && s.value !== null && typeof s.value === 'object' && (s.value as { readonly by?: unknown }).by === 'proof')
 export interface SourceAssertion {
   readonly relation: 'source'
+  /** Where the name stands. */
+  readonly at: Place
   readonly name: string
   /** The domain whose programs get rows of it. Without one it is for people's rights and for releases. */
   readonly domain?: string
@@ -73,6 +76,7 @@ export interface SourceAssertion {
 /** A device shows its person's seat, or somebody shows it for a device that is here. The rows stand in the entry's `shown` parts. */
 export interface SeatedAssertion {
   readonly relation: 'seated'
+  /** The full name of the source here, and that of the audience in its own log. */
   readonly source: string
   readonly audience: string
   readonly people: readonly SeatShown[]
@@ -104,7 +108,7 @@ export const heardOf = (record: unknown): number | null => (record as { readonly
 export function seatOver(regs: AuthorityRegisters, device: PrincipalId, at: number): boolean {
   if (regs.sources.size === 0) return false
   const person = personOf(regs, `pid:${device}`)
-  return [...regs.groupMembers.values()].some(m => m.member === person && m.seen !== undefined && (m.untilMs ?? at) < at)
+  return [...regs.groupMembers.values()].some(m => m.member === person && m.seen !== undefined && (m.until ?? at) < at)
 }
 /** Which log and domain a source's record is of. */
 export const logOf = (record: unknown): string => (record as { readonly rule: { readonly of: readonly string[] } }).rule.of.join('/')

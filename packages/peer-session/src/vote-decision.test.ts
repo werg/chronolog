@@ -4,7 +4,7 @@ import { mayLie, voteWeights, type Listing } from './vote-decision.js'
 import { VoteBook, type Vote } from './vote-book.js'
 import { alice, bob, carol, decide, fact, history as closing, id, one } from './vote-history.fixture.js'
 
-const policy = (quorum: 'majority' | 'all' | 'any' | number) => resolveSettlement({ signers: { roles: ['admin'] }, quorum })!
+const policy = (quorum: 'majority' | 'all' | 'any' | number) => resolveSettlement({ signers: { holders: ['anchor'] }, quorum })!
 /** The votes of one that closes 100 before its own time. */
 const history = (by: string) => {
   const h = closing(by)
@@ -77,7 +77,7 @@ describe('what votes decide', () => {
     const outcome = (fork: Vote) => {
       const book = new VoteBook()
       for (const st of [...honest, fork]) book.add(st)
-      return decide({ votes: book, policy: resolveSettlement({ signers: { roles: ['admin'] }, quietMs: 100, equivocators: 1 })!, facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY })
+      return decide({ votes: book, policy: resolveSettlement({ signers: { holders: ['anchor'] }, quietMs: 100, equivocators: 1 })!, facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY })
     }
     // One of four may lie, so the first votes accept or refuse only where all four agree
     expect(outcome(forks[0]!).decisions.get(id(1))).toBe('accepted')

@@ -50,7 +50,7 @@ With a service, a fork whose `lifetime` is `'persistent'` or `'ephemeral'` creat
 log (`createLog`). Its genesis:
 
 - copies the parent's domains, its authority finality policy (the same signers, window and quorum)
-  and its grants;
+  and its powers;
 - carries an `origin` naming the parent log, the parent's final cut, the bootstrap derivation, the
   fork mode and, for a full-history fork, the inherited groups;
 - opens the groups that go on under their new keys, each numbered one after the parent's newest (`initialGroups`);
@@ -122,7 +122,7 @@ import them. Importing syncs with the service; nothing waits for finality.
 
 - A fork does not stream the parent's facts into the child. Following is the explicit fetch and
   import above.
-- A fork confers no authority in its parent, and the parent's later grants, revocations and seals
+- A fork confers no authority in its parent, and the parent's later powers, ends and seals
   do not reach the child.
 - Entries not offered to the family stay in their log. To use another log's result without importing its entries,
   show the row it stands in ([SHOWN](SHOWN.md)).

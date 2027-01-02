@@ -1,5 +1,7 @@
-import type { AuthorityRegisters} from './datalog-authority.js';
-import { applyAuthorityEntry, AUTHORITY_DOMAIN, isJoined } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
+import { isJoined } from './authority-asked.js'
+import { applyAuthorityEntry } from './authority-fold.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { signersIn } from './entry-log.js'
 import { keysBeside } from './log-keys.js'
 import { contentOf } from './log-programs.js'

@@ -32,7 +32,7 @@ async function slowLine(context: TestContext) {
   sent.length = 0
   line.slow = true
   const friend = createLogIdentity()
-  const change = session.submitAuthority([{ relation: 'admit', principalHex: friend.publicKeyHex }])
+  const change = session.submitAuthority([{ relation: 'admit', key: friend.id, at: '/' }])
   await expect.poll(() => sent.length).toBe(1)
   /** How often the service was given the change. Its creator gives the log its interpreter meanwhile, which is another one. */
   const times = (): number => sent.filter(entry => entry === sent[0]).length

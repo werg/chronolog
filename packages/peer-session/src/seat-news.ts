@@ -2,7 +2,7 @@
  * What a log that goes by another one's audiences is to be shown of it (docs/SHOWN.md §1), from the other's authority under a root its signers signed:
  * the seat of somebody who comes in, and whoever may have lost their right since. Whoever has both logs can say it: a device, or their service.
  */
-import { accountSubject, endMs, fromOf, NEVER, PAGE, subjectKind } from '@chronolog/authority'
+import { accountSubject, endMs, fromOf, NEVER, subjectKind } from '@chronolog/authority'
 import { equalBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import { MAX_SHOWN, MAX_SHOWN_ROWS, type SeatOpened, type ShownRow } from '@chronolog/kernel'
 import { ageOf, type SeatedAssertion, type SeatShown } from './authority-sources.js'
@@ -18,9 +18,9 @@ export interface SeatNews { readonly says: readonly SeatedAssertion[]; readonly 
 /** One entry has room for more, and a page's first word on who signs may be long. */
 const MAX_ROWS = MAX_SHOWN_ROWS * MAX_SHOWN / 2
 
-/** The audiences of a source that are given something here. */
+/** The audiences of a source that are given something here, both by their full names. */
 export function audiencesOf(here: AuthorityRegisters, source: string): string[] {
-  const named = [...[...here.grants.values()].map(g => g.subject), ...[...here.groupMembers.values()].flatMap(m => [m.member, m.group])]
+  const named = [...here.powerOf.keys(), ...[...here.groupMembers.values()].flatMap(m => [m.member, m.group])]
   return [...new Set(named.map(fromOf).flatMap(of => (of?.source === source ? [of.audience] : [])))].sort()
 }
 
@@ -67,13 +67,13 @@ export function seatNews(here: AuthorityRegisters, source: string, there: Author
     if (members.some(m => mayHaveLost(m.seen, known, row.lost, row.left))) lost.push(() => { rows.add('audience', audience, 'lost'); rows.add('audience', audience, 'left') })
     for (const m of members) {
       const { seen } = m, gone = mayHaveLost(seen, known, row.lost, row.left)
-      if (!gone && m.untilMs === undefined && here.settledJoins.size === 0) continue
+      if (!gone && m.until === undefined && here.settledJoins.size === 0) continue
       const person = (seats ??= new Map([...there.registers.seats].map(([who, s]) => [s.seat, who]))).get(seen.seat)!
       const leads = row.cohorts.find(([n]) => n === seen.cohort)?.[1], same = equalBytes(there.recordOf(person), seen.record)
       const stays = same && leads !== undefined && Math.min(endMs(leads), endMs(seen.until)) >= at
       const best = devicesOf(here, m).map(device => ({ deviceHex: device, seat: there.seat(audience, person, deviceSubjectOf(device), at) })).find(d => d.seat !== null)
       // Where the word of the other log ages, it is said anew once half its time is gone
-      const until = m.untilMs ?? NEVER, end = best === undefined ? 0 : Math.min(aged, endMs(best.seat!.until), endMs(row.cohorts.find(([n]) => n === best.seat!.cohort)![1]))
+      const until = m.until ?? NEVER, end = best === undefined ? 0 : Math.min(aged, endMs(best.seat!.until), endMs(row.cohorts.find(([n]) => n === best.seat!.cohort)![1]))
       const longer = end > until && (end < aged || end - until >= age! / 2)
       // Whom a sign-in let in there, and somebody confirmed since
       if (here.settledJoins.size > 0) for (const device of devicesOf(here, m)) if (here.settledJoins.get(device) === false && there.registers.settledJoins.get(device) !== false) {
@@ -110,8 +110,8 @@ export function earlyGrounds(there: AuthorityTree, by: PrincipalId, signers: rea
   }
   const subject = deviceSubjectOf(by), person = personOf(registers, subject)
   // By which audience they let people in, if by any
-  const lets = [...registers.audiences].flatMap(([name, { caps, target }]) => { const seat = target === PAGE && caps.includes('admit') ? there.seat(name, person, subject, at + 60_000) : null; return seat === null ? [] : [{ name, caps, seat }] })[0]
-  if (lets !== undefined) for (const path of [['caps', lets.caps.indexOf('admit')], ['target'], ['cohorts', String(lets.seat.cohort)]]) add('audience', lets.name, ...path)
+  const lets = [...registers.audiences].flatMap(([name, { may, at: place }]) => { const seat = place === '/' && may.includes('admit') ? there.seat(name, person, subject, at + 60_000) : null; return seat === null ? [] : [{ name, may, seat }] })[0]
+  if (lets !== undefined) for (const path of [['may', lets.may.indexOf('admit')], ['at'], ['cohorts', String(lets.seat.cohort)]]) add('audience', lets.name, ...path)
   const own = open(by, lets?.seat ?? there.sits(person, subject))
   if (own === null) return null
   for (const device of signers) {
@@ -147,7 +147,7 @@ export function earlyNews(here: AuthorityRegisters, source: string, there: Autho
         const until = row.cohorts.find(([n]) => n === seen.cohort)?.[1], same = equalBytes(there.recordOf(person), seen.record)
         const ends = until === undefined ? null : Math.min(endMs(until), endMs(seen.until))
         // Their seat is as it was, and as long as they have it here
-        if (same && ends !== null && ends >= (m.untilMs ?? NEVER)) continue
+        if (same && ends !== null && ends >= (m.until ?? NEVER)) continue
         // Written anew when a device came: still theirs, unless a proof asks and they never were in it
         if (!same && !mayHaveLost(seen, known, row.lost, row.left) && (signers === null || devicesOf(here, m).some(d => there.sits(person, deviceSubjectOf(d)) !== null))) continue
         rows.add('audience', audience, 'left')

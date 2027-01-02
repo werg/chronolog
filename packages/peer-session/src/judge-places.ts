@@ -1,9 +1,10 @@
 /** What stands at a place: programs, releases, settings, registries and laws. One of the four judges of what an entry of the authority says (`authority-fold.ts`). */
-import { isAtOrBelow, lowestAbove, PAGE, placeOfName } from '@chronolog/authority'
+import { isAtOrBelow, lowestAbove, MAX_MADE, nearestName, PAGE, placeOfName, type Made, type Place } from '@chronolog/authority'
+import type { Via } from '@chronolog/authority/rights'
 import { isTemplate, templateOf } from '@chronolog/canonical'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import type { Acting } from './authority-acting.js'
-import { ownOf, placeOfDomain, targetOf } from './authority-acts.js'
+import { ownOf, placeOfDomain, takenBy, targetOf } from './authority-acts.js'
 import { introducing } from './authority-credentials.js'
 import { finalityRefusal, inlineBodyRefusal, interpreterRefusal, registryAt, registryKey, resolveBindingBuiltins, settlesSingly } from './authority-names.js'
 import {
@@ -12,6 +13,7 @@ import {
 } from './authority-registers.js'
 import type { Said } from './authority-relations.js'
 import { isBindSealed } from './authority-rights.js'
+import { nameOf } from './authority-rows.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { withSegment } from './domain-records.js'
 import { isLaw, lawCheckersMap, lawCommit, lawId, lemmaProgramId, MAX_BIND_LAWS, shownId, verifyLawClaim, verifyLawRefutation } from './laws.js'
@@ -20,6 +22,33 @@ import { PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
 import { notReleased, releaseNeeds, type FollowedLine, type SaidRelease } from './release-lines.js'
 import type { TakenSources } from './source-rules.js'
+
+/** How a statement is done: the line of powers for each thing that it takes, where its author has the word themselves, and not by a rule alone. */
+interface Done { readonly made: Made; readonly lines: readonly Via[] }
+/**
+ * By which lines the author does what `a` takes, once `act.takes` let them: of several the first that `fits`, in the order in which rights are used (docs/POWERS.md §4.2).
+ * Where others don't fit, `act.takes` may have let them by one of those, so what is asked there is asked of the one that fits. Null: they have the word by some, and none of these fits.
+ */
+function doneBy(act: Acting, a: Said, fits: (line: Via) => boolean = () => true): Done | null {
+  const lines: Via[] = []
+  for (const taken of takenBy(a, act.next, act.regs)!) {
+    const all = act.via(taken.word, taken.target), fitting = all.filter(fits)
+    if (all.length === 0) continue
+    const line = fitting.length === all.length ? all[0]! : act.lineFor(taken, fitting)
+    if (line === null) return null
+    lines.push(line)
+  }
+  const by = [...new Set(lines.flatMap(({ id, links }) => [id, ...links]))].sort().slice(0, MAX_MADE)
+  return { made: { key: act.author, atMs: act.nowMs, by }, lines }
+}
+/** A program is bound by powers all of whose laws it is held to (`Power.laws`). */
+const boundBy = (act: Acting, a: Said, laws: readonly string[]): Done | AuthorityRejected =>
+  doneBy(act, a, line => line.laws.every(law => laws.includes(law))) ?? reject('AUTHORITY_LAWS_DROPPED', 'the power that this is bound by asks for laws that the binding leaves out: name them in `laws`')
+/** Whose something is that the author begins: theirs, or by a tied loan that of whoever is at the head of its line. */
+function ownerOf(act: Acting, topic: string, lines: readonly Via[]): string {
+  const head = lines.find(line => line.tied && line.head !== null)?.head
+  return head != null ? nameOf(head) : introducing(act.genesis, act.regs, act.author, act.accountOfAuthor() ?? null, topic, topic, act.at).owner
+}
 
 /** `BindRegister.beganWith` once a rebind says `initialState` (or nothing of it). */
 function beganWith(bound: BindRegister, { initialState }: { readonly initialState?: unknown }): Pick<BindRegister, 'beganWith'> {
@@ -39,9 +68,13 @@ function unshownLaw(act: Acting, programHash: string, topics: readonly string[],
   const law = laws.find(l => !topics.every(topic => lawShownAt(act.next, programHash, l, placeOfName(topic))))
   return law === undefined ? null : reject('AUTHORITY_LAW_NOT_SHOWN', `program ${programHash} is not shown to keep law ${law}`)
 }
-function unknownLine(act: Acting, { follows }: { readonly follows?: FollowedLine }): AuthorityRejected | null {
-  return follows === undefined || act.next.sources.has(follows.source) ? null : reject('AUTHORITY_SOURCE', `this log has no source ${follows.source}`)
+/** The release line that a binding at `place` goes by, with the full name of its source: the nearest one of that name. Null: there is none. */
+function lineAt(act: Acting, { follows }: { readonly follows?: FollowedLine }, place: Place): { readonly follows?: FollowedLine } | null {
+  if (follows === undefined) return {}
+  const source = nearestName(full => act.next.sources.has(full), follows.source, place)
+  return source === null ? null : { follows: { ...follows, source } }
 }
+const unknownLine = ({ follows }: { readonly follows?: FollowedLine }): AuthorityRejected => reject('AUTHORITY_SOURCE', `there is no source ${follows?.source ?? ''} at the place of this binding or above it`)
 // One topic of a kind never runs something else than the others: whoever may bind it alone could change its rules alone
 function madeByTemplate(act: Acting, topics: readonly string[]): AuthorityRejected | null {
   const of = topics.map(topic => { const t = act.next.templateOf(topic); return t !== undefined && act.next.bindingOf(t)?.domain === act.next.domainOf(topic) ? t : undefined }).find(t => t !== undefined)
@@ -66,6 +99,8 @@ export function installRelease(act: Acting, taken: TakenSources | undefined, a: 
   // Two devices brought it: the second changes nothing
   if (release.seq === line.seq && runs && withdrawn === (line.withdrawn ?? null)) return null
   if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) return reject('AUTHORITY_REBIND_STALE', `${names} is no longer ${a.from.programHash} at revision ${a.from.revision}`)
+  // The line's row says nothing of words, and whoever brings it may only write: with others nothing would run here any more (`COMMAND_WORDS_NOT_AS_BOUND`)
+  if (!sameValue(a.words, bound.words)) return reject('AUTHORITY_RELEASE', `the release declares other words than ${names} is bound with: an administrator has to bind it`)
   const unlike = notReleased(a, release, line, taken?.values)
   if (unlike !== null) return reject('AUTHORITY_RELEASE', unlike)
   if (bindingProgramHash({ ...a, interpreterRef: bound.interpreterRef }) !== programHash || a.interpreter !== bound.interpreter || a.initialState !== undefined || a.follows !== undefined) return reject('AUTHORITY_RELEASE', 'a release changes the program and nothing else')
@@ -93,7 +128,7 @@ export type PlacesSaid =
 
 /** What stands at a place: programs, releases, settings, registries and laws: why `a` can't be, null once it is done, and undefined for a statement of another judge. */
 export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | undefined {
-  const { nowMs, next, author, genesis, regs, entry, at, check } = act
+  const { nowMs, next, author, genesis, regs, entry, check } = act
   switch (a.relation) {
     case 'bind': {
       const held = next.bindingsOf(a.topics), place = lowestAbove(a.topics.map(placeOfName))
@@ -109,16 +144,19 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
       const interpreterRef = registryAt(next, interpreter, nowMs + 1, place)?.ref ?? ''
       const resolvedBuiltins = resolveBindingBuiltins(next, a.builtins, domain, nowMs + 1, place)
       const builtins = 'refused' in resolvedBuiltins ? a.builtins : resolvedBuiltins.builtins
-      const programHash = bindingProgramHash({ ...a, builtins, interpreterRef })
+      const programHash = bindingProgramHash({ ...a, builtins, interpreterRef }), line = lineAt(act, a, place)
       // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
-      if (held.length === 1 && sameNames(held[0]!.topics, a.topics) && held[0]!.programHash === programHash && sameValue(held[0]!.initialState, a.initialState) && sameLine(held[0]!, a) && sameNames(held[0]!.laws ?? [], a.laws ?? [])) break
+      if (held.length === 1 && sameNames(held[0]!.topics, a.topics) && held[0]!.programHash === programHash && sameValue(held[0]!.initialState, a.initialState) && sameLine(held[0]!, line ?? a) && sameNames(held[0]!.laws ?? [], a.laws ?? []) && sameValue(held[0]!.words, a.words)) break
       if (held.length > 0) return reject('AUTHORITY_BIND_EXISTS', `${held.flatMap(b => b.topics).join(', ')} is already bound; change its program with rebind`)
       const made = madeByTemplate(act, a.topics)
       if (made !== null) return made
-      const named = interpreterRefusal(next, interpreter, domain, nowMs + 1, place) ?? ('refused' in resolvedBuiltins ? resolvedBuiltins.refused : null) ?? unknownLine(act, a)
+      const named = interpreterRefusal(next, interpreter, domain, nowMs + 1, place) ?? ('refused' in resolvedBuiltins ? resolvedBuiltins.refused : null)
       if (named !== null) return named
+      if (line === null) return unknownLine(a)
       const unshown = unshownLaw(act, programHash, a.topics, a.laws)
       if (unshown !== null) return unshown
+      const done = boundBy(act, a, a.laws ?? [])
+      if ('code' in done) return done
       next.setBinding({
         topics: a.topics,
         domain,
@@ -131,8 +169,11 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
         interpreter,
         interpreterRef,
         programHash,
-        ...(a.follows === undefined ? {} : { follows: a.follows }),
+        ...line,
         ...(a.laws === undefined ? {} : { laws: a.laws }),
+        ...(a.words === undefined ? {} : { words: a.words }),
+        owner: ownerOf(act, a.topics[0]!, done.lines),
+        made: done.made,
         revision: 0,
         boundMs: a.topics.map(() => nowMs),
         sinceMs: nowMs,
@@ -151,12 +192,12 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
       const interpreterRef = registryAt(next, interpreter, nowMs + 1, place)?.ref ?? ''
       const resolvedBuiltins = resolveBindingBuiltins(next, a.builtins, bound.domain, nowMs + 1, place)
       const builtins = 'refused' in resolvedBuiltins ? a.builtins : resolvedBuiltins.builtins
-      const programHash = bindingProgramHash({ ...a, builtins, interpreterRef })
+      const programHash = bindingProgramHash({ ...a, builtins, interpreterRef }), line = lineAt(act, a, place)
       // What a topic is held to stays: a rebind can only add to it
       const laws = [...new Set([...bound.laws ?? [], ...a.laws ?? []])].sort()
       if (laws.length > MAX_BIND_LAWS) return reject('AUTHORITY_MALFORMED', `a topic has at most ${MAX_BIND_LAWS} laws`)
       // Already running it: a repeat or a raced twin changes nothing
-      if (sameNames(bound.topics, a.topics) && bound.programHash === programHash && (a.initialState === undefined || sameValue(bound.initialState, a.initialState)) && sameLine(bound, a) && sameNames(bound.laws ?? [], laws)) break
+      if (sameNames(bound.topics, a.topics) && bound.programHash === programHash && (a.initialState === undefined || sameValue(bound.initialState, a.initialState)) && sameLine(bound, line ?? a) && sameNames(bound.laws ?? [], laws) && sameValue(bound.words, a.words)) break
       if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {
         return reject('AUTHORITY_REBIND_STALE', `${bound.topics.join(', ')} is no longer ${a.from.programHash} at revision ${a.from.revision}`)
       }
@@ -164,10 +205,13 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
       if (left.length > 0) return reject('AUTHORITY_MALFORMED', `what is bound together stays together: name ${left.join(', ')} too`)
       const made = madeByTemplate(act, added)
       if (made !== null) return made
-      const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1, place) ?? ('refused' in resolvedBuiltins ? resolvedBuiltins.refused : null) ?? unknownLine(act, a)
+      const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1, place) ?? ('refused' in resolvedBuiltins ? resolvedBuiltins.refused : null)
       if (named !== null) return named
+      if (line === null) return unknownLine(a)
       const unshown = unshownLaw(act, programHash, a.topics, laws)
       if (unshown !== null) return unshown
+      const done = boundBy(act, a, laws)
+      if ('code' in done) return done
       next.dropBinding(bound)
       next.setBinding({
         topics: a.topics,
@@ -182,8 +226,11 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
         interpreter,
         interpreterRef,
         programHash,
-        ...(a.follows === undefined ? {} : { follows: a.follows }),
+        ...line,
         ...(laws.length === 0 ? {} : { laws }),
+        ...(a.words === undefined ? {} : { words: a.words }),
+        owner: bound.owner,
+        made: done.made,
         revision: bound.revision + 1,
         boundMs: a.topics.map(t => bound.boundMs[bound.topics.indexOf(t)] ?? nowMs),
         sinceMs: nowMs,
@@ -228,7 +275,10 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
       if (unknown !== undefined) return reject('REGISTRY_NAME_UNKNOWN', `no registry entry ${unknown}`)
       // It has begun, and whoever says so again changes nothing
       if (!begins && !says) break
-      const out = begins ? act.decides().beginDomain(next, a, introducing(genesis, regs, author, act.accountOfAuthor() ?? null, a.topic, a.topic, at).owner, nowMs) : act.decides().changeSettings(next, a, nowMs + 1, ownOf(regs, place) === '/' ? null : entry.id)
+      // Who orders a domain decides what is final there: nobody is named for that by a loan that leaves nothing
+      const done = doneBy(act, a, line => a.order === undefined || !line.tied)
+      if (done === null) return reject('AUTHORITY_TIED', `who orders ${a.topic} isn't for a tied loan to say: let the person do it whose power it is`)
+      const out = begins ? act.decides().beginDomain(next, a, ownerOf(act, a.topic, done.lines), nowMs, done.made) : act.decides().changeSettings(next, a, nowMs + 1, ownOf(regs, place) === '/' ? null : entry.id, done.made)
       if ('code' in out) return reject(out.code, out.reason)
       for (const domain of out.changed) {
         const named = finalityRefusal(next, domain, next.domainFinality.get(domain)!.at(-1)!.verifier, nowMs + 1)
@@ -248,7 +298,7 @@ export function judgePlaces(act: Acting, a: Said): AuthorityRejected | null | un
       // An entry keeps its registry: a name means one kind of program for the log's whole life
       const before = registryAt(next, a.name, nowMs + 1, a.at), key = registryKey(a.name, a.at)
       if (before !== undefined && before.registry !== a.registry) return reject('AUTHORITY_MALFORMED', `registry entry ${a.name} is a ${before.registry} entry`)
-      next.registry.set(key, withSegment(next.registry.get(key) ?? [], { from: nowMs + 1, registry: a.registry, ref: a.ref, profile: a.profile }))
+      next.registry.set(key, withSegment(next.registry.get(key) ?? [], { from: nowMs + 1, registry: a.registry, ref: a.ref, profile: a.profile, made: doneBy(act, a)!.made }))
       break
     }
     case 'law_policy': {

@@ -35,7 +35,7 @@ export function agreesFor({ fallback }: Pick<ProposalRegister, 'fallback'>, rule
 }
 
 /** Since when a ballot takes voices: since it was proposed, or since its rule came in. */
-export const openedAt = (p: Pick<ProposalRegister, 'proposedAtMs'>, rule: Pick<RuleRow, 'madeMs'>): number => Math.max(p.proposedAtMs, rule.madeMs)
+export const openedAt = (p: Pick<ProposalRegister, 'proposedAtMs'>, rule: Pick<RuleRow, 'made'>): number => Math.max(p.proposedAtMs, rule.made.atMs)
 /** The voices that count for one way of a ballot now: of those who were on its roll and still count by the rule, one each. */
 function voicesIn(state: AuthorityState, p: ProposalRegister, rule: RuleRow, enough: Enough, roll: readonly string[], nowMs: number): ReadonlyMap<string, Says> {
   const on = new Set(roll), own = new Map<string, Says>(), lent = new Map<string, Says[]>()

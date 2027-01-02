@@ -81,7 +81,8 @@ export type { LogPeersApi } from './log-application-peers.js'
 export { DEFAULT_RECOVERY_DELAY_MS } from './log-application-recovery.js'
 export type { LogGuardians, LogGuardiansSetup, LogRecoveryRequest } from './log-application-recovery.js'
 export type { OwnRemoval } from './log-application-removals.js'
-export type { LogMember, SeatOfPerson } from './log-application-rights.js'
+export type { GivenPower, LeftStanding, LentPower, LogGiven, LogMember, SeatOfPerson } from './log-application-rights.js'
+export type { LogAgent } from './log-application-removals.js'
 export { asksRules } from './log-application-rules.js'
 export type { DecidedOptions, LogProposal, LogProposalResult, LogRuled, ProposeOptions, RuleAsksError } from './log-application-rules.js'
 export { SIGNAL_STREAM_BLOCKED_MS, SIGNAL_STREAM_PATIENT, SIGNAL_STREAM_RETRY_MAX_MS, SIGNAL_STREAM_RETRY_MS, SIGNAL_STREAM_STABLE_MS } from './log-application-signal-stream.js'
@@ -165,11 +166,11 @@ export class LogApplicationSession {
       .of<LogHostDeskCalls>(parts => parts.hosts, { hosts: 0, addHost: 1, removeHost: 1, hostStates: 1, copySize: 1, deleteLog: 1 })
       .of<LogBesideCalls>(parts => parts.beside, { followedReleases: 1, releaseNotices: 1 })
       .of<LogAuthorityWriterCalls>(parts => parts.authority, { bindTopic: 1, setReducer: 1, rebindTopic: 1 })
-      .of<LogRightsCalls>(parts => parts.rights, { can: 1, rights: 1, needOf: 1, isMember: 1, members: 1, keyrings: 1, removedKeyrings: 1, setDisplayName: 1, grants: 1, grant: 1, revokeGrant: 1, roles: 1, defineRole: 1, groupMembers: 1, addGroupMember: 1, removeGroupMember: 1, openRole: 0, setOpenRole: 1, audiences: 1, declareAudience: 1, banned: 1, ban: 1, defaultRole: 0, setDefaultRole: 1, declineJoin: 1, admitMember: 1, admitLimited: 1, newSeat: 1, revokeInvite: 1, invites: 1 })
-      .of<LogRemovalsCalls>(parts => parts.removals, { jobs: 1, setResponsible: 1, acceptJob: 1, wasRemoved: 1, removalStands: 1, revokeKeyring: 1, ownChanges: 1, dismissChange: 1 })
-      .of<LogPageSettingsCalls>(parts => parts.settings, { approvesNewcomers: 0, approveNewcomers: 1, historyRetention: 1, setHistoryRetention: 1, guestLimits: 1, setGuestLimits: 1, guestAllowance: 1, askFirst: 1, sources: 1, setSource: 1, issuers: 0, setIssuers: 1, publishRelease: 1, unpublishRelease: 1, setRoute: 1, setBranchPolicy: 1, branchPolicies: 1, releases: 1, routes: 1 })
+      .of<LogRightsCalls>(parts => parts.rights, { can: 1, rights: 1, needOf: 1, isMember: 1, members: 1, keyrings: 1, removedKeyrings: 1, setDisplayName: 1, powers: 1, give: 1, lend: 1, delegate: 1, end: 1, words: 1, defineWords: 1, groupMembers: 1, addGroupMember: 1, removeGroupMember: 1, audiences: 1, declareAudience: 1, banned: 1, ban: 1, admit: 1, newSeat: 1, invites: 1 })
+      .of<LogRemovalsCalls>(parts => parts.removals, { agents: 1, agent: 1, rekey: 1, wasRemoved: 1, removalStands: 1, revokeKeyring: 1, ownChanges: 1, dismissChange: 1 })
+      .of<LogPageSettingsCalls>(parts => parts.settings, { approvesNewcomers: 0, approveNewcomers: 1, historyRetention: 1, setHistoryRetention: 1, guestLimits: 1, setGuestLimits: 1, guestAllowance: 1, askFirst: 1, sources: 1, setSource: 1, publishRelease: 1, unpublishRelease: 1, setRoute: 1, releases: 1, routes: 1 })
       .of<LogRulesCalls>(parts => parts.rules, { rule: 1, endRule: 1, rules: 1, whoDecides: 1, begin: 1, decided: 1, proposals: 1, propose: 1, voice: 1, stop: 1, voterOf: 1, carryOut: 1, withdrawProposal: 1 })
-      .of<LogDevicesCalls>(parts => parts.devices, { joinRequests: 1, approveJoin: 1, confirmDevice: 1, compareDevice: 1, deviceDiffers: 1, deviceNumbers: 1, takenOver: 1, takeBack: 1, whoSigns: 1, signersWaiting: 1, changeSigners: 1, goOnWithout: 1, answerSigners: 1, letSign: 1, removeDevice: 1, removePerson: 1, enrollKeyring: 1, createInvite: 1, approvalObject: 1 })
+      .of<LogDevicesCalls>(parts => parts.devices, { joinRequests: 1, answerJoin: 1, confirmDevice: 1, compareDevice: 1, deviceDiffers: 1, deviceNumbers: 1, takenOver: 1, takeBack: 1, whoSigns: 1, signersWaiting: 1, changeSigners: 1, goOnWithout: 1, answerSigners: 1, letSign: 1, removeDevice: 1, removePerson: 1, enrollKeyring: 1, createInvite: 1, approvalObject: 1 })
       .of<LogEnteringCalls>(parts => parts.entering, { writeAsGuest: 1, joining: 0, approveJoinWith: 1, approvalByProposal: 1, unlockWith: 1, join: 1 })
       .of<LogRecoveryDeskCalls>(parts => parts.recovery, { guardians: 0, setGuardians: 1, recoveryRequests: 1, requestRecovery: 1, recoveryNumbers: 1, cancelRecovery: 1, completeRecovery: 1 })
       .of<LogWithdrawalsCalls>(parts => parts.withdrawals, { withdraw: 1, hide: 1, withdrawBy: 1 })

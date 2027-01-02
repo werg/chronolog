@@ -124,7 +124,7 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
   - Nobody can prove with it: it is no `commitment` of anything.
 - **A checkpoint has the 64 bytes of each seat, not the slots.** They stand in the list, under the signed root. Beside them the register says who the person is, their devices, cohorts and the fact's id. A device makes the slots of a seat only when it needs that seat, compares the 64 bytes, and finds a false register then. So nobody waits for 100,000 people's slots to open a big log.
 - **Which seat belongs to a key** is in the kernel's register, not in the state: a slot shows it now. The map `device` goes.
-- A **cohort** is a group, or "granted directly" for one role and target, such as "writer on the page"; a role a page takes from Home is one for each list and role (`a1d0`). It gets its **number when it is made**, and a member's slot is written when they join it. The slot has only the cohort and its end; what it leads to is worked out in the audience's row. So declaring an audience, changing a role and setting a cut write no seat, and neither does the first question by name. Invites and approvals grant directly, so with one cohort an audience each of these would have written nearly every seat. Nor does deleting a group: its number is in no question any more, and the slot goes when the seat is next written. Cohort 0: has an account. Cohort 1: is an agent.
+- A **cohort** is a group, or everybody who was given the same words at the same place, such as "writer on the page"; a role a page takes from Home is one for each list and role (`a1d0`). It gets its **number when it is made**, and a member's slot is written when they join it. The slot has only the cohort and its end; what it leads to is worked out in the audience's row. So declaring an audience, changing a role and setting a cut write no seat, and neither does the first question by name. Invites and approvals give to the account, so with one cohort an audience each of these would have written nearly every seat. Nor does deleting a group: its number is in no question any more, and the slot goes when the seat is next written. Cohort 0: has an account. Cohort 1: is an agent.
 - The first 64 cohorts have the bit of their number in the record. A later one gets a bit when an audience first asks about it *without a name*; for that a second list `seats/1` with the same seat numbers begins. No bit is used twice.
 
 **Who can find out what from two opened slots**
@@ -145,19 +145,19 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
 | Refusals, notices, signals | A code or a tag, never an id |
 | Copies at the edge | Only of answers that everybody may have |
 
-**`audience/<name>`**, one row for each question others may ask. Always there: one for each role on the page. An owner adds others with a fact `audience { name, cap, target }`:
+**`audience/<name>`**, one row for each question others may ask. Always there: one for each role on the page. More are added with a fact `audience { at, name, may }`:
 
 ```text
-{ caps: [cap], target, anyone?: until, cohorts: { "number": until }, bits: { "number": bit }, lost: ms, left: bytes }
+{ may, at, anyone?: until, cohorts: { "number": until }, bits: { "number": bit }, lost: ms, left: bytes }
 ```
 
-- The kernel works out `cohorts` with its own `can`: climbing, rules, nested groups and the ends of grants are all in here. The asker drops cohorts whose end has passed. No reader climbs.
-- *Several capabilities in one audience:* a cohort stands in the row only if it gives all of them. Somebody who has one through a group and the other through a grant is not in it, by name neither.
+- The kernel works out `cohorts` with its own `can`: climbing, rules, nested groups and the ends of powers are all in here. The asker drops cohorts whose end has passed. No reader climbs.
+- *Several words in one audience:* a cohort stands in the row only if it gives all of them. Somebody who has one through a group and the other by a power of their own is not in it, by name neither.
 - `until` is a whole number of minutes, as in the slots, and `4294967295` where there is no end. So the earlier of two ends is the smaller number. `anyone` is left out where it does not hold for everybody.
 - **Two maps, not a list of triples** (`a1d0`): a question by name opens `cohorts[n]` for the one cohort and `lost`, however many cohorts there are. A number stands as a text key, `"7"`; in the tree `7` and `"7"` are two keys.
 - *Without a name* the asker reads both maps whole. The tree says how many keys a map has and not which, so the numbers come along; the asker takes the row only if each one is there, none is named twice, and there are as many as the tree says. So nobody can leave out a cohort. One missing in `bits` has not been asked for without a name yet.
-- A proof by name does not show `caps` and `target`: **the asker relies on the name alone.** So a name keeps its meaning, or `lost` moves: declared anew with another right or target, all passes under it end, also those without a name (§6.3). The names of the page's roles cannot be declared. If the audience goes, passes under it end with the next point.
-- `lost` is the author time in ms of the last act by which anybody lost this right: removed, banned, taken out of a cohort, a grant or role taken back, or a new secret because a device was removed. A shortened end is one too. An end that passes is none, since every proof and pass has its own end. Named passes rest on it, and without a name it keeps out new proofs under older points (§6.3).
+- A proof by name does not show `may` and `at`: **the asker relies on the name alone.** So a name keeps its meaning, or `lost` moves: declared anew with other words or another place, all passes under it end, also those without a name (§6.3). The names of the page's roles cannot be declared. If the audience goes, passes under it end with the next point.
+- `lost` is the author time in ms of the last act by which anybody lost this right: removed, banned, taken out of a cohort, a power ended or a role changed, or a new secret because a device was removed. A shortened end is one too. An end that passes is none, since every proof and pass has its own end. Named passes rest on it, and without a name it keeps out new proofs under older points (§6.3).
 - **`left` says whose seats those were** (built by `a1d0`): since when the list is whole, 8 bytes, then up to 32 times a seat number, 4 bytes, and its time in ms, 8 bytes. Whoever let people in by this row and has seen everything up to that beginning looks at these seats again and at nobody else. If a whole cohort loses the right, or more than 32 seats do, the list starts anew with that time, and everybody is looked at.
   - An entry that shows another log a new `lost` has to show the seats in `left` too, or it is refused. So whoever brings the news leaves nobody out.
   - *What it gives away:* whoever is shown `left` learns the numbers of up to 32 seats that lost this right, and when. No key, account or reason. A right shown by name alone needs only `lost`.
@@ -165,7 +165,7 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
 - Something nobody declared cannot be asked (`AUDIENCE_UNKNOWN`). That is the moment when people choose what outsiders may learn.
 
 **Two rules of the authority change with it** (decided by main, 2026-12-23), because a cohort has to be enough by itself:
-1. Where a rule keeps a place apart (`here`, `above`), a grant from above counts there only if the **same** group or role also gives `govern`. Today the two may come from different grants.
+1. Where a rule keeps a place apart (`here`, `above`), a power from above counts there only if the **same** power also gives `govern`.
 2. Organization groups from a join attestation belong to the account. Today they belong to the one device that brought them.
 
 | Cost when nobody proves | |
@@ -388,7 +388,7 @@ The batch proof was measured with a payment of fixed form that named payer, paye
 
 Three things have to be shown in part, without letting anybody guess at the rest: a seat's slots (§3.1), the parts of a signed entry (`ENTRY_FORMAT`, `ae12`), and the genesis. All three are **the same small tree**: a salt for each leaf out of one seed, the leaves sorted by digest, filled up to a power of two, at least 4. Each has texts of its own for its hashes, and the *name* of the part is in the leaf. The checker says which name it expects, and never reads it from what it was handed.
 
-**The genesis** (decided by main, 2026-12-23): today the log's id is a hash over all fields, so none can be left out, and everybody who may ask gets the creator's key and account. Then the id is a hash over the root of such a tree, with creator, account, grants and issuers as parts that only members get. It has no head and no signature. Everybody who gets the whole genesis checks that no name is there twice.
+**The genesis** (decided by main, 2026-12-23): today the log's id is a hash over all fields, so none can be left out, and everybody who may ask gets the creator's key and account. Then the id is a hash over the root of such a tree, with creator, account and powers as parts that only members get. It has no head and no signature. Everybody who gets the whole genesis checks that no name is there twice.
 
 ### 3.9 What each thing here replaces
 
@@ -509,7 +509,7 @@ He found seven obstacles; with them the requirements are:
 5. **A domain with `out` knows no `withdraw`**, only `hide`, which names a cut or a height. Elsewhere a withdrawal is an act of the authority; since the point names the authority's cut, the root before it and the root after it do not contradict each other.
 6. **The state key in a private domain without batches:** each entry is written under the *highest* epoch of any accepted entry up to and including it. The epoch is the one signed in the entry (`fact.epoch`), not the envelope's, and counts only if the group had it at the entry's place in the authority; otherwise a writer could name a key nobody holds. That follows from the order alone, so all devices agree wherever they cut, and nobody writes under an old key again. Entries in a row under one key are one edit, so the cost is one more edit for each change of key.
 7. **The host signs no root of a private domain,** since it can't read one. That one entry may lie in two envelopes does no harm then.
-8. **Who may sign roots is the list `roots`,** or `roots:<domain>` where a domain has its own, beside the list of who may close (`closings`). It holds the creator's key at first, and only a step changes it, never a grant or the domain's record. A new device believes only the genesis at first, and a service that signs roots could show it anything, so `createLog` never puts one there by itself. **The reader looks the signer up in the list of the step it already holds, never in the vote being checked**, or anybody could name themselves. The first root comes from whoever makes the connection, or from genesis. A signer removed since then can deceive a reader who has not heard of it; `age` in the rule for the source limits that (SHOWN §3).
+8. **Who may sign roots is the list `roots`,** or `roots:<domain>` where a domain has its own, beside the list of who may close (`closings`). It holds the creator's key at first, and only a step changes it, never a power or the domain's record. A new device believes only the genesis at first, and a service that signs roots could show it anything, so `createLog` never puts one there by itself. **The reader looks the signer up in the list of the step it already holds, never in the vote being checked**, or anybody could name themselves. The first root comes from whoever makes the connection, or from genesis. A signer removed since then can deceive a reader who has not heard of it; `age` in the rule for the source limits that (SHOWN §3).
 
 ### 4.3 What it costs, and what stays
 
@@ -700,7 +700,7 @@ It answers only whoever sends along the two slots they were once shown, and chec
 **Somebody whose only phone is gone, with neither passkey nor code** (`a1d0`: built, not merged yet):
 1. Their Home makes a step after the waiting days, with nothing but the sign-in behind it. **No other log goes by that step,** or whoever decides on sign-ins could walk into every page.
 2. The new device shows the step to the other log all the same, as an early word. It gets a *request* there and no right. The request names the devices it calls lost.
-3. Somebody there who may let people in answers with one `approve_join`. It puts those devices out and gives the new one their place.
+3. Somebody there who may let people in answers with one `answer_join`. It puts those devices out and gives the new one their place.
 4. The log goes by that Home again once somebody who governs it says so: `setSource(name, { logId, from: <that step> })`.
 
 *What it costs:* one person's answer in each log, where a passkey or code would have needed nobody. The recovery text should say so when a Home is made.
@@ -875,7 +875,7 @@ It stops nobody. The time always stands beside the list of members. **The page c
 | Log service, all methods | `authority` | **Outside.** Nothing changes |
 | Session: `#request` (who signs what the host is asked) | the device's key | **The throwaway key.** One place |
 | Session: opening boxes (`#openLockbox`, `#obtainGroupKey`, `#openPeerLockbox`, `#settleStartedKeys`, `writesAwaitingKeys`) | groups in the one view | **Outside:** hash and number of the page's key |
-| Session: everything else, some 100 places that read `#authorityView`: may this author write, grants for programs, bindings, finality, lanes, privacy, withdrawals, seats | the one view | **Inside.** The field `#authorityView` *is* the inner view, so these places stay as they are |
+| Session: everything else, some 100 places that read `#authorityView`: may this author write, rights for programs, bindings, finality, lanes, privacy, withdrawals, seats | the one view | **Inside.** The field `#authorityView` *is* the inner view, so these places stay as they are |
 | Session: writing rights (places that call `submitAuthorityEntry`, and the commands in `log-session-authority-commands.ts`) | one public entry | An entry in `rights`; letting in and taking out go to the host in one call with the entry outside (§5.4) |
 | Application (`log-application.ts`) and Tendriller's page code (57 uses of `registersOf`) | the session's view | **Inside**, without a change, through the session |
 | Tendriller's server (`authorityRegisters`: opening the page, relay, membership table, invitations, central access) | `authority` | **Outside.** It finds throwaway keys and no accounts. So "Shared with you" and the member count stay empty for such a page |
@@ -963,7 +963,7 @@ A pass is `(question, holder, until, point)`. For each newer point the follower 
 | Named, `lost` lies before the **closed** cut that the pass's point names (in ms) | Nobody lost this right since. **The follower extends the pass by itself; no page has to be open** |
 | Named, `lost` is in the same millisecond or later, or the point names no closed cut | The follower looks again: at the seats in `left`, or at everybody if that list begins later (§5.3). It ends or keeps each pass. *Same millisecond:* nobody can tell which came first. *No closed cut:* a removal dated before the point may still arrive |
 | Unnamed, whatever `lost` says | **Nothing.** Nobody can say whose it was, so it lasts to its set time (main, 2026-12-23). A *new* proof is taken only under a point from after the loss |
-| The name was declared anew for another right or target, or is gone | The pass ends, named or not: whoever showed the old right has not shown this one. For passes without a name the follower therefore reads `caps` and `target` too |
+| The name was declared anew with other words or another place, or is gone | The pass ends, named or not: whoever showed the old right has not shown this one. For passes without a name the follower therefore reads `may` and `at` too |
 | No newer point within `max_age` | The pass ends |
 | An early word puts its holder out (§4.2) | Named: the pass ends at once, and comes back if the next root of enough signers still has them. Unnamed: it lasts to its set time, also that of a stolen phone |
 | The pass was made under an early point, and the closed one has another root | The pass ends, and is made again as below |
@@ -1022,23 +1022,22 @@ What a Space publishes is an export of a **log ordered by Namlu** (design N, N3)
 
 ### 6.7 Work that goes on while somebody is away
 
-A job is somebody of its own, in the Space and in the log, with a **responsible person who can change**.
+An agent ([AUTHORITY_MODEL](AUTHORITY_MODEL.md) §2.13) is somebody of its own, in the Space and in the log, with a **person who answers for it and can change**.
 
-**In the Space** it is a member with its own alias and role. Its rows are its own and stay so when the person changes. `log_can` asks for the **session's principal**, never for the person it acts for; otherwise a job passes with the person's right. Nor does it go by `namlu.role_live()`: that answers `agent` also for an agent that is no member itself and only works for one. A new delegation (`identity.job_give`) ends the old key in the Space, and the seat's `accept` (below) belongs in the same step.
+**In the Space** it is a member with its own alias and role. Its rows are its own and stay so when the person changes. `log_can` asks for the **session's principal**, never for the person it acts for; otherwise an agent passes with the person's right. Nor does it go by `namlu.role_live()`: that answers `agent` also for an agent that is no member itself and only works for one. A new delegation (`identity.job_give`) ends the old key in the Space, and the log's `rekey` belongs in the same step.
 
 **In the log**
-- **The seat hangs on the job's own account** and does not name the person. When the person changes, its number, cohort and the rows it wrote stay. **The key does not stay:** the old person has it, on their own machine. The new key takes the old one's slot, so the slots and the 64 bytes are made anew, as with any device that is replaced. The old key's secret counts no more; the new key brings its own commitment.
-- **A job has one key at a time,** and it gets one only by the `accept` below. No attestation from a service can add another: otherwise whoever attests could sit down in the job unseen.
-- A job's seat has one cohort only: *its own*. What groups and grants would give the job, the kernel works out for each question and puts the job's cohort into the audience's row, or not.
-- **A job never has more than its person.** For each question the kernel asks twice, for the job and for the person; the job's cohort stands in the row only if both may, and until the earlier end of the two. That is **checked in one place**: the function of `packages/authority` that says how long a cohort has a right. `can`, the audience rows, reducers and the readers of key groups all go through it. An asker needs to know nothing about it: a job without the right is not in the row.
-- So if the person loses a right, the job loses it with the same fact, `lost` moves, and its passes end like anybody's (§5.3).
-- **Changing the person takes two signatures:** a fact `responsible { job, person }` from somebody who may admit members, and the new person's own `accept { job, key }`. Whoever answers for a job, and lends it the limit of their rights, has to have said yes. The `accept` names the job's new key, and that key signs along, to show that somebody holds it. If the new person changes it themselves and may admit, one fact does both. The old person need not sign.
-- **Moving a job to another machine,** with the same person, is their `accept` alone, with another key. Nobody gets more rights by it.
-- **The old key ends with the first of these, not with the last:** `responsible` names somebody else, or the person is removed. Waiting for the new person's yes would let the old one go on for as long as that takes. **From then until the `accept` the job rests:** it keeps its seat and has no right. Removal and `responsible` can stand in one fact; if the new person has accepted beforehand, with the new key, the job goes on without a gap.
-- **If the job could read a key group, the group gets a new key when the rest begins,** as when any reader leaves, and once: a removal that takes out the person and the job makes one new key for both. The new key of the job gets a box when it counts; that needs no further change. What the old key could read before, its holder keeps.
-- **What the old key has done once stays done.** The mark for a named request is under the job's own account, and that stays when the key changes. Nothing has to be handed over. *The secret for proofs without a name* never goes over: the new key makes its own.
-- Only people are responsible, never another job. A job with nobody has no right.
-- One seat a log. **Removal in one log or Space ends nothing in another**, also where the job uses the same key. If the askers shall not see that it is the same job, it takes a key for each.
+- **The seat hangs on the agent's own account** and does not name the person. When the person changes, its number and the rows it wrote stay. **The key does not stay:** the old person has it, on their own machine. The new key takes the old one's slot, so the slots and the 64 bytes are made anew, as with any device that is replaced. The old key's secret counts no more; the new key brings its own commitment.
+- **An agent has one key,** and gets another only by `rekey`. No attestation from a service can add one: otherwise whoever attests could sit down in the agent unseen.
+- Its cohorts are what it is put into and what it was given, apart from people's. What was lent to it makes none, so it shows nothing to another log.
+- What it was given counts only while whoever answers for it is in there, and what was lent to it ends with its lender. So when the person loses a right that they lent, the agent loses it with the same fact, `lost` moves, and its passes end like anybody's (§5.3).
+- **Changing the person takes two:** `agent` by whoever may, who names the new person, and that person's `rekey`, with the new key, which signs along to show that somebody holds it. Whoever answers for an agent has to have said yes. The old person need not sign.
+- **Moving an agent to another machine,** with the same person, is their `rekey` alone. Nobody gets more rights by it.
+- **Resting:** `rekey` with no key, or `agent` with no person. The agent keeps its account and has no right until there is a key and somebody who answers.
+- **If the agent could read a key group, the group gets a new key when the rest begins,** as when any reader leaves, and once. The new key of the agent gets a box when it counts. What the old key could read before, its holder keeps.
+- **What the old key has done once stays done.** The mark for a named request is under the agent's own account, and that stays when the key changes. Nothing has to be handed over. *The secret for proofs without a name* never goes over: the new key makes its own.
+- Only people answer for agents, never another agent.
+- One seat a log. **Removal in one log or Space ends nothing in another**, also where the agent uses the same key. If the askers shall not see that it is the same agent, it takes a key for each.
 
 **Where it runs.** "Always on" is the person's own machine today. If Namlu runs it, Namlu has the key and can read what the job reads. The person chooses that, and the list of members says so: "Runs at Namlu, which can read what it reads". On a sealed Home (§5.4) this cannot happen unseen, since an owner's device has to let the job in and sees where it runs.
 
@@ -1165,9 +1164,9 @@ The table above has no WebKit, since there is none for ARM here. On an x86-64 se
 
 | | What | Where | Needs |
 |---|---|---|---|
-| 1 | `seats` with its two halves, `audience`, cohorts with their numbers, `lost`, `left`, `refresh`, `vacant`; the three rule changes (§3.1; invites and approvals grant the account); the secret of a person and log | `packages/authority`, `peer-session`; `a1d0` is building it | the tree |
+| 1 | `seats` with its two halves, `audience`, cohorts with their numbers, `lost`, `left`, `refresh`, `vacant`; the three rule changes (§3.1; invites and approvals give to the account); the secret of a person and log | `packages/authority`, `peer-session`; `a1d0` is building it | the tree |
 | 1a | Reading by standing (§3.1), in all methods, with its test (`spikes/shown/host`) | `peer-session` (service), Tendriller | 2 |
-| 1c | A job's responsible person and the limit of its rights (§6.7) | `packages/authority`, `peer-session`; Namlu's members | 1 |
+| 1c | Agents (§6.7) | `packages/authority`, `peer-session`; Namlu's members | 1 |
 | 1b | Paranoid pages, sealed (§5.4, §5.5) | the session in `peer-session`; Tendriller. In the log service only the answer for helpers who are no members | 1, 2; `ctx.can` with a target; several signatures on an entry, for pages where a change takes several owners |
 | 2 | Votes with roots in place of points and checkpoint claims (§4.2); `history` with one item an entry (§3.4); the genesis in parts (§3.8); stale key groups by a point of another log | `peer-session`, `docs/STATE_TREE` | 1, the signed format |
 | 3 | The devices on `roots` sign points: of the authority about 2 seconds after a change of rights, and only while somebody goes by the log; of any other domain when one of them shows something, or with a checkpoint. A service signs only where a step names it | log service, session | 2 |
@@ -1285,7 +1284,7 @@ From Namlu's code as of `8b8256b`, by reading. **An account is a real person und
 | Mail and notices | Go to the account | None for names |
 | Uploads | `cas.objects.created_by`; the same file has the same hash | Uploaded under the name. The screen warns that a file used under both links them. Camera data is taken out |
 | Money | Money moved between an account and a name, or between two names, links them for good | The client says so before it does it. §10.6 |
-| Agents | Each has a `responsible` person | An agent works for the name, with a delegation signed by the name's key |
+| Agents | Each has a person who answers for it | An agent works for the name, with a loan from the name's key |
 | The page's own storage | One origin, one store: the app's code sees account and name side by side | Each name opens the page under an address of its own, with its own store and peer id |
 | Two names in one browser | The same connection, the same moment | A connection for each; never two at the same moment; the season's proofs at random times |
 | Removing a lost device | All names change at once | Names with money at once; the others with their next proof. The person is told that the first group can be linked |

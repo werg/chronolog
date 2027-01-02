@@ -6,9 +6,47 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
-### Outer shell
+### Powers
 
 - **A second way in** ([approvals](docs/APPROVALS.md#a-second-way-in)): the approval window makes a second passkey or a recovery code, gets somebody back in with it after a wait, and stops that (`request('ways', …)`, `ApprovalKind.ways`); passkeys say whether a copy is kept (`synced`). **Breaking:** an ordinary approval no longer changes a log's `proofs`.
+- **Breaking: sign-ins name their relying origin.** Home sign-ins sign the origin they are for; the Membership Roll carries no account id or handle; a member's standing can be set and a removed one reinstated; voting cohorts and continuous tenure. **Breaking: zk-seat** requires every cohort asked for, can forbid cohorts, always checks expiry; the statement is 179 bytes and the circuit has a new verifying key.
+- **Breaking: powers with ids, loans and agents** ([one authority model](docs/AUTHORITY_MODEL.md#25-powers), [the design](docs/POWERS.md)). Whatever lets somebody do something is a power: words or roles at a place, perhaps
+  until a time, given or lent, with an id that `end` takes. A line is a given power and at most 8 loans. An agent is an account of its own (`agent:`, `mcp:`) with one key and a person who answers for it. A program
+  declares its words in `describe().words`. A log made with an earlier release doesn't open, and no former statement or call is understood. In calls, `at` is a place (`/`, `crm`, `keys g`, `branch main`), never a
+  target (`page`, `topic:crm`). What the ledger, Tendriller and Namlu call:
+
+  | Until now | From now on |
+  | --- | --- |
+  | `app.grant({ subject, role, target, untilMs })` | `app.give({ who, may: ['role:writer'], at, until })`, which returns `{ id, warnings }` |
+  | `app.revokeGrant(…)` | `app.end(id)`, with an id from `app.powers({ who, at })` |
+  | `app.grants()` | `app.powers({ who, at, by })` |
+  | `app.defineRole(name, { label, caps })`, `app.roles()` | `app.defineWords(name, may, { at })`, `app.words()`. Roles have no labels |
+  | the statement `capability` | `words` of the program: `{ 'crm.x': { label, lend? } }` |
+  | `app.admitMember({ principalHex, role, accountId, keyringScope, wrapKeyHex })` | `app.admit({ key, gives: [{ may: ['role:writer'] }], as: { account } or { keyring }, wrapKeyHex })` |
+  | `app.admitLimited({ principalHex, grants, worksFor, page })` | an agent: `app.agent({ id: 'agent:…', key, page, lends })`. A device of a person's that goes less far: `app.admit({ key, as: { device: true } })`, by whoever was lent `device` |
+  | `limit` (`KeyLimit`) of a sign-in's attestation | `agent: { page?, lends }` |
+  | `app.setResponsible(job, person)`, `app.acceptJob(job, offer)`, `app.jobs()` | `app.agent({ id, person, at })`, `app.rekey(id, key)`, `app.agents()` |
+  | `app.setIssuers(issuers, { outFromMs })`, `app.issuers()` | `app.give({ who: 'pid:<issuer>', may: ['vouch'], at: '/' })`, `app.end(id)`, `app.end({ madeBy: id, since })`. `trustedIssuers` of `createLog` stays |
+  | `app.defaultRole`, `app.setDefaultRole(role)` | a power for `@unnamed` |
+  | `app.approveJoin(key, role)`, `app.declineJoin(key)` | `app.answerJoin(key, true, { gives })`, `app.answerJoin(key, false)` |
+  | `app.openRole`, `app.setOpenRole(role)` | a power for `@anyone`: `give` and `end` |
+  | `app.createInvite({ role, maxUses, expiresAtMs })`, `app.revokeInvite(id)` | `app.createInvite({ gives: [{ may: ['role:writer'], at: '/' }], people, until })`, `app.end(id)` |
+  | `app.enrollKeyring(keyring, { scope, role })` | `{ scope, may: ['role:writer'] }` |
+  | `app.declareAudience(name, { caps, target })` | `app.declareAudience(name, may, { at })` |
+  | `{ untilMs }` of `app.addGroupMember` | `{ until, at }` |
+  | `createLog({ grants })`, `GenesisGrant` | `createLog({ powers })` |
+  | `app.setBranchPolicy(…)`, `app.branchPolicies()` | a rule `{ may: ['read'], ways: ['here'] }` at `branch <name>` and powers of `read` there |
+  | `evaluateBranchRead`, `resolveBranchForPrincipal`, `branchWriteAllowed` | `mayReadBranch`, `resolveBranch`, `mayWriteBranch`, and `branchReadsOf(ctx)` in a program, of `@chronolog/protocol` |
+  | `{ roles, roleWeight }` of a finality policy's signers | `{ holders, weight }`: words |
+  | `STANDARD_ROLES` | `STANDARD_WORDS` |
+
+  New besides: `app.lend`, `app.delegate`, `app.end({ madeBy, since })`, `at` of `app.removePerson`, `ctx.via`, SQL `chronolog_via_head`, `tx.answers`, and the note `by` of an entry, which names the powers it goes by.
+- What an app would notice beyond the names: the default that lets people write is a power for `@unnamed` (an attested device that names no account), not for whoever signed in. `*` is every word but `enter`, `vouch`,
+  `host` and a program's words that say `lend: 'never'`. Recovering somebody who has no account moves their powers and loans to the new key, and the old key keeps none.
+- **Security:** whoever comes in by themselves (`enter`) and is in already, by name or from before, is not let in a second time.
+
+### Outer shell
+
 - **Breaking: one-shot runs always have POSIX processes, and packages' inodes always come from their paths.**
   `processes`, `packageInodes` and `pathInodes` are gone. Runs that use `chronolog_proc.spawn` are proved, under the
   runtime's own bounds on nesting, and so are runs that list `/` or look at `/proc` itself. Proofs and run names have
@@ -44,7 +82,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   the proposer's alone. Now it opens only if its proposer or one of its own voters may do it. A yes lends one's own rights to what is proposed, and can always be taken back. **Security:** a keyring or guardians that
   somebody proposed who has left since are no longer set up in the name of a voter. `approvalByProposal` counts the yeses that count, also those handed on.
 - **Security: `tx.approved` also says so where a rule asks for an approval about `write` or `rebind`.** It looked at rules about `bind` alone, so a topic with another such rule seemed to ask for none, and `source` and `publications` took what nobody had approved.
-- **Breaking:** a grant or a rule may name a place with one `*`, at its end. One at `a/*/*` is refused. Binding or
+- **Breaking:** a power or a rule may name a place with one `*`, at its end. One at `a/*/*` is refused. Binding or
   rebinding the program of a template also asks the rules of the topics below it.
 - **What became of what somebody sent** (`@chronolog/ui`): below each proved app stands whether the last command is pending, provisional, final or refused, and why, and in a fold all that was sent from this device, in the words that the Guard had on it, with time and entry id, to copy or save as a receipt. Only the log's own finality makes one final (`World.follow`, `followEntry`). `Kept` has `add` and `last` and moved with `keptHere` and `keptInProfile` to `@chronolog/ui/kept`.
 - **Accessibility of proved apps** (`@chronolog/ui`): confirmation sheets and the word on a press that was left out are heard over open dialogs, the focus goes back to where it was, Enter and Space press a chip or a line of a menu or list again, a press by a screen reader on what is out of sight brings it there and counts the second time, and names, colours, focus rings, forced colours and plain dialogs were mended (`test/a11y.ts`).
@@ -63,14 +101,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - Fixed in `@chronolog/ui`: the first press on a button in a dialog did nothing if something there had changed or scrolled since it was drawn.
 - **Breaking: one vocabulary for rights, asked at a place** ([who may do what, in programs and apps](docs/RIGHTS_IN_PROGRAMS.md)). Programs, SQL, sessions and declarations ask for the words of the log
   (`read write introduce admit courier bind govern seal anchor decide moderate`, `do:<command>`, and what the log declares as `<ns>.<name>`), at a topic, a branch, a key group or the whole page. A command says beforehand what it `needs`, and
-  a refusal says what was missing (`lacks`). Names of roles are only for giving roles (`grant({ role: 'writer' })`, `admitMember`): these stay. No old name is understood any more: each is an error.
+  a refusal says what was missing (`lacks`). Names of roles are only for giving (`may: ['role:writer']`). No old name is understood any more: each is an error.
 
   | Until now | From now on |
   | --- | --- |
   | `ctx.can('administrator')`, `ctx.can('publisher')` | `ctx.can('bind')` |
   | `ctx.can('writer')` | `ctx.can('write')` |
   | `ctx.can('member')`, `ctx.can('reader')` | `ctx.can('read')`. To tell members from guests: `tx.guest === undefined` |
-  | `ctx.can('scope:x')`, `requiredScope: 'x'` | a word that the log declares (`{ relation: 'capability', name: 'crm.x', … }`): `ctx.can('crm.x')`, `needs: 'crm.x'` |
+  | `ctx.can('scope:x')`, `requiredScope: 'x'` | a word that the program declares (`describe().words`): `ctx.can('crm.x')`, `needs: 'crm.x'` |
   | `ctx.can('agent')`, `ctx.can('confirmed')` | `tx.agent === true`, `tx.confirmed === true` |
   | `ctx.can('circle:…')`, `chronolog_can('circle:…')` | `ctx.inCircle(id)`, `chronolog_in_circle(id)` |
   | `ctx.can(word, who)` | `ctx.can(word, { who })`. A second argument that is a text is an error |
@@ -88,7 +126,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   | `app.can(word, who)` | `app.can(word, { who })` |
   | `access` of a route in `introspectApplication` | `needs`, the word. `list()` of an application's tools is a promise |
   | `LogAuthorityView.grants(cut)`, `authorityGrants` and `declaredCapabilities` of contexts, snapshots and `ReducerInvocationInput` | `whoMay(cut)`, `whoMay`: `can`, `words`, `holders`, `inCircle`. `stateTopic` is `topic` |
-  | `BranchAdmission.isAdministrator(id)`, `administrator` of its members | `binds(id)`, `binds` |
 
   New besides: `ctx.need`, `ctx.inCircle`, `needs` of a command, `app.needOf(topic, command)`, `app.rights({ at, who })`, `agent` in `app.members()`. A client in another window answers `can` at once for itself everywhere and for others on the
   page; for others elsewhere it throws `RIGHTS_NOT_HERE`, and `await client.rights({ who, at })` has it.
@@ -114,10 +151,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   | `history_retention`, `registry_entry`, `law_policy` | the same with `at`, the place they hold for |
 
   - **A right now reaches into the domains that begin below its place.** Nothing passed from one domain to another until now. `app.begin` and `setReducer` write the rule `onlyHere` for a domain with a group of readers. Whoever says `settings` by hand, or names such a domain in a genesis, adds it themselves: without it, whoever may read above is sealed its keys too.
-  - **Settings, retention, registries and laws are asked for at their own place,** `withdraw` and `hide` at the topic that the domain begins at. So a grant of `govern` or `moderate` on a topic is enough there.
+  - **Settings, retention, registries and laws are asked for at their own place,** `withdraw` and `hide` at the topic that the domain begins at. So a power of `govern` or `moderate` on a topic is enough there.
   - A place that governs itself decides who orders its domains (`settings { order }`), with no step of the log's signers. Segments name what began them: `by: { step }` or `by: { decided }`.
-  - New besides: `endRule`, `rules(at)`, `whoDecides(word, at)` with the shortest wait, `begin(topic, { readers, rules })`, `stop`, `voterOf(at, person)`, `limits.proposals`, `rules` of a genesis, and the statement `signers_rule`.
-  - Not built yet: powers with ids that can be lent, and people, groups, roles and sources of a place. Only `/` lets people in ([the design](docs/POWERS.md)).
+  - New besides: `endRule`, `rules(at)`, `whoDecides(word, at)` with the shortest wait, `begin(topic, { readers, rules })`, `stop`, `voterOf(at, person)`, `limits.proposals`, and the statement `signers_rule`.
 - **Run modes and standing tasks** are `@chronolog/derivations/modes` (with `runs.wasm`) and `@chronolog/derivations/standing`: what a run reveals to whom, and the records, slots, leaves and sealed boxes of a task that runs again and again.
 - **Runs that somebody else makes** (`chronolog/builders` release 9): a member names who may run requests for them, asks, and gets a claim that counts after a window unless somebody who ran it again disagrees. Requests can be sealed to the executor (`@chronolog/derivations/runs`). The number `quorum` in the config is gone: say `verdict`.
 - **New package `@chronolog/relay`:** [a log service or executor sees what is asked and not from which address](packages/relay/README.md). Oblivious HTTP with ML-KEM-768 over a relay, a chain of relays or Tor, as the person sets it. Not reviewed from outside.
@@ -196,7 +232,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - The fold judges these anew too, so all devices of a log should have this release: a batch command gets the same answer on a device that started from a checkpoint and had not loaded the program of a topic above it; a batch program asks `lawShown` of the law at the entry's place, not of what this device knows by now; a guest's entry for batch programs alone is never counted, and one whose `shown` is refused is; a batch command that only adds becomes its author's last one.
 
 - Whoever holds `bind` may introduce a topic (`setReducer`) whose name has settings in the genesis and no binding. It was `REDUCER_IS_THE_LOGS` for them too. Their `config.takesFrom` may name topics that aren't there. The first binding of a family takes over the topics of its names that were introduced with the same program. In a private domain `setReducer` may name private content.
-- The authority judges these anew, so all devices of a log should have this release: nothing in the domain `authority` can be withdrawn or hidden (`AUTHORITY_MALFORMED`), and a redemption that was declined leaves nothing behind, so the next one needs an invitation that is in force and has a use left. A banned key's `open_join` says `AUTHORITY_BANNED`. An approval rule on a topic that a command made (`topic:account/7`) also guards the program of its template (`account/*`), which anyone with `bind` could change.
+- The authority judges these anew, so all devices of a log should have this release: nothing in the domain `authority` can be withdrawn or hidden (`AUTHORITY_MALFORMED`), and a redemption that was declined leaves nothing behind, so the next one needs an invitation that is in force and has a use left. A banned key's `join` says `AUTHORITY_BANNED`. An approval rule on a topic that a command made (`topic:account/7`) also guards the program of its template (`account/*`), which anyone with `bind` could change.
 
 ## [0.22.6] - 2027-01-01
 

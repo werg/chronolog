@@ -3,11 +3,11 @@ import type { Place } from '@chronolog/authority'
 import { bytesToHex, HostFaultError, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { admitAs } from './index.js'
 import { putHashChecker } from './law-checker.fixture.js'
 import { runLawProofCheck } from './law-proof-runner.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
 import { committeePolicy, createLog, createLogIdentity, lawId, LogApplicationSession, LogService, LogSession, signLawClaim, signLawRefutation } from './log-service.js'
+import { admitAs } from './authority-page.fixture.js'
 
 const digest = (label: string): string => bytesToHex(sha256Sync(utf8(label)))
 const law = lawId({ checker: digest('checker'), asks: ['keeps(', ')'], shell: null, of: 'answer' })

@@ -10,9 +10,17 @@ export type ReducerJsonArray = readonly ReducerJsonValue[]
 
 /** What somebody may do: a word that every log has, `do:` with a command's name for that one alone, or a word that the log declares, such as `escrow.arbiter`. */
 export type Word =
-  | 'read' | 'write' | 'introduce' | 'admit' | 'courier' | 'bind' | 'govern' | 'seal' | 'anchor' | 'decide' | 'moderate'
+  | 'read' | 'write' | 'introduce' | 'admit' | 'device' | 'courier' | 'bind' | 'govern' | 'seal' | 'anchor' | 'decide' | 'moderate' | 'vouch' | 'enter' | 'host'
   | `do:${string}`
   | `${string}.${string}`
+
+/** What a program says of a word of its own. */
+export interface WordDescription {
+  /** For people to read, at most 64 characters. */
+  readonly label?: string
+  /** `never`: only who was given the word by its name has it, and no agent. `once`: what is lent of it is lent no further. Without it the word is lent like any other. */
+  readonly lend?: 'never' | 'once'
+}
 
 /** Where a right is asked about, and whose it is. */
 export interface Asking {
@@ -91,7 +99,7 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
     }
   }[]
   /**
-   * Present when the author wrote without joining (a guest: a grant to `@anyone`, `@signed-in` or its key gives it `write`): the account its
+   * Present when the author wrote without joining (a guest: a power for `@anyone`, `@signed-in` or its key gives it `write`): the account its
    * sign-in credential names, or `null` for anyone's write, and the name a signed-in guest chose to
    * write under (`displayName`; absent when it stays anonymous). Absent: the author is a member.
    */
@@ -114,6 +122,8 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly ballot?: ReducerBallot
   /** The author's account is an agent's. Absent where it isn't. */
   readonly agent?: true
+  /** Who answers for that agent, by account. Absent for everybody else, and for an agent that nobody answers for. */
+  readonly answers?: string
   /** More than a sign-in says that the author's device is its person's. Absent where nothing does. */
   readonly confirmed?: true
 }
@@ -156,6 +166,12 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   need(word: Word, asking?: Asking): void
   /** Whether somebody is in a circle, by its id (`circle:…`). `who`: a principal id, by default the author. */
   inCircle(id: string, who?: string): boolean
+  /**
+   * By which power somebody has a right somewhere, the first of several as the log goes by them: its id, and who is at the head of its line (`acct:…`, or `pid:…`
+   * for a key without a person), which is whoever lent the first loan on it. `head` is null where the power was given and not lent. Null: they don't have the right.
+   * So a program that keeps something for a person asks for whom an agent acts.
+   */
+  via(word: Word, asking?: Asking): { readonly power: string; readonly head: string | null } | null
   /** Check whether `program` is shown (and unconvicted) to keep `law` in the log's authority (`AuthorityRegisters.shown`). */
   lawShown(program: string, law: string): { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null
   /** Immediately reject the current operation with a deterministic machine code. */
@@ -273,6 +289,8 @@ export interface ReducerCommandDescription {
 export interface ReducerDescription {
   readonly commands?: readonly ReducerCommandDescription[]
   readonly queries?: readonly ReducerCommandDescription[]
+  /** The words of its own that people are given, each `<ns>.<name>`, at most 64. The topic's binding says the same, or the log refuses every command. */
+  readonly words?: Readonly<Record<string, WordDescription>>
 }
 
 export interface ReducerModule<
@@ -284,7 +302,7 @@ export interface ReducerModule<
 > {
   reduce(state: TState | null, tx: ReducerTx<TPayload>, ctx: ReducerContext<TConfig>): ReducerOutcome<TState>
   query?(state: TState | null, input: TQueryInput | null, ctx: ReducerContext<TConfig>): TQueryOutput
-  /** What the program is, the same for every state. What its commands need is read from here. */
+  /** What the program is, the same for every state. What its commands need and the words that it declares are read from here. */
   describe?(): ReducerDescription
 }
 
@@ -381,6 +399,8 @@ export interface ChronologDefinedReducerSpec<
   TConfig extends ReducerJsonValue = ReducerJsonValue,
 > {
   readonly initialState?: TState
+  /** The words of its own that people are given, each `<ns>.<name>`, at most 64. The topic's binding says the same, or the log refuses every command. */
+  readonly words?: Readonly<Record<string, WordDescription>>
   readonly commands?: Readonly<Record<string, ChronologDefinedCommand<TState, ReducerJsonObject, TConfig> | ((state: TState, args: ReducerJsonObject, tx: ReducerTx, ctx: ReducerContext<TConfig>) => TState | ReducerOutcome<TState> | { readonly state: TState; readonly events?: readonly ReducerEvent[] })>>
   readonly queries?: Readonly<Record<string, ChronologDefinedQuery<TState, ReducerJsonObject, ReducerJsonValue, TConfig> | ((state: TState, args: ReducerJsonObject, ctx: ReducerContext<TConfig>) => ReducerJsonValue)>>
   readonly pre?:

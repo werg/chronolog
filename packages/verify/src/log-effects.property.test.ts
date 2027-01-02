@@ -51,7 +51,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       const now = () => ms
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
       const owner = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 60_000, intervalMs: 0 } })
+      const genesis = await createLog(host, { creator: owner, finality: { signers: { holders: ['govern'] }, quietMs: 60_000, intervalMs: 0 } })
       const device = new MemoryBytesStore()
       const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: device, now, syncIntervalMs: 0 })
       let app = await open()

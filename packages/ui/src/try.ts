@@ -3,7 +3,7 @@
  * An app by itself, with nothing around it: a log in this Worker's memory, with the app's rules, and two people with a device each. It is for trying an app out, and for tests in a
  * browser. What it runs is what a page runs (`provedApp`); only the log's service is here too, and forgets everything with the tab.
  */
-import { admitAs, committeePolicy, createLogIdentity, type TopicOptions } from '@chronolog/peer-session'
+import { committeePolicy, createLogIdentity, lettingIn, type TopicOptions } from '@chronolog/peer-session'
 import { compileWasm } from '@chronolog/peer-session/canonical'
 import { MemoryBytesStore, provideQuickJsWasm } from '@chronolog/peer-session/kernel'
 import { createLog, LogApplicationSession, LogService } from '@chronolog/peer-session/log-service'
@@ -38,7 +38,7 @@ export async function tryApp({ lean, code, twin }: { readonly lean: AppModule; r
   provideQuickJsWasm(async () => wasmModule)
   const people = [createLogIdentity(), createLogIdentity()] as const, host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const order = committeePolicy([people[0].publicKeyHex], 1, { quietMs: 0, intervalMs: 0 })
-  const genesis = await createLog(host, { creator: people[0], finality: order, initialAuthority: admitAs(people[1].id, 'writer'), settings: over.settings?.(order) ?? {} })
+  const genesis = await createLog(host, { creator: people[0], finality: order, initialAuthority: lettingIn(people[1].id, [{ may: ['role:writer'], at: '/' }]), settings: over.settings?.(order) ?? {} })
   const apps = await Promise.all(people.map(async identity => LogApplicationSession.open({
     genesis, host, identity, store: new MemoryBytesStore(), syncIntervalMs: 200, checkpoints: { trust: 'none', publishEvery: 0 },
   })))

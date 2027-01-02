@@ -134,7 +134,7 @@ export async function ensureDerivations(session: LogSessionDerivationsAccess): P
 /** Whether what the programs of `entry` come to is known already: it folds on a copy of what this device shows with no run of its own. */
 export async function ranAlready(session: LogSessionDerivationsAccess, domain: string, entry: LogEntry): Promise<boolean> {
   const view = session.authorityView, at = entry.head.at!
-  // The live fold's authority position, grants that end included
+  // The live fold's authority position, powers that end included
   const position = at >= (view?.latestTimeMs ?? 0) ? at : Number.MAX_SAFE_INTEGER
   const engine = session.engines.get(domain)!.trial()
   await session.syncBindings(engine, domain, position)

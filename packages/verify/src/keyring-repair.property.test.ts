@@ -119,13 +119,13 @@ describe('keyring enrollment repair (Layer 3)', () => {
             try { await a.enrollKeyring(keyring, { scope: 'recovery' }) } catch { /* stopped part way */ }
             io.failLockboxes = false
           } else if (step.kind === 'bare-admit') {
-            if (!isMember()) await a.admitMember({ principalHex: pk, role: 'reader', keyringScope: 'recovery' })
+            if (!isMember()) await a.admit({ key: pk, gives: [{ may: ['role:reader'] }], as: { keyring: 'recovery' } })
           } else if (step.kind === 'lose') {
             for (const { key: k } of await hostStore.entries()) if (/\/lbr?\//u.test(k) && k.includes(pk)) await hostStore.delete(k)
             kept.clear()
           } else if (step.kind === 'rotate') {
             const m = createLogIdentity({ signingSeed: new Uint8Array(32).fill(100 + filler), wrapSeed: new Uint8Array(64).fill(150 + filler++) })
-            await a.admitMember({ principalHex: m.id, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
+            await a.admit({ key: m.id, gives: [{ may: ['role:reader'] }], wrapKeyHex: bytesToHex(m.wrapPublicKey) })
             await a.removeDevice(m.publicKeyHex)
           } else {
             const wasMember = isMember()

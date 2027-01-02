@@ -32,7 +32,7 @@ export class SessionGuests {
 
   /**
    * Whether it lets this device write anything in `domain`, or anywhere: somebody may hold `write` for one topic alone. One that has
-   * not joined writes what a grant to `@anyone` opens as a guest (`guestStanding`).
+   * not joined writes what a power of `@anyone` opens as a guest (`guestStanding`).
    */
   mayWriteIn_(domain?: string): boolean {
     const view = this.#parts.authority.view_
@@ -53,7 +53,7 @@ export class SessionGuests {
   }
 
   /**
-   * Write as a guest under this sign-in (a `write` grant to `@signed-in`): entries this device writes
+   * Write as a guest under this sign-in (a power with `write` for `@signed-in`): entries this device writes
    * while it holds no write carry the credential (`credentialNote`), and the name the guest writes
    * under when it keeps one (`guestNameNote`). `null` writes as anyone.
    */

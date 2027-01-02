@@ -75,6 +75,8 @@ fn path(key: &[u8]) -> Vec<u8> {
         index::IN => b"in",
         index::GIVEN => b"given",
         TOPIC => b"topics",
+        POWER => b"powers",
+        index::FROM => b"from",
         _ => b"keys",
     })];
     let at = match table {
@@ -84,7 +86,9 @@ fn path(key: &[u8]) -> Vec<u8> {
         // Whose voice: a set, or a word and a place with its zero (`index.rs`)
         VOICES if rest.first() == Some(&index::IN_SET) => 5,
         VOICES => rest.iter().skip(5).position(|b| *b == 0).map_or(rest.len(), |n| n + 6),
-        // A place has no zero in it
+        // What a loan hangs on, and its id
+        index::FROM if rest.len() >= 64 => rest.len() - 32,
+        // A place has no zero in it, nor has the word beside it
         HELD | index::GIVEN => rest.iter().position(|b| *b == 0).unwrap_or(rest.len()),
         _ => rest.len(),
     }
@@ -160,27 +164,21 @@ pub extern "C" fn alloc(length: u32) -> *mut u8 {
         (*(&raw mut INPUT)).as_mut_ptr()
     }
 }
-fn who(r: &mut Reader) -> Who {
-    match r.u8() {
-        1 => Who::Set(r.u32()),
-        2 => Who::Person(r.id()),
-        _ => Who::Key(r.id()),
-    }
-}
 /// Somebody of the log, or (4) somebody as a row makes them: who they are, and the row.
 fn subject(r: &mut Reader) -> Subject {
     if r.0.first() != Some(&4) {
-        return Subject::Of(who(r));
+        return Subject::Of(r.who());
     }
     r.u8();
-    let who = who(r);
+    let who = r.who();
     let n = r.u32() as usize;
     let row = Row::read(r.take(n)).unwrap_or_else(|| core::arch::wasm32::unreachable());
     Subject::As(who, row)
 }
-/// Ids of rules: how many (u16), and each (32).
-fn ids(r: &mut Reader) -> Vec<Id> {
-    (0..r.u16()).map(|_| r.id()).collect()
+/// The same with the powers that they go by, and by no others: how many (u16, none: by any), and their ids (32 each).
+fn asker(r: &mut Reader, side: &Side) -> Reach {
+    let who = subject(r);
+    side.reach_of(&who).limited(&r.ids())
 }
 /// Whose people are asked first: 0, or 1 and the place, as every place its size (u16) and its name.
 fn from(r: &mut Reader) -> Option<Vec<u8>> {
@@ -190,12 +188,14 @@ fn from(r: &mut Reader) -> Option<Vec<u8>> {
 ///
 /// ```text
 /// author  32
+/// by      n u16, then n ids (32 each)    the powers that the author goes by, and no others. None: any
 /// at      i64
 /// along   n u16, then n keys (32 each)
 /// facts   n u16, then n of
 ///           1  key 32, person 32     a sign-in service says that the key is this person's
 ///           2  key 32, person 32     it was said before, and the key waits
 ///           3  who, set u32          they showed what brings them into the set
+///           4  agent 32, person 32   the person was asked to answer for the agent, and says yes
 /// edits   n u32, then n of: key (size u16, bytes), 0 (the row goes) or 1, size u32, the row
 /// met     n u16, then n ids (32 each)    the rules that are met, in any order
 /// from    0, or 1 and a place (size u16, name)
@@ -203,13 +203,13 @@ fn from(r: &mut Reader) -> Option<Vec<u8>> {
 /// who     1, set u32 | 2, person 32 | 3, key 32
 /// ```
 fn change(r: &mut Reader) -> Change {
-    let (author, at) = (r.id(), r.i64());
-    let along = ids(r);
+    let (author, by, at, along) = (r.id(), r.ids(), r.i64(), r.ids());
     let facts = (0..r.u16())
         .map(|_| match r.u8() {
             1 => Fact::Vouched { key: r.id(), person: r.id() },
             2 => Fact::Asked { key: r.id(), person: r.id() },
-            3 => Fact::Shown { who: who(r), set: r.u32() },
+            3 => Fact::Shown { who: r.who(), set: r.u32() },
+            4 => Fact::Answers { agent: r.id(), person: r.id() },
             _ => core::arch::wasm32::unreachable(),
         })
         .collect();
@@ -219,7 +219,7 @@ fn change(r: &mut Reader) -> Change {
             (key, (r.u8() == 1).then(|| { let n = r.u32() as usize; r.take(n).to_vec() }))
         })
         .collect();
-    Change { author, at, along, facts, edits, met: ids(r), from: from(r), proposed: r.u8() == 1 }
+    Change { author, by, at, along, facts, edits, met: r.ids(), from: from(r), proposed: r.u8() == 1 }
 }
 /// One `agree` of a rule at a time, which need not be in force: its place (size u16, name), `at` i64, which of the rule's ways it is (u8), and the rule as a place
 /// would have it alone (size u32, `read_rules`).
@@ -229,30 +229,32 @@ fn poll(r: &mut Reader) -> (Vec<u8>, i64, Rule, usize) {
     let rule = read_rules(r.take(n)).and_then(|mut rules| rules.pop()).unwrap_or_else(|| core::arch::wasm32::unreachable());
     (place, at, rule, way)
 }
-fn put_ids(out: &mut Vec<u8>, ids: &[Id]) {
-    out.extend((ids.len() as u16).to_le_bytes());
-    for id in ids {
-        out.extend(id)
-    }
-}
 
 /// The first byte says what is asked. Where a rule takes the word of several people, all but 3, 4 and 10 answer as if they had agreed.
 ///
 /// 1: until when somebody may do this there (who, word, place; the end). 2: who may, at a time (word, time, place; each with their end).
 /// 3: whether a change of rights is allowed. 4: the same, and if nothing is asked besides it is made.
-/// 5: all that somebody may do at a place (each word and its end). 6: by which rows they may do one thing there (the set or 0, the end, where it was given).
-/// 7: the sets that somebody is in, however deep (each with its end). 8: every place where they were given a word, as 6. 9: whether the log names them, at a time.
+/// 5: all that somebody may do at a place (each word and its end). 6: by which lines of powers they may do one thing there.
+/// 7: the sets that somebody is in, however deep (each with its end). 8: every place from which on they have a word (`given`: the end, the place, and where the line begins). 9: whether the log names them, at a time.
 /// 10: until when somebody may do this there by the rules that are met, and which others it takes.
 /// 11: everybody who counts where enough have to agree (`poll`, then 0, or 1 and the key that asks for it; each as in 2, without an end). 12: for whom a key speaks
 /// there (`poll`, the key, and 1 if what is said only lets a device of its person back in; somebody, or nothing).
 /// 13: which rules are asked there, whoever acts.
 ///
+/// Whoever is asked about (1, 5 to 10) is followed by the powers that they go by (`asker`).
+///
 /// ```text
 /// 3, 4   asks      the change (`change`)
 ///        answers   0, n u16, n ids (32 each)     allowed once these rules are met too: none of them, and it is allowed (4: and made)
+///                  n u16, n ids (32 each)        the powers by which it is its author's to make, of each the whole line, ascending
 ///                  why u8 (`Why`), size u8, who (as in a change, or nothing), word u32, the place to the end     refused, whoever agrees
+/// 6      asks      who (as in 1), word u32, place (size u16, name), at i64
+///        answers   n u16, then n lines in the order in which they are used: id 32 (what hangs on it: the last power, or the tied loan by which they are in
+///                  where everybody has that one), until i64, the place of the first power (size u16, name),
+///                  loans u8, tied u8, 0 or 1 and who lent first, n u16 and n ids (all powers, from the first), n u16 and n laws (32 each, ascending)
 /// 10     asks      who (as in 1), word u32, n u8, n acts (u32 each), place (size u16, name), at i64,
-///                  met (n u16, n ids), from (0, or 1 and a place), proposed u8 (as in a change)
+///                  met (n u16, n ids), from (0, or 1 and a place), proposed u8 (as in a change),
+///                  and nothing more, or n u16 and the n ids of one line (`links` of 6): by that one alone
 ///        answers   until i64, n u16, n ids (32 each)     with ids `until` is -1. With none it is the end, which may be over, or -1: nobody's agreement helps
 /// 13     asks      word u32, n u8, n acts (u32 each), place (size u16, name), the place on the way to it where the power was given (size u16, name)
 ///        answers   n u16, n ids (32 each)     one without ways among them is a seal: nobody meets it
@@ -269,9 +271,9 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
     let kind = r.u8();
     match kind {
         1 => {
-            let (who, word, place) = (subject(&mut r), r.u32(), r.bytes());
             let side = Side::new(&state, None);
-            out.extend(side.until(&side.reach_of(&who), word, place, &Counting::Aside).to_le_bytes())
+            let (who, word, place) = (asker(&mut r, &side), r.u32(), r.bytes());
+            out.extend(side.until(&who, word, place, &Counting::Aside).to_le_bytes())
         }
         2 => {
             let (word, at, place) = (r.u32(), r.i64(), r.bytes());
@@ -281,45 +283,71 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
             }
         }
         5 => {
-            let (who, place) = (subject(&mut r), r.bytes());
             let side = Side::new(&state, None);
-            for (word, until) in words(&side, &side.reach_of(&who), place) {
+            let (who, place) = (asker(&mut r, &side), r.bytes());
+            for (word, until) in words(&side, &who, place) {
                 out.extend(word.to_le_bytes());
                 out.extend(until.to_le_bytes())
             }
         }
-        6 | 8 => {
-            let (who, word) = (subject(&mut r), r.u32());
+        6 => {
             let side = Side::new(&state, None);
-            let reach = side.reach_of(&who);
-            for (set, at, until) in if kind == 6 { by_what(&side, &reach, word, r.bytes()) } else { given(&side, &reach, word) } {
-                out.extend(set.to_le_bytes());
-                out.extend(until.to_le_bytes());
-                out.extend((at.len() as u16).to_le_bytes());
-                out.extend(at)
+            let (who, word, place, at) = (asker(&mut r, &side), r.u32(), r.bytes(), r.i64());
+            let lines = side.via(&who, word, place, at);
+            out.extend((lines.len() as u16).to_le_bytes());
+            for c in &lines {
+                out.extend(c.tie());
+                out.extend(c.line.until.to_le_bytes());
+                out.extend((c.first.len() as u16).to_le_bytes());
+                out.extend(&c.first);
+                let head = side.head(c, place);
+                out.extend([c.line.loans, c.line.tied as u8, head.is_some() as u8]);
+                if let Some(head) = head {
+                    out.extend(&head.key()[1..])
+                }
+                put_ids(&mut out, &c.links);
+                put_ids(&mut out, &c.laws)
             }
         }
         7 => {
-            for (set, until) in Side::new(&state, None).reach_of(&subject(&mut r)).sets {
+            for (set, until) in asker(&mut r, &Side::new(&state, None)).sets {
                 out.extend(set.to_le_bytes());
                 out.extend(until.to_le_bytes())
             }
         }
-        9 => {
-            let (who, at) = (subject(&mut r), r.i64());
+        8 => {
             let side = Side::new(&state, None);
-            let row = match &who {
-                Subject::Of(who) => side.row(who),
-                Subject::As(_, row) => alloc::rc::Rc::new(row.clone()),
+            let (who, word) = (asker(&mut r, &side), r.u32());
+            for (place, until, first) in given(&side, &who, word) {
+                out.extend(until.to_le_bytes());
+                for name in [place, first] {
+                    out.extend((name.len() as u16).to_le_bytes());
+                    out.extend(name)
+                }
+            }
+        }
+        9 => {
+            let (who, by, at) = (subject(&mut r), r.ids(), r.i64());
+            let side = Side::new(&state, None);
+            let mut row = match &who {
+                Subject::Of(who) => Row::clone(&side.row(who)),
+                Subject::As(_, row) => row.clone(),
             };
+            // (by the powers that they name, and by what a set of theirs has only if they name none)
+            if !by.is_empty() {
+                row.may.retain(|id| by.contains(id));
+                row.sets.retain(|(set, _)| side.powers_of(&Who::Set(*set)).iter().any(|(id, _)| by.contains(id)))
+            }
             out.push(named(&side, &row, at) as u8)
         }
         10 => {
-            let (who, word) = (subject(&mut r), r.u32());
-            let acts: Vec<Word> = (0..r.u8()).map(|_| r.u32()).collect();
-            let (place, at, met, from, proposed) = (r.bytes(), r.i64(), ids(&mut r), from(&mut r), r.u8() == 1);
             let side = Side::new(&state, None);
-            let (until, asks) = side.may_act(&side.reach_of(&who), word, &acts, place, &Given { met: &met, from: from.as_deref(), proposed }, at);
+            let (who, word) = (asker(&mut r, &side), r.u32());
+            let acts: Vec<Word> = (0..r.u8()).map(|_| r.u32()).collect();
+            let (place, at, met, from, proposed) = (r.bytes(), r.i64(), r.ids(), from(&mut r), r.u8() == 1);
+            let line = (!r.done()).then(|| r.ids());
+            let by = line.as_ref().map_or(Use::Act, |links| Use::Line(links));
+            let (until, asks) = side.may_by(&who, word, &acts, place, &Given { met: &met, from: from.as_deref(), proposed }, at, by);
             out.extend(until.to_le_bytes());
             put_ids(&mut out, &asks)
         }
@@ -350,14 +378,15 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
         3 | 4 => {
             let c = change(&mut r);
             // Only what somebody says themselves: what follows from it the module writes
-            if !c.edits.keys().all(|k| Who::read(k).is_some() || (matches!(k.first(), Some(&CONDITION | &TOPIC)) && k.len() > 1)) {
+            if !c.edits.keys().all(|k| Who::read(k).is_some() || (matches!(k.first(), Some(&CONDITION | &TOPIC | &POWER)) && k.len() > 1)) {
                 core::arch::wasm32::unreachable()
             }
-            let Verdict { refused, asks } = gained(&state, &c);
+            let Verdict { refused, asks, used } = gained(&state, &c);
             match refused {
                 None => {
                     out.push(0);
                     put_ids(&mut out, &asks);
+                    put_ids(&mut out, &used);
                     if kind == 4 && asks.is_empty() {
                         make(&state, &c.edits)
                     }

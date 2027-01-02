@@ -6,7 +6,7 @@
  *    checker is a stand-in that only looks for the program's hash: a contract with a real proof is one of the ledger's.
  */
 import { gunzipSync, gzipSync } from 'node:zlib'
-import { admitAs, committeePolicy, createLogIdentity } from '@chronolog/peer-session'
+import { committeePolicy, createLogIdentity } from '@chronolog/peer-session'
 import {
   casRef,
   MemoryBytesStore,
@@ -19,6 +19,7 @@ import { putHashChecker } from '../../peer-session/src/law-checker.fixture.js'
 import { checkers } from './lean.js'
 import { appLaw, bindReleases, type Asks, type Checkers } from './release.js'
 import { made } from './made.fixture.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- release rows manipulated to forge an unproved release
 type Row = Record<string, any>

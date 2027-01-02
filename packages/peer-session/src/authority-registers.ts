@@ -1,26 +1,26 @@
 /** The registers that the entries of a log's authority are folded into: the base relations of the admission rules. The fold is in `authority-fold.ts`. */
 import {
-  accountSubject, agreesOf, CONFIRMED_CAPABILITIES, governsItself, KEPT_CAPABILITIES, MAX_RULES_AT, PAGE, rowIdOf, ruleProblem, STANDARD_ROLES,
-  STANDARD_ROLES_REF, wayTo, type Place, type RoleDefinition, type RowId, type Rule, type RuleRow, type Says, type SignerList, type Signers,
-  type SignersAsk, type SignersBefore, type SignersRefusal, type StepRecord,
+  accountSubject, agreesOf, CONFIRMED_CAPABILITIES, governsItself, KEPT_CAPABILITIES, MAX_RULES_AT, MORE_ROWS, PAGE_WORDS, powerProblem, roleOf, rowIdOf, ruleProblem,
+  STANDARD_WORDS, STANDARD_WORDS_REF, wayTo, type Made, type May, type Place, type Power, type PowerRow, type RowId, type Rule, type RuleRow, type Says, type SignerList,
+  type Signers, type SignersAsk, type SignersBefore, type SignersRefusal, type StepRecord, type Who,
 } from '@chronolog/authority'
 import {
   AUTHORITY_DOMAIN, bytesToHex, isTemplate, nameInKey, NO_STEP, principalOf, ROOT_TOPIC, sha256Sync, templateOf, utf8, type KeyHex, type PrincipalId,
   type StepName,
 } from '@chronolog/canonical'
 import { encodeKernelCbor, HISTORY_START } from '@chronolog/kernel'
+import type { DeclaredWords } from '@chronolog/protocol'
 import { nearest } from './authority-acts.js'
 import { nextMembers, personOf, type MemberRegisters } from './authority-members.js'
 import { writeStatement, type Said } from './authority-relations.js'
 import { actsFor, authorityStateOf, type AuthorityState } from './authority-rights.js'
 import {
-  firstCohorts, numberCohorts, settleSeats, type AudienceQuestion, type AudienceRegister, type CohortRegister, type SeatDigests, type SeatRegister,
+  firstCohorts, settleSeats, type AudienceRegister, type CohortRegister, type SeatDigests, type SeatRegister,
 } from './authority-seats.js'
 import { seedSigners } from './authority-signers.js'
 import type { SeenSeat, SourceRegister } from './authority-sources.js'
 import type {
-  AuthorityAssertion, AuthorityGenesis, BranchPolicy, HistoryRetention, KeyLimit, LogGuardiansConfig, ReleaseFile, SealedRecoveryShare, SignersRule,
-  WithdrawnRequest,
+  AgentSignIn, AuthorityAssertion, AuthorityGenesis, HistoryRetention, LogGuardiansConfig, ReleaseFile, SealedRecoveryShare, SignersRule, WithdrawnRequest,
 } from './authority-statements.js'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
 import type { Circles } from './circles.js'
@@ -83,6 +83,12 @@ export interface BindRegister {
   readonly earlier?: readonly BindRegister[]
   /** Laws that the bound program must be shown to keep (`AuthorityRegisters.shown`). */
   readonly laws?: readonly string[]
+  /** The words that the program declares, as whoever bound it said (`describe().words`): the rules run no program. */
+  readonly words?: DeclaredWords
+  /** Whose the topics are (`@owner`): who introduced them, or who is at the head of the tied line by which that was done. */
+  readonly owner: Who
+  /** How it came to run this program. */
+  readonly made: Made
 }
 
 /**
@@ -237,7 +243,7 @@ export function proposalIdOf(logId: string, nonce: string, assertions: readonly 
 
 /**
  * The `guardians` register: the config, and the identity a recovered device takes: the setter's
- * account, or the setter's key (its grants move to the recovered device) when it has none.
+ * account, or the setter's key (its powers move to the recovered device) when it has none.
  */
 export interface LogGuardiansRegister extends LogGuardiansConfig {
   readonly accountId?: string
@@ -290,13 +296,12 @@ export function queueRecoveryRequest(requests: Map<string, RecoveryRequestRegist
   return true
 }
 
-/** A device that signed in while the log requires approval, waiting for an admitter. */
-/** A device waiting for approval: signed in as an account, or holding an invite (with its role). */
+/** A device that waits for an approval: signed in as an account, or holding an invitation. */
 export interface JoinRequest {
   readonly accountId?: string
   readonly inviteId?: string
-  /** The role its invite grants (a redemption held for approval). */
-  readonly role?: string
+  /** What its invitation gives (a redemption held for approval), with names in full. */
+  readonly gives?: readonly Power[]
   /** The organization groups the device's attestation named, for whoever approves it. */
   readonly groups?: readonly string[]
   /** The audiences of other logs it showed its person's seat for: it is in them once it is let in. */
@@ -306,8 +311,8 @@ export interface JoinRequest {
    * in puts these out in the same act, and it has what they had. `step`: who signs there from then on (`LogSourceRule.from`), for whoever wants this log to go by that.
    */
   readonly signIn?: { readonly source: string; readonly lost: readonly PrincipalId[]; readonly step: StepName }
-  /** It comes in to work for the account, with this and nothing more. */
-  readonly limit?: KeyLimit
+  /** Its key is that of an agent which the person makes by this sign-in: under which account, where, and what they lend it. */
+  readonly agent?: AgentSignIn & { readonly id: string; readonly at: Place }
   /** Who confirmed the account, as in `confirmedBy`. */
   readonly issuer?: PrincipalId
   /** The digests its join carried (`seat_secret`), which count once it is let in. */
@@ -405,56 +410,65 @@ export function epochsByNumber({ epochs }: Pick<GroupEpochRegister, 'epochs'> = 
   return numbered
 }
 
-/** `AuthorityRegisters` as plain maps and sets. */
-/** A grant (`grant`): `subject` holds `role` on `target` until `untilMs` (none: no expiry). */
-export interface GrantRegister {
-  readonly subject: string
-  readonly role: string
-  readonly target: string
-  readonly untilMs?: number
-}
-
-/** A group membership (`group_member`): `member` is in `group` until `untilMs` (none: no expiry). */
+/** A group membership (`group_member`): `member` is in `group` until `until` (none: without end). Both by their full names. */
 export interface GroupMemberRegister {
   readonly group: string
   readonly member: string
-  readonly untilMs?: number
+  readonly until?: number
+  readonly made: Made
   /** In a group of a source (`from:`): how they were seen there last. */
   readonly seen?: SeenSeat
   /** The device in whose place it came, by a word of the owner's passkey or recovery code (`BarredDevice.place`). */
   readonly replaces?: string
 }
-
-/** A declared program capability (`capability`). */
-export interface CapabilityRegister {
-  readonly label: string
-  readonly description?: string
+/** What a role stands for (`words`): words, or `*`. */
+export interface WordsRegister { readonly may: readonly May[]; readonly made: Made }
+/** A key that the log knows, and how it got to. */
+export interface KeyRegister { readonly made: Made }
+/** Somebody was let in at a place (`admit`, `join`). `tie`: by a tied loan, and for as long as that one gives `admit` there. */
+export interface AdmissionRegister { readonly made: Made; readonly tie?: RowId }
+/** A key that a loan of `device` made for a person: it counts as them as far as that loan goes, and is nobody's device for votes, guardians and seats. */
+export interface DeputyRegister { readonly account: string; readonly loan: RowId; readonly made: Made }
+/** An agent, by its account. Without a person or a key it rests: nothing that it was given counts. */
+export interface AgentRegister {
+  /** The account of who answers for it. */
+  readonly person: string | null
+  readonly key: PrincipalId | null
+  /** The keys that it had before, ascending: what these lent ends with the next key that the last of them doesn't sign for. */
+  readonly former?: readonly PrincipalId[]
+  /** The page that it is for. */
+  readonly page?: string
+  /** Who is to answer for it from now on, and who said so and when. Until they sign a `rekey` the one before does, and after 14 days nobody asks any more. */
+  readonly offer?: { readonly person: string; readonly made: Made }
+  readonly made: Made
 }
 
-/** The role definitions a genesis starts with (its role set ref names the standard set). */
-export function genesisRoles(genesis: Pick<AuthorityGenesis, 'roles'>): readonly RoleDefinition[] {
-  if (genesis.roles !== STANDARD_ROLES_REF) throw new Error(`AUTHORITY_ROLES_UNKNOWN: a page starts with the standard role set, not ${genesis.roles}`)
-  return STANDARD_ROLES
-}
-
-/** The key of a grant in `AuthorityRegisters.grants`. */
-export const grantKey = (subject: string, role: string, target: string): string => `${subject}\u0000${role}\u0000${target}`
-/** The key of a membership in `AuthorityRegisters.groupMembers`. */
+/** The key of a membership in `AuthorityRegisters.groupMembers`, both by their full names. */
 export const groupMemberKey = (group: string, member: string): string => `${group}\u0000${member}`
+/** The key of somebody's admission at a place, in `AuthorityRegisters.admissions`: an account's subject, or that of a key of nobody. */
+export const admissionKey = (who: Who, at: Place): string => `${who}\u0000${at}`
+/** Whose admission such a key names, and where. */
+export function admissionOf(key: string): { readonly who: Who; readonly at: Place } {
+  const end = key.indexOf('\u0000')
+  return { who: key.slice(0, end), at: key.slice(end + 1) }
+}
+
+/** The roles that a genesis starts with (it names the standard ones). */
+function genesisWords(genesis: Pick<AuthorityGenesis, 'words'>): typeof STANDARD_WORDS {
+  if (genesis.words !== STANDARD_WORDS_REF) throw new Error(`AUTHORITY_WORDS_UNKNOWN: a log starts with the standard roles, not ${genesis.words}`)
+  return STANDARD_WORDS
+}
+/** Whether a power has a word of the log or of a program, by itself, by `*` or by a role. `words`: the roles, by full name. What its program says of it (`lend`) is no part of this. */
+export function givesWord(words: Pick<ReadonlyMap<string, Pick<WordsRegister, 'may'>>, 'get'>, { may, except = [] }: Pick<Power, 'may' | 'except'>, word: string): boolean {
+  const every = !PAGE_WORDS.has(word)
+  return may.includes(word) || (every && may.includes('*') && !except.includes(word)) ||
+    may.some(m => { const role = roleOf(m), has = role === null ? undefined : words.get(role)?.may; return has !== undefined && (has.includes(word) || (every && has.includes('*'))) })
+}
 
 /**
  * Whose a keyring is (a recovery code, say): the person who enrolled it. It stays when only the
  * device is removed (that is the lost one it is for), and goes when the person is banned.
  */
-export interface WorksFor {
-  /** The account of the person: whose devices let the key in, or who answers for the job. None: nobody does, and it rests. */
-  readonly person?: string
-  /** The page a key is for. */
-  readonly page?: string
-  /** Which device let the key in; its own id where its person's sign-in did. */
-  readonly by?: PrincipalId
-}
-
 export interface KeyringOwner {
   /**
    * The account the page approved for the enrolling device. None: the device had no account, or only
@@ -525,33 +539,34 @@ export interface Takeover {
   readonly out: readonly PrincipalId[]
   /** What came by it since, and goes with it: keys that it let in or confirmed, and all that came by those; … */
   readonly came: readonly PrincipalId[]
-  /** … what they gave, as rows of `grants` and `groupMembers`; and their invitations. */
-  readonly grants: readonly string[]
+  /** … what they gave, whom they let in and whom they put into groups, by the keys of these registers; and their invitations. */
+  readonly powers: { readonly ended: readonly PowerRow[]; readonly made: readonly RowId[] }
+  readonly admissions: { readonly ended: readonly (readonly [key: string, AdmissionRegister])[]; readonly made: readonly string[] }
   readonly members: readonly string[]
   readonly invites: readonly string[]
-  /** How things had to be done before it, as they have to again afterwards: the rules that ended since, and those that were made. */
+  /** How things had to be done before it, as they have to again afterwards: the rules that ended since, and those that were made. What ended comes back under its old id, here as with powers. */
   readonly rules: { readonly ended: readonly RuleRow[]; readonly made: readonly RowId[] }
   readonly signersRule: SignersRule | null
 }
 
 /** What a topic sets itself, and, where its domain began later, who began it: the topic at that name is theirs (`introducing`). */
-export interface SettingsOfTopic extends TopicSettings { readonly by?: string }
+export interface SettingsOfTopic extends TopicSettings { readonly by?: string; readonly made: Made }
+/** A segment of a registry entry, and how it came about. */
+export interface RegistryRow extends RegistrySegment { readonly made: Made }
 
 /** The domains of a log as they began: that of the rules (`all`) and those that hold topics (`records`). */
 export interface AuthorityRegistersRecord {
-  /** Every device key the page knows, by subject (`pid:<principal id>`): admitted, joined, recovered or removed. */
-  readonly devices: ReadonlySet<PrincipalId>
+  /** Every key that the log knows: admitted, joined, recovered or removed. */
+  readonly devices: ReadonlyMap<PrincipalId, KeyRegister>
   readonly accounts: ReadonlyMap<PrincipalId, string>
   /**
    * Devices the sign-in service gave their account: whether the page approved it too (`true`: somebody who
    * holds what the account holds let the device in), or it rests on the service's word alone.
    */
   readonly settledJoins: ReadonlyMap<PrincipalId, boolean>
-  /** Who confirms accounts (`issuers`), where that is no longer as the genesis has it. */
-  readonly issuers: readonly string[] | null
-  /** Who confirmed the account of a device, where it wasn't the first that the genesis names. */
+  /** Who confirmed the account of a device by a sign-in: somebody with `vouch`. */
   readonly confirmedBy: ReadonlyMap<PrincipalId, PrincipalId>
-  /** Each admitted keyring's scope (`admit` with `keyringScope`). */
+  /** Each admitted keyring's scope (`admit` as a `keyring`). */
   readonly keyringScopes: ReadonlyMap<PrincipalId, string>
   /** Whose each keyring is (`KeyringOwner`). */
   readonly keyringOwners: ReadonlyMap<PrincipalId, KeyringOwner>
@@ -561,19 +576,22 @@ export interface AuthorityRegistersRecord {
   readonly returned: ReadonlyMap<PrincipalId, ReturnRegister>
   /** Removed keys: whose fact did it, and when. The key's own person is told so (`wasRemoved`). */
   readonly revoked: ReadonlyMap<PrincipalId, RemovedKey>
-  /** Grants by `grantKey`. */
-  readonly grants: ReadonlyMap<string, GrantRegister>
-  /** Role definitions by name (the genesis's role set, then `role` facts). */
-  readonly roleDefs: ReadonlyMap<string, RoleDefinition>
-  /** Declared program capabilities by name (`capability`). */
-  readonly capabilities: ReadonlyMap<string, CapabilityRegister>
+  /** What lets somebody do something (`power`), by id, and the ids by whom they name, sorted. */
+  readonly powers: ReadonlyMap<RowId, PowerRow>
+  readonly powerOf: ReadonlyMap<Who, readonly RowId[]>
+  /** What each role stands for, by its full name (the genesis's, then `words`). */
+  readonly words: ReadonlyMap<string, WordsRegister>
+  /** Who was let in where, by `admissionKey`. Whom a given power names is in at its place without a row here. */
+  readonly admissions: ReadonlyMap<string, AdmissionRegister>
+  /** Keys that loans made for people. */
+  readonly deputies: ReadonlyMap<PrincipalId, DeputyRegister>
+  /** Agents, by account. */
+  readonly agents: ReadonlyMap<string, AgentRegister>
   /** Group memberships by `groupMemberKey`. */
   readonly groupMembers: ReadonlyMap<string, GroupMemberRegister>
   /** How things must be done (`rule`), by id, and the ids of each place, sorted. */
   readonly rules: ReadonlyMap<RowId, RuleRow>
   readonly ruleAt: ReadonlyMap<Place, readonly RowId[]>
-  /** The role an approval grants when it names none (`default_role`). */
-  readonly defaultRole: string | null
   /** What each topic that begins a domain sets itself, the rules, and names like `game/*` (`settings`). */
   readonly settings: ReadonlyMap<string, SettingsOfTopic>
   /** The hosts that keep the log (`hosts`); null where it has only the one it was opened at. */
@@ -585,23 +603,19 @@ export interface AuthorityRegistersRecord {
   readonly groups: ReadonlyMap<string, GroupEpochRegister>
   readonly bindings: ReadonlyMap<string, BindRegister>
   readonly wrapKeys: ReadonlyMap<PrincipalId, string>
-  readonly invites: ReadonlyMap<string, InviteRegister>
+  /** Invitations that stand, by the ids of their rows. */
+  readonly invites: ReadonlyMap<RowId, InviteRegister>
   readonly releases: ReadonlyMap<string, ReleaseRegister>
   readonly routes: ReadonlyMap<string, string>
   readonly joinRequests: ReadonlyMap<PrincipalId, JoinRequest>
   readonly staleGroups: ReadonlySet<string>
   /** Who is in each circle (`circle`). */
   readonly circles: Circles
-  readonly branchPolicies: ReadonlyMap<string, BranchPolicy>
   /** The organization groups each account is in, as the latest join attestation of one of its devices named them. */
   readonly joinGroups: ReadonlyMap<string, readonly string[]>
-  /** Accounts that were removed with all their devices (`remove_person`), and when: only somebody's new grant or invite lets them in again. */
+  /** Accounts that were removed with all their devices (`remove_person`), and when: only a new power or invitation lets them in again. */
   readonly removedPeople: ReadonlyMap<string, number>
-  /** What works for somebody: keys (`pid:<id>`, for good, also after they were removed) and jobs (`acct:<job>`), with the person's account (`admit`, `responsible`). */
-  readonly worksFor: ReadonlyMap<string, WorksFor>
-  /** Keys accepted for a job before its `responsible` named the person who did, by job and person. */
-  readonly acceptedKeys: ReadonlyMap<string, KeyHex>
-  /** The other logs that this one's rights go by, by the names it has for them (`source`). */
+  /** The other logs that this one's rights go by, by the full names it has for them (`source`). */
   readonly sources: ReadonlyMap<string, SourceRegister>
   /** The other logs whose rows the programs of a domain get, by `domainSourceKey`: each a rule with its name (`source` with a `domain`). The record of what was seen of one stands in the domain. */
   readonly domainSources: ReadonlyMap<string, Readonly<Record<string, unknown>>>
@@ -609,9 +623,9 @@ export interface AuthorityRegistersRecord {
   readonly hostKeys: ReadonlyMap<PrincipalId, KeyHex>
   /** Everybody's seat, by person: an account's subject, or that of a key without one (docs/AUTHORITY_MODEL.md §2.10). */
   readonly seats: ReadonlyMap<string, SeatRegister>
-  /** The number of each cohort, by name: a group, an organization, a scope's keyrings, those granted a role directly, a list's. */
+  /** The number of each cohort, by name: a group, an organization, a scope's keyrings, those who were given the same. */
   readonly cohorts: ReadonlyMap<string, CohortRegister>
-  /** What others may ask of the log, and the answer for each cohort: one for each role, and what `audience` facts declare. */
+  /** What others may ask of the log, by full name, and the answer for each cohort: one for each role at `/`, and what `audience` declares. */
   readonly audiences: ReadonlyMap<string, AudienceRegister>
   /** Who signs for the log, by purpose, and whose keys change that (`signers.ts` of `@chronolog/authority`). */
   readonly signers: Signers
@@ -661,7 +675,7 @@ export interface AuthorityRegistersRecord {
   /** The registry names that each domain may use, in segments. */
   readonly domainUses: ReadonlyMap<string, readonly UsesSegment[]>
   /** Registry entries' segments (`registry_entry`): by name what is said for `/`, and by name and place the others (`registryAt`). */
-  readonly registry: ReadonlyMap<string, readonly RegistrySegment[]>
+  readonly registry: ReadonlyMap<string, readonly RegistryRow[]>
   /** Who checks laws, and how many of them may lie, by place (`law_policy`). */
   readonly lawPolicy: ReadonlyMap<Place, LawPolicy>
   /** Phase-1 anti-copying commitments (`law_commit`), by `lawCommitKey`: each holds for the place it names. */
@@ -691,7 +705,7 @@ function claimsOf(b: BindRegister): string[] {
 
 const MEMBERS = new WeakMap<MemberRegisters, { readonly of: readonly unknown[]; readonly members: ReturnType<typeof nextMembers> }>()
 const memberSources = (r: MemberRegisters): readonly (ReadonlyMap<string, unknown> | ReadonlySet<string>)[] =>
-  [r.devices, r.accounts, r.keyringScopes, r.revoked, r.grants, r.groupMembers, r.banned, r.worksFor, r.joinGroups, r.roleDefs, r.domainFinality]
+  [r.devices, r.accounts, r.keyringScopes, r.revoked, r.powers, r.words, r.groupMembers, r.admissions, r.agents, r.deputies, r.banned, r.removedPeople, r.joinGroups, r.domainFinality]
 
 /** Who is where under `regs` (`Members`), made from those it was cloned from where it was. */
 export function memberIndex(regs: MemberRegisters): ReturnType<typeof nextMembers> {
@@ -707,9 +721,13 @@ export function memberIndex(regs: MemberRegisters): ReturnType<typeof nextMember
 export const seatSide = (regs: AuthorityRegisters) => {
   const members = memberIndex(regs)
   // A key that never came has a seat where it is given something by name
-  const known = (device: string): boolean => regs.devices.has(principalOfSubject(device)) || members.memberOf.has(device)
-  // A keyring is no member, nor is a key that works for somebody: with a seat of its own it would be its person's second vote
-  return { devicesOf: (account: string): readonly string[] => [...(members.devices.get(account)?.keys() ?? [])], actsAs: (device: string) => actsFor(regs, device), onSignIn: (device: string) => withheldFrom(regs, device) !== null, knows: (device: string) => known(device) && !regs.worksFor.has(device) && !(regs.keyringScopes.size > 0 && regs.keyringScopes.has(principalOfSubject(device))) }
+  const known = (device: string): boolean => regs.devices.has(principalOfSubject(device)) || regs.powerOf.has(device) || members.memberOf.has(device)
+  // A keyring is no member, nor is a key that a loan made for somebody: with a seat of its own it would be its person's second vote
+  const nobodys = (key: PrincipalId): boolean => regs.keyringScopes.has(key) || regs.deputies.has(key)
+  return {
+    devicesOf: (account: string): readonly string[] => [...(members.devices.get(account)?.keys() ?? [])], actsAs: (device: string) => actsFor(regs, device),
+    onSignIn: (device: string) => withheldFrom(regs, device) !== null, knows: (device: string) => known(device) && !nobodys(principalOfSubject(device)),
+  }
 }
 
 /** Whether this keyring's secret was never with a host: its person's passkey or recovery code, as far as the log says. */
@@ -723,18 +741,19 @@ export function withheldFrom(regs: AuthorityRegisters, subject: string): Readonl
   return regs.settledJoins.get(id) === false ? CONFIRMED_CAPABILITIES : null
 }
 
+/** An invitation that stands. One that ended has no row, so nobody comes by it any more. */
 export interface InviteRegister {
   readonly publicKeyHex: string
-  /** The role it gives on the page (dominated by the inviter when it was created). */
-  readonly role: string
-  readonly maxUses: number
-  /** When it was made: an older one brings nobody back who was removed since. */
-  readonly madeAtMs: number
-  readonly expiresAtMs: number
+  /** What each who comes by it is given, with `@guest` in the place of their name and all other names in full. */
+  readonly gives: readonly Power[]
+  /** How many may come, and through which time. */
+  readonly people: number
+  readonly until: number
+  /** An older one brings nobody back who was removed since. */
+  readonly made: Made
   readonly uses: number
-  readonly revoked: boolean
   /**
-   * Whom it gave its role: the account of whoever redeemed it (`acct:<id>`), or a device that is signed in as none (`pid:<id>`). Redeeming it
+   * Whom it gave that: the account of whoever redeemed it (`acct:<id>`), or a device that is signed in as none (`pid:<id>`). Redeeming it
    * again, on another device too, is no second use and gives nothing back that was taken away since.
    */
   readonly redeemers: readonly string[]
@@ -775,33 +794,52 @@ export function genesisRulesProblem(rules: readonly Rule[]): string | null {
   return full === undefined ? null : `${full[0]} has ${full[1]} rules, and ${MAX_RULES_AT} is the most`
 }
 
+/** The id of the power that the log's founder began with. Nobody else ends it. */
+export const founderPower = (genesis: Pick<AuthorityGenesis, 'logId'>): RowId => rowIdOf(genesis.logId, MORE_ROWS)
+/** So many powers a log begins with at most. */
+const MAX_GENESIS_POWERS = 256
+/** Why a log can't begin with these powers, or null. Nobody has given them, so each is read by its form alone: the first is the creator's, and none is lent. */
+export function genesisPowersProblem({ creator, creatorAccountId, powers }: Pick<AuthorityGenesis, 'creator' | 'creatorAccountId' | 'powers'>): string | null {
+  const [first] = powers, who = creatorAccountId === undefined ? deviceSubjectOf(creator) : accountSubject(creatorAccountId)
+  if (first === undefined || first.who !== who || first.at !== '/' || first.may.join() !== '*' || Object.keys(first).length !== 3) return `GENESIS_FOUNDER: the first power is the creator's, \`{ who: '${who}', may: ['*'], at: '/' }\``
+  if (powers.length > MAX_GENESIS_POWERS) return `a log begins with at most ${MAX_GENESIS_POWERS} powers`
+  for (const [i, power] of powers.entries()) {
+    const problem = powerProblem(power) ?? (power.from === undefined ? null : 'nobody has anything yet that could be lent')
+    if (problem !== null) return `power ${i}: ${problem}`
+    const unknown = power.may.find(one => { const role = roleOf(one); return role !== null && !STANDARD_WORDS.some(({ name }) => name === role) })
+    if (unknown !== undefined) return `power ${i}: a log starts without \`${unknown}\``
+  }
+  return null
+}
+
 export class AuthorityRegisters {
-  /** Every device key the page knows, by subject (`pid:<principal id>`), as hex. */
-  readonly devices: Set<PrincipalId>
+  /** Every key that the log knows, and how it got to. */
+  readonly devices: Map<PrincipalId, KeyRegister>
   /** The account each admitted device acts for (`admit` with an account, the creator's). */
   readonly accounts: Map<PrincipalId, string>
-  /** Each admitted keyring's scope (`admit` with `keyringScope`): a label, not an account. */
+  /** Each admitted keyring's scope (`admit` as a `keyring`): a label, not an account. */
   readonly keyringScopes: Map<PrincipalId, string>
   readonly keyringOwners: Map<PrincipalId, KeyringOwner>
   readonly removedKeyrings: Map<PrincipalId, RemovedKeyring>
   readonly settledJoins: Map<PrincipalId, boolean>
-  issuers: readonly string[] | null = null
   readonly confirmedBy: Map<PrincipalId, PrincipalId>
   readonly returned: Map<PrincipalId, ReturnRegister>
   readonly revoked: Map<PrincipalId, RemovedKey>
-  /** Grants by `grantKey` (the genesis's, then `grant`/`revoke_grant`). */
-  readonly grants: Map<string, GrantRegister>
-  /** Role definitions by name. */
-  readonly roleDefs: Map<string, RoleDefinition>
-  /** Declared program capabilities by name. */
-  readonly capabilities: Map<string, CapabilityRegister>
+  /** What lets somebody do something, by id, and the ids by whom they name, sorted. `setPower` and `endPower` write both. */
+  readonly powers: Map<RowId, PowerRow>
+  readonly powerOf: Map<Who, readonly RowId[]>
+  /** What each role stands for, by its full name. */
+  readonly words: Map<string, WordsRegister>
+  /** Who was let in where, by `admissionKey`. */
+  readonly admissions: Map<string, AdmissionRegister>
+  readonly deputies: Map<PrincipalId, DeputyRegister>
+  /** Agents, by account. */
+  readonly agents: Map<string, AgentRegister>
   /** Group memberships by `groupMemberKey`. */
   readonly groupMembers: Map<string, GroupMemberRegister>
   /** How things must be done, by id, and the ids of each place, sorted. `setRule` and `endRule` write both. */
   readonly rules: Map<RowId, RuleRow>
   readonly ruleAt: Map<Place, readonly RowId[]>
-  /** The role an approval grants when it names none (`default_role`); null: an approval must name one. */
-  defaultRole: string | null = null
   /**
    * What each topic that begins a domain sets itself, the rules, and names like `game/*` for those that begin right below. The registers `domain…`
    * are what it comes to (`followSettings`). `setSettings` writes it.
@@ -822,16 +860,14 @@ export class AuthorityRegisters {
   readonly bindings: Map<string, BindRegister>
   /** Each device's published ML-KEM wrap public key (hex). */
   readonly wrapKeys: Map<PrincipalId, string>
-  /** Invitations by id (sha256 of the invite key). */
-  readonly invites: Map<string, InviteRegister>
+  /** Invitations that stand, by the ids of their rows. */
+  readonly invites: Map<RowId, InviteRegister>
   /** Each branch's current release. */
   readonly releases: Map<string, ReleaseRegister>
   /** Participant routes: key (`acct:…`, `pid:…`, `invite:…`, `link:…`, `default`) to branch. */
   readonly routes: Map<string, string>
   /** Devices that wait to be let in where coming in takes that (`ENTERS`), by device. */
   readonly joinRequests: Map<PrincipalId, JoinRequest>
-  /** Who may read each published branch (`branch_policy`); a branch without one is everyone's. */
-  readonly branchPolicies: Map<string, BranchPolicy>
   /**
    * Key groups whose current epoch a member no longer entitled to it may hold (a device was
    * removed, or read on the group narrowed) until a new epoch starts: an entitled member rotates them.
@@ -842,8 +878,6 @@ export class AuthorityRegisters {
   /** The organization groups each account is in, as the latest join attestation of one of its devices named them. */
   readonly joinGroups: Map<string, readonly string[]>
   readonly removedPeople: Map<string, number>
-  readonly worksFor: Map<string, WorksFor>
-  readonly acceptedKeys: Map<string, KeyHex>
   readonly sources: Map<string, SourceRegister>
   readonly domainSources: Map<string, Readonly<Record<string, unknown>>>
   readonly hostKeys: Map<PrincipalId, KeyHex>
@@ -895,7 +929,7 @@ export class AuthorityRegisters {
   /** The registry names that each domain may use, oldest first. */
   readonly domainUses: Map<string, readonly UsesSegment[]>
   /** Registry entries' segments, oldest first (`registry_entry`, `registryKey`). */
-  readonly registry: Map<string, readonly RegistrySegment[]>
+  readonly registry: Map<string, readonly RegistryRow[]>
   /** Who checks laws, and how many of them may lie, by place (`law_policy`, `lawPolicyAt`). */
   readonly lawPolicy: Map<Place, LawPolicy>
   /** Phase-1 anti-copying commitments (`law_commit`), by `lawCommitKey`. */
@@ -909,7 +943,7 @@ export class AuthorityRegisters {
 
   constructor(src?: AuthorityRegisters) {
     if (src === undefined) {
-      this.devices = new LayeredSet()
+      this.devices = new LayeredMap()
       this.accounts = new LayeredMap()
       this.keyringScopes = new LayeredMap()
       this.keyringOwners = new LayeredMap()
@@ -918,9 +952,12 @@ export class AuthorityRegisters {
       this.confirmedBy = new LayeredMap()
       this.returned = new LayeredMap()
       this.revoked = new LayeredMap()
-      this.grants = new LayeredMap()
-      this.roleDefs = new LayeredMap()
-      this.capabilities = new LayeredMap()
+      this.powers = new LayeredMap()
+      this.powerOf = new LayeredMap()
+      this.words = new LayeredMap()
+      this.admissions = new LayeredMap()
+      this.deputies = new LayeredMap()
+      this.agents = new LayeredMap()
       this.groupMembers = new LayeredMap()
       this.rules = new LayeredMap()
       this.ruleAt = new LayeredMap()
@@ -931,12 +968,9 @@ export class AuthorityRegisters {
       this.releases = new LayeredMap()
       this.routes = new LayeredMap()
       this.joinRequests = new LayeredMap()
-      this.branchPolicies = new LayeredMap()
       this.staleGroups = new LayeredSet()
       this.joinGroups = new LayeredMap()
       this.removedPeople = new LayeredMap()
-      this.worksFor = new LayeredMap()
-      this.acceptedKeys = new LayeredMap()
       this.sources = new LayeredMap()
       this.domainSources = new LayeredMap()
       this.hostKeys = new LayeredMap()
@@ -974,23 +1008,25 @@ export class AuthorityRegisters {
     if (src.#from !== undefined) src.#from.#from = undefined
     const cloneMap = <K, V>(m: Map<K, V>): Map<K, V> => new LayeredMap<K, V>(m)
     const cloneSet = <T>(s: Set<T>): Set<T> => new LayeredSet<T>(s)
-    this.devices = cloneSet(src.devices)
+    this.devices = cloneMap(src.devices)
     this.accounts = cloneMap(src.accounts)
     this.keyringScopes = cloneMap(src.keyringScopes)
     this.keyringOwners = cloneMap(src.keyringOwners)
     this.removedKeyrings = cloneMap(src.removedKeyrings)
     this.settledJoins = cloneMap(src.settledJoins)
-    this.issuers = src.issuers
     this.confirmedBy = cloneMap(src.confirmedBy)
     this.returned = cloneMap(src.returned)
     this.revoked = cloneMap(src.revoked)
-    this.grants = cloneMap(src.grants)
-    this.roleDefs = cloneMap(src.roleDefs)
-    this.capabilities = cloneMap(src.capabilities)
+    this.powers = cloneMap(src.powers)
+    this.powerOf = cloneMap(src.powerOf)
+    this.#standsFor = new LayeredMap(src.#standsFor)
+    this.words = cloneMap(src.words)
+    this.admissions = cloneMap(src.admissions)
+    this.deputies = cloneMap(src.deputies)
+    this.agents = cloneMap(src.agents)
     this.groupMembers = cloneMap(src.groupMembers)
     this.rules = cloneMap(src.rules)
     this.ruleAt = cloneMap(src.ruleAt)
-    this.defaultRole = src.defaultRole
     this.settings = cloneMap(src.settings)
     this.#domains = src.#domains
     this.hosts = src.hosts
@@ -1008,13 +1044,10 @@ export class AuthorityRegisters {
     this.releases = cloneMap(src.releases)
     this.routes = cloneMap(src.routes)
     this.joinRequests = cloneMap(src.joinRequests)
-    this.branchPolicies = cloneMap(src.branchPolicies)
     this.staleGroups = cloneSet(src.staleGroups)
     this.circles = src.circles
     this.joinGroups = cloneMap(src.joinGroups)
     this.removedPeople = cloneMap(src.removedPeople)
-    this.worksFor = cloneMap(src.worksFor)
-    this.acceptedKeys = cloneMap(src.acceptedKeys)
     this.sources = cloneMap(src.sources)
     this.domainSources = cloneMap(src.domainSources)
     this.hostKeys = cloneMap(src.hostKeys)
@@ -1095,6 +1128,28 @@ export class AuthorityRegisters {
   /** The template that `topic` fits (`templateOf`), in the domain it is in. */
   templateOf(topic: string): string | undefined { return templateOf(topic, this.domainOf(topic)) }
 
+  /** Which power stands in the place of one that it was put there for (`PowerRow.instead`): loans from that one keep its id, and hang on this one. Of several one after the other each has the id of the first in `instead` (`Acting.givePower`), so one step is the whole way. */
+  #standsFor = new LayeredMap<RowId, RowId>()
+  /** The power with this id, or the one that stands in its place. Undefined: it has ended. */
+  powerNamed(id: RowId): PowerRow | undefined { return this.powers.get(id) ?? this.powers.get(this.#standsFor.get(id) ?? id) }
+  /** Every power that names somebody, or a set, itself: given or lent, and also past its end. */
+  powersOf(who: Who): readonly PowerRow[] { return (this.powerOf.get(who) ?? []).map(id => this.powers.get(id)!) }
+  /** Write a power, in the place of the one with its id if there is one: that one may have named somebody else. */
+  setPower(row: PowerRow): void {
+    this.endPower(row.id)
+    this.powers.set(row.id, row)
+    this.powerOf.set(row.who, [...this.powerOf.get(row.who) ?? [], row.id].sort())
+    if (row.instead !== undefined) this.#standsFor.set(row.instead, row.id)
+  }
+  endPower(id: RowId): void {
+    const row = this.powers.get(id)
+    if (row === undefined) return
+    this.powers.delete(id)
+    const left = this.powerOf.get(row.who)!.filter(other => other !== id)
+    if (left.length > 0) this.powerOf.set(row.who, left); else this.powerOf.delete(row.who)
+    if (row.instead !== undefined) this.#standsFor.delete(row.instead)
+  }
+
   setRule(row: RuleRow): void {
     this.rules.set(row.id, row)
     this.ruleAt.set(row.at, [...new Set([...this.ruleAt.get(row.at) ?? [], row.id])].sort())
@@ -1159,37 +1214,35 @@ export class AuthorityRegisters {
     return topics === null ? [...this.bindings.values()].some(batch) : topics.length > 0 && topics.every(topic => batch(this.bindingOf(topic)) || batch(this.bindingOf(templateOf(topic, domain) ?? topic)))
   }
 
-  /** The registers a genesis seeds: its creator's key, role definitions and grants. */
+  /** The registers a genesis seeds: its creator's key, roles, powers, rules and settings. */
   static initial(genesis: AuthorityGenesis): AuthorityRegisters {
     const r = new AuthorityRegisters()
-    const creator = deviceSubjectOf(genesis.creator)
-    r.devices.add(principalOfSubject(creator))
-    if (genesis.creatorAccountId !== undefined) r.accounts.set(principalOfSubject(creator), genesis.creatorAccountId)
-    for (const role of genesisRoles(genesis)) r.roleDefs.set(role.name, role)
-    // The creator owns the page: its account when it has one (its other devices too), else its key
-    const owner = genesis.creatorAccountId !== undefined ? `acct:${genesis.creatorAccountId}` : creator
-    r.grants.set(grantKey(owner, 'owner', PAGE), { subject: owner, role: 'owner', target: PAGE })
-    for (const g of genesis.grants) r.grants.set(grantKey(g.subject, g.role, g.target), { subject: g.subject, role: g.role, target: g.target })
+    const made: Made = { key: genesis.creator, atMs: 0, by: [] }
+    r.devices.set(genesis.creator, { made })
+    if (genesis.creatorAccountId !== undefined) r.accounts.set(genesis.creator, genesis.creatorAccountId)
+    for (const { name, may } of genesisWords(genesis)) r.words.set(name, { may, made })
+    const wrong = genesisPowersProblem(genesis)
+    if (wrong !== null) throw new Error(`GENESIS_POWERS_INVALID: ${wrong}`)
+    for (const [i, power] of genesis.powers.entries()) r.setPower({ ...power, id: rowIdOf(genesis.logId, MORE_ROWS + i), made })
     const problem = genesisRulesProblem(genesis.rules ?? [])
     if (problem !== null) throw new Error(`GENESIS_RULES_INVALID: ${problem}`)
-    for (const [i, rule] of (genesis.rules ?? []).entries()) r.setRule({ ...rule, id: rowIdOf(genesis.logId, i), by: null, author: genesis.creator, madeMs: 0 })
-    for (const [topic, own] of Object.entries(genesis.settings ?? {})) r.setSettings(topic, own)
+    for (const [i, rule] of (genesis.rules ?? []).entries()) r.setRule({ ...rule, id: rowIdOf(genesis.logId, i), made })
+    for (const [topic, own] of Object.entries(genesis.settings ?? {})) r.setSettings(topic, { ...own, made })
     const domains = genesis.settings === undefined ? [] : r.domains.all
     for (const d of domains) {
       r.domainFinality.set(d.domain, [finalityFrom(d, r.settings.get(d.domain)!, GENESIS_POSITION, { step: NO_STEP })])
       r.domainPrivacy.set(d.domain, [{ from: GENESIS_POSITION, privacy: d.privacy }])
       r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
     }
-    r.registry.set(DEFAULT_INTERPRETER, [{ from: GENESIS_POSITION, registry: 'interpreter', ref: genesis.interpreter, profile: REDUCER_SANDBOX_PROFILE }])
+    r.registry.set(DEFAULT_INTERPRETER, [{ from: GENESIS_POSITION, registry: 'interpreter', ref: genesis.interpreter, profile: REDUCER_SANDBOX_PROFILE, made }])
     for (const [name, ref] of Object.entries(genesis.builtins ?? { [DEFAULT_SQLITE_BUILTIN]: SQLITE_BUILTIN_REF })) {
-      r.registry.set(name, [{ from: GENESIS_POSITION, registry: 'builtin', ref, profile: SQLITE_BUILTIN_PROFILE }])
+      r.registry.set(name, [{ from: GENESIS_POSITION, registry: 'builtin', ref, profile: SQLITE_BUILTIN_PROFILE, made }])
     }
     seedSigners(r, genesis)
     let first = FIRST_SEATS.get(genesis)
     if (first === undefined) {
       for (const [name, cohort] of firstCohorts()) r.cohorts.set(name, cohort)
-      numberCohorts(r.cohorts, memberIndex(r).changes.named)
-      settleRights(genesis, undefined, r, authorityStateOf(genesis, r.clone()), { id: sha256Sync(utf8(`chronolog/first-seats/v1\0${genesis.logId}`)), fresh: [] })
+      settleRights(genesis, undefined, r, authorityStateOf(genesis, r.clone()), { id: sha256Sync(utf8(`chronolog/first-seats/v1\0${genesis.logId}`)) })
       FIRST_SEATS.set(genesis, (first = { seats: new Map(r.seats), cohorts: new Map(r.cohorts), audiences: new Map(r.audiences) }))
     }
     for (const [k, v] of first.seats) r.seats.set(k, v)
@@ -1214,17 +1267,18 @@ export class AuthorityRegisters {
       keyringOwners: this.keyringOwners,
       removedKeyrings: this.removedKeyrings,
       settledJoins: this.settledJoins,
-      issuers: this.issuers,
       confirmedBy: this.confirmedBy,
       returned: this.returned,
       revoked: this.revoked,
-      grants: this.grants,
-      roleDefs: this.roleDefs,
-      capabilities: this.capabilities,
+      powers: this.powers,
+      powerOf: this.powerOf,
+      words: this.words,
+      admissions: this.admissions,
+      deputies: this.deputies,
+      agents: this.agents,
       groupMembers: this.groupMembers,
       rules: this.rules,
       ruleAt: this.ruleAt,
-      defaultRole: this.defaultRole,
       settings: this.settings,
       hosts: this.hosts,
       timeMs: this.timeMs,
@@ -1238,11 +1292,8 @@ export class AuthorityRegisters {
       joinRequests: this.joinRequests,
       staleGroups: this.staleGroups,
       circles: this.circles,
-      branchPolicies: this.branchPolicies,
       joinGroups: this.joinGroups,
       removedPeople: this.removedPeople,
-      worksFor: this.worksFor,
-      acceptedKeys: this.acceptedKeys,
       sources: this.sources,
       domainSources: this.domainSources,
       hostKeys: this.hostKeys,
@@ -1282,23 +1333,24 @@ export class AuthorityRegisters {
 
   static fromRecord(record: AuthorityRegistersRecord): AuthorityRegisters {
     const r = new AuthorityRegisters()
-    for (const v of record.devices) r.devices.add(v)
+    for (const [k, v] of record.devices) r.devices.set(k, v)
     for (const [k, v] of record.accounts) r.accounts.set(k, v)
     for (const [k, v] of record.keyringScopes) r.keyringScopes.set(k, v)
     for (const [k, v] of record.keyringOwners) r.keyringOwners.set(k, v)
     for (const [k, v] of record.removedKeyrings) r.removedKeyrings.set(k, v)
     for (const [k, v] of record.settledJoins) r.settledJoins.set(k, v)
-    r.issuers = record.issuers
     for (const [k, v] of record.confirmedBy) r.confirmedBy.set(k, v)
     for (const [k, v] of record.returned) r.returned.set(k, v)
     for (const [k, v] of record.revoked) r.revoked.set(k, v)
-    for (const [k, v] of record.grants) r.grants.set(k, v)
-    for (const [k, v] of record.roleDefs) r.roleDefs.set(k, v)
-    for (const [k, v] of record.capabilities) r.capabilities.set(k, v)
+    for (const [k, v] of record.powers) { r.powers.set(k, v); if (v.instead !== undefined) r.#standsFor.set(v.instead, k) }
+    for (const [k, v] of record.powerOf) r.powerOf.set(k, v)
+    for (const [k, v] of record.words) r.words.set(k, v)
+    for (const [k, v] of record.admissions) r.admissions.set(k, v)
+    for (const [k, v] of record.deputies) r.deputies.set(k, v)
+    for (const [k, v] of record.agents) r.agents.set(k, v)
     for (const [k, v] of record.groupMembers) r.groupMembers.set(k, v)
     for (const [k, v] of record.rules) r.rules.set(k, v)
     for (const [k, v] of record.ruleAt) r.ruleAt.set(k, v)
-    r.defaultRole = record.defaultRole
     for (const [k, v] of record.settings) r.setSettings(k, v)
     r.hosts = record.hosts
     r.timeMs = record.timeMs
@@ -1310,13 +1362,10 @@ export class AuthorityRegisters {
     for (const [k, v] of record.releases) r.releases.set(k, v)
     for (const [k, v] of record.routes) r.routes.set(k, v)
     for (const [k, v] of record.joinRequests) r.joinRequests.set(k, v)
-    for (const [k, v] of record.branchPolicies) r.branchPolicies.set(k, v)
     for (const v of record.staleGroups) r.staleGroups.add(v)
     r.circles = record.circles
     for (const [k, v] of record.joinGroups) r.joinGroups.set(k, v)
     for (const [k, v] of record.removedPeople) r.removedPeople.set(k, v)
-    for (const [k, v] of record.worksFor) r.worksFor.set(k, v)
-    for (const [k, v] of record.acceptedKeys) r.acceptedKeys.set(k, v)
     for (const [k, v] of record.sources) r.sources.set(k, v)
     for (const [k, v] of record.domainSources) r.domainSources.set(k, v)
     for (const [k, v] of record.hostKeys) r.hostKeys.set(k, v)
@@ -1365,6 +1414,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_WRONG_TARGET'
   | 'AUTHORITY_MALFORMED'
   | 'AUTHORITY_UNAUTHORIZED'
+  /** Nobody may come in by themselves, or this key was removed. */
+  | 'AUTHORITY_NOT_OPEN'
   /** Its person may, and this device can't yet: only a host's word says that it is theirs (`AuthorityFacts.withheld`). */
   | 'AUTHORITY_UNCONFIRMED'
   /** A device that took the page over by a sign-in alone would take something from whoever was there before (`Takeover`). */
@@ -1387,13 +1438,24 @@ export type AuthorityRejection =
   | 'AUTHORITY_BANNED'
   | 'AUTHORITY_ATTESTATION_INVALID'
   | 'AUTHORITY_SELF_ADMISSION_REJECTED'
+  /** A join by itself where `@anyone` was given nothing to read. */
   | 'AUTHORITY_OPEN_ROLE_REJECTED'
   /** A change that would leave no one governing the page for good (the non-bricking probe). */
   | 'AUTHORITY_UNGOVERNABLE'
-  /** A grant of only `read` in a public domain, below a rule that leaves out whoever has it from above: make it private instead. */
+  /** A power with nothing but `read` in a public domain, below a rule that leaves out whoever has it from above: make it private instead. */
   | 'AUTHORITY_READ_NOT_PRIVATE'
-  /** A grant of `anchor` to an unbounded subject. */
+  /** A power that gives `anchor` to a set that nobody can list. */
   | 'AUTHORITY_ANCHOR_UNBOUNDED'
+  /** Something is given, or a device made, by what its author only has as a loan, or a loan goes on that may not (`Power.lends`, `lend` of a word). */
+  | 'AUTHORITY_LENT'
+  /** By a tied loan somebody would stay, or be named who decides. */
+  | 'AUTHORITY_TIED'
+  /** A power without the laws of the one that it is given by. */
+  | 'AUTHORITY_LAWS_DROPPED'
+  /** A power in the place of another one that it would hang on itself. */
+  | 'AUTHORITY_LOOP'
+  /** The first power of the log is its founder's to end, and nobody else's. */
+  | 'AUTHORITY_FOUNDER'
   | 'AUTHORITY_SEALED'
   | 'AUTHORITY_LAW_DISABLED'
   | 'AUTHORITY_LAW_NOT_CHECKER'
@@ -1431,15 +1493,18 @@ export type AuthorityRejection =
   | 'AUTHORITY_RULE_ASKS'
   /** A rule that leaves out whoever stands above is for them to write. */
   | 'AUTHORITY_RULE_ABOVE'
-  /** An `end` of a rule that there isn't, or a `rule` in place of one. */
+  /** There is no rule with this id, in whose place one is put or that a ballot is about. */
   | 'AUTHORITY_RULE_UNKNOWN'
+  /** There is no power, rule or invitation with this id, or nothing that was made by what `end` names where its author governs. */
+  | 'AUTHORITY_ROW_UNKNOWN'
   /** A proposal of something that its author can do alone. */
   | 'AUTHORITY_NOTHING_ASKED'
   /** Too few would be left of those who decide who governs `/`. */
   | 'AUTHORITY_TOO_FEW_DECIDE'
   /** One of a person's devices acted against another that came back with their keyring after it. */
   | 'AUTHORITY_DEVICE_RETURNED'
-  | 'AUTHORITY_WORKS_FOR'
+  /** A key that is a device, a keyring, a person's by a loan, or an agent's would become another of these, or an account an agent and somebody. */
+  | 'AUTHORITY_AGENT'
   | 'AUTHORITY_PROPOSAL_UNKNOWN'
   | 'AUTHORITY_PROPOSAL_WAITS'
   | 'AUTHORITY_PROPOSAL_EXPIRED'
@@ -1461,14 +1526,14 @@ export type AuthorityRejection =
   | 'AUTHORITY_RECOVERY_REQUESTS_FULL'
   /** The recovery keyring signs only `recover`, and only `guardians` changes it. */
   | 'AUTHORITY_RECOVERY_KEYRING'
-  /** A keyring (`admit` with `keyringScope`) acts for no account; it keeps its scope until removed. */
+  /** A keyring (`admit` as a `keyring`) acts for no account; it keeps its scope until removed. */
   | 'AUTHORITY_KEYRING_ACCOUNT'
   | 'AUTHORITY_KEYRING_SCOPE'
   /** A domain relation names a domain the log does not declare. */
   | 'AUTHORITY_UNKNOWN_DOMAIN'
   /** A lane and a finality verifier that do not go together (one fact changes both). */
   | 'DOMAIN_LANE_FINALITY_MISMATCH'
-  /** A key that orders a domain, or did, would be a device, hold a role or a group, or sign something else. */
+  /** A key that orders a domain, or did, would be a device, have a power or be in a group, or sign something else. */
   | 'ORDERING_KEY_IN_USE'
   /** A rule set or hook named by ref only: the authority fold evaluates nothing it does not hold. */
   | 'PROGRAM_BODY_NOT_INLINE'
@@ -1498,12 +1563,11 @@ export const reject = (code: AuthorityRejection, reason: string): AuthorityRejec
  */
 export function settleRights(genesis: AuthorityGenesis, before: AuthorityRegisters | undefined, next: AuthorityRegisters, after: AuthorityState, fact: {
   readonly id: Uint8Array
-  readonly fresh: readonly string[]
   readonly again?: Iterable<string>
   readonly secrets?: ReadonlyMap<string, SeatDigests>
   readonly offered?: ReadonlyMap<string, SeatDigests>
   readonly anew?: ReadonlySet<string>
-  readonly declared?: ReadonlyMap<string, AudienceQuestion | undefined>
+  readonly declared?: ReadonlyMap<string, Pick<AudienceRegister, 'may' | 'at'> | undefined>
 }): string | null {
   const members = memberIndex(next)
   const { people, ways } = members.changes, joins = before === undefined ? [] : [...keysChanged(before.settledJoins, next.settledJoins)].map(d => personOf(next, deviceSubjectOf(d)))
@@ -1515,17 +1579,16 @@ export function settleRights(genesis: AuthorityGenesis, before: AuthorityRegiste
     offered: fact.offered ?? new Map(),
     anew: fact.anew ?? new Set(),
     ways: ways || before === undefined || leadsElsewhere(before, next),
-    fresh: fact.fresh,
     declared: fact.declared ?? new Map(),
-    roles: next.roleDefs,
+    words: next.words,
   })
 }
 
-/** Whether what a set of people is granted may count for something else now: by a role, a rule, or who reads a domain. */
+/** Whether what a set of people was given may count for something else now: by a role, a rule, or who reads a domain. */
 function leadsElsewhere(before: AuthorityRegisters, next: AuthorityRegisters): boolean {
   const some = <K>(keys: Iterable<K>, differs: (key: K) => boolean = () => true): boolean => { for (const key of keys) if (differs(key)) return true; return false }
   const isPrivate = (regs: AuthorityRegisters, domain: string): boolean => (domainPrivacyAt(regs, domain, regs.timeMs)?.content ?? 'public') !== 'public'
-  return some(keysChanged(before.roleDefs, next.roleDefs)) || some(keysChanged(before.rules, next.rules)) ||
+  return some(keysChanged(before.words, next.words)) || some(keysChanged(before.rules, next.rules)) ||
     before.settings.size !== next.settings.size || (next.readersMs > before.timeMs && some(next.domainPrivacy.keys(), d => isPrivate(before, d) !== isPrivate(next, d)))
 }
 

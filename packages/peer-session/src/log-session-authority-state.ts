@@ -152,7 +152,7 @@ export class SessionAuthority {
     if (base !== undefined) return base.throughMs < from ? 'fold' : null
     for (const entry of this.#parts.entries.known.get(domain)?.values() ?? []) if (entry.head.at! <= from) return this.shows_(domain) ? 'finality' : 'fold'
     // Decided from its first statement on, by whoever held a signer's role then, or was there
-    const byState = (policy: ResolvedSettlement | null): boolean => policy !== null && (policy.roles.length > 0 || policy.oneLiarIn !== null)
+    const byState = (policy: ResolvedSettlement | null): boolean => policy !== null && (policy.holders.length > 0 || policy.oneLiarIn !== null)
     return !this.#parts.bases.awaited_.has(domain) && this.#parts.decisions.finalityBindings_(domain).some(b => byState(settlementOf(b.verifier))) ? 'finality' : null
   }
 

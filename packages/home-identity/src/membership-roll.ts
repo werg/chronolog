@@ -1261,9 +1261,10 @@ export class MembershipRoll {
   #audienceRow(name: keyof typeof AUDIENCE_COHORTS): AudienceRow {
     const cohort = AUDIENCE_COHORTS[name]
     return {
-      caps: [name],
-      target: 'namlu',
+      may: [name],
+      at: 'namlu',
       cohorts: { [String(cohort)]: NO_END },
+      agents: [],
       bits: { [String(cohort)]: cohort },
       lost: this.#audienceLost[name] ?? 0,
       left: encodeLeft({

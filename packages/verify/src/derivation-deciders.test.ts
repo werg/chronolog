@@ -1,7 +1,7 @@
 /**
  * Layer 3 verification of who decides derivations: whoever holds `decide` on the page
  * (docs/AUTHORITY_MODEL.md §2.3; writers and up hold it):
- * - A guest that writes a topic (a grant to `@anyone` there) holds no `decide` on the page: its
+ * - A guest that writes a topic (a power of `@anyone` there) holds no `decide` on the page: its
  *   claims are refused at ingress, and claims-only replicas (even with `trustedSigners: '*'`) never
  *   settle on them.
  * - Taking `decide` away from a writer (a role without it), granting it to an account or a key, and
@@ -28,6 +28,7 @@ import {
   LogService,
 } from '@chronolog/peer-session/log-service'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
+import { endGiven } from '../../peer-session/src/authority-page.fixture.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -55,7 +56,7 @@ async function setup(context: TestContext) {
   // only: every grant (and so every decider) below is explicit
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: owner, creatorAccountId: 'owner',
-    grants: [],
+    powers: [],
     trustedIssuers: [issuer.publicKeyHex],
   })
   const app = await LogApplicationSession.open({
@@ -121,9 +122,9 @@ function decides(app: LogApplicationSession, signerHex: string, opts?: Parameter
   return app.session.authority!.canDecideDerivation(signerHex, Number.MAX_SAFE_INTEGER, opts)
 }
 
-/** The page's grants as `app` holds them. */
-function grantRows(app: LogApplicationSession): string[] {
-  return [...app.session.authority!.latest().registers.grants.values()].map(g => `${g.subject} ${g.role} ${g.target}`).sort()
+/** What the page gives to whom, as `app` holds it. */
+function powersGiven(app: LogApplicationSession): string[] {
+  return [...app.session.authority!.latest().registers.powers.values()].map(p => `${p.who} ${p.may.join('+')} ${p.at}`).sort()
 }
 
 describe('who decides derivations (the decide capability), end to end', () => {
@@ -133,7 +134,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const writer = createLogIdentity()
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer', accountId: 'acct:writer' })
     // Anyone writes the process topic: a guest holds write there, never decide on the page
-    await app.grant({ subject: '@anyone', role: 'writer', target: 'topic:process' })
+    await app.give({ who: '@anyone', may: ['role:writer'], at: 'process' })
     await app.sync()
 
     // 1. A guest's claims are refused at ingress AND never settle on claims-only readers.
@@ -186,9 +187,11 @@ describe('who decides derivations (the decide capability), end to end', () => {
     expect(await reader.cas.get(fixture.programHash, 'public')).toBeNull()
 
     // 3. The writer becomes an editor (read and write, no decide): its next claim is ignored on claims-only replicas
-    await app.defineRole('editor', { label: 'Can edit', caps: ['read', 'write'] })
-    await app.grant({ subject: deviceSubjectOf(writer.publicKeyHex), role: 'editor' })
-    await app.revokeGrant({ subject: deviceSubjectOf(writer.publicKeyHex), role: 'writer' })
+    await app.defineWords('editor', ['read', 'write'])
+    // (what was given when their key was let in is their account's, whose id is `acct:writer`)
+    const theirs = 'acct:acct:writer'
+    await app.give({ who: theirs, may: ['role:editor'], at: '/' })
+    await endGiven(app, { who: theirs, may: ['role:writer'], at: '/' })
     await app.sync()
     expect(decides(app, writer.id)).toBe(false)
     const wOp = await writerApp.submit({
@@ -203,7 +206,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
 
     // Ban check: a grant naming a key it never admitted is overridden by a ban of that key.
     const bannedWorker = createLogIdentity()
-    await app.grant({ subject: deviceSubjectOf(bannedWorker.publicKeyHex), role: 'writer' })
+    await app.give({ who: deviceSubjectOf(bannedWorker.publicKeyHex), may: ['role:writer'], at: '/' })
     await app.sync()
     expect(decides(app, bannedWorker.id)).toBe(true)
     await app.ban(bannedWorker.publicKeyHex)
@@ -217,8 +220,8 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const bot = createLogIdentity()
     const accountId = 'acct:repeatable-bot'
     // Signed-in guests write the process topic; only the bot's account decides on the page
-    await app.grant({ subject: '@signed-in', role: 'writer', target: 'topic:process' })
-    await app.grant({ subject: `acct:${accountId}`, role: 'writer' })
+    await app.give({ who: '@signed-in', may: ['role:writer'], at: 'process' })
+    await app.give({ who: `acct:${accountId}`, may: ['role:writer'], at: '/' })
     const botApp = await LogApplicationSession.open({ genesis, host, identity: bot, store: new MemoryBytesStore(),
       syncIntervalMs: 0, derive: { policy: { mode: 'execute' } },
     })
@@ -259,8 +262,8 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const { app, genesis, host } = fixture
 
     // A signed-in guest whose account is granted writer on the page decides; other signed-in guests only write.
-    await app.grant({ subject: '@signed-in', role: 'writer', target: 'topic:process' })
-    await app.grant({ subject: 'acct:acct:ci-bot', role: 'writer' })
+    await app.give({ who: '@signed-in', may: ['role:writer'], at: 'process' })
+    await app.give({ who: 'acct:acct:ci-bot', may: ['role:writer'], at: '/' })
     await app.sync()
 
     const bot = createLogIdentity()
@@ -293,8 +296,8 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const reader1 = await openClaimsReader(context, fixture)
     expect(reader1.session.interruptedFolds.size).toBe(0)
     expect(await reader1.query('process', null)).toEqual({ count: 1, text: 'echo\0from-bot' })
-    expect(grantRows(reader1)).toEqual(grantRows(app))
-    expect(grantRows(reader1)).toContain('acct:acct:ci-bot writer page')
+    expect(powersGiven(reader1)).toEqual(powersGiven(app))
+    expect(powersGiven(reader1)).toContain('acct:acct:ci-bot role:writer /')
 
     // Publish checkpoint and verify a cold replica booted from the checkpoint preserves who decides.
     await app.sync()
@@ -302,12 +305,12 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await app.sync()
 
     const coldFromCheckpoint = await openClaimsReader(context, fixture)
-    expect(grantRows(coldFromCheckpoint)).toEqual(grantRows(app))
+    expect(powersGiven(coldFromCheckpoint)).toEqual(powersGiven(app))
     expect(await coldFromCheckpoint.query('process', null)).toEqual({ count: 1, text: 'echo\0from-bot' })
 
     // A banned account decides nothing, even when its device's key is also granted writer.
     // Evaluate from the reader's verified authority cut, not the host facade.
-    await app.grant({ subject: deviceSubjectOf(bot.publicKeyHex), role: 'writer' })
+    await app.give({ who: deviceSubjectOf(bot.publicKeyHex), may: ['role:writer'], at: '/' })
     const claimSource = written(bot, { logId: genesis.logId, domain: '/', at: att.issuedAtMs, notes: [credentialNote('acct:ci-bot', att)] })
     const canBotDecide = () => decides(coldFromCheckpoint, bot.publicKeyHex, { entry: claimSource.said, timeMs: att.issuedAtMs })
     // Another signed-in account only writes
@@ -323,7 +326,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
 
     // Switch to public free-for-all demo mode (anyone writes and decides on the page): an anonymous
     // guest self-attests and the checkpointed reader converges with zero execution.
-    await app.grant({ subject: '@anyone', role: 'writer' })
+    await app.give({ who: '@anyone', may: ['role:writer'], at: '/' })
     await app.sync()
 
     const anonApp = await LogApplicationSession.open({

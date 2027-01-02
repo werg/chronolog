@@ -10,11 +10,12 @@ import { votesDomain } from './entry-log.js'
 import type { GivenEntry } from './log-session-types.js'
 import { said, signedVote, votesBy } from './votes.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { endGiven } from './authority-page.fixture.js'
 
 const SLACK = 1_000, T0 = 1_000_000
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'
 /** Owners and administrators sign, a majority. */
-const byRoles = (): SettlementPolicy => ({ signers: { roles: ['owner', 'admin'] }, quietMs: SLACK, intervalMs: 0 })
+const byRoles = (): SettlementPolicy => ({ signers: { holders: ['anchor'] }, quietMs: SLACK, intervalMs: 0 })
 
 /** `a` made the log and admitted `b` (`null`: nobody); both have signed what is there. */
 async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: string) => SettlementPolicy = byRoles) {
@@ -56,7 +57,7 @@ async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: strin
   }
   const write = async (app: LogApplicationSession) => { const { id } = await app.write('t', 'add', null); await app.caughtUp(); clock.t += 5; return id }
   const A = await open(a)
-  if (role !== null) await A.admitMember({ principalHex: b.id, role })
+  if (role !== null) await A.admit({ key: b.id, gives: [{ may: [`role:${role}`] }] })
   const B = role === null ? A : await open(b)
   await settle(A, B)
   const statusOf = (app: LogApplicationSession, ...ids: readonly string[]) => ids.map(id => app.session.factStatus('/', id))
@@ -69,7 +70,7 @@ describe('a signer removed or demoted closes what it signed for', () => {
     const p = await shared(role), { A, B } = p
     const before = await p.write(A)
     if (how === 'removed') await A.removeDevice(p.b.publicKeyHex)
-    else await A.revokeGrant({ subject: deviceSubjectOf(p.b.publicKeyHex), role })
+    else await endGiven(A, { who: deviceSubjectOf(p.b.publicKeyHex), may: [`role:${role}`], at: '/' })
     await A.caughtUp()
     p.clock.t += 5
     const after = await p.write(A), left = p.A.session.knownFact('/', after)!.head.at!
@@ -123,10 +124,10 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     void B
   }, 60_000)
 
-  it('a role weighs 1, or an integer from 2 on: one way to write each policy', async () => {
+  it('each holder weighs 1, or an integer from 2 on: one way to write each policy', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), creator = createLogIdentity()
-    for (const signers of [{ roles: ['admin'], roleWeight: 1 }, { roles: ['admin'], roleWeight: 2.5 }, { roles: ['admin'], roleWeight: 2 ** 17 }, { keys: [creator.publicKeyHex], roleWeight: 2 }] as const) {
-      await expect(createLog(host, { creator, finality: { signers } })).rejects.toThrow('roleWeight must be an integer from 2 to 65536, with roles')
+    for (const signers of [{ holders: ['anchor'], weight: 1 }, { holders: ['anchor'], weight: 2.5 }, { holders: ['anchor'], weight: 2 ** 17 }, { keys: [creator.publicKeyHex], weight: 2 }] as const) {
+      await expect(createLog(host, { creator, finality: { signers } })).rejects.toThrow('weight must be an integer from 2 to 65536, with holders')
     }
   })
 
@@ -134,7 +135,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     const p = await shared('admin', withService), { B } = p, c = createLogIdentity()
     const one = await p.write(B)
     await p.settle(B)
-    await B.admitMember({ principalHex: c.id, role: 'writer' })
+    await B.admit({ key: c.id, gives: [{ may: ['role:writer'] }] })
     await p.settle(B)
     await B.removeDevice(c.publicKeyHex)
     const two = await p.write(B)
@@ -145,7 +146,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
 
   it('two remove each other at once, the creator gone: one removal counts, the same on both devices', async () => {
     const p = await shared('owner', withService), { A, B } = p, c = createLogIdentity()
-    await A.admitMember({ principalHex: c.id, role: 'owner' })
+    await A.admit({ key: c.id, gives: [{ may: ['role:owner'] }] })
     await p.settle(A, B)
     const C = await p.open(c)
     await p.settle(A, B, C)
@@ -164,7 +165,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
 
   it('a sole owner whose service is gone for good goes on alone, and the service alone decides nothing', async () => {
     const p = await shared(null, withService), { A } = p, w = createLogIdentity()
-    await A.admitMember({ principalHex: w.id, role: 'writer' })
+    await A.admit({ key: w.id, gives: [{ may: ['role:writer'] }] })
     const W = await p.open(w)
     await p.settle(A, W)
     // The owner is away: the service lists the write, and closes its window

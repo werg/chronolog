@@ -1,4 +1,4 @@
-import { capable } from './datalog-authority.js'
+import { capable } from './authority-asked.js'
 import type { WholeKey } from './log-keys.js'
 import type { ServiceCallQueue } from './log-service-calls.js'
 import { EntryKeys } from './log-service-entry-keys.js'

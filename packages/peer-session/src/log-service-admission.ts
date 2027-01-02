@@ -1,5 +1,8 @@
-import type { AuthorityRegisters} from './datalog-authority.js';
-import { AUTHORITY_DOMAIN, canDecideDerivation, credentialOf, domainFactKey, epochReaderExpired, guestContentStanding, guestLimitsOf, guestStanding, isBannedSigner, isJoined, laterSignedInGuest, opensWrites, type SignedInGuest, signedInGuestOf } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
+import { epochReaderExpired, guestLimitsOf, isJoined, opensWrites } from './authority-asked.js'
+import { canDecideDerivation, credentialOf, guestContentStanding, guestStanding, isBannedSigner, laterSignedInGuest, type SignedInGuest, signedInGuestOf } from './authority-credentials.js'
+import { domainFactKey } from './authority-registers.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import { entryHolds, type OuterEntry, outerEntry, signersOf as entrySigners, votedOn, votesBehind, votesNames } from './entry-log.js'
 import { logTimeKey } from './log-entries.js'
@@ -122,7 +125,7 @@ export class ServiceAdmission {
   async #mayVote(log: HostLogState, domain: string, by: PrincipalId): Promise<boolean> {
     if ((log.authority.domainFinality.get(domain) ?? []).some(({ verifier: { policy } }) => isSequencePolicy(policy) && sequenceMembers(policy).some(m => principalOf(m.key) === by))) return true
     if (Object.hasOwn(log.authority.signerLists.get(rootsList(log.authority.signerLists, domain))?.signers ?? {}, by)) return true
-    for (const policy of policiesOf(log, domain)) if (await this.#parts.voter.maySign_(log, policy, by)) return true
+    for (const policy of policiesOf(log, domain)) if (await this.#parts.voter.maySign_(log, domain, policy, by)) return true
     return false
   }
 

@@ -1,5 +1,4 @@
 import { handIn, said, written, sealed } from './entries.fixture.js'
-import { admitAs } from './authority-asked.js'
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { createAuthorityEntry, type AuthoredEntry } from './authority-fold.js'
 import type { AuthorityAssertion } from './authority-statements.js'
@@ -20,6 +19,7 @@ import { createMemoryBucket } from './memory-bucket.fixture.js'
 import { publicNames } from './public-name.js'
 import type { DomainLogGenesis, JointEntry } from './log-session-types.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
+import { admitAs } from './authority-page.fixture.js'
 
 const DAY = 86_400_000
 /** The least history a log may ask its service to keep. */

@@ -1,5 +1,5 @@
 import { sha256 } from 'chronolog:crypto';
-import { branchRefusal, branchWrite } from './shared/branch-write.mjs';
+import { mayWrite, refuseWrite } from './shared/branch-write.mjs';
 import { causeOf } from './shared/cause.mjs';
 import { nameContent } from './shared/content-map.mjs';
 import { adminWord, holds, needWord, withAdminWord } from './shared/holds.mjs';
@@ -25,15 +25,15 @@ import { withDb } from './shared/sqlite-db.mjs';
  * force-with-lease (`cas`) no longer holds, the push names its tip
  * `refs/conflicts/<branch>/<opId prefix>` instead of dropping it.
  *
- * Writes to a branch follow that branch's `$publications` policy (`shared/branch-write.mjs`), so one policy
- * governs both the branch's source ref and its published release. A branch without one may be protected by a word
+ * A branch that `$publications` has is written by whoever releases it (`shared/branch-write.mjs`): who may `bind`, here or at the branch. So one right
+ * governs both the branch's source ref and its published release. Any other may be protected by a word
  * (`protectedBranches: { [branch]: word }` in the config): whoever may `bind`, or holds the word at the branch, writes it then.
  * Other refs, and storing commits, are for everybody who writes here, guests too. `refs/releases/`, force-pushing the
  * default branch, choosing it, and the mirror setting need `bind`.
  *
- * Config that opens more: `allowPublicPush` takes `bind` off release refs, the mirror setting, protected branches and those whose
- * policy asks for `bind`. `guests: true` lets guests be among those whom a branch's policy lists, or its word allows.
- * `policy: { word }` names another word in place of `bind`, for all that needs it here. A branch's `$publications` policy stays as it is.
+ * Config that opens more: `allowPublicPush` takes `bind` off release refs, the mirror setting and the branches of `$publications`. Those that
+ * `protectedBranches` names keep their word. `guests: true` lets guests be among those who may `bind` at a branch, or have its word.
+ * `policy: { word }` names another word in place of `bind`, for all that needs it here but a branch of `$publications`.
  */
 
 const FORMAT = 'chronolog-source/v4';
@@ -74,19 +74,14 @@ function checkRefWriteAuth(ctx, tx, ref) {
   const pub = ref === undefined ? null : ctx.topic('$publications');
   const branches = pub && typeof pub === 'object' && pub.branches && typeof pub.branches === 'object' ? pub.branches : null;
   const branch = branchOfRef(ref);
-  if (branch && branches && branches[branch] && branches[branch].policy) {
-    const { policy } = branches[branch];
-    if (publicPush(ctx) && policy.write?.mode !== 'restricted') return { ok: true };
-    const may = branchWrite(ctx, tx, policy, branch);
-    return may.ok ? { ok: true } : branchRefusal(ctx, may);
-  }
+  if (!publicPush(ctx) && branch && branches && Object.hasOwn(branches, branch)) return mayWrite(ctx, tx, branch) ? { ok: true } : refuseWrite(ctx, tx, branch);
   // A word at the branch (AUTHORITY_MODEL.md + SOVEREIGN_UPDATES.md §3.3)
   const protectedBranches = cfg.protectedBranches && typeof cfg.protectedBranches === 'object' ? cfg.protectedBranches : null;
-  if (branch && protectedBranches && protectedBranches[branch]) {
+  if (branch && protectedBranches && Object.hasOwn(protectedBranches, branch)) {
     const word = protectedBranches[branch];
     if (typeof word === 'string' && word.length > 0) {
       const at = 'branch:' + branch;
-      if (publicPush(ctx) || ctx.can(adminWord(cfg)) || holds(ctx, tx, word, { at }, cfg.guests === true)) return { ok: true };
+      if (ctx.can(adminWord(cfg)) || holds(ctx, tx, word, { at }, cfg.guests === true)) return { ok: true };
       needWord(ctx, word, { at });
       return { ok: false, code: 'branch_protected' };
     }

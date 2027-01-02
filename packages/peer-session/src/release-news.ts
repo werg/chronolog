@@ -55,6 +55,8 @@ export async function releaseNews(here: AuthorityRegisters, there: LogApplicatio
     if (needs.length > 0) { out.push({ ...base, says: null, shown: null, content: [] }); continue }
     const says = {
       relation: 'rebind', topics: binding.topics, ...code, builtins: binding.builtins, ...(binding.config === undefined ? {} : { config: binding.config }), interpreter: binding.interpreter,
+      // With the words that it is bound with: a release that declares others is for an administrator to bind
+      ...(binding.words === undefined ? {} : { words: binding.words }),
       from: { programHash: binding.programHash, revision: binding.revision }, release,
     } satisfies AuthorityAssertion
     const { record } = here.sources.get(line.source)!, content = contentResourceHashes([code.module, code.imports, migrationProgram])

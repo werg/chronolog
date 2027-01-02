@@ -94,7 +94,7 @@ To run it from a checkout, use Node.js 24.5+ and pnpm 10.12.4: `pnpm install --f
 
 Tables can carry row-level write policies, and rows can be sealed to selected readers.
 
-**Permissions without a server.** Membership, grants and bindings are authority facts in the log, judged by one [authority model](docs/AUTHORITY_MODEL.md) at each operation's position in the order. A permission revoked at one point applies to everything after it, on every replica.
+**Permissions without a server.** Membership, powers and bindings are authority facts in the log, judged by one [authority model](docs/AUTHORITY_MODEL.md) at each operation's position in the order. A permission revoked at one point applies to everything after it, on every replica.
 
 **Encryption and blind hosting.** Private data is encrypted per **key group**: removing a reader starts a new key that they never get. Public control state is committed separately, so a host without keys can still store, sync and check it. All signatures and key exchange are post-quantum: ML-DSA-65 and ML-KEM-768 ([details](docs/POST_QUANTUM_CRYPTOGRAPHY.md)).
 

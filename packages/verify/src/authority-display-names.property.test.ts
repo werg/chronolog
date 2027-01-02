@@ -1,3 +1,4 @@
+import { GUEST } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { wholeCheck } from '../../peer-session/src/authority-page.fixture.js'
 import { written } from '../../peer-session/src/entries.fixture.js'
@@ -6,13 +7,14 @@ import * as fc from 'fast-check'
 import {
   genesisSigners,
   QUICKJS_INTERPRETER_REF,
-  STANDARD_ROLES_REF,
+  STANDARD_WORDS_REF,
   AuthorityRegisters,
   applyAuthorityEntry,
   approvedFirst,
   capable,
   createAuthorityEntry,
   createLogIdentity,
+  deviceSubjectOf,
   credentialNote,
   displayNameKey,
   guestNameNote,
@@ -80,9 +82,9 @@ describe('join-carried display names (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(action, { minLength: 1, maxLength: 10 }), async (open, actions) => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
-        rights: RIGHTS_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
-        grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }, ...(open ? [{ subject: '@anyone', role: 'writer', target: 'page' }] : [])],
-        trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
+        rights: RIGHTS_REF, words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
+        powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, { who: '@signed-in', may: ['role:writer'], at: '/' }, ...(open ? [{ who: '@anyone', may: ['role:writer'], at: '/' }] : [])],
+        maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
       const history: { entry: LogEntry; timeMs: number }[] = []
@@ -111,10 +113,10 @@ describe('join-carried display names (Layer 3)', () => {
         const device = devices[a.device]!
         if (a.kind === 'approve' || a.kind === 'decline') {
           const request = regs.joinRequests.get(device.id)
-          // A request without an account is approved with a role; one with an account inherits the account's
+          // A request without an account is approved with what it gets; one with an account inherits the account's
           const res = commit(owner, [a.kind === 'approve'
-            ? { relation: 'approve_join', principalHex: device.id, ...(request?.accountId === undefined ? { role: 'writer' } : {}) }
-            : { relation: 'decline_join', principalHex: device.id }])
+            ? { relation: 'answer_join', key: device.id, yes: true, ...(request?.accountId === undefined ? { gives: [{ who: GUEST, may: ['role:writer'], at: '/' }] } : {}) }
+            : { relation: 'answer_join', key: device.id, yes: false }])
           if (a.kind === 'approve' && res.ok && request?.displayName !== undefined && regs.accounts.get(device.id) === request.accountId) {
             expect(regs.displayNames.get(displayNameKey(device.id, request.accountId))).toBe(request.displayName)
           }
@@ -127,11 +129,8 @@ describe('join-carried display names (Layer 3)', () => {
           continue
         }
         const join: AuthorityAssertion = a.account === null
-          ? { relation: 'open_join' }
-          : {
-              relation: 'join', accountId: a.account, issuerHex: issuer.publicKeyHex, issuedAtMs: t, expiresAtMs: t + 60_000,
-              signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: device.publicKeyHex, accountId: a.account, issuedAtMs: t, expiresAtMs: t + 60_000 }),
-            }
+          ? { relation: 'join' }
+          : { relation: 'join', attestation: { accountId: a.account, issuerHex: issuer.publicKeyHex, issuedAtMs: t, expiresAtMs: t + 60_000, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: device.publicKeyHex, accountId: a.account, issuedAtMs: t, expiresAtMs: t + 60_000 }) } }
         const plain: AuthorityAssertion[] = [join, ...(a.wrap ? [{ relation: 'wrap_key' as const, wrapKeyHex: Buffer.from(device.wrapPublicKey).toString('hex') }] : [])]
         if (a.name === null) {
           commit(device, plain)
@@ -175,9 +174,9 @@ describe('guest names (Layer 3)', () => {
   it('add only a name, and only to a signed-in guest', async () => {
     const genesisFor = (who: 'signed-in' | 'anyone'): AuthorityGenesis => ({
       logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
-      rights: RIGHTS_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
-      grants: [{ subject: who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' }],
-      trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
+      rights: RIGHTS_REF, words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
+      powers: [{ who: 'acct:acct:owner', may: ['*'], at: '/' }, { who: deviceSubjectOf(issuer.publicKeyHex), may: ['vouch'], at: '/' }, { who: who === 'anyone' ? '@anyone' : '@signed-in', may: ['role:writer'], at: 'book' }],
+      maxAttestationSkewMs: 300_000,
     })
     const guestKey = devices[0]!
     await fc.assert(fc.asyncProperty(
@@ -194,7 +193,7 @@ describe('guest names (Layer 3)', () => {
         const command = { topic: 'book', command: 'sign', input: 1 }
         const notes = credential === 'none' ? [] : [credentialNote('mail:ada', attestation)]
         const fact = (withName: boolean) => written(guestKey, { logId: LOG, domain: 'app', at: t, commands: [command], notes: [...notes, ...(withName && name !== null ? [guestNameNote(name)] : [])] }).said
-        // Who writes without joining is a write grant to @signed-in or @anyone (here on the topic)
+        // Who writes without joining has `write` by a power of @signed-in or @anyone (here on the topic)
         const genesis = genesisFor(who)
         const regs = AuthorityRegisters.initial(genesis)
         if (banned) regs.banned.add('acct:mail:ada')

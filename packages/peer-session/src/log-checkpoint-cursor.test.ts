@@ -269,7 +269,7 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
       expect(device.session.heldForCheckpoint('/')).toBe(true)
       // Without the key it cannot read what would arrive
       expect(device.status.arriving).toEqual([])
-      await app.admitMember({ principalHex: member.id, role: 'reader' })
+      await app.admit({ key: member.id, gives: [{ may: ['role:reader'] }] })
       await device.caughtUp()
       await app.sync()
       if (peerFirst) {

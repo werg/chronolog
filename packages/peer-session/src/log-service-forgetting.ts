@@ -1,5 +1,7 @@
-import type { AuthorityRegisters} from './datalog-authority.js';
-import { AUTHORITY_DOMAIN, domainFactKey, factsNamedIn, historyRetentionOf } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
+import { historyRetentionOf } from './authority-asked.js'
+import { domainFactKey, factsNamedIn } from './authority-registers.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import { laneSegments } from './lane-records.js'
 import { logTimeKey } from './log-entries.js'

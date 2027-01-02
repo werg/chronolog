@@ -20,7 +20,7 @@ async function twice() {
   const ada = await p.open(p.owner, store)
   ada.session.setGroupKey('c5'.repeat(32), p.key)
   await ada.caughtUp()
-  await ada.admitMember({ principalHex: writer.id, role: 'writer' })
+  await ada.admit({ key: writer.id, gives: [{ may: ['role:writer'] }] })
   expect((await ada.session.submitAuthority([{ relation: 'hosts', hosts: p.hosts.map(h => h.listed) }])).ok).toBe(true)
   const ben = await p.open(writer, theirs)
   await ben.sync(); await ada.sync(); await ben.sync()
@@ -77,7 +77,7 @@ describe.each<[Out]>([['refuses'], ['hangs']])('the first host %s', out => {
 
   it('a new device that knows the address of the second opens the page there', async () => {
     const p = await twice(), device = createLogIdentity()
-    await p.ada.admitMember({ principalHex: device.id, role: 'writer' })
+    await p.ada.admit({ key: device.id, gives: [{ may: ['role:writer'] }] })
     await copy(p, p.one, p.two)
     p.one.out = out
     const cy = await p.open(device, new MemoryBytesStore(), { hosts: { also: [p.two.listed.address], patienceMs: 150 } })

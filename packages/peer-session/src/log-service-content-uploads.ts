@@ -1,5 +1,6 @@
 import type { ContentHost } from './content-host.js'
-import { guestContentStanding, isJoined } from './datalog-authority.js'
+import { isJoined } from './authority-asked.js'
+import { guestContentStanding } from './authority-credentials.js'
 import { domainLabel } from './domain-records.js'
 import { isLogHost } from './log-hosts.js'
 import type { ServiceAdmission } from './log-service-admission.js'

@@ -1,15 +1,4 @@
-import {
-  AUTHORITY_DOMAIN,
-  createBuiltinRuntime,
-  createLog,
-  createLogIdentity,
-  LogApplicationSession,
-  LogService,
-  MemoryBytesStore,
-  sqliteProvider,
-  admitAs,
-  type DomainLogGenesis,
-} from '@chronolog/peer-session'
+import { AUTHORITY_DOMAIN, createBuiltinRuntime, createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore, sqliteProvider, type DomainLogGenesis, type LogPrincipalIdentity } from '@chronolog/peer-session'
 import { provideQuickJsWasm, seedStandardModules } from '@chronolog/peer-session/kernel'
 import { reserveSeat } from '../seat-log.ts'
 import { admissionQuery, initializePolicy, reservationView, start, type PolicyName, type ReservationRequest } from './policies.ts'
@@ -25,7 +14,7 @@ interface BootstrapInput {
 
 type WorkerMessage =
   | { readonly action: 'identity'; readonly input?: undefined }
-  | { readonly action: 'create'; readonly input: string }
+  | { readonly action: 'create'; readonly input: LogPrincipalIdentity['id'] }
   | { readonly action: 'bootstrap'; readonly input: BootstrapInput }
   | { readonly action: 'reserve'; readonly input: { readonly name: string; readonly time: number } }
   | { readonly action: 'export'; readonly input?: undefined }
@@ -112,7 +101,7 @@ async function handle(message: WorkerMessage): Promise<unknown> {
       const genesis = await createLog(host, {
         creator: identity,
         finality: 'none',
-        initialAuthority: admitAs(message.input, 'writer'),
+        initialAuthority: [{ relation: 'admit', key: message.input, at: '/' }, { relation: 'power', who: `pid:${message.input}`, may: ['role:writer'], at: '/' }],
       })
       const schemas = {} as Record<PolicyName, PeerFacts>
       for (const policy of policies) {

@@ -412,8 +412,8 @@ describe('following a parent after the copy has written', () => {
     // The copy lets anyone write the board as a guest: one fact per key per window
     const copyApp = await LogApplicationSession.open({ genesis: childGenesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await copyApp.sync()
-    await copyApp.defineRole('guest', { label: 'Guest', caps: ['read', 'write'] })
-    await copyApp.grant({ subject: ANYONE, role: 'guest', target: 'topic:board' })
+    await copyApp.defineWords('guest', ['read', 'write'])
+    await copyApp.give({ who: ANYONE, may: ['role:guest'], at: 'board' })
     await copyApp.setGuestLimits({ windowMs: WINDOW, perKey: 1 })
     await copyApp.close()
     // The writer, a member of the parent only, writes twice in windows far apart

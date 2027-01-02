@@ -12,6 +12,7 @@ import { checkNamedRight } from './check-named-right.js'
 import { signRight } from './shown-rights.js'
 import { createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { endGiven } from './authority-page.fixture.js'
 
 /** A page anybody signed in may join, its owner, and people who come with their devices. */
 async function page(root: Pick<TopicSettings, 'readers'> = {}) {
@@ -19,7 +20,8 @@ async function page(root: Pick<TopicSettings, 'readers'> = {}) {
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'owner', trustedIssuers: [host.identity.publicKeyHex],
     settings: { '/': root },
-    initialAuthority: [{ relation: 'grant', subject: '@signed-in', role: 'writer', target: 'page' }],
+    // (for whoever was given nothing by name: a reader here only reads)
+    initialAuthority: [{ relation: 'power', who: '@unnamed', may: ['role:writer'], at: '/' }],
   })
   const boxes = { sent: 0, asked: 0 }
   const counted = new Proxy(host, { get: (of, key) => {
@@ -123,7 +125,7 @@ describe('the secrets of a person', () => {
     const a = await p.join(phone, 'ann')
     await p.owner.sync()
     // Let in by the page and not by the sign-in's word alone: only then is a keyring hers
-    expect(await p.owner.session.submitAuthority([{ relation: 'admit', principalHex: phone.id, accountId: 'ann' }, { relation: 'grant', subject: 'acct:ann', role: 'admin', target: 'page' }])).toMatchObject({ ok: true })
+    expect(await p.owner.session.submitAuthority([{ relation: 'admit', key: phone.id, at: '/', as: { account: 'ann' } }, { relation: 'power', who: 'acct:ann', may: ['role:admin'], at: '/' }])).toMatchObject({ ok: true })
     await a.sync()
     await a.enrollKeyring(keyring, { scope: 'home' })
     await a.sync()
@@ -143,7 +145,7 @@ describe('the secrets of a person', () => {
 
   it('wait where nobody can hand them on, and are not made anew unasked', async () => {
     const p = await page(), [phone, laptop] = [createLogIdentity(), createLogIdentity()]
-    await p.owner.declareAudience('writers', { caps: ['write'], target: 'page' })
+    await p.owner.declareAudience('writers', ['write'])
     const a = await p.join(phone, 'ann'), who = bytesToHex(seat(a, 'acct:ann').who)
     await a.close()
     const b = await p.join(laptop, 'ann'), lost = b.session.authority!.latest().registers.audiences.get('writers')!.lost
@@ -190,7 +192,7 @@ describe('the secrets of a person', () => {
     const p = await page(), [phone, passkey, other, stranger] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const a = await p.join(phone, 'ann'), first = has(a)!
     await p.owner.sync()
-    expect(await p.owner.session.submitAuthority([{ relation: 'admit', principalHex: phone.id, accountId: 'ann' }, { relation: 'grant', subject: 'acct:ann', role: 'admin', target: 'page' }])).toMatchObject({ ok: true })
+    expect(await p.owner.session.submitAuthority([{ relation: 'admit', key: phone.id, at: '/', as: { account: 'ann' } }, { relation: 'power', who: 'acct:ann', may: ['role:admin'], at: '/' }])).toMatchObject({ ok: true })
     await a.sync()
     await a.enrollKeyring(passkey, { scope: 'account' })
     await a.enrollKeyring(other, { scope: 'home' })
@@ -212,10 +214,10 @@ describe('the secrets of a person', () => {
 describe('a right shown by name', () => {
   it('holds under the root for this device, this use and this log, and for nobody else', async () => {
     const p = await page(), [phone, eve] = [createLogIdentity(), createLogIdentity()]
-    await p.owner.declareAudience('helpers', { caps: ['admit'], target: 'page' })
-    await p.owner.grant({ subject: 'acct:ann', role: 'admin' })
+    await p.owner.declareAudience('helpers', ['admit'])
+    await p.owner.give({ who: 'acct:ann', may: ['role:admin'], at: '/' })
     const a = await p.join(phone, 'ann'), e = await p.join(eve, 'eve'), log = p.genesis.logId, at = Date.now()
-    expect(a.audiences().get('helpers')).toEqual({ caps: ['admit'], target: 'page' })
+    expect(a.audiences().get('helpers')).toEqual({ may: ['admit'], at: '/' })
     const use = { asker: 'another-log', question: 'helpers', action: null, account: null, channel: 'line-1', until: at + 60_000 }
     const { root, right } = a.session.showRight(use)!
     expect(checkNamedRight(root, { log, use, at }, right)).toMatchObject({ until: Number.MAX_SAFE_INTEGER })
@@ -226,7 +228,7 @@ describe('a right shown by name', () => {
     expect(e.session.showRight(use)).toBe(null)
     expect(() => a.session.showRight({ asker: 'another-log', question: 'helpers' } as never)).toThrow('USE_FIELDS')
     // Taken away, it is no longer under the new root, and the place of the loss is the act's own time
-    await p.owner.revokeGrant({ subject: 'acct:ann', role: 'admin' })
+    await endGiven(p.owner, { who: 'acct:ann', may: ['role:admin'], at: '/' })
     await a.sync()
     expect(a.session.showRight(use)).toBe(null)
     for (const app of [a, e, p.owner]) await app.close()
@@ -245,7 +247,7 @@ describe('taking somebody off the page', () => {
     expect([p.owner.isMember(laptop.id), p.owner.isMember(bob.id), epoch()]).toEqual([false, true, first + 2])
     // The sign-in does not bring her back, a new grant does
     await expect(p.join(createLogIdentity(), 'ann')).rejects.toThrow('AUTHORITY_SELF_ADMISSION_REJECTED')
-    await p.owner.grant({ subject: 'acct:ann', role: 'reader' })
+    await p.owner.give({ who: 'acct:ann', may: ['role:reader'], at: '/' })
     const back = await p.join(createLogIdentity(), 'ann')
     expect([back.can('read'), back.can('write')]).toEqual([true, false])
     for (const app of [a, b, other, back, p.owner]) await app.close()

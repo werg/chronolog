@@ -154,9 +154,9 @@ export class SessionVoting {
   #signsUntil(domain: string, policy: ResolvedSettlement, me: PrincipalId = this.#parts.identity.id): number {
     const view = this.#parts.authority.view_
     if ((policy.oneLiarIn === null || view === null) && policy.keys.includes(me)) return Number.POSITIVE_INFINITY
-    if ((policy.roles.length === 0 && policy.oneLiarIn === null) || view === null) return Number.NEGATIVE_INFINITY
+    if ((policy.holders.length === 0 && policy.oneLiarIn === null) || view === null) return Number.NEGATIVE_INFINITY
     // From where the authority starts here: what lies before its checkpoint is final
-    const segments = view.signerSegments(policy, view.startsAtMs === Number.NEGATIVE_INFINITY ? view.startsAtMs : view.startsAtMs + 1, endsIn(this.#parts.decisions.finalityBindings_(domain)))
+    const segments = view.signerSegments(domain, policy, view.startsAtMs === Number.NEGATIVE_INFINITY ? view.startsAtMs : view.startsAtMs + 1, endsIn(this.#parts.decisions.finalityBindings_(domain)))
     const last = segments.findLastIndex(s => s.signers.includes(me))
     return last < 0 ? Number.NEGATIVE_INFINITY : last + 1 < segments.length ? segments[last + 1]!.from - 1 : Number.POSITIVE_INFINITY
   }
@@ -308,7 +308,7 @@ export class SessionVoting {
     const entries = this.#parts.authority.view_?.entries()
     if (entries === undefined || (entries.size === this.#turns.of && !this.#parts.lanes.rulesOrdered_())) return this.#turns.dates
     const { registers } = this.#parts.authority.view_!.latest()
-    const voting = new Set(this.#parts.domains.allDomains_().flatMap(d => this.#parts.decisions.finalityBindings_(d).flatMap(b => settlementOf(b.verifier)?.roles ?? [])))
+    const voting = new Set(this.#parts.domains.allDomains_().flatMap(d => this.#parts.decisions.finalityBindings_(d).flatMap(b => { const { holders = [] } = settlementOf(b.verifier) ?? {}; return holders.length === 0 ? [] : ['anchor', ...holders] })))
     this.#turns = { of: entries.size, dates: [...entries.values()].filter(e => turnsPage(e, voting, registers)).map(e => ({ id: e.id, t: this.#parts.authority.view_!.positionOf(e), votesOnly: !turnsPage(e, NOBODY_VOTES, registers) })) }
     return this.#turns.dates
   }
@@ -422,7 +422,7 @@ export class SessionVoting {
     if (view === null || policy === null || ![...this.#parts.domains.specs_.keys()].some(d => this.#parts.decisions.byTopic_(d))) return null
     const now = this.#parts.now(), hour = Math.floor(now / VOTING_PERIODS.periodMs), known = this.#authorityTags, at = view.latest().registers
     if (known?.at === at && known.policy === policy && known.hour === hour) return known.groups
-    const segments = view.signerSegments(policy, Math.max(now, view.startsAtMs + 1)), first = segments.findLastIndex(s => s.from <= now)
+    const segments = view.signerSegments(AUTHORITY_DOMAIN, policy, Math.max(now, view.startsAtMs + 1)), first = segments.findLastIndex(s => s.from <= now)
     const all = segments.slice(Math.max(first, 0)).map(voters => { const { accept, refuse } = voteWeights(policy, voters); return { voters, enough: Math.max(accept, refuse) } })
     const own = all.filter(({ voters }) => voters.signers.includes(this.#parts.identity.id)), groups = { open: own.filter(({ voters }) => voters.from <= now), all: own }
     this.#authorityTags = { at, policy, hour, groups, voters: new Set(all.flatMap(({ voters }) => voters.signers)) }
@@ -484,7 +484,7 @@ export class SessionVoting {
     if (entry === undefined) return null
     const at = entry.head.at!
     if (domain !== AUTHORITY_DOMAIN) return this.#parts.decisions.byTopic_(domain) ? this.#parts.members.on?.places.groupFor(domain, commandTopics(entry)[0]!, at) ?? null : null
-    const policy = this.#parts.decisions.settlement_(AUTHORITY_DOMAIN), seg = policy === null ? undefined : this.#parts.authority.view_?.signerSegments(policy, at).findLast(s => s.from <= at)
+    const policy = this.#parts.decisions.settlement_(AUTHORITY_DOMAIN), seg = policy === null ? undefined : this.#parts.authority.view_?.signerSegments(AUTHORITY_DOMAIN, policy, at).findLast(s => s.from <= at)
     return policy === null || seg === undefined ? null : { voters: seg, liars: mayLie(policy, seg) }
   }
 

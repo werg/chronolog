@@ -12,10 +12,13 @@
 \* ended can't be written again (a new power has a new id, and that no old loan revives by it holds by this choice alone).
 \* Every row keeps the whole line by which it was made (`truth`) and the last power of it (`base`).
 \*
-\* Three stories keep the states few. Each starts from other rows and has acts of its own:
+\* Five stories keep the states few. Each starts from other rows and has acts of its own:
 \*   loans   ben governs g, is in a group that writes at h, and lends to bot, the agent of ben. bot's key may be stolen.
 \*   tenant  ben governs g and lets new in there. @joined writes at / and at g. ben's key may be stolen.
 \*   rules   new writes at / and lends to bot, here the agent of new. Rules hold `write` back at g.
+\*   agents  bot has what ben lends, what ann gave it at g and what @joined has there. Its key is changed with and without the old one
+\*           or taken away, and ben is taken out of g. Whatever bot does, somebody with its key may have done: there is no `thief` here.
+\*   equals  ben and new both let people in at g, and neither governs it. ben also has `pay`, a word whose program says `lend: 'never'`.
 \*
 \* Guards, each left out by one configuration that must violate the invariant beside it. The `-text-` ones aren't guards
 \* of the text: there the sentence of POWERS.md, read as written, breaks the invariant, and TRUE is what would have to be said.
@@ -42,9 +45,20 @@
 \*   HolderOnly       -text-ends     "whoever has it" ends what @joined has, for all             NobodyRobbed
 \*   GiftLetsIn       -text-gift     g takes somebody out who was given something at h           ChildStaysBelow
 \*   RecordsLine      -text-madeby   a row names one power, and `me` loans name none             MadeByReachesAll
+\* In the stories `agents` and `equals`:
+\*   OnlyGiftsLetIn     -loanin        whoever is lent something at g is among the @joined of g    LoanLetsNobodyIn
+\*   Rests "all"        -rests         an agent's given powers hold without a key or a person      RestsWithoutPerson
+\*         "named"      -restsets      only those that name it rest, and not what @joined has      RestsWithoutPerson
+\*         "given"      -restkey       what an agent without a key has lent on goes on             RestsWithoutPerson
+\*   RekeyEnds "all"    -rekey         a key changed without the old one ends nothing              OldKeysLoansAreDead
+\*             "last"   -rekeylast     only what the key before it lent ends, and not what an earlier one did  OldKeysLoansAreDead
+\*             "loans"  -rekeydevice   loans end, and a device that the old key made stays         OldKeysLoansAreDead
+\*   NeverLent          -never         `pay` goes along with a loan that names it                  NeverIsNeverLent
+\*   GiverEnds "could"  -takeback      only who governs takes back what another gave               GiverTakesBack
+\*             "has"    -endsbyloan    who has the words by a loan ends a given power with them    NobodyRobbed
 \*
 \* Left out: rules by agreement, fixed ones and the nearest-place rule in full (PowersRules), limits (PowersLimits), `only`, `except`, `to`, names of
-\* words, state sets, invitations, who answers for an agent after its person, groups that change but by leaving, and gifts that
+\* words, state sets, invitations, naming another person for an agent, groups that change but by leaving, and gifts that
 \* take their words from several powers at once. The bound of 8 links is cost alone and isn't there. MaxEntries bounds the
 \* acts after the start: what needs more steps in a row isn't seen. Stealing a key and the clock aren't counted.
 EXTENDS Naturals, FiniteSets
@@ -52,10 +66,12 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS Story, MaxEntries,
   Least, LenderHas, LendsCounts, HereByHead, TiedStands, HeadOwns, TiedByLine, DecidesAsks, LentStaysLent, NeedsAdmit,
   JoinedByPlace, Claims, NextHand, NoLoop, AboveKept,
-  LawsStay, DeviceBounded, TiedNoDevice, LendsStay, HolderOnly, GiftLetsIn, RecordsLine
+  LawsStay, DeviceBounded, TiedNoDevice, LendsStay, HolderOnly, GiftLetsIn, RecordsLine,
+  OnlyGiftsLetIn, Rests, RekeyEnds, NeverLent, GiverEnds
 
 VARIABLES
-  w,       \* the rows: powers, admissions, rules, whether ben is in the group, and the clock
+  w,       \* the rows: powers, admissions, rules, whether ben is in the group, the clock, and of bot's keys: the one it has (`key`, 0 for none),
+           \* the last one it had (`top`) and the last one that somebody else may have (`dead`)
   st,      \* what follows from them (`Solve`), kept so that it is worked out once for each state
   gone,    \* powers that were ended or replaced
   thief,   \* the keys that the thief acts with, {} before the theft
@@ -67,6 +83,7 @@ vars == <<w, st, gone, thief, had, swept, robbed, n>>
 
 Keys == {"ann", "ben", "bot", "new"}
 Boss == IF Story = "rules" THEN "new" ELSE "ben"
+\* What '*' holds. `pay` isn't among it
 All == {"write", "admit", "govern"}
 W == {"write"}
 Places == {"/", "g", "g/x", "h"}
@@ -79,20 +96,28 @@ Min(a, b) == IF a < b THEN a ELSE b
 
 Power(kind, who, by, may, at, till, lends, tied, law, head, base, truth, old) ==
   [kind |-> kind, who |-> who, by |-> by, may |-> may, at |-> at, till |-> till, lends |-> lends, tied |-> tied, law |-> law,
-   head |-> head, base |-> base, truth |-> truth, old |-> old]
+   head |-> head, base |-> base, truth |-> truth, old |-> old, key |-> 0]
 First(who, may, at, law, by) == Power("given", who, by, may, at, 2, Any, FALSE, law, "-", <<>>, {}, <<>>)
 Founder == First("ann", All, "/", FALSE, "ann")
 Bens == First("ben", All, "g", TRUE, "ann")
 Groups == First("team", W, "h", FALSE, "ann")
+Joined == First("joined", W, "g", FALSE, "ben")
+Admin(k, may) == First(k, may, "g", FALSE, "ann")
 Starting ==
   CASE Story = "loans" -> {Founder, Bens, Groups}
     [] Story = "tenant" -> {Founder, Bens, First("joined", W, "/", FALSE, "ann"), First("joined", W, "g", TRUE, "ben")}
+    [] Story = "agents" ->
+         {Founder, Bens, Joined, First("bot", W, "g", FALSE, "ann"),
+          Power("me", "bot", "ben", All, "g", 2, Any, FALSE, FALSE, "-", <<>>, {}, <<>>)}
+    [] Story = "equals" -> {Founder, Admin("ben", {"write", "admit", "pay"}), Admin("new", {"write", "admit"})}
     [] OTHER -> {Founder, Bens, First("new", W, "/", FALSE, "ann")}
 
 \* Somebody let in: `as` names whose device the key is said to be, and `valid` whether that person says so. `tie` is the
 \* tied loan that it hangs on.
 Entry(who, by, into, as, valid, base, truth, tie) ==
-  [who |-> who, by |-> by, into |-> into, as |-> as, valid |-> valid, base |-> base, truth |-> truth, tie |-> tie]
+  [who |-> who, by |-> by, into |-> into, as |-> as, valid |-> valid, base |-> base, truth |-> truth, tie |-> tie, key |-> 0]
+\* Each row that bot makes names the key that signed it
+Signed(x) == IF x.by = "bot" THEN [x EXCEPT !.key = w.key] ELSE x
 
 \* ---- What follows from the rows ----
 
@@ -107,21 +132,33 @@ AsPlaces(a) ==
   ELSE CASE Claims = "all" -> Places [] Claims = "inside" -> Below(a.into) [] OTHER -> {}
 \* <<name, where, by which line it has that name>>
 Names(k, s) == {<<k, Places, {}>>} \cup {<<a.as, AsPlaces(a), a.truth>> : a \in {b \in s.in : b.who = k /\ b.as # "-"}}
-\* Where k was let in, by an admission or by a power that names it
+\* Where k was let in, by an admission or by a given power that names it. A loan lets nobody in
 InAt(k, r, s) ==
   {a.into : a \in {b \in s.in : b.who = k}}
-    \cup (IF GiftLetsIn THEN {p.at : p \in {q \in r.pw : q.who = k /\ s.x[q] # {}}} ELSE {})
+    \cup (IF GiftLetsIn THEN {p.at : p \in {q \in r.pw : q.who = k /\ (OnlyGiftsLetIn => q.kind = "given") /\ s.x[q] # {}}} ELSE {})
 InLog(k, r, s) == InAt(k, r, s) # {} \/ (k = "bot" /\ InAt(Boss, r, s) # {})
 
-\* How k comes under the `who` of p: <<where, line>>
+\* How k comes under the `who` of p: <<where, line>>. Whom a loan names has it without being in
 Via(k, p, r, s) ==
-  IF ~InLog(k, r, s) THEN {}
+  IF p.kind = "given" /\ ~InLog(k, r, s) THEN {}
   ELSE {<<m[2], m[3]>> : m \in {i \in Names(k, s) : i[1] = p.who \/ (p.who = "team" /\ i[1] = "ben" /\ r.team)}}
     \cup (IF p.who = "joined" /\ (InAt(k, r, s) \cap (IF JoinedByPlace THEN Up(p.at) ELSE Places)) # {}
           THEN {<<Places, {}>>} ELSE {})
+\* Without a key an agent has nothing, and so has whoever it lent to. What was given to it, by its name or by a set that it is in,
+\* also rests while the person who answers for it isn't in at the place of that power or above
+Resting(p, r, s) ==
+  \/ /\ p.kind = "given"
+     /\ Rests \in {"all", "given"} \/ (Rests = "named" /\ p.who = "bot")
+     /\ r.key = 0 \/ InAt(Boss, r, s) \cap Up(p.at) = {}
+  \/ p.kind # "given" /\ Rests = "all" /\ r.key = 0
+\* `pay` only by given powers, by no device that a loan made, and for no agent. This is asked at each use, and so a loan may
+\* name the word: it may be older than the program that says `never`
+Unlendable(k, p, v) == IF NeverLent /\ (k = "bot" \/ p.kind # "given" \/ v[2] # {}) THEN {"pay"} ELSE {}
 \* The lines that k has by p
 Has(k, p, r, s) ==
-  {b \in UNION {{[c EXCEPT !.pl = @ \cap v[1], !.line = @ \cup v[2]] : c \in s.x[p]} : v \in Via(k, p, r, s)} : b.pl # {}}
+  IF k = "bot" /\ Resting(p, r, s) THEN {}
+  ELSE {b \in UNION {{[c EXCEPT !.may = @ \ Unlendable(k, p, v), !.pl = @ \cap v[1], !.line = @ \cup v[2]] : c \in s.x[p]} :
+                       v \in Via(k, p, r, s)} : b.pl # {} /\ b.may # {}}
 
 From(p, r) == IF p.kind = "me" THEN r.pw ELSE Heirs(p.base[1], r.pw)
 Link(p, b) ==
@@ -137,10 +174,13 @@ Lines(p, r, s) ==
   ELSE LET above == UNION {IF p.kind = "me" \/ LenderHas THEN Has(p.by, q, r, s) ELSE s.x[q] : q \in From(p, r)}
        IN {l \in {Link(p, b) : b \in {c \in above : LendsCounts => c.left # 0}} : l.may # {} /\ l.pl # {}}
 
+\* A device that an agent made is a loan of its own
+Lent(a) == a.by = "bot" /\ a.as # "-"
 Counts(a, r, s) ==
-  \/ a.tie = <<>>
-  \/ ~TiedStands
-  \/ \E q \in Heirs(a.tie[1], r.pw) : \E b \in s.x[q] : "admit" \in b.may /\ a.into \in b.pl
+  /\ ~(Lent(a) /\ Rests = "all" /\ r.key = 0)
+  /\ \/ a.tie = <<>>
+     \/ ~TiedStands
+     \/ \E q \in Heirs(a.tie[1], r.pw) : \E b \in s.x[q] : "admit" \in b.may /\ a.into \in b.pl
 Round(r, s) == [x |-> [p \in r.pw |-> Lines(p, r, s)], in |-> {a \in r.ad : Counts(a, r, s)}]
 \* 16 rounds are more than there are rows, so that the least set is always reached
 RECURSIVE Rounds(_, _, _)
@@ -172,19 +212,22 @@ Rights(k) ==
 
 \* ---- Acts ----
 
-Rows(pw, ad, ru, team, now) ==
-  LET r == [pw |-> pw, ad |-> ad, ru |-> ru, team |-> team, now |-> now] IN w' = r /\ st' = Solve(r)
+RowsAndKeys(pw, ad, ru, team, now, key, top, dead) ==
+  LET r == [pw |-> pw, ad |-> ad, ru |-> ru, team |-> team, now |-> now, key |-> key, top |-> top, dead |-> dead]
+  IN w' = r /\ st' = Solve(r)
+Rows(pw, ad, ru, team, now) == RowsAndKeys(pw, ad, ru, team, now, w.key, w.top, w.dead)
 Counted == n < MaxEntries /\ n' = n + 1
 NoTheft == UNCHANGED <<thief, had>>
 \* After the theft only the thief makes anything. The others end things
-Acts(k) == thief = {} \/ k \in thief
+HasKey(k) == k = "bot" => w.key # 0
+Acts(k) == HasKey(k) /\ (thief = {} \/ k \in thief)
 AddPower(p) ==
-  /\ p \notin w.pw \cup gone
-  /\ Rows(w.pw \cup {p}, w.ad, w.ru, w.team, w.now)
+  /\ Signed(p) \notin w.pw \cup gone
+  /\ Rows(w.pw \cup {Signed(p)}, w.ad, w.ru, w.team, w.now)
   /\ UNCHANGED <<gone, swept, robbed>> /\ NoTheft
 AddEntry(a) ==
   /\ \A b \in w.ad : ~(b.who = a.who /\ b.into = a.into /\ b.as = a.as)
-  /\ Rows(w.pw, w.ad \cup {a}, w.ru, w.team, w.now)
+  /\ Rows(w.pw, w.ad \cup {Signed(a)}, w.ru, w.team, w.now)
   /\ UNCHANGED <<gone, swept, robbed>> /\ NoTheft
 
 Passes(hand) == LendsCounts => hand[2].left # 0
@@ -194,16 +237,19 @@ MayLendTo(k, to, at) == (to = "bot" /\ k = Boss) \/ \E hand \in Hands(k) : Passe
 MeLoans ==
   CASE Story = "loans" -> {<<"ben", "bot", "/">>, <<"ben", "bot", "g">>, <<"bot", "ben", "g">>, <<"bot", "new", "g">>}
     [] Story = "rules" -> {<<"new", "bot", "/">>}
+    [] Story = "agents" -> {<<"bot", "new", "g">>}
+    [] Story = "equals" -> {<<"ben", "bot", "g">>}
     [] OTHER -> {}
 \* Plain, tied, or not to be lent on
 LendMe(l, lock) ==
   /\ Counted /\ Acts(l[1])
   /\ \E hand \in Hands(l[1]) : Passes(hand)
   /\ MayLendTo(l[1], l[2], l[3])
-  /\ AddPower(Power("me", l[2], l[1], All, l[3], 2, IF lock = "lends" THEN 0 ELSE Any, lock = "tied", FALSE, "-", <<>>, {}, <<>>))
+  /\ AddPower(Power("me", l[2], l[1], IF Story = "equals" THEN All \cup {"pay"} ELSE All, l[3], 2, IF lock = "lends" THEN 0 ELSE Any, lock = "tied", FALSE, "-", <<>>, {}, <<>>))
 
 OneLoans ==
-  CASE Story = "loans" -> {<<"ben", "bot">>, <<"bot", "ben">>} [] Story = "rules" -> {<<"new", "bot">>} [] OTHER -> {}
+  CASE Story = "loans" -> {<<"ben", "bot">>, <<"bot", "ben">>} [] Story = "rules" -> {<<"new", "bot">>}
+    [] Story = "agents" -> {<<"bot", "new">>} [] Story = "equals" -> {<<"ben", "bot">>} [] OTHER -> {}
 LendOne(l, hand, at) ==
   /\ Counted /\ Acts(l[1])
   /\ Passes(hand)
@@ -216,12 +262,15 @@ LendOne(l, hand, at) ==
 Gifts ==
   CASE Story = "loans" -> {<<"bot", "new", All, "g">>}
     [] Story = "tenant" -> {<<"ann", "new", W, "h">>, <<"ben", "new", All, "g">>, <<"new", "bot", All, "g">>, <<"new", "bot", W, "h">>}
+    [] Story = "equals" -> {<<"ben", "new", {"write", "pay"}, "g">>, <<"ben", "bot", {"write", "pay"}, "g">>, <<"new", "bot", W, "g">>}
     [] OTHER -> {}
+\* No loan is on the line, neither by the powers nor by the device of whoever has it
+Own(b) == \A q \in b.line : q.kind = "given"
 Give(g, hand, law, lends) ==
   /\ Counted /\ Acts(g[1])
   /\ Able(g[1], hand, g[3], g[4])
   /\ NeedsAdmit => Able(g[1], hand, {"admit"}, g[4])
-  /\ LentStaysLent => hand[2].head = "-"
+  /\ LentStaysLent => Own(hand[2])
   /\ LawsStay => (hand[2].law => law)
   /\ ~hand[2].law => ~law
   /\ LendsStay => hand[2].left # 0
@@ -231,12 +280,12 @@ Give(g, hand, law, lends) ==
 
 Tie(hand) == IF hand[2].tied THEN <<hand[1]>> ELSE <<>>
 LetIn(k, hand) ==
-  /\ Counted /\ Acts(k) /\ Story # "rules" /\ k \in {"ben", "bot"}
+  /\ Counted /\ Acts(k) /\ Story \in {"loans", "tenant"} /\ k \in {"ben", "bot"}
   /\ Able(k, hand, {"admit"}, "g")
   /\ AddEntry(Entry("new", k, "g", "-", FALSE, <<hand[1]>>, hand[2].line, Tie(hand)))
 \* By the word `device`, which ben lent along with everything
 MakeDevice(hand) ==
-  /\ Counted /\ Acts("bot") /\ Story = "loans"
+  /\ Counted /\ Acts("bot") /\ Story \in {"loans", "agents", "equals"}
   /\ hand[1].kind = "me" /\ hand[1].by = "ben"
   /\ TiedNoDevice => ~hand[2].tied
   \* A device of somebody is a way to pass on, as a loan is
@@ -249,7 +298,7 @@ Claim(hand) ==
   /\ AddEntry(Entry("new", "ben", "g", "ann", FALSE, <<hand[1]>>, hand[2].line, <<>>))
 
 Begin(k, hand) ==
-  /\ Counted /\ Acts(k) /\ k # "ann"
+  /\ Counted /\ Acts(k) /\ k # "ann" /\ Story # "agents"
   /\ \A r \in w.ru : r.at # "g/x"
   /\ Able(k, hand, {"govern"}, "g/x")
   /\ LET owner == IF hand[2].tied /\ HeadOwns THEN hand[2].head ELSE k
@@ -288,16 +337,26 @@ Replace(hand) ==
 
 GovernsAt(k, t) == Can(k, "govern", t)
 StandsAbove(k, p) == (p.kind # "given" /\ p.by = k) \/ \E b \in st.x[p] : \E q \in b.line \ {p} : q \in w.pw /\ Via(k, q, w, st) # {}
+\* Whoever could give p now, by one line of their own, takes back what somebody else gave
+CouldGive(k, p) ==
+  /\ p.kind = "given"
+  /\ \E hand \in Hands(k) :
+       /\ Own(hand[2]) /\ hand[2].left # 0 /\ hand[2].till >= p.till /\ (hand[2].law => p.law)
+       /\ Able(k, hand, p.may \cup {"admit"}, p.at)
+MayEnd(k, p) ==
+  \/ p.who = k
+  \/ ~HolderOnly /\ Via(k, p, w, st) # {}
+  \/ StandsAbove(k, p)
+  \/ GovernsAt(k, p.at)
+  \/ GiverEnds = "could" /\ CouldGive(k, p)
+  \/ GiverEnds = "has" /\ p.kind = "given" /\ \E hand \in Hands(k) : Able(k, hand, p.may, p.at)
 End(k, p) ==
-  /\ Counted
+  /\ Counted /\ HasKey(k)
   /\ p # Founder
-  /\ \/ p.who = k
-     \/ ~HolderOnly /\ Via(k, p, w, st) # {}
-     \/ StandsAbove(k, p)
-     \/ GovernsAt(k, p.at)
+  /\ MayEnd(k, p)
   /\ Rows(w.pw \ {p}, w.ad, w.ru, w.team, w.now)
   /\ gone' = gone \cup {p}
-  /\ robbed' = (robbed \/ ~(p.who = k \/ StandsAbove(k, p) \/ GovernsAt(k, p.at)))
+  /\ robbed' = (robbed \/ ~(p.who = k \/ StandsAbove(k, p) \/ GovernsAt(k, p.at) \/ CouldGive(k, p)))
   /\ UNCHANGED swept /\ NoTheft
 
 Leave ==
@@ -307,8 +366,9 @@ Leave ==
 
 \* Somebody is taken out of g: what let them in there ends, and what names them there
 TakeOut(k, x) ==
-  /\ Counted /\ Story = "tenant"
-  /\ <<k, x>> \in {<<"ben", "new">>, <<"ann", "ben">>}
+  /\ Counted
+  /\ \/ Story = "tenant" /\ <<k, x>> \in {<<"ben", "new">>, <<"ann", "ben">>}
+     \/ Story = "agents" /\ <<k, x>> = <<"ann", "ben">>
   /\ GovernsAt(k, "g")
   /\ LET ps == {p \in w.pw : p.who = x /\ p.at \in Below("g")}
          as == {a \in w.ad : a.who = x /\ a.into \in Below("g")}
@@ -323,7 +383,7 @@ RECURSIVE Made(_)
 Made(S) ==
   LET next == S \cup {p \in w.pw \cup gone : Recorded(p) \cap S # {}} IN IF next = S \/ ~NextHand THEN S ELSE Made(next)
 Sweep(k, q, at) ==
-  /\ Counted /\ Story # "rules"
+  /\ Counted /\ Story \in {"loans", "tenant"}
   /\ <<k, at>> \in {<<"ann", "/">>, <<"ben", "g">>}
   /\ GovernsAt(k, at)
   /\ q # Founder /\ <<q, at>> \notin swept
@@ -336,6 +396,23 @@ Sweep(k, q, at) ==
      IN Rows(w.pw \ ps, w.ad \ as, w.ru \ rs, w.team, w.now) /\ gone' = gone \cup ps
   /\ swept' = swept \cup {<<q, at>>}
   /\ UNCHANGED robbed /\ NoTheft
+
+\* Another key for bot. The old one signs it and nothing ends, or ben does, who answers for bot. Then somebody else may have had each
+\* key until now, as one of them may have signed the next: what bot lent by any of them ends, and the devices it made
+Rekey(signed) ==
+  /\ Counted /\ Story = "agents"
+  /\ IF signed THEN w.key # 0 ELSE InLog(Boss, w, st)
+  /\ LET ends(x) == ~signed /\ x.by = "bot" /\ (RekeyEnds \in {"all", "loans"} \/ (RekeyEnds = "last" /\ x.key = w.key))
+         ps == {p \in w.pw : p.kind # "given" /\ ends(p)}
+         as == {a \in w.ad : Lent(a) /\ RekeyEnds # "loans" /\ ends(a)}
+     IN /\ RowsAndKeys(w.pw \ ps, w.ad \ as, w.ru, w.team, w.now, w.top + 1, w.top + 1, IF signed THEN w.dead ELSE w.top)
+        /\ gone' = gone \cup ps
+  /\ UNCHANGED <<swept, robbed>> /\ NoTheft
+\* Either of the two takes the key away
+Unkey ==
+  /\ Counted /\ Story = "agents" /\ w.key # 0
+  /\ RowsAndKeys(w.pw, w.ad, w.ru, w.team, w.now, 0, w.top, w.dead)
+  /\ UNCHANGED <<gone, swept, robbed>> /\ NoTheft
 
 Steal(k) ==
   /\ thief = {}
@@ -354,8 +431,9 @@ Tick ==
 Init ==
   /\ w = [pw |-> Starting,
           ad |-> {Entry("ann", "ann", "/", "-", FALSE, <<>>, {}, <<>>), Entry("ben", "ann", "g", "-", FALSE, <<>>, {}, <<>>)}
-            \cup (IF Story = "rules" THEN {Entry("new", "ann", "/", "-", FALSE, <<>>, {}, <<>>)} ELSE {}),
-          ru |-> {}, team |-> TRUE, now |-> 0]
+            \cup (IF Story = "rules" THEN {Entry("new", "ann", "/", "-", FALSE, <<>>, {}, <<>>)} ELSE {})
+            \cup (IF Story = "agents" THEN {Entry("bot", "ben", "g", "-", FALSE, <<>>, {}, <<>>)} ELSE {}),
+          ru |-> {}, team |-> TRUE, now |-> 0, key |-> 1, top |-> 1, dead |-> 0]
   /\ st = Solve(w)
   /\ gone = {} /\ thief = {} /\ had = {} /\ swept = {} /\ robbed = FALSE /\ n = 0
 
@@ -369,6 +447,8 @@ Next ==
   \/ \E hand \in Hands("ben") : Claim(hand) \/ Replace(hand)
   \/ \E k \in Keys : \E p \in w.pw : End(k, p)
   \/ Leave
+  \/ \E signed \in BOOLEAN : Rekey(signed)
+  \/ Unkey
   \/ \E k \in {"ann", "ben"} : \E x \in {"ben", "new"} : TakeOut(k, x)
   \/ \E k \in {"ann", "ben"} : \E at \in {"/", "g"} : \E q \in w.pw \cup gone : Sweep(k, q, at)
   \/ \E k \in Keys : Steal(k)
@@ -428,6 +508,33 @@ ChildStaysBelow == \A p \in w.pw : (p.by = "ann" /\ p.who = "new" /\ p.at = "h")
 \* Whom g let in has nothing at / or h but what ann gave there (story "tenant")
 TenantsPeopleStayThere ==
   (\E c \in All : \E t \in {"/", "h"} : Can("new", c, t)) => \E p \in w.pw : p.who = "new" /\ p.by = "ann"
+
+\* Whom no admission and no given power names has nothing but what is lent to them
+LoanLetsNobodyIn == \A k \in Keys :
+  ((\A a \in st.in : a.who # k) /\ (\A p \in w.pw : p.kind = "given" => p.who # k)) => \A hand \in Hands(k) : hand[1].kind # "given"
+
+\* Worked out from the rows and not by `InAt`
+IsIn(k, at) ==
+  \/ \E a \in st.in : a.who = k /\ a.into \in Up(at)
+  \/ \E p \in w.pw : p.kind = "given" /\ p.who = k /\ p.at \in Up(at) /\ p.till > w.now
+RestsWithoutPerson ==
+  /\ \A hand \in Hands("bot") : hand[1].kind = "given" => (w.key # 0 /\ IsIn(Boss, hand[1].at))
+  /\ w.key = 0 =>
+       /\ \A p \in w.pw : (p.kind # "given" /\ p.by = "bot") => st.x[p] = {}
+       /\ \A a \in st.in : ~Lent(a)
+
+\* Nothing stands that bot lent by a key that somebody else may have had
+OldKeysLoansAreDead ==
+  /\ \A p \in w.pw : (p.kind # "given" /\ p.by = "bot") => p.key > w.dead
+  /\ \A a \in w.ad : Lent(a) => a.key > w.dead
+
+\* Whoever can `pay` was given just that by their name, and is no agent
+NeverIsNeverLent == \A k \in Keys : \A t \in Places : Can(k, "pay", t) =>
+  k # "bot" /\ \E p \in w.pw : p.kind = "given" /\ p.who = k /\ "pay" \in p.may /\ t \in Below(p.at)
+
+\* ben, who doesn't govern g, ends each power that was given there, whoever gave it (story "equals")
+GiverTakesBack ==
+  Admin("ben", {"write", "admit", "pay"}) \in w.pw => \A p \in w.pw : (p.kind = "given" /\ p.at = "g") => MayEnd("ben", p)
 
 \* To be violated: that the model isn't empty of what it is about
 NothingBegins == \A r \in w.ru : r.at # "g/x"

@@ -1,19 +1,20 @@
-import { wholeCheck } from './authority-page.fixture.js'
+import { admitAs, inviteOf, LOG, openTo, page, wholeCheck } from './authority-page.fixture.js'
+import { signInviteRedeem } from './authority-credentials.js'
 import { written } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, NO_STEP, utf8 } from '@chronolog/canonical'
-import { USUAL_WAIT_MS, type Place } from '@chronolog/authority'
+import { GUEST, USUAL_WAIT_MS, type Made, type Place } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { applyAuthorityEntry, createAuthorityEntry, turnsPage, type AuthoredEntry } from './authority-fold.js'
 import { AuthorityRegisters, domainUsesAt, type AuthorityApplyResult } from './authority-registers.js'
-import { admitAs, capable, guestLimitsOf } from './authority-asked.js'
+import { capable, guestLimitsOf } from './authority-asked.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { registryAt } from './authority-names.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { writeStatement } from './authority-relations.js'
-import { onlyHere, ruleStatement } from './log-session-rules.js'
+import { approvedFirst, onlyHere, ruleStatement } from './log-session-rules.js'
 import { DEFAULT_DOMAIN_PRIVACY, GENESIS_POSITION, MAX_FACT_FUEL, finalityBinding, fuelOf } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { authorityGenesisOf, finalityOf } from './log-session-genesis.js'
@@ -78,6 +79,8 @@ const ok = (r: AuthorityApplyResult): AuthorityRegisters => {
   return (r as Extract<AuthorityApplyResult, { ok: true }>).registers
 }
 const refused = (r: AuthorityApplyResult): string => (r.ok ? 'ok' : r.code)
+/** How a row came about that the owner said then: by their own power, the one over everything. */
+const madeByOwner = (regs: AuthorityRegisters, atMs: number): Made => ({ key: owner.id, atMs, by: [...regs.powers.values()].filter(({ may }) => may.includes('*')).map(({ id }) => id) })
 
 // The least authorize hook the pinned profile compiles: no imports, `memory`, `alloc(n) -> 0` and
 
@@ -92,7 +95,7 @@ describe('genesis', () => {
     const sealed = { ...back, settings: { ...back.settings, '/': { ...back.settings['/']!, authorTime: 'sealed' as const } } }
     expect(genesisLogId(sealed)).not.toBe(genesis.logId)
     expect(genesisLogId({ ...back, rights: programRef(utf8('another')) })).not.toBe(genesis.logId)
-    expect(genesisLogId({ ...back, grants: [] })).not.toBe(genesis.logId)
+    expect(genesisLogId({ ...back, powers: [] })).not.toBe(genesis.logId)
   })
 
   it('refuses a field it does not know, an invalid fact fuel and a malformed privacy, at creation and in the genesis check', async () => {
@@ -171,7 +174,8 @@ describe('domain relations', () => {
     say({ topic: '/', authorTime: 'sealed', rulesMs: 6000, limits: { fuel: 800 } })
     expect(now(regs, 'chat')).toEqual({ privacy: { content: { group }, authorTime: 'shown' }, rulesMs: 70, limits: { fuel: 100, guests: { perKey: 5 } } })
     expect(now(regs, '/')).toEqual({ privacy: SEALED, rulesMs: 6000, limits: { fuel: 800, guests: { perKey: 5 } } })
-    expect(regs.settings.get('chat')).toEqual({ readers: { group }, authorTime: 'shown', rulesMs: 70, limits: { fuel: 100 } })
+    // (and how it was last said there: whoever governs above changed nothing of it)
+    expect(regs.settings.get('chat')).toEqual({ readers: { group }, authorTime: 'shown', rulesMs: 70, limits: { fuel: 100 }, made: madeByOwner(regs, t - 10) })
     say({ topic: 'chat', rulesMs: null, limits: { fuel: null } })
     expect(now(regs, 'chat')).toMatchObject({ rulesMs: 6000, limits: { fuel: 800, guests: { perKey: 5 } } })
     say({ topic: '/', rulesMs: null, limits: { fuel: null, guests: null } })
@@ -298,6 +302,21 @@ describe('domain relations', () => {
     expect([turns(t, begins, { relation: 'settings', topic: '/', authorTime: 'sealed' }), turns(t + 1, { ...begins, authorTime: 'sealed' }), turns(t, { ...begins, topic: 'notes/*' })]).toEqual([true, true, true])
   })
 
+  it('every domain is closed past whoever comes to vote by an invitation or by the answer to their request, and past nobody else who comes so', () => {
+    const turns = (role: string, asks: boolean): readonly boolean[] => {
+      const p = page(), link = createLogIdentity(), eve = createLogIdentity()
+      if (asks) p.ok(p.owner, [ruleStatement(approvedFirst('every'))])
+      else p.ok(p.owner, [{ relation: 'invite', publicKeyHex: link.publicKeyHex, people: 1, until: p.now() + 1e9, gives: [openTo(GUEST, role)] }])
+      const inviteId = asks ? '' : inviteOf(p.regs(), link.publicKeyHex)
+      const redeem = (): AuthorityAssertion => ({ relation: 'redeem', inviteId, signatureHex: signInviteRedeem(link.signingSeed, { logId: LOG, inviteId, deviceHex: eve.publicKeyHex }) })
+      expect(p.join(eve, 'eve', asks ? [] : [redeem()])).toMatchObject({ ok: true })
+      if (asks) p.ok(p.owner, [{ relation: 'answer_join', key: eve.id, yes: true, gives: [openTo(GUEST, role)] }])
+      const { entry } = p.history.at(-1)!
+      return [new Set(['anchor']), new Set<string>()].map(voting => turnsPage(entry, voting, p.regs()))
+    }
+    for (const asks of [false, true]) expect([asks, turns('admin', asks), turns('reader', asks)]).toEqual([asks, [true, false], [false, false]])
+  })
+
   it('the order: an admin changes how a domain becomes final; a writer, a seal and a malformed policy are refused', () => {
     const { apply, applyChanged, genesis } = authority()
     const t = T0 + 700
@@ -320,12 +339,12 @@ describe('domain relations', () => {
       { verifier: 'Bft QC', policy: 'none' },
       { verifier: 'anchor-quorum', policy: { signers: {} } },
       { verifier: 'anchor-quorum', policy: { signers: { roles: ['writer'] } } },
-      { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, quorum: 0 } },
-      { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, extra: true } },
+      { verifier: 'anchor-quorum', policy: { signers: { holders: ['govern'] }, quorum: 0 } },
+      { verifier: 'anchor-quorum', policy: { signers: { holders: ['govern'] }, extra: true } },
       { verifier: 'anchor-quorum', policy: 'none', extra: true },
       // Tolerated equivocators are a non-negative integer (settlementPolicyProblem)
-      { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, equivocators: -1 } },
-      { verifier: 'anchor-quorum', policy: { signers: { roles: ['owner'] }, equivocators: 1.5 } },
+      { verifier: 'anchor-quorum', policy: { signers: { holders: ['govern'] }, equivocators: -1 } },
+      { verifier: 'anchor-quorum', policy: { signers: { holders: ['govern'] }, equivocators: 1.5 } },
     ]) {
       expect(applyChanged(finality, t, { order: bad })).toBe('AUTHORITY_MALFORMED')
     }
@@ -491,7 +510,7 @@ describe('domain relations', () => {
     const t = T0 + 1_100
     const verifierRef = programRef(utf8('a verifier'))
     const regs = ok(apply(owner, t, [{ relation: 'registry_entry', at: '/', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'wasm-native/v1' }]))
-    expect(regs.registry.get('sequence')).toEqual([{ from: t + 1, registry: 'proof', ref: verifierRef, profile: 'wasm-native/v1' }])
+    expect(regs.registry.get('sequence')).toEqual([{ from: t + 1, registry: 'proof', ref: verifierRef, profile: 'wasm-native/v1', made: madeByOwner(regs, t) }])
     expect(refused(apply(writer, t, [{ relation: 'registry_entry', at: '/', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'wasm-native/v1' }]))).toBe('AUTHORITY_UNAUTHORIZED')
     // A body that comes along hashes to the ref, and has a limit
     const source = utf8('a program')
@@ -528,7 +547,7 @@ describe('domain relations', () => {
     const cut = ok(apply(owner, t + 1, [ruleStatement(onlyHere('chat'))], bound))
     expect([can(cut, 'topic:chat/board'), can(cut, 'topic:list')]).toEqual([false, true])
     // A grant on `chat` reaches `chat/board` below the rule
-    const granted = ok(apply(owner, t + 2, [{ relation: 'grant', subject: deviceSubjectOf(writer.publicKeyHex), role: 'writer', target: 'topic:chat' }], cut))
+    const granted = ok(apply(owner, t + 2, [{ relation: 'power', who: deviceSubjectOf(writer.publicKeyHex), may: ['role:writer'], at: 'chat' }], cut))
     expect(can(granted, 'topic:chat/board')).toBe(true)
   })
 })

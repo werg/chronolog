@@ -1,5 +1,5 @@
 import { gunzipSync, gzipSync } from 'node:zlib'
-import { admitAs, committeePolicy, createLogIdentity, generateEpochKey, groupEpoch } from '@chronolog/peer-session'
+import { committeePolicy, createLogIdentity, generateEpochKey, groupEpoch } from '@chronolog/peer-session'
 import { MemoryBytesStore, parseCasRef } from '@chronolog/peer-session/kernel'
 import { createLog, LogApplicationSession, LogService } from '@chronolog/peer-session/log-service'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
@@ -8,6 +8,7 @@ import { checkers } from './lean.js'
 import { appLaw, bindReleases, release, released, type Asks, type Checkers } from './release.js'
 import { lawId } from '@chronolog/peer-session/log-service'
 import { made, madeText } from './made.fixture.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 // `packages/ui/scripts/ui.ts` makes them: `spec Board`, then `release Board` and `take Board`
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- rows that are changed to what they may not be

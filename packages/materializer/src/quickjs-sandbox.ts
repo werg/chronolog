@@ -46,7 +46,7 @@ import {
   HOST_CALL_FUEL,
   hostBytesFuel,
 } from './fuel.js'
-import type { ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, Lacks, UsageVector, WhoMay } from '@chronolog/kernel'
+import type { ByPower, ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, Lacks, UsageVector, WhoMay } from '@chronolog/kernel'
 import { AUTHORITY_ASK, askReason, TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { CommandDeadlines } from './command-deadlines.js'
 import { JsonBridge } from './vm-json-bridge.js'
@@ -315,7 +315,7 @@ export interface ReducerInvocationInput {
    */
   readonly topic?: string
   /**
-   * Who may do what, and where, at the command's place in the log: what `ctx.can`, `ctx.need`, `ctx.inCircle` and their SQL functions answer from. Without it
+   * Who may do what, and where, at the command's place in the log: what `ctx.can`, `ctx.need`, `ctx.inCircle`, `ctx.via` and their SQL functions answer from. Without it
    * nobody holds anything, and only the words that every log has are known.
    */
   readonly whoMay?: WhoMay | undefined
@@ -386,6 +386,8 @@ export interface ReducerInvocationInput {
     readonly shown?: readonly JsonValue[]
     /** The author's account is an agent's. */
     readonly agent?: true
+    /** Who answers for that agent, by account. */
+    readonly answers?: string
     /** More than a sign-in says whose the author's key is. */
     readonly confirmed?: true
   }
@@ -507,6 +509,12 @@ function programCan(input: ReducerInvocationInput, word: string, who: string, at
   return { held, place }
 }
 
+/** By which power `who` has `word` at `at`: what `ctx.via` and SQL `chronolog_via_head()` answer. Null: they don't have it. Asked as `programCan` is, with the same errors. */
+function programVia(input: ReducerInvocationInput, word: string, who: string, at: string | undefined): { readonly found: ByPower | null; readonly place: string } {
+  const place = placeOf(at, input.topic), found = place === null ? null : input.whoMay?.via(who, word, place) ?? null
+  return found === null ? { found, place: programCan(input, word, who, at).place } : { found, place: place! }
+}
+
 /** Whether `who` is in `circle`: `ctx.inCircle` and SQL `chronolog_in_circle()`. What is no circle's id is a program error. */
 function programInCircle(input: ReducerInvocationInput, circle: string, who: string): boolean {
   if (!isCircle(circle)) throw new AskedWrongError(`capability:circle: ${JSON.stringify(circle)} is no circle's id`)
@@ -565,7 +573,7 @@ function deriveView(input: ReducerInvocationInput): DeriveView {
 function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string, enclosingStackBytes: number): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   // The enclosing runtimes' stack decides the nested one's (`quickjsNestedStackBytes`).
-  // `whoMay` and `topic` aren't in it: only `ctx.can`, `ctx.need` and `ctx.inCircle` go by them, and a query that asked one is not remembered (`PurityProbe`).
+  // `whoMay` and `topic` aren't in it: only `ctx.can`, `ctx.need`, `ctx.inCircle` and `ctx.via` go by them, and a query that asked one is not remembered (`PurityProbe`).
   // Nor is what content the call may name: `namesOwnContent`.
   return JSON.stringify([
     depth, enclosingStackBytes, input.local === true, input.domains !== undefined, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
@@ -600,7 +608,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'need', 'inCircle', 'lawShown', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'need', 'inCircle', 'via', 'lawShown', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -1880,6 +1888,7 @@ export class QuickJsSandbox {
                 }
               },
               can: (word, who, at) => programCan(input, word, who, at).held,
+              viaHead: (word, who, at) => programVia(input, word, who, at).found?.head ?? null,
               inCircle: (circle, who) => programInCircle(input, circle, who),
               get topics() {
                 if (cachedTopicsList === undefined) {
@@ -2639,7 +2648,7 @@ export class QuickJsSandbox {
           return target
         }
 
-        /** What `ctx.need` and `ctx.can` were given beside the word: an object of `at` and `who`, or nothing. Anything else is a mistake, above all a principal by itself. */
+        /** What `ctx.need`, `ctx.can` and `ctx.via` were given beside the word: an object of `at` and `who`, or nothing. Anything else is a mistake, above all a principal by itself. */
         const askingOf = (askingH: QuickJSHandle | undefined): { readonly at?: string; readonly who?: string } => {
           if (askingH === undefined || ctx.typeof(askingH) === 'undefined') return {}
           const text = ctx.typeof(askingH) === 'object' ? vmStringifyInput(askingH) : 'undefined'
@@ -2729,6 +2738,13 @@ export class QuickJsSandbox {
               const inside = asked(() => programInCircle(input, circle, who))
               fuel.charge(hostBytesFuel(utf8(circle).length + utf8(who).length))
               return inside ? ctx.true : ctx.false
+            }
+            case 'via': {
+              const word = vmString(args[0])
+              const { at, who } = askingOf(args[1]), whom = who ?? input.tx?.author ?? ''
+              const { found, place } = asked(() => programVia(input, word, whom, at))
+              fuel.charge(hostBytesFuel(utf8(word).length + utf8(whom).length + utf8(place).length))
+              return found === null ? ctx.null : vmView({ power: found.power, head: found.head })
             }
             case 'lawShown': {
               const program = vmString(args[0])

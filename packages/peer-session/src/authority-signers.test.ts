@@ -1,9 +1,9 @@
-import { USUAL_WAIT_MS, type SignerChange, type SignersWord } from '@chronolog/authority'
+import { USUAL_WAIT_MS, type SignerChange, type SignersWord, UNNAMED } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { wholeCheck } from './authority-page.fixture.js'
+import { wholeCheck, given, powerId } from './authority-page.fixture.js'
 import type { GenesisSigners, SignersAssertion } from './authority-signers.js'
 import { AuthorityTree } from './authority-tree.js'
 import { AuthorityRegisters, type FinalitySegment } from './authority-registers.js'
@@ -96,7 +96,7 @@ describe('who signs for a log', () => {
   it('changes by facts of the owner\'s keys, also of proofs that are no member, and by nobody else', async () => {
     const [owner, phone, admin, passkey, code] = Array.from({ length: 5 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const p = await log(owner, { signers: passkeys(passkey, code) }), id = phone.id
-    expect(await p.submit(owner, [{ relation: 'admit', principalHex: phone.id, accountId: 'owner' }, { relation: 'admit', principalHex: admin.id }, { relation: 'grant', subject: deviceSubjectOf(admin.id), role: 'admin', target: 'page' }])).toBe('ok')
+    expect(await p.submit(owner, [{ relation: 'admit', key: phone.id, at: '/', as: { account: 'owner' } }, { relation: 'admit', key: admin.id, at: '/' }, { relation: 'power', who: deviceSubjectOf(admin.id), may: ['role:admin'], at: '/' }])).toBe('ok')
     const admit: SignerChange = { admit: id, lists: { roots: 1, closings: 1, list: 1 } }
     // Being let in makes no signer. A device that governs may ask to be one, and that is no key's yes
     expect(await p.ask(admin, { ...admit, admit: admin.id })).toBe('AUTHORITY_UNAUTHORIZED')
@@ -123,15 +123,15 @@ describe('who signs for a log', () => {
   it('a stolen device takes neither passkey nor code away, and with both the owner removes it', async () => {
     const [phone, passkey, code, admin] = Array.from({ length: 4 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const p = await log(phone, { signers: passkeys(passkey, code) })
-    for (const [key, keyringScope] of [[passkey, 'passkey'], [code, 'recovery']] as const) expect(await p.submit(phone, [{ relation: 'admit', principalHex: key.id, keyringScope, hostHeld: false }])).toBe('ok')
-    expect(await p.submit(phone, [{ relation: 'admit', principalHex: admin.id }, { relation: 'grant', subject: deviceSubjectOf(admin.id), role: 'owner', target: 'page' }])).toBe('ok')
+    for (const [key, keyringScope] of [[passkey, 'passkey'], [code, 'recovery']] as const) expect(await p.submit(phone, [{ relation: 'admit', key: key.id, at: '/', as: { keyring: keyringScope, hostHeld: false } }])).toBe('ok')
+    expect(await p.submit(phone, [{ relation: 'admit', key: admin.id, at: '/' }, { relation: 'power', who: deviceSubjectOf(admin.id), may: ['role:owner'], at: '/' }])).toBe('ok')
     for (const thief of [phone, admin]) for (const { publicKeyHex: principalHex } of [passkey, code]) for (const take of [
       { relation: 'revoke_keyring', principalHex, keeps: [] }, { relation: 'revoke_device', principalHex }, { relation: 'ban', subject: principalHex, banned: true },
     ] as const) expect([take.relation, await p.submit(thief, [take])]).toEqual([take.relation, expect.stringMatching(/^(?:SIGNERS_BY_STEP|AUTHORITY_\w+)$/u)])
     expect(await p.submit(phone, [{ relation: 'revoke_keyring', principalHex: code.id, keeps: [] }])).toBe('SIGNERS_BY_STEP')
-    expect(await p.submit(admin, [{ relation: 'remove_person', accountId: 'owner' }])).not.toBe('ok')
+    expect(await p.submit(admin, [{ relation: 'remove_person', at: '/', who: { account: 'owner' } }])).not.toBe('ok')
     const next = createLogIdentity()
-    expect(await p.submit(phone, [{ relation: 'admit', principalHex: next.id, accountId: 'owner' }])).toBe('ok')
+    expect(await p.submit(phone, [{ relation: 'admit', key: next.id, at: '/', as: { account: 'owner' } }])).toBe('ok')
     expect(await p.ask(passkey, { remove: [phone.id] }, { admit: next.id, lists: { roots: 1, closings: 1, list: 1 } })).toBe('ok')
     expect(await p.say(code, (await p.waiting())[0]!)).toBe('ok')
     // Once a step has taken a proof off, it goes like any keyring
@@ -143,7 +143,7 @@ describe('who signs for a log', () => {
   it('one key alone waits for the word of the service, by the service\'s own days', async () => {
     const [owner, tablet, passkey, code] = Array.from({ length: 4 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const p = await log(owner, { signers: passkeys(passkey, code) })
-    expect(await p.submit(owner, [{ relation: 'admit', principalHex: tablet.id, accountId: 'owner' }])).toBe('ok')
+    expect(await p.submit(owner, [{ relation: 'admit', key: tablet.id, at: '/', as: { account: 'owner' } }])).toBe('ok')
     expect(await p.ask(passkey, { admit: tablet.id, lists: {} }, { remove: [owner.id] })).toBe('SIGNERS_INVALID')
     expect(await p.ask(passkey, { admit: tablet.id, lists: { roots: 1, closings: 1, list: 1 } }, { remove: [owner.id] })).toBe('ok')
     const [waits] = await p.waiting(), from = (await p.regs()).signersAsks.get(waits!)!.since!
@@ -158,7 +158,7 @@ describe('who signs for a log', () => {
   it('the service counts by its own clock, and gives its word once after each list', async () => {
     const [owner, tablet, passkey, code] = Array.from({ length: 4 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const p = await log(owner, { signers: passkeys(passkey, code) }), step = async () => (await p.regs()).signers.step.number
-    expect(await p.submit(owner, [{ relation: 'admit', principalHex: tablet.id, accountId: 'owner' }])).toBe('ok')
+    expect(await p.submit(owner, [{ relation: 'admit', key: tablet.id, at: '/', as: { account: 'owner' } }])).toBe('ok')
     expect(await p.ask(owner, { admit: tablet.id, lists: { roots: 1, closings: 1, list: 1 } })).toBe('ok')
     await p.vote()
     // Somebody with the passkey dates theirs back by six days: it does not count from then
@@ -215,7 +215,7 @@ describe('who signs for a log', () => {
   it('goes over to the owner\'s step from a thief\'s, and who orders goes back with it', async () => {
     const [phone, laptop, passkey, code, order, order2, order3] = Array.from({ length: 7 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const p = await log(phone, { signers: passkeys(passkey, code), settings: { '/': { order: sequencerPolicy(order.publicKeyHex) }, free: { order: DEFAULT_SETTLEMENT }, teams: { readers: 'public' }, held: { readers: 'public' } } })
-    expect(await p.submit(phone, [{ relation: 'admit', principalHex: laptop.id, accountId: 'owner' }])).toBe('ok')
+    expect(await p.submit(phone, [{ relation: 'admit', key: laptop.id, at: '/', as: { account: 'owner' } }])).toBe('ok')
     const orderers = async () => (await p.regs()).domainFinality.get('/')!.map(s => [stepOf(s), JSON.stringify(s.verifier).match(/[0-9a-f]{3904}/u)?.[0]])
     const to = (k: LogPrincipalIdentity): SignerChange => ({ orders: { '/': bytesToHex(encodeKernelCbor(finalityBinding(sequencerPolicy(k.publicKeyHex)))) } })
     const start = { number: 0, hash: '0'.repeat(64) }, before = await orderers()
@@ -248,7 +248,7 @@ describe('who signs for a log', () => {
 
   it('says where a domain goes on whose voters are too few, only after what it went on from before, and goes back over that with its step', async () => {
     const [phone, laptop, passkey, code, order] = Array.from({ length: 5 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
-    const finality = { signers: { roles: ['owner'] } } as const, topics = { signers: { roles: ['owner'] }, settles: 'topics' } as const
+    const finality = { signers: { holders: ['govern'] } } as const, topics = { signers: { holders: ['govern'] }, settles: 'topics' } as const
     const p = await log(phone, { signers: passkeys(passkey, code), finality, settings: { ordered: { order: sequencerPolicy(order.publicKeyHex) }, topics: { order: topics }, free: { order: 'none' } } })
     const start = { number: 0, hash: '0'.repeat(64) }, vote = '5a'.repeat(32), T = p.now(), ends = async (domain = '/') => (await p.regs()).domainFinality.get(domain)!.flatMap(s => (s.goesOn === undefined ? [] : [[stepOf(s), s.from - 1, s.goesOn.votes]]))
     const root = (regs: AuthorityRegisters): string => { const tree = AuthorityTree.of(regs); const hex = bytesToHex(tree.root); tree.release(); return hex }
@@ -267,7 +267,7 @@ describe('who signs for a log', () => {
     // Both proofs take the place of the first, and name an earlier time than it did
     const changes: SignerChange[] = [{ remove: [phone.id] }, { admit: laptop.id, lists: Object.fromEntries([...(await p.regs()).signerLists.keys()].map(purpose => [purpose, 1])) }, { goesOn: { '/': [T - 500, []] } }]
     expect(await p.submit(passkey, [{ relation: 'signers_ask', changes, step: start }])).toBe('SIGNERS_INVALID')
-    expect(await p.submit(phone, [{ relation: 'admit', principalHex: laptop.id, accountId: 'owner' }])).toBe('ok')
+    expect(await p.submit(phone, [{ relation: 'admit', key: laptop.id, at: '/', as: { account: 'owner' } }])).toBe('ok')
     expect(await p.submit(passkey, [{ relation: 'signers_ask', changes, step: start }])).toBe('ok')
     expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: true }, step: start }])).toBe('ok')
     expect([await ends(), await ends('authority')]).toEqual([[[1, T - 500, []]], []])
@@ -282,7 +282,7 @@ describe('who signs for a log', () => {
     const four = [ann, ben, cem, dee].map(k => k.id), roots = { keys: four, quorum: 'majority' as const }
     const p = await log(ann, { signers: { devices: four, need: 3, roots }, settings: { '/': { order: sequencerPolicy(order.publicKeyHex) } } })
     expect((await p.regs()).signers).toMatchObject({ need: 3, by: [], proofs: {} })
-    const admitted = (k: LogPrincipalIdentity, accountId: string) => ({ relation: 'admit' as const, principalHex: k.id, accountId })
+    const admitted = (k: LogPrincipalIdentity, accountId: string): AuthorityAssertion => ({ relation: 'admit', key: k.id, at: '/', as: { account: accountId } })
     // Nobody passes a proposal while too few of them are there
     expect(await p.submit(ann, [bySigners(['admit', 'govern'])])).toBe('AUTHORITY_TOO_FEW_DECIDE')
     expect(await p.submit(ann, [admitted(ben, 'ben'), admitted(cem, 'cem'), admitted(dee, 'dee'), bySigners(['admit', 'govern'])])).toBe('ok')
@@ -295,10 +295,11 @@ describe('who signs for a log', () => {
       for (const other of others) { const out = await p.submit(other, [{ relation: 'voice', proposalId, says: 'yes' }]); if (out !== 'ok') return out }
       return (await p.regs()).proposals.has(proposalId) ? 'waits' : 'applied'
     }
-    // Two of four pass nothing, three do; a second device of one of them, which is no signer, has no say
+    // Two of four pass nothing, three do. Another device of one's own is nobody else's to decide, and one that is no signer has no say
     const second = createLogIdentity()
     expect(await propose(ann, [ben], admitted(eva, 'eva'))).toBe('waits')
-    expect(await propose(ann, [ben, cem], admitted(second, 'owner'))).toBe('applied')
+    expect(await propose(ann, [ben, cem], admitted(second, 'owner'))).toBe('AUTHORITY_NOTHING_ASKED')
+    expect(await p.submit(ann, [admitted(second, 'owner')])).toBe('ok')
     expect(await propose(ann, [second], admitted(eva, 'eva'))).toBe('AUTHORITY_UNAUTHORIZED')
     expect(await propose(cem, [ben, ann], admitted(eva, 'eva'))).toBe('applied')
     // Nor is it let in beside the first
@@ -311,11 +312,11 @@ describe('who signs for a log', () => {
     const now = await p.regs()
     expect([now.signers.step.number, Object.keys(now.signers.devices).sort(), Object.keys(now.signerLists.get('roots')!.signers).sort()]).toEqual([1, ...Array(2).fill([ann, ben, cem, eva].map(k => k.id).sort())])
     // The new one has a voice from then on, and whoever left has none any more
-    expect(await propose(dee, [], { relation: 'default_role', role: 'writer' })).toBe('waits')
+    expect(await propose(dee, [], { relation: 'power', who: UNNAMED, may: ['role:writer'], at: '/' })).toBe('waits')
     expect([...(await p.regs()).proposals.values()].at(-1)).toMatchObject({ proposer: dee.id, guest: true, voices: {} })
-    expect(await propose(eva, [ann, ben], { relation: 'default_role', role: 'reader' })).toBe('applied')
+    expect(await propose(eva, [ann, ben], { relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/' })).toBe('applied')
     // Too few of them would be left: a step comes first
-    expect(await propose(ann, [ben, cem], { relation: 'remove_person', accountId: 'eva' }, { relation: 'remove_person', accountId: 'cem' })).not.toBe('applied')
+    expect(await propose(ann, [ben, cem], { relation: 'remove_person', at: '/', who: { account: 'eva' } }, { relation: 'remove_person', at: '/', who: { account: 'cem' } })).not.toBe('applied')
     const folded = replayAuthority(authorityGenesisOf(p.genesis), p.history, wholeCheck).registers
     expect(folded.signers).toEqual((await p.regs()).signers)
   })
@@ -323,8 +324,10 @@ describe('who signs for a log', () => {
   it('lets its one signer decide alone where the rule names the signers', async () => {
     const [owner, other] = [createLogIdentity(), createLogIdentity()]
     const p = await log(owner)
-    expect([await p.submit(owner, [bySigners(['govern'])]), await p.submit(owner, [{ relation: 'default_role', role: 'reader' }])]).toEqual(['ok', 'ok'])
-    expect((await p.regs()).defaultRole).toBe('reader')
+    // In the place of what the log gives newcomers from its start
+    const instead = powerId(await p.regs(), UNNAMED, 'writer')
+    expect([await p.submit(owner, [bySigners(['govern'])]), await p.submit(owner, [{ relation: 'power', who: UNNAMED, may: ['role:reader'], at: '/', instead }])]).toEqual(['ok', 'ok'])
+    expect(given(await p.regs(), UNNAMED)).toEqual(['role:reader'])
     for (const signers of [{ devices: [owner.id, other.id], need: 1 }, { devices: [owner.id], need: 2 }, { need: 1, waitMs: DAY, by: [other.id] }, { need: 1, proofs: { [other.id]: 'code' as const } }]) await expect(log(owner, { signers })).rejects.toThrow('GENESIS_SIGNERS_INVALID')
   })
 

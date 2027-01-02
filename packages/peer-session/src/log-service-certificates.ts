@@ -1,5 +1,6 @@
 import { placeOfDomain } from './authority-acts.js'
-import { AUTHORITY_DOMAIN, registryAt } from './datalog-authority.js'
+import { registryAt } from './authority-names.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { GENESIS_POSITION } from './domain-records.js'
 import type { LaneSegment } from './lane-records.js'
 import { logTimeKey } from './log-entries.js'

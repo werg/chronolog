@@ -42,7 +42,7 @@ export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
     'chronolog:crypto': 'crypto@6',
     'chronolog:cas': 'cas@1',
     'chronolog:blob': 'blob@2',
-    'chronolog:sqlite': 'cas:sha256-2887ecd59f949e31e79569114b2c8337785f6c5209ec28b31c239c4e8e2ba100',
+    'chronolog:sqlite': 'cas:sha256-eda72a3f2bfd1e949138c19bef623689edae9c2909a6be29f17a0b442ad8f69e',
     // Pinned like sqlite: the hash of the builtin's normative descriptor (shim, formats, transport,
     // fuel), `PAGES_BUILTIN_ID` / `PROLLY_BUILTIN_ID` in `@chronolog/materializer`'s `pages-bridge.ts`.
     'chronolog:pages': 'pages@1#sha256-0cc8bd0efe7da3b498803ba4bd1500a86ecfba0287a4e5a5959ef20fce5ca622',

@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs'
 import { compareBytes, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
 import { createInProcessSandbox } from '@chronolog/materializer'
-import { admitAs, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
+import { batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, expect, it } from 'vitest'
 import { type Codec, decode, encode, nullable } from '../../he/src/codec.js'
@@ -11,6 +11,7 @@ import { DAY_MS, domainId, epochId, jobRef, keyId, le, openedDigest, rosterDiges
 import { type Entry, type EntryName, HeConfig, type HeEpoch, KeyRequest, ROWS, type Rows, writeEntry } from '../../he/src/records.js'
 import { CeremonyState } from '../../he/src/state.js'
 import { give } from '../../peer-session/src/entries.fixture.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 const WASM = new Uint8Array(readFileSync(new URL('../../../rust/he/program/program.wasm', import.meta.url)))
 const DAY = 20_000, WINDOW = 3_600_000, sandbox = createInProcessSandbox()

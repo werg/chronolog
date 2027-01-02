@@ -1,6 +1,6 @@
 import { type ContentHost, contentInStore } from './content-host.js'
-import type { AuthorityRegisters} from './datalog-authority.js';
-import type { SignedHostRequest } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
+import type { SignedHostRequest } from './authority-fold.js'
 import { heldWhole, lostIn } from './log-service-content-marks.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 import { type ContentMark, ContentState, decodeRecord, LogStoreKeys } from './log-session-storage.js'

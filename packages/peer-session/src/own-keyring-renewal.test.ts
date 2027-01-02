@@ -1,8 +1,8 @@
+import type { Held } from '@chronolog/authority'
 import { hexToBytes } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { quorumRule } from './authority-page.fixture.js'
-import { admitAs } from './authority-asked.js'
+import { admitAs, quorumRule } from './authority-page.fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { generateEpochKey } from './log-session-identity.js'
@@ -24,7 +24,7 @@ async function page(options: { readonly role?: string } = {}) {
   const groupKey = generateEpochKey()
   const genesis = await createLog(host, {
     settings: { '/': { readers: { group: GROUP } } }, initialGroups: [groupEpoch(GROUP, groupKey)],
-    finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, grants: [], trustedIssuers: [host.identity.publicKeyHex],
+    finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, powers: [], trustedIssuers: [host.identity.publicKeyHex],
   })
   const sessions: LogApplicationSession[] = []
   const open = async (identity: LogPrincipalIdentity) => {
@@ -36,12 +36,12 @@ async function page(options: { readonly role?: string } = {}) {
   const code = (n: number) => deriveLogPrincipal(new Uint8Array(32).fill(n), 'tendriller/keyring/v1', { salt: hexToBytes(genesis.logId) })
   const a = await open(ada)
   a.session.setGroupKey(GROUP, groupKey)
-  const made = await a.session.submitAuthority([...admitAs(ben.publicKeyHex, null, BEN), { relation: 'grant', subject: `acct:${BEN}`, role: 'owner', target: 'page' }])
+  const made = await a.session.submitAuthority([...admitAs(ben.publicKeyHex, null, BEN), { relation: 'power', who: `acct:${BEN}`, may: ['role:owner'], at: '/' }])
   if (!made.ok) throw new Error(JSON.stringify(made))
   const [adaKey, benKey] = [code(1), code(2)]
-  await a.enrollKeyring(adaKey, { scope: 'home', role: options.role ?? 'owner', hostHeld: false })
+  await a.enrollKeyring(adaKey, { scope: 'home', may: [`role:${options.role ?? 'owner'}`], hostHeld: false })
   const b = await open(ben)
-  await b.enrollKeyring(benKey, { scope: 'home', role: 'owner', hostHeld: false })
+  await b.enrollKeyring(benKey, { scope: 'home', may: ['role:owner'], hostHeld: false })
   await a.sync()
   /** Where nobody has to agree yet, Ada writes a rule alone. */
   const set = async (rule: RuleParams) => {
@@ -78,7 +78,7 @@ describe('a person puts a keyring of theirs in the place of another', () => {
     await p.agreed(proposal!.proposalId)
     expect(p.a.rules().find(rule => rule.id === id)).toMatchObject({ at: '/', may: ['renew'], ways: [{ agree: { need: 2 } }] })
     const next = p.code(3), old = await p.open(p.adaKey)
-    for (const app of [p.a, old]) expect(await codeOf(app.enrollKeyring(next, { scope: 'home', role: 'owner', insteadOf: p.adaKey.id, hostHeld: false }))).toBe('AUTHORITY_RULE_ASKS')
+    for (const app of [p.a, old]) expect(await codeOf(app.enrollKeyring(next, { scope: 'home', may: ['role:owner'], insteadOf: p.adaKey.id, hostHeld: false }))).toBe('AUTHORITY_RULE_ASKS')
     expect(await p.members()).toContain(p.adaKey.id)
     expect(await p.members()).not.toContain(next.id)
     // Nor ends it
@@ -87,7 +87,7 @@ describe('a person puts a keyring of theirs in the place of another', () => {
     expect([ended?.applied, p.a.rules().length]).toEqual([false, 2])
     await p.agreed(ended!.proposalId)
     expect(p.a.rules().map(rule => rule.may)).toEqual([['anchor', 'govern']])
-    await p.a.enrollKeyring(next, { scope: 'home', role: 'owner', insteadOf: p.adaKey.id, hostHeld: false })
+    await p.a.enrollKeyring(next, { scope: 'home', may: ['role:owner'], insteadOf: p.adaKey.id, hostHeld: false })
     expect(await p.members()).toContain(next.id)
     await p.close()
   }, 180_000)
@@ -97,7 +97,7 @@ describe('a person puts a keyring of theirs in the place of another', () => {
     await p.set(plain)
     const old = await p.open(p.adaKey), next = p.code(3)
     expect(lacking(old)).toEqual([])
-    expect(await old.enrollKeyring(next, { scope: 'home', role: 'owner', insteadOf: p.adaKey.id, keep: true, hostHeld: false })).toMatchObject({ created: true, sent: true, accountId: ADA })
+    expect(await old.enrollKeyring(next, { scope: 'home', may: ['role:owner'], insteadOf: p.adaKey.id, keep: true, hostHeld: false })).toMatchObject({ created: true, sent: true, accountId: ADA })
     // With what the entry brought: nobody else has been online since
     const fresh = await p.open(next)
     expect(fresh.can('govern')).toBe(true)
@@ -107,19 +107,19 @@ describe('a person puts a keyring of theirs in the place of another', () => {
     expect(await p.members()).toContain(next.id)
     expect(await p.members()).not.toContain(p.adaKey.id)
     // Still one approver of two: Ada's device and the new keyring together are Ada
-    const proposed = await p.a.propose([{ relation: 'default_role', role: 'reader' }])
+    const proposed = await p.a.propose([{ relation: 'words', at: '/', name: 'guest', may: ['read'] }])
     expect(proposed.applied).toBe(false)
     await fresh.sync()
     await fresh.voice(proposed.proposalId, 'yes').catch(() => {})
     await p.a.sync()
-    expect(p.a.defaultRole).not.toBe('reader')
+    expect(p.a.words().has('guest')).toBe(false)
     await p.close()
   }, 180_000)
 
   it('the keyring stays in its own place where nobody has to agree too', async () => {
     const p = await page()
     const old = await p.open(p.adaKey), next = p.code(3)
-    await old.enrollKeyring(next, { scope: 'home', role: 'owner', insteadOf: p.adaKey.id, keep: true, hostHeld: false })
+    await old.enrollKeyring(next, { scope: 'home', may: ['role:owner'], insteadOf: p.adaKey.id, keep: true, hostHeld: false })
     expect(await p.members()).toContain(next.id)
     expect(await p.members()).not.toContain(p.adaKey.id)
     expect(p.a.session.authority!.latest().registers.returned.has(next.id)).toBe(false)
@@ -129,15 +129,15 @@ describe('a person puts a keyring of theirs in the place of another', () => {
   it('an entry that would take the new one along with the old one does nothing', async () => {
     const p = await page()
     const old = await p.open(p.adaKey), spare = p.code(4), next = p.code(3), device = createLogIdentity()
-    await old.enrollKeyring(spare, { scope: 'recovery', role: 'owner', hostHeld: false })
-    const admitted = await (await p.open(spare)).session.submitAuthority([...admitAs(device.publicKeyHex, null, ADA), { relation: 'grant', subject: `acct:${ADA}`, role: 'owner', target: 'page' }])
+    await old.enrollKeyring(spare, { scope: 'recovery', may: ['role:owner'], hostHeld: false })
+    const admitted = await (await p.open(spare)).session.submitAuthority([...admitAs(device.publicKeyHex, null, ADA), { relation: 'power', who: `acct:${ADA}`, may: ['role:owner'], at: '/' }])
     expect(admitted).toMatchObject({ ok: true })
     const d = await p.open(device)
     // Without `keep`, what the old one let in goes, and by that the device came: the new one would be let in by what goes
-    expect(await codeOf(d.enrollKeyring(next, { scope: 'home', role: 'owner', insteadOf: p.adaKey.id, hostHeld: false }))).not.toBe('done')
+    expect(await codeOf(d.enrollKeyring(next, { scope: 'home', may: ['role:owner'], insteadOf: p.adaKey.id, hostHeld: false }))).not.toBe('done')
     expect(await p.members()).toContain(p.adaKey.id)
     expect(await p.members()).not.toContain(next.id)
-    await d.enrollKeyring(next, { scope: 'home', role: 'owner', insteadOf: p.adaKey.id, keep: true, hostHeld: false })
+    await d.enrollKeyring(next, { scope: 'home', may: ['role:owner'], insteadOf: p.adaKey.id, keep: true, hostHeld: false })
     expect(await p.members()).toEqual(expect.arrayContaining([next.id, spare.id]))
     expect(await p.members()).not.toContain(p.adaKey.id)
     await p.close()
@@ -147,7 +147,7 @@ describe('a person puts a keyring of theirs in the place of another', () => {
     const p = await page()
     await p.set(plain)
     const next = p.code(3)
-    await p.a.enrollKeyring(next, { scope: 'home', role: 'owner', insteadOf: p.adaKey.id, hostHeld: false })
+    await p.a.enrollKeyring(next, { scope: 'home', may: ['role:owner'], insteadOf: p.adaKey.id, hostHeld: false })
     expect(await p.members()).toContain(next.id)
     expect(await p.members()).not.toContain(p.adaKey.id)
     expect(lacking(await p.open(next))).toEqual([])
@@ -158,17 +158,17 @@ describe('a person puts a keyring of theirs in the place of another', () => {
     const p = await page({ role: 'writer' })
     await p.set(plain)
     const next = p.code(3)
-    const refused = async (options: { readonly scope: string; readonly role: string; readonly insteadOf?: string }) => {
+    const refused = async (options: { readonly scope: string; readonly may: readonly Held[]; readonly insteadOf?: string }) => {
       expect(await codeOf(p.a.enrollKeyring(next, { ...options, hostHeld: false })), JSON.stringify(options)).not.toBe('done')
       expect(await p.members()).toContain(p.adaKey.id)
       expect(await p.members()).not.toContain(next.id)
     }
-    await refused({ scope: 'home', role: 'owner', insteadOf: p.adaKey.id })
-    await refused({ scope: 'recovery', role: 'owner', insteadOf: p.adaKey.id })
-    await refused({ scope: 'home', role: 'owner', insteadOf: p.benKey.id })
-    await refused({ scope: 'home', role: 'owner' })
+    await refused({ scope: 'home', may: ['role:owner'], insteadOf: p.adaKey.id })
+    await refused({ scope: 'recovery', may: ['role:owner'], insteadOf: p.adaKey.id })
+    await refused({ scope: 'home', may: ['role:owner'], insteadOf: p.benKey.id })
+    await refused({ scope: 'home', may: ['role:owner'] })
     // Like for like it goes
-    await p.a.enrollKeyring(next, { scope: 'home', role: 'writer', insteadOf: p.adaKey.id, hostHeld: false })
+    await p.a.enrollKeyring(next, { scope: 'home', may: ['role:writer'], insteadOf: p.adaKey.id, hostHeld: false })
     expect(await p.members()).toContain(next.id)
     await p.close()
   }, 180_000)
@@ -177,7 +177,7 @@ describe('a person puts a keyring of theirs in the place of another', () => {
     for (const [may, outcome] of [[['anchor', 'govern'], 'done'], [['anchor', 'govern', 'renew'], 'AUTHORITY_RULE_ASKS']] as const) {
       const p = await page(), next = p.code(3)
       await p.set(quorumRule(2, { may, waitMs: 60_000 }))
-      expect(await codeOf(p.a.enrollKeyring(next, { scope: 'home', role: 'owner', insteadOf: p.adaKey.id, hostHeld: false }))).toBe(outcome)
+      expect(await codeOf(p.a.enrollKeyring(next, { scope: 'home', may: ['role:owner'], insteadOf: p.adaKey.id, hostHeld: false }))).toBe(outcome)
       expect((await p.members()).includes(next.id)).toBe(outcome === 'done')
       await p.close()
     }

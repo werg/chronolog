@@ -108,7 +108,7 @@ async function main() {
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host: wire(), store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const ownerApp = await open(owner)
     await ownerApp.sync()
-    for (const w of writers) await ownerApp.admitMember({ principalHex: w.publicKeyHex, role: 'writer', accountId: accountOf.get(w.publicKeyHex)!, wrapKeyHex: bytesToHex(w.wrapPublicKey) })
+    for (const w of writers) await ownerApp.admit({ key: w.publicKeyHex, gives: [{ may: ['role:writer'] }], as: { account: accountOf.get(w.publicKeyHex)! }, wrapKeyHex: bytesToHex(w.wrapPublicKey) })
     await ownerApp.write('notes', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'CREATE TABLE notes (id TEXT PRIMARY KEY, author TEXT NOT NULL, body TEXT NOT NULL)', params: [] }] } })
     // The writers' keys go out on the provisional admissions in this sync: no wait for finality
     await ownerApp.sync()

@@ -22,8 +22,8 @@ async function page() {
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const [laptop, passkey, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(host, {
-    creator: laptop, creatorAccountId: ADA, createdAtMs: T0, trustedIssuers: [service.publicKeyHex], finality: { signers: { roles: ['owner', 'admin'] }, quietMs: SLACK, intervalMs: 0 },
-    grants: [{ subject: `acct:${ADA}`, role: 'owner', target: 'page' }], signers: { proofs: { [passkey.id]: 'passkey', [code.id]: 'code' } },
+    creator: laptop, creatorAccountId: ADA, createdAtMs: T0, trustedIssuers: [service.publicKeyHex], finality: { signers: { holders: ['anchor'] }, quietMs: SLACK, intervalMs: 0 },
+    powers: [{ who: `acct:${ADA}`, may: ['role:owner'], at: '/' }], signers: { proofs: { [passkey.id]: 'passkey', [code.id]: 'code' } },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: laptop, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
@@ -71,7 +71,7 @@ const shown = (app: LogApplicationSession) => app.query('t', null)
 /** Ada's laptop and Ben, an administrator, both have voted on what is there. */
 async function two(p: Page) {
   const ben = createLogIdentity(), A = await p.open(p.laptop)
-  await A.admitMember({ principalHex: ben.id, role: 'admin' })
+  await A.admit({ key: ben.id, gives: [{ may: ['role:admin'] }] })
   const B = await p.open(ben)
   await p.settle(A, B)
   const before = await p.write(A, 'before')
@@ -140,7 +140,7 @@ describe('the only device is lost', () => {
   /** Ben, a writer, is with the laptop, both away from everybody else: the laptop voted for `listed` and is lost before it does for `unlisted`. */
   async function away() {
     const p = await page(), ben = createLogIdentity(), A = await p.open(p.laptop)
-    await A.admitMember({ principalHex: ben.id, role: 'writer' })
+    await A.admit({ key: ben.id, gives: [{ may: ['role:writer'] }] })
     const store = new MemoryBytesStore(), W = await p.open(ben, store), before = await p.write(A, 'before')
     await p.settle(A, W)
     A.setOnline(false); W.setOnline(false)

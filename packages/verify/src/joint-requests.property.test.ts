@@ -61,12 +61,12 @@ async function run(steps: readonly Step[], begins: boolean, together: boolean) {
   const bind = async (topic: string) => { expect(await app.session.bindTopic({ topic, module, initialState: [] })).toMatchObject({ ok: true }); bound.push(topic) }
   try {
     for (const topic of ['a', 'b']) await bind(topic)
-    await app.admitMember({ principalHex: reader.id, role: 'reader' })
+    await app.admit({ key: reader.id, gives: [{ may: ['role:reader'] }] })
     for (const [i, s] of [...steps, { kind: 'reopen' as const }].entries()) {
       clock.t += 1
       if (s.kind === 'write') { made[s.to].push(`w${i}`); await app.write(s.to, 'add', `w${i}`) }
       else if (s.kind === 'bind') await bind(`more-${i}`)
-      else if (s.kind === 'admit') await app.admitMember({ principalHex: createLogIdentity().id, role: 'writer' })
+      else if (s.kind === 'admit') await app.admit({ key: createLogIdentity().id, gives: [{ may: ['role:writer'] }] })
       else if (s.kind === 'reopen') { await app.close(); app = await open() }
       else {
         answer = s.answer

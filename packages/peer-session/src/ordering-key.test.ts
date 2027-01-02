@@ -1,12 +1,10 @@
-import { wholeCheck } from './authority-page.fixture.js'
+import { admitAs, wholeCheck } from './authority-page.fixture.js'
 import { give } from './entries.fixture.js'
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
-import { PAGE } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { AuthorityRegisters } from './authority-registers.js'
-import { admitAs } from './authority-asked.js'
 import { applyAuthorityEntry, createAuthorityEntry, type AuthoredEntry } from './authority-fold.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
@@ -33,7 +31,7 @@ const pid = (k: { readonly publicKeyHex: string; readonly publicKey: Uint8Array 
 
 type Extra = Partial<Parameters<typeof buildLogGenesis>[0]>
 const logOf = (orderer: string, extra: Extra = {}) => buildLogGenesis({
-  creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: T0, finality: { signers: { roles: ['owner'] }, ...TIMES }, trustedIssuers: [service.publicKeyHex],
+  creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: T0, finality: { signers: { holders: ['govern'] }, ...TIMES }, trustedIssuers: [service.publicKeyHex],
   settings: { '/': { order: sequencerPolicy(orderer) } }, ...extra,
 })
 
@@ -66,7 +64,7 @@ describe('a key that orders a domain', () => {
     const shared = [
       () => logOf(owner.publicKeyHex),
       () => logOf(service.publicKeyHex),
-      () => logOf(orders.publicKeyHex, { grants: [{ subject: pid(orders), role: 'reader', target: PAGE }] }),
+      () => logOf(orders.publicKeyHex, { powers: [{ who: pid(orders), may: ['role:reader'], at: '/' }] }),
       () => logOf(orders.publicKeyHex, { finality: notaryPolicy(orders.publicKeyHex, TIMES) }),
       () => logOf(orders.publicKeyHex, { finality: committeePolicy([{ key: orders.publicKeyHex, weight: 2 }, owner.publicKeyHex], 'majority', TIMES) }),
     ]
@@ -77,9 +75,9 @@ describe('a key that orders a domain', () => {
     const { fact, names } = authority(logOf(orders.publicKeyHex).genesis), next = createLogIdentity()
     const uses: readonly (readonly AuthorityAssertion[])[] = [
       admitAs(orders.publicKeyHex, 'reader'),
-      [{ relation: 'admit', principalHex: orders.id }],
-      [{ relation: 'grant', subject: pid(orders), role: 'reader', target: PAGE }],
-      [{ relation: 'group_member', group: 'grp:team', member: pid(orders) }],
+      [{ relation: 'admit', key: orders.id, at: '/' }],
+      [{ relation: 'power', who: pid(orders), may: ['role:reader'], at: '/' }],
+      [{ relation: 'group_member', at: '/', group: 'grp:team', member: pid(orders) }],
       [{ relation: 'settings', topic: AUTHORITY_DOMAIN, order: anchorBinding(notaryPolicy(orders.publicKeyHex, TIMES)) }],
     ]
     for (const use of uses) expect(fact(use)).toBe('ORDERING_KEY_IN_USE')
@@ -97,9 +95,9 @@ describe('a key that orders a domain', () => {
   })
 
   it('does not let itself in, on a page open to anyone', () => {
-    const { fact } = authority(logOf(orders.publicKeyHex, { grants: [{ subject: '@anyone', role: 'reader', target: PAGE }] }).genesis)
-    expect(fact([{ relation: 'open_join' }], orders)).toBe('ORDERING_KEY_IN_USE')
-    expect(fact([{ relation: 'open_join' }], member)).toBeNull()
+    const { fact } = authority(logOf(orders.publicKeyHex, { powers: [{ who: '@anyone', may: ['role:reader'], at: '/' }] }).genesis)
+    expect(fact([{ relation: 'join' }], orders)).toBe('ORDERING_KEY_IN_USE')
+    expect(fact([{ relation: 'join' }], member)).toBeNull()
   })
 
   it('is refused by a rule that names a device, one that was removed, a signer of closings or one who signs guests in', () => {

@@ -1,5 +1,6 @@
 import { bytesToHex, ROOT_TOPIC, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor, ProgramRejectedError, SET_REDUCER } from '@chronolog/kernel'
+import type { DeclaredWords } from '@chronolog/protocol'
 import { contentResourceHashes } from '@chronolog/records'
 import { targetOfName } from './authority-acts.js'
 import { isBatch } from './batch-config.js'
@@ -23,6 +24,7 @@ import type { BatchBindRefused, BindTopicResult, RebindTopicResult } from './log
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import type { SessionWriting } from './log-session-writing.js'
 import { encodeLogWire } from './log-wire.js'
+import type { ModuleProgram } from './log-programs.js'
 import { bindingProgramHash, programBytes } from './named-bytes.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
 import type { FollowedLine } from './release-lines.js'
@@ -58,6 +60,8 @@ export interface BindTopicParams {
   readonly follows?: Omit<FollowedLine, 'withdrawn'> | null
   /** Laws that the bound program must be shown to keep (`AuthorityRegisters.shown`). */
   readonly laws?: readonly string[]
+  /** The words that the program declares (`describe().words`), which the log is told since its rules run no program. Left out: what it says itself, where this device has it. */
+  readonly words?: DeclaredWords
   /** Who is asked about it and signs it, where the log guards the topic (docs/APPROVALS.md). */
   readonly approved?: Approver
 }
@@ -76,6 +80,9 @@ export function bindContent(params: Omit<BindTopicParams, 'topic'>): readonly st
 /** What `params` binds, as a binding lists it. */
 const namesOf = (params: Pick<BindTopicParams, 'topic'>): readonly string[] => typeof params.topic === 'string' ? [params.topic] : [...new Set(params.topic)].sort()
 
+/** Words as a binding names them: one that declares none says nothing. */
+const wordsSaid = (words: DeclaredWords | undefined): { readonly words?: DeclaredWords } => (words === undefined || Object.keys(words).length === 0 ? {} : { words })
+
 type BindAssertion = Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>
 
 function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { readonly relation: 'bind' }> {
@@ -91,6 +98,7 @@ function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { r
     interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
     ...(params.follows ? { follows: params.follows } : {}),
     ...(params.laws && params.laws.length > 0 ? { laws: [...new Set(params.laws)].sort() } : {}),
+    ...wordsSaid(params.words),
   }
 }
 
@@ -130,7 +138,7 @@ export class SessionBinds {
     this.#parts.life.assertOpen_()
     assertBindConfig(params)
     const domain = this.#parts.domains.domainOf(namesOf(params)[0]!)
-    params = await this.#parts.programs.nameable_(domain, params)
+    params = await this.#withWords(domain, await this.#parts.programs.nameable_(domain, params))
     if (this.#parts.authority.view_?.latest().registers.bindingsOf(namesOf(params))[0] !== undefined) return this.rebindTopic(params)
     const problem = await this.batchProblem_(bindAssertion(params), domain)
     if (problem !== null) return problem
@@ -171,14 +179,33 @@ export class SessionBinds {
    */
   async #refuseUnreadableNeeds(topic: string, program: ReducerProgram): Promise<void> {
     const domain = this.#parts.domains.domainOf(topic)
-    const ref = this.#parts.programs.rulesAt_(domain, { position: Number.MAX_SAFE_INTEGER, dateMs: this.#parts.now() }).interpreter?.(program.interpreter) ?? null
-    if (this.#parts.modulePrograms === null || ref === null || ref === BATCH_INTERPRETER_REF) return
-    const kept: KeptProgram = { ...program, interpreterHash: ref.slice('cas:sha256-'.length) }
-    try {
-      const made = await this.#parts.programs.ownProgram_(bindingOfOwn({ programHash: bindingProgramHash({ ...program, interpreterRef: ref }), program: kept, revision: 0 }, domain))
-      if (!isBatch(made)) await made.needsOf?.('', null, domainLabel(this.#parts.domains.specs_.get(domain)!))
-    } catch (error) {
+    try { await this.#inspect(domain, program, (made, label) => made.needsOf?.('', null, label)) } catch (error) {
       if (error instanceof ProgramRejectedError) throw error
+    }
+  }
+
+  /** What `of` reads of a program that `domain` could run, or null where this device runs none, the log names no such interpreter, or it is a batch program, which says nothing of itself. */
+  async #inspect<T>(domain: string, program: ReducerProgram, of: (made: ModuleProgram, label: string) => T): Promise<Awaited<T> | null> {
+    const ref = this.#parts.programs.rulesAt_(domain, { position: Number.MAX_SAFE_INTEGER, dateMs: this.#parts.now() }).interpreter?.(program.interpreter) ?? null
+    if (this.#parts.modulePrograms === null || ref === null || ref === BATCH_INTERPRETER_REF) return null
+    const kept: KeptProgram = { ...program, interpreterHash: ref.slice('cas:sha256-'.length) }
+    const made = this.#parts.modulePrograms.describing(bindingOfOwn({ programHash: bindingProgramHash({ ...program, interpreterRef: ref }), program: kept, revision: 0 }, domain))
+    return isBatch(made) ? null : await of(made, domainLabel(this.#parts.domains.specs_.get(domain)!))
+  }
+
+  /**
+   * `params` with the words that the program declares. Without them nobody could be given one, and the program would answer nothing (`COMMAND_WORDS_NOT_AS_BOUND`). Words that
+   * nobody can read refuse here (`COMMAND_WORDS_INVALID`). A device that hasn't got the program leaves them out, and a rebind to the same one keeps those there are.
+   */
+  async #withWords<T extends Omit<BindTopicParams, 'topic'>>(domain: string, params: T): Promise<T> {
+    if (params.words !== undefined) return params
+    const { module, exportName = 'default', imports = {}, builtins = {}, config, interpreter = DEFAULT_INTERPRETER } = params
+    try {
+      const words = await this.#inspect(domain, { module, exportName, imports, builtins, interpreter, ...(config === undefined || config === null ? {} : { config }) }, (made, label) => made.wordsOf(label))
+      return words === null ? params : { ...params, words }
+    } catch (error) {
+      if (error instanceof ProgramRejectedError && error.code === 'COMMAND_WORDS_INVALID') throw error
+      return params
     }
   }
 
@@ -190,7 +217,10 @@ export class SessionBinds {
   async bindTopics(list: readonly BindTopicParams[]): Promise<BindTopicResult[]> {
     this.#parts.life.assertOpen_()
     for (const params of list) assertBindConfig(params)
-    list = await Promise.all(list.map(params => this.#parts.programs.nameable_(this.#parts.domains.domainOf(namesOf(params)[0]!), params)))
+    list = await Promise.all(list.map(async params => {
+      const domain = this.#parts.domains.domainOf(namesOf(params)[0]!)
+      return this.#withWords(domain, await this.#parts.programs.nameable_(domain, params))
+    }))
     const view = this.#parts.authority.view_
     const registers = view?.latest().registers
     const results: (BindTopicResult | undefined)[] = list.map(() => undefined)
@@ -257,7 +287,7 @@ export class SessionBinds {
     assertBindConfig(params)
     const bound = this.#parts.authority.view_?.latest().registers.bindingsOf(namesOf(params))[0]
     if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${namesOf(params).join(', ')} is not bound` }
-    params = await this.#parts.programs.nameable_(bound.domain, params)
+    params = await this.#withWords(bound.domain, await this.#parts.programs.nameable_(bound.domain, params))
     const plan = this.#planRebind(params, bound)
     if (!('assertion' in plan)) return plan
     const problem = await this.batchProblem_(plan.assertion, bound.domain, bound)
@@ -295,12 +325,14 @@ export class SessionBinds {
     const mayNoOp = view !== null && topics.join() === bound.topics.join() && topics.every(t =>
       view.can(this.#parts.identity.publicKeyHex, 'bind', targetOfName(t), Number.MAX_SAFE_INTEGER) && !view.isBindSealed(t))
     const { withdrawn: _, ...line } = bound.follows ?? {}, follows = params.follows === undefined && params.module === bound.module && bound.follows ? line as Omit<FollowedLine, 'withdrawn'> : params.follows ?? undefined
-    if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState) && sameJsonValue(follows ?? null, bound.follows ? line : null) && (params.laws ?? []).every(law => bound.laws?.includes(law) === true)) return { ok: true, submitted: false, programHash }
+    const words = wordsSaid(params.words ?? (bound.programHash === programHash ? bound.words : undefined))
+    if (mayNoOp && bound.programHash === programHash && sameJsonValue(words.words, bound.words) && !('initialState' in initialState) && sameJsonValue(follows ?? null, bound.follows ? line : null) && (params.laws ?? []).every(law => bound.laws?.includes(law) === true)) return { ok: true, submitted: false, programHash }
     const assertion = {
       relation: 'rebind', topics, ...program, ...initialState,
       from: { programHash: bound.programHash, revision: bound.revision },
       ...(follows === undefined ? {} : { follows }),
       ...(params.laws && params.laws.length > 0 ? { laws: [...new Set(params.laws)].sort() } : {}),
+      ...words,
     } satisfies AuthorityAssertion
     return { assertion, hashes: bindContent(assertion), programHash }
   }

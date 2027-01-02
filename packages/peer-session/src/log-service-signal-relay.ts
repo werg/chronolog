@@ -1,4 +1,5 @@
-import { guestMaySignal, isBannedSigner, type SignedHostRequest, type SignedInGuest } from './datalog-authority.js'
+import { guestMaySignal, isBannedSigner, type SignedInGuest } from './authority-credentials.js'
+import type { SignedHostRequest } from './authority-fold.js'
 import { domainLabel } from './domain-records.js'
 import { keysBeside, type WholeKey } from './log-keys.js'
 import type { ServiceCallers } from './log-service-callers.js'

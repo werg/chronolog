@@ -14,7 +14,7 @@ import type { LogProgram, ModulePrograms } from './log-programs.js'
 import type { LogRows } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
 import type { BatchBindRefused, BatchFinalState, BatchPayloadBound, FinalCut, LogSessionSnapshot } from './log-session-types.js'
-import { exactNames, syncBinding } from './binding-sync.js'
+import { exactNames, NOT_SAID, syncBinding } from './binding-sync.js'
 
 /** What the calls need of their session. */
 export interface BatchCallsAccess {
@@ -153,10 +153,10 @@ export class BatchCalls {
 
   /** The register that `a` makes, or makes of `bound`, as the authority fold does. */
   #next(a: Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>, domain: string, bound?: BindRegister): BindRegister {
-    const { module, exportName, imports, builtins, topics, config, interpreter = DEFAULT_INTERPRETER } = a, interpreterRef = this.access.interpreterRef(interpreter, topics[0]!)
+    const { module, exportName, imports, builtins, topics, config, words, interpreter = DEFAULT_INTERPRETER } = a, interpreterRef = this.access.interpreterRef(interpreter, topics[0]!)
     const program = { module, exportName, imports, builtins, ...(config === undefined || config === null ? {} : { config }), interpreterRef }
     return {
-      ...program, topics, domain, interpreter, programHash: bindingProgramHash(program), initialState: a.initialState === undefined ? bound?.initialState : a.initialState,
+      ...program, ...(words === undefined ? {} : { words }), ...(bound === undefined ? NOT_SAID : { owner: bound.owner, made: bound.made }), topics, domain, interpreter, programHash: bindingProgramHash(program), initialState: a.initialState === undefined ? bound?.initialState : a.initialState,
       revision: bound === undefined ? 0 : bound.revision + 1, boundMs: topics.map(() => 0), sinceMs: Number.MAX_SAFE_INTEGER, ...(bound === undefined ? {} : earlierBindings(bound, { interpreterRef, ...(!('release' in a) || a.release === undefined ? {} : { follows: bound.follows!, takes: a.release }) })),
     }
   }

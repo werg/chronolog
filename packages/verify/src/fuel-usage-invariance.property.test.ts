@@ -12,7 +12,7 @@
 import { createInProcessSandbox } from '../../materializer/src/reducer-host-local.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { utf8 } from '@chronolog/canonical'
+import { utf8, type PrincipalId } from '@chronolog/canonical'
 import { DEFAULT_COST_SCHEDULE, SovereignFuelMeter, type CostSchedule } from '@chronolog/kernel'
 import {
   createWorkerReducerHost,
@@ -219,7 +219,7 @@ describe('fuel usage is a function of the call alone', () => {
       const logId = 'cd'.repeat(32)
       const bind = (topic: string, module: string): BindRegister => {
         const b = { topics: [topic], domain: 'app', module, exportName: 'default', imports, builtins: CRYPTO, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-        return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
+        return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0, owner: 'acct:ann', made: { key: 'cc'.repeat(32) as PrincipalId, atMs: 0, by: [] } }
       }
       const w = bind('w', 'app/w')
       const other = bind('other', 'app/o')

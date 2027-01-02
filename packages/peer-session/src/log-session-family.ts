@@ -2,10 +2,11 @@ import { domainLabel } from './domain-records.js'
 import { checkPullProgress, checkedEntry, compareAuthored } from './log-entries.js'
 import type { GivenEntry, SubmitEntryResult, DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import { bytesToHex, hexToBytes, KEY_SCHEME } from '@chronolog/canonical'
+import { roleMay } from '@chronolog/authority'
 import { decodeEntry, encodeEntry, readEntry, signDrafts, type CommandOutcomeRecord, type Lacks, type LogEntry } from '@chronolog/kernel'
 import { entryHolds, type EntryLogs } from './entry-log.js'
 import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
-import { admitAs } from './authority-asked.js'
+import { lettingIn } from './authority-lets-in.js'
 import { familyListing, familyRootOf } from './log-session-genesis.js'
 import { LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
@@ -224,7 +225,7 @@ async function admitImportedAuthors(
     pending.set(authorHex, [...(pending.get(authorHex) ?? []), index])
   }
   for (const [principalHex, indexes] of pending) {
-    const res = await session.submitAuthority(admitAs(principalHex, role))
+    const res = await session.submitAuthority(lettingIn(principalHex, [{ may: [roleMay(role)], at: '/' }]))
     if (res.ok) continue
     for (const index of indexes) results[index] = { factId: results[index]!.factId, ok: false, code: res.code, reason: res.reason }
   }

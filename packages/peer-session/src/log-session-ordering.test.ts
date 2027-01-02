@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
-import { admitAs } from './authority-asked.js'
 import { give } from './entries.fixture.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { withPasskey } from './ordering-step.fixture.js'
 import { sequencerPolicy } from './settled-sequence.js'
+import { admitAs, ending } from './authority-page.fixture.js'
 
 const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
@@ -20,7 +20,7 @@ async function log() {
   const clock = { t: 1_000_000 }, [owner, writer, other, sequencer] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const here = [{ role: 'admin', target: 'topic:list' }]
   const { genesis, entries } = buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 }, signers: withPasskey(owner),
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 }, signers: withPasskey(owner),
     settings: { '/': { order: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { windowMs: WINDOW, intervalMs: 0, quietMs: 0 }) } },
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer', undefined, here), ...admitAs(other.publicKeyHex, 'writer', undefined, here), ...admitAs(sequencer.publicKeyHex, 'reader')],
   })
@@ -53,7 +53,7 @@ describe('whether entries go alike before and after a change of the authority', 
   it.each([['its author', 'writer'], ['somebody else', 'other']] as const)('they don\'t where %s loses a right at the topic and nothing on the page: they wait until the change is final', async (_, who) => {
     const { clock, a, q, pass, write, accepted, ...people } = await log()
     clock.t += 5
-    expect(await a.submitAuthority([{ relation: 'revoke_grant', subject: `pid:${people[who].id}`, role: 'admin', target: 'topic:list' }])).toMatchObject({ ok: true })
+    expect(await a.submitAuthority(ending(a.authority!.latest().registers, `pid:${people[who].id}`, 'admin', 'topic:list'))).toMatchObject({ ok: true })
     const changedMs = a.authority!.latestTimeMs, { height } = q.finality().sequence!
     clock.t += 5
     await write('x')

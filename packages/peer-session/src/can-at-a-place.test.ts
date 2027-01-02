@@ -1,12 +1,12 @@
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { ANYONE, PAGE, SIGNED_IN } from '@chronolog/authority'
+import { ANYONE, PAGE, SIGNED_IN, placeOfTarget } from '@chronolog/authority'
 import type { EntryStatement } from '@chronolog/kernel'
-import { admitAs } from './authority-asked.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { createLogIdentity } from './log-session.js'
 import { onlyHere, ruleStatement } from './log-session-rules.js'
 import { circleOf, rightsFold } from './rights-fold.fixture.js'
 import { createSourceReducerHost } from './test-reducer-host.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** Keeps what it is told when it asks for each of its input, and what it hears of the author. Asked itself, it says what it is told in its turn. */
 const ASKS = `import { openDb } from 'chronolog:sqlite'
@@ -24,7 +24,7 @@ export default {
   query(state, input, ctx) { return { said: one(ctx, input) } },
 }`
 const pid = (who: { readonly id: string }): string => `pid:${who.id}`
-const grant = (subject: string, role: string, target: string = PAGE): AuthorityAssertion => ({ relation: 'grant', subject, role, target })
+const grant = (subject: string, role: string, target: string = PAGE): AuthorityAssertion => ({ relation: 'power', who: subject, may: [`role:${role}`], at: placeOfTarget(target) })
 const can = (word: string, asking?: { readonly at?: string; readonly who?: string }) => ({ can: word, ...(asking === undefined ? {} : { asking }) })
 
 async function page(options: Partial<Parameters<typeof rightsFold>[0]> = {}) {
@@ -49,7 +49,7 @@ describe('a right at a place', () => {
     // One command's word goes with `write`. What the log doesn't know is a mistake, whoever it is asked about
     expect((await told(ann, 'notes', [can('do:post'), can('crm.sales'), can('administrator'), can('crm.sales', { who: 'nobody' })])).said)
       .toEqual([true, 'capability:unknown', 'capability:unknown', 'capability:unknown'])
-    say(owner, [{ relation: 'capability', name: 'crm.sales', label: 'Sales' }])
+    say(owner, [{ relation: 'words', at: '/', name: 'seller', may: ['crm.sales'] }])
     expect((await told(ann, 'notes', [can('crm.sales'), can('crm.sales', { who: 'nobody' })])).said).toEqual([false, false])
   }, 60_000)
 
@@ -97,7 +97,7 @@ describe('who writes', () => {
   }, 60_000)
 
   it('gets the same answers and pays the same in a worker, however many are asked about, also before it has joined', async () => {
-    const log = await rightsFold({ source: ASKS, topics: ['crm', 'book'], grants: [{ subject: ANYONE, role: 'writer', target: 'topic:book' }] }), { owner, say, write } = log
+    const log = await rightsFold({ source: ASKS, topics: ['crm', 'book'], powers: [{ who: ANYONE, may: ['role:writer'], at: 'book' }] }), { owner, say, write } = log
     const people = Array.from({ length: 24 }, () => createLogIdentity()), stranger = createLogIdentity()
     say(owner, people.flatMap((who, i) => admitAs(who.publicKeyHex, i % 2 === 0 ? 'writer' : 'reader')))
     const host = createSourceReducerHost({ maxWorkers: 1 }), there = log.device(host.sandbox({ sqliteDriver: log.sqliteDriver })), here = log.device()

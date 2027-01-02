@@ -11,8 +11,8 @@ A log can go by what stands in another one. There are three uses, and one way fo
 An entry of the one log **shows** rows of the other: the rows, one short proof that they stand in that log's state, and the signatures of that log's own signers under the state.
 It is checked before any program runs. Everybody who has the entry comes to the same answer, with nothing but the entry, so nobody has to reach or trust the other log's service.
 
-In all three the reading log first gives the other one a name, with `setSource(name, …)`. That is a **source** (§4). An owner or
-admin does it, or, for one domain's programs, whoever may `bind` there. Where a rule about `bind` or `sources` asks several people, they decide about this as well ([rules](AUTHORITY_MODEL.md) §2.7). `setSource(name, null)` undoes it.
+In all three the reading log first gives the other one a name, with `setSource(name, …)`. That is a **source** (§4). Whoever may
+`govern` does it, or, for one domain's programs, whoever may `bind` there. Where a rule about `bind` or `sources` asks several people, they decide about this as well ([rules](AUTHORITY_MODEL.md) §2.7). `setSource(name, null)` undoes it.
 
 The examples below are whole programs but for their first lines, and are run by the tests: [`people-from-home`](../examples/people-from-home.ts),
 [`row-from-another-log`](../examples/row-from-another-log.ts), [`release-line`](../examples/release-line.ts). What they share is in [`logs.ts`](../examples/logs.ts): one service, a new
@@ -29,12 +29,12 @@ People can be in a page because of what they are somewhere else: in their Home, 
 ```js
 // A team's log, its Home, where Ann may write
 const home = await openLog(await newLog(olga), olga)
-await home.admitMember({ principalHex: ann.id, role: 'writer' })
+await home.admit({ key: ann.id, gives: [{ may: ['role:writer'] }] })
 
 // A page. Whoever may write in the Home may write here
 const pageGenesis = await newLog(olga), page = await openLog(pageGenesis, olga)
 await page.setSource('home', { logId: home.logId })
-await page.grant({ subject: 'from:home/writer', role: 'writer' })
+await page.give({ who: 'from:home/writer', may: ['role:writer'], at: '/' })
 
 // Ann comes in by herself: her Home is open on her device, and the page is told nothing about her
 const annsHome = await openLog(home.genesis, ann), entrance = new LogEntrance({ host: service, logId: page.logId, identity: ann })
@@ -87,7 +87,7 @@ state of its log's authority is now, and the pages act on it at once. Its vote s
   had them. It isn't among the signers by that, and a page that approves every device (`approvedFirst('every')`) approves it first. `members()` names the device it replaced (`replaces`), so nobody takes it for somebody new. The other log's next root looks at it like at everybody else.
 - **Whoever has nothing left but their sign-in** asks. In their own Home the days do it: after them a new device has the Home, and those that its person said are lost are out ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.15).
   A page doesn't go by that step, since a service that lies about a sign-in could make one up. So the new device asks there to be let in, with `join({ seatOf, … })`, and `standing()` says that it `waits`. `joinRequests()` names the
-  devices it says are lost (`signIn.lost`), and one `approveJoin` lets it in with what they had there and puts them out. Whoever approves needs every right that they had, or as many people as the page wants for it. What
+  devices it says are lost (`signIn.lost`), and one `answerJoin` lets it in with what they had there and puts them out. Whoever approves needs every right that they had, or as many people as the page wants for it. What
   the new device says of others in its Home counts here once somebody who governs the page takes its step up: `setSource(name, { logId, from: request.signIn.step })`.
 - The next root of enough signers that is newer goes over all of it again. Whom an early word put out wrongly comes in by their own device then.
 - Until then nobody comes in by a root from before the loss, except in that one place. Whoever joined the other log after its last signed root comes in, or removes somebody here, only after the next one.
@@ -260,7 +260,7 @@ await page.setSource('desk', { logId: releases.logId, domain: '/', topics: ['rel
 await bind(page, 'notes', notes(''), {
   follows: { source: 'desk', path: ['topic', 'releases', 'streams', stream, 'pkg/notes'], seq: first.seq, stateSchemaVersion: first.stateSchemaVersion ?? null },
 })
-await page.admitMember({ principalHex: ann.id, role: 'writer' })
+await page.admit({ key: ann.id, gives: [{ may: ['role:writer'] }] })
 
 // Ann writes here and administers nothing. Her app opens the release log beside the page
 const annsPage = await openLog(page.genesis, ann)
@@ -286,7 +286,7 @@ puts in what is out,** with no administrator there. `followedReleases()` says ho
 The entry is a `rebind` with `release`, and it shows four fields of the row: `seq`, `code`, `revoked` and `reason`. `code` is the hash of all that a binding takes from a
 release, which the entry itself brings. Every device compares the two (`AUTHORITY_RELEASE` if they differ), so whoever brings a release can choose nothing about it.
 
-**Nothing but the program changes:** its module, export and imports. The topics, the config, the grants, the interpreter and the builtins stay. A release says which builtins and
+**Nothing but the program changes:** its module, export and imports. The topics, the config, the powers, the interpreter and the builtins stay. A release says which builtins and
 which interpreter it needs. If the binding lacks one, the release waits for an administrator, and `followedReleases()` says for what.
 
 - **Never back.** The binding remembers `seq`, and a release with the same or a lower number is refused.
@@ -316,7 +316,7 @@ waits for an administrator.
 
 ## 4. A source and its record
 
-The log's authority says once by whom a domain goes, and from then on entries name that source. `setSource` writes `["say/0", "source", { name, domain, rule }]`. An entry of the domain itself says nothing
+The log's authority says once by whom a domain goes, and from then on entries name that source. `setSource` writes `["say/0", "source", { at, name, domain, rule }]`. An entry of the domain itself says nothing
 of the kind and is refused (`ENTRY_SAYS`): or whoever may bind would do alone what may take several. The `rule`, with its `name`:
 
 | | |
@@ -402,7 +402,7 @@ belonged to.
 - **The list that counts** is `roots:<domain>` where the log has one, else `roots`.
 - **An early word** is of an authority alone, by the rights of the same time, and only another authority takes it. All others refuse it with `shown:kind`. `now` stands there whole, so the reader knows the proofs and the devices of the
   last step. `opens` is `[[device, seat, cohort, until, slots], …]`: the seats of its author and of each of those devices, under the source's newest root. A second part of the entry shows that root's rows: these
-  seats, the audience by which the author lets people in (`caps`, `target`, `cohorts`), and `registers`/`m/revoked/<device>` for a device that has none any more. A proof's word needs no such part. It shows under its own root which of
+  seats, the audience by which the author lets people in (`may`, `at`, `cohorts`), and `registers`/`m/revoked/<device>` for a device that has none any more. A proof's word needs no such part. It shows under its own root which of
   the devices were removed, by the same row. The record gets no root by an early word.
 - **A kind that a version doesn't know** (the first word of `start` or `votes`) is refused with `shown:kind`.
 

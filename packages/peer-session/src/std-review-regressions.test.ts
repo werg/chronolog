@@ -46,10 +46,10 @@ describe('standard program review regressions', () => {
   it('treats a publications branch named after an Object.prototype member as new, so it takes `bind`', async () => {
     const { invoke } = await harness()
     // `constructor` is the one lowercase branch name that is also an Object.prototype member.
-    const configure = { action: 'configureBranch', branch: 'constructor', policy: { label: 'mine' } }
+    const configure = { action: 'configureBranch', branch: 'constructor', label: 'mine' }
     const byWriter = await invoke('chronolog/publications', 'signedReleases', 'reduce', configure, WRITER)
     expect(byWriter).toMatchObject({ lacks: { word: 'bind', at: 'topic:$publications' } })
-    const byAdmin = await invoke('chronolog/publications', 'signedReleases', 'reduce', { action: 'configureBranch', branch: 'constructor', policy: { label: 'ours' } }, ADMIN)
+    const byAdmin = await invoke('chronolog/publications', 'signedReleases', 'reduce', { action: 'configureBranch', branch: 'constructor', label: 'ours' }, ADMIN)
     expect(byAdmin).toMatchObject({ ok: true, value: { ok: true } })
   })
 

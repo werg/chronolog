@@ -62,7 +62,7 @@ describe('tx.account: the account a write was signed in as', () => {
     expect(await last()).toBe('acct:ada')
 
     // A signed-in guest writes as its credential's account; anyone's write as none
-    await owned.grant({ subject: ANYONE, role: 'writer', target: 'topic:who' })
+    await owned.give({ who: ANYONE, may: ['role:writer'], at: 'who' })
     const visitorId = createLogIdentity()
     const visitor = await open(visitorId)
     visitor.writeAsGuest({ accountId: 'acct:grace', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitorId.publicKeyHex, accountId: 'acct:grace', issuedAtMs: Date.now() }) })

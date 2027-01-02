@@ -1,9 +1,9 @@
 import { createInProcessSandbox, seedStandardModules, type ReducerSandbox } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { admitAs } from './authority-asked.js'
 import { createLogIdentity } from './log-session.js'
 import { rightsFold, type FoldingDevice } from './rights-fold.fixture.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** What a program says its commands need besides `write` (docs/POWERS.md §4), read from `describe()` by the host of programs and asked for by the fold. */
 const call = (command: string) => ({ command, arguments: {} })
@@ -41,12 +41,12 @@ describe('what a command needs', () => {
     expect(d.engine.getTopicState('crm')).toEqual({ added: 1, retired: 1 })
   }, 60_000)
 
-  it('is a word that the log knows by the time of the entry', async () => {
+  it('is a word that the log knows by the time of the entry: a binding declares it, or a role or a power names it', async () => {
     const { owner, writer, say, write, device } = await page(needing({ name: 'sell', needs: 'crm.sales' })), d = device()
     const unknown = await d.fold(write(writer, 'crm', 'sell', {}))
     expect(unknown).toMatchObject({ status: 'rejected', reason: expect.stringContaining('COMMAND_NEED_UNKNOWN:crm.sales') as string })
     expect(unknown).not.toHaveProperty('lacks')
-    say(owner, [{ relation: 'capability', name: 'crm.sales', label: 'Sales', defaultRoles: ['owner'] }])
+    say(owner, [{ relation: 'words', at: '/', name: 'seller', may: ['crm.sales'] }])
     expect(await d.fold(write(writer, 'crm', 'sell', {}))).toMatchObject({ reason: 'AUTHORITY_ASK:crm.sales@topic:crm', lacks: { word: 'crm.sales', at: 'topic:crm' } })
     expect(await d.fold(write(owner, 'crm', 'sell', {}))).toMatchObject({ status: 'accepted' })
   }, 60_000)
@@ -100,7 +100,7 @@ describe('what a command needs', () => {
     ['sql', 'sqlDatabase', 'setConfig', {}],
   ])('of chronolog/%s is the word that its config names in place of `bind`', async (name, exportName, command, args) => {
     const { owner, head, say, write, device } = await page(`export { ${exportName} as default } from 'chronolog/${name}'`, { imports: cas => seedStandardModules(cas), config: { policy: { word: 'crm.keep' } } })
-    say(owner, [{ relation: 'capability', name: 'crm.keep', label: 'Keepers', defaultRoles: ['owner'] }])
+    say(owner, [{ relation: 'words', at: '/', name: 'keeper', may: ['crm.keep'] }])
     const d = device(), entry = { command, arguments: args }
     expect(await needsOf(d, command)).toEqual(['crm.keep'])
     // An admin of the topic may bind there, and has not the word
@@ -143,14 +143,14 @@ describe('a key that has not joined', () => {
   const REFUSED = { status: 'rejected', reason: 'AUTHORITY_ASK:bind@topic:crm', lacks: { word: 'bind', at: 'topic:crm' } }
 
   it('has the rights that its first entry brings, on a page that is open to writers', async () => {
-    const { write, device } = await page(BOOK, { grants: [{ subject: ANYONE, role: 'writer', target: 'page' }] }), d = device(), fresh = createLogIdentity()
+    const { write, device } = await page(BOOK, { powers: [{ who: ANYONE, may: ['role:writer'], at: '/' }] }), d = device(), fresh = createLogIdentity()
     expect(await d.fold(write(fresh, 'crm', 'sign', {}))).toMatchObject({ status: 'accepted' })
     expect(d.engine.getTopicState('crm')).toEqual({ rights: [true, false, true], confirmed: false, guest: false })
     expect(await d.fold(write(fresh, 'crm', 'close', {}))).toMatchObject(REFUSED)
   }, 60_000)
 
   it('has what its sign-in gives a guest, at the one topic that is open', async () => {
-    const { write, credential, device } = await page(BOOK, { grants: [{ subject: SIGNED_IN, role: 'writer', target: 'topic:crm' }] }), d = device(), guest = createLogIdentity()
+    const { write, credential, device } = await page(BOOK, { powers: [{ who: SIGNED_IN, may: ['role:writer'], at: 'crm' }] }), d = device(), guest = createLogIdentity()
     const notes = [credential(guest, 'visitor')]
     // Without its sign-in it is nobody
     expect(await d.fold(write(guest, 'crm', 'sign', {}))).toMatchObject({ status: 'rejected', reason: 'AUTHORITY_ASK:write@topic:crm' })

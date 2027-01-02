@@ -1,0 +1,269 @@
+import { describe, expect, it } from 'vitest'
+import { ALL_JOINED, PAGE, type Place, type Power, type RowId } from '@chronolog/authority'
+import { signInviteRedeem } from './authority-credentials.js'
+import type { AuthorityAssertion } from './authority-statements.js'
+import { admitAs, agent, agentOf, expectReplay, given, HOUR, inviteOf, loan, LOG, member, NO_ROW, only, openTo, page, pid, powerId, quorumRule, rekey } from './authority-page.fixture.js'
+import { AuthorityRegisters, groupMemberKey } from './authority-registers.js'
+import { madeSince } from './judge-powers.js'
+import { can } from './authority-rights.js'
+import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
+
+const refused = (code: string) => ({ ok: false, code })
+const end = (id: RowId): AuthorityAssertion => ({ relation: 'end', id })
+const gives = (who: string, may: readonly string[], at: Place = '/', more: Partial<Power> & { readonly instead?: RowId } = {}): AuthorityAssertion => ({ relation: 'power', who, may: [...may].sort(), at, ...more })
+/** A page whose people are let in by its owner, each with one device, and what they were given. */
+function people(given: Readonly<Record<string, readonly [may: readonly string[], at: Place, more?: Partial<Power>]>>) {
+  const p = page(), devices = new Map(Object.keys(given).map(name => [name, createLogIdentity()]))
+  for (const [name, [may, at, more]] of Object.entries(given)) p.ok(p.owner, [...admitAs(devices.get(name)!.publicKeyHex, null, name), ...(may.length > 0 ? [gives(`acct:${name}`, may, at, more)] : [])])
+  const has = (name: string, word: string, target: string = 'topic:notes', regs = p.regs()): boolean => can(p.state(regs), `acct:${name}`, word, target, p.now())
+  /** The last power of somebody. */
+  const last = (name: string): RowId => p.regs().powersOf(`acct:${name}`).at(-1)!.id
+  return { p, by: (name: string): LogPrincipalIdentity => devices.get(name)!, has, last }
+}
+const LETS = ['admit', 'moderate', 'write'] as const, NOBODY = [[], '/'] as const
+
+describe('an invitation and a removal', () => {
+  it('somebody who used an invitation has no word for anything else by it', () => {
+    const { p } = people({ ann: NOBODY }), link = createLogIdentity(), [bob, eve] = [createLogIdentity(), createLogIdentity()]
+    p.ok(p.owner, [member('grp:council', 'acct:owner'), ruleStatement({ ...quorumRule(1, { of: ['grp:council'], may: ['bind'] }), at: 'notes' })])
+    p.ok(p.owner, [{ relation: 'invite', publicKeyHex: link.publicKeyHex, people: 5, until: p.now() + 99 * HOUR, gives: [openTo('@guest', 'writer')] }])
+    const inviteId = inviteOf(p.regs(), link.publicKeyHex)
+    const redeem = (key: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'redeem', inviteId, signatureHex: signInviteRedeem(link.signingSeed, { logId: LOG, inviteId, deviceHex: key.publicKeyHex }) })
+    p.ok(bob, [redeem(bob)])
+    for (const key of [bob, eve]) for (const more of [member('grp:council', pid(key)), gives(pid(key), ['admit'])]) expect(p.submit(key, [redeem(key), more])).toMatchObject({ ok: false })
+    p.ok(eve, [redeem(eve)])
+    expect([can(p.state(), pid(eve), 'write', PAGE, p.now()), can(p.state(), pid(eve), 'admit', PAGE, p.now())]).toEqual([true, false])
+    expectReplay(p)
+  })
+  it('one that waits for an answer gives nothing in the same breath', () => {
+    const { p } = people({ ann: NOBODY }), link = createLogIdentity(), eve = createLogIdentity()
+    p.ok(p.owner, [ruleStatement(approvedFirst('unnamed')), { relation: 'invite', publicKeyHex: link.publicKeyHex, people: 5, until: p.now() + 99 * HOUR, gives: [openTo('@guest', 'writer')] }])
+    const inviteId = inviteOf(p.regs(), link.publicKeyHex)
+    const redeem: AuthorityAssertion = { relation: 'redeem', inviteId, signatureHex: signInviteRedeem(link.signingSeed, { logId: LOG, inviteId, deviceHex: eve.publicKeyHex }) }
+    expect(p.submit(eve, [redeem, gives(pid(eve), ['role:writer'])])).toMatchObject({ ok: false })
+    p.ok(eve, [redeem])
+    expect([p.regs().joinRequests.has(eve.id), can(p.state(), pid(eve), 'write', PAGE, p.now())]).toEqual([true, false])
+  })
+  it('who was removed comes back by whoever lets people in on the page, and by nobody at a place', () => {
+    const { p, by, has } = people({ boss: [['role:admin'], '/'], lead: [LETS, 'games'], dan: NOBODY, eve: NOBODY })
+    const back = gives('acct:dan', ['write'], 'games')
+    p.ok(by('boss'), [{ relation: 'remove_person', at: '/', who: { account: 'dan' } }])
+    expect(p.submit(by('lead'), [back])).toMatchObject({ ok: false })
+    p.ok(by('lead'), [gives('acct:eve', ['write'], 'games')])
+    p.ok(by('boss'), [back])
+    expect(has('dan', 'write', 'topic:games')).toBe(true)
+    expectReplay(p)
+  })
+  it('whoever is taken out of a group and put back in by one entry is in it as before', () => {
+    const { p } = people({ ann: NOBODY }), key = groupMemberKey('grp:board', 'acct:ann'), into = member('grp:board', 'acct:ann') as Extract<AuthorityAssertion, { relation: 'group_member' }>
+    p.ok(p.owner, [into])
+    const had = p.regs().groupMembers.get(key)
+    expect(had).toBeDefined()
+    p.ok(p.owner, [{ ...into, remove: true }, into])
+    expect(p.regs().groupMembers.get(key)).toEqual(had)
+    p.ok(p.owner, [{ ...into, remove: true }, { ...into, until: p.now() + HOUR }])
+    expect(p.regs().groupMembers.get(key)).not.toEqual(had)
+  })
+})
+
+describe('ending a power', () => {
+  it('says nothing of what was lent from it, however much that is, and all of that is over', () => {
+    const { p, by, last, has } = people({ ann: [LETS, 'notes'] }), id = last('ann')
+    for (let i = 0; i < 200; i += 50) p.ok(by('ann'), Array.from({ length: 50 }, (_, n) => gives(`acct:x${i + n}`, ['moderate'], 'notes', { from: id })))
+    const lent = () => [...p.regs().powers.values()].filter(power => power.from === id).length
+    expect([has('x0', 'moderate'), has('x199', 'moderate'), lent()]).toEqual([true, true, 200])
+    p.ok(p.owner, [end(id)])
+    expect([has('x0', 'moderate'), has('x199', 'moderate'), lent()]).toEqual([false, false, 200])
+    // Nothing of it comes back with another power of the same content, and what is lent from `me` does
+    p.ok(p.owner, [gives('acct:ann', LETS, 'notes')])
+    expect([has('ann', 'moderate'), has('x0', 'moderate')]).toEqual([true, false])
+    p.ok(by('ann'), [loan('acct:x0', ['moderate'], 'topic:notes')])
+    p.ok(p.owner, [end(last('ann'))])
+    expect(has('x0', 'moderate')).toBe(false)
+    p.ok(p.owner, [gives('acct:ann', LETS, 'notes')])
+    expect([has('x0', 'moderate'), has('x199', 'moderate')]).toEqual([true, false])
+    expectReplay(p)
+  })
+
+  it('is for whom it names, for whoever it is lent by, for whoever governs there, and for whoever could give it', () => {
+    const start = () => {
+      const all = people({ ann: [LETS, 'notes'], ben: NOBODY, lets: [LETS, 'notes'], gov: [['govern'], 'notes'], else: [LETS, 'games'], eve: NOBODY })
+      all.p.ok(all.by('ann'), [loan('acct:ben', ['moderate'], 'topic:notes')])
+      return all
+    }
+    const does = (name: string, whose: 'ann' | 'ben') => { const all = start(); return all.p.submit(all.by(name), [end(all.last(whose))]).ok }
+    expect(['ann', 'gov', 'lets', 'ben', 'else', 'eve'].map(name => does(name, 'ann'))).toEqual([true, true, true, false, false, false])
+    // (whoever lets in there could give no loan of somebody else's)
+    expect(['ben', 'ann', 'gov', 'lets', 'else', 'eve'].map(name => does(name, 'ben'))).toEqual([true, true, true, false, false, false])
+  })
+
+  it('that names everybody who is in is for none of them', () => {
+    const { p, by } = people({ ann: NOBODY }), all = gives(ALL_JOINED, ['write'], 'notes')
+    p.ok(p.owner, [all])
+    const id = p.regs().powersOf(ALL_JOINED)[0]!.id
+    expect(p.submit(by('ann'), [end(id)])).toMatchObject({ ok: false })
+    p.ok(p.owner, [end(id)])
+    expect(p.submit(p.owner, [end(id)])).toMatchObject(refused('AUTHORITY_ROW_UNKNOWN'))
+    expect(p.submit(p.owner, [end(NO_ROW)])).toMatchObject(refused('AUTHORITY_ROW_UNKNOWN'))
+  })
+
+  it('is for the founder alone where it is the one that they began with, until they give it up', () => {
+    const { p, by } = people({ ann: [['*'], '/'] }), first = powerId(p.regs(), 'acct:owner', 'owner')
+    expect(p.submit(by('ann'), [end(first)])).toMatchObject(refused('AUTHORITY_FOUNDER'))
+    expect(p.submit(by('ann'), [gives('acct:owner', ['read'], '/', { instead: first })])).toMatchObject(refused('AUTHORITY_FOUNDER'))
+    p.ok(p.owner, [gives('acct:owner', ['*'], '/', { instead: first })])
+    p.ok(by('ann'), [end(powerId(p.regs(), 'acct:owner', 'owner'))])
+    expect(given(p.regs(), 'acct:owner')).toEqual([])
+    expectReplay(p)
+  })
+})
+
+describe('what was made by a power or a key since a time', () => {
+  const stolen = () => {
+    const all = people({ boss: [['role:admin'], '/'], mal: NOBODY, old: NOBODY, late: NOBODY, gov: [['*'], 'games'] }), { p, by } = all
+    p.ok(by('boss'), [gives('acct:old', ['write'])])
+    const since = p.now() + 1, link = createLogIdentity(), dan = createLogIdentity()
+    p.ok(by('boss'), [gives('acct:mal', ['role:admin']), gives('acct:mal', ['write'], 'games'), { relation: 'invite', publicKeyHex: link.publicKeyHex, people: 5, until: p.now() + 99 * HOUR, gives: [openTo('@guest', 'writer')] }])
+    p.ok(by('mal'), [gives('acct:late', ['write'])])
+    const inviteId = inviteOf(p.regs(), link.publicKeyHex)
+    expect(p.join(dan, 'dan', [{ relation: 'redeem', inviteId, signatureHex: signInviteRedeem(link.signingSeed, { logId: LOG, inviteId, deviceHex: dan.publicKeyHex }) }])).toMatchObject({ ok: true })
+    const writes = (target = PAGE as string) => ['old', 'mal', 'late', 'dan'].filter(name => all.has(name, 'write', target))
+    return { ...all, since, inviteId, writes }
+  }
+  it('goes with what these made, also through an invitation, and nothing from before', () => {
+    const { p, by, since, writes, inviteId } = stolen()
+    expect(writes()).toEqual(['old', 'mal', 'late', 'dan'])
+    p.ok(p.owner, [{ relation: 'end', madeBy: by('boss').id, since }])
+    expect([writes(), p.regs().invites.has(inviteId), given(p.regs(), 'acct:boss')]).toEqual([['old'], false, ['role:admin']])
+    expectReplay(p)
+  })
+  it('goes by the id of a power too', () => {
+    const { p, writes, since } = stolen()
+    p.ok(p.owner, [{ relation: 'end', madeBy: powerId(p.regs(), 'acct:mal', 'admin'), since }])
+    expect(writes()).toEqual(['old', 'mal', 'dan'])
+  })
+  it('is read from the rows once, however many hands it went through and however often it is asked', () => {
+    const { p, by, since } = stolen(), regs = p.regs().clone(), { powers } = regs, expected = madeSince(p.regs(), { madeBy: by('boss').id, since })
+    let read = 0
+    Object.defineProperty(regs, 'powers', { get: () => { read += 1; return powers } })
+    expect([expected.powers.size, expected.invites.size]).toEqual([4, 1])
+    for (let i = 0; i < 3; i++) expect(madeSince(regs, { madeBy: by('boss').id, since })).toEqual(expected)
+    expect(read).toBe(1)
+  })
+  it('goes only where its author governs', () => {
+    const { p, by, since, writes } = stolen()
+    p.ok(by('gov'), [{ relation: 'end', madeBy: by('boss').id, since }])
+    expect([writes(), given(p.regs(), 'acct:mal', 'games')]).toEqual([['old', 'mal', 'late', 'dan'], []])
+    expect(p.submit(by('gov'), [{ relation: 'end', madeBy: by('boss').id, since }])).toMatchObject(refused('AUTHORITY_ROW_UNKNOWN'))
+    expect(p.submit(by('old'), [{ relation: 'end', madeBy: by('boss').id, since }])).toMatchObject({ ok: false })
+  })
+})
+
+describe('a power in the place of another', () => {
+  it('has the loans of all that stood there before it, and they end with it', () => {
+    const { p, by, has, last } = people({ ann: [LETS, 'notes'], ben: NOBODY, cem: NOBODY }), a = last('ann')
+    const moved = (id: RowId, until: number): RowId => { p.ok(p.owner, [{ relation: 'power', who: 'acct:ann', may: [...LETS], at: 'notes', until, instead: id }]); return last('ann') }
+    const counts = () => [p.regs(), AuthorityRegisters.fromRecord(p.regs().toRecord())].map(regs => has('ben', 'moderate', 'topic:notes', regs))
+    p.ok(by('ann'), [gives('acct:ben', ['moderate'], 'notes', { from: a })])
+    const b = moved(a, p.now() + 90 * HOUR)
+    expect([counts(), p.regs().powers.has(a)]).toEqual([[true, true], false])
+    const c = moved(b, p.now() + 80 * HOUR)
+    expect([counts(), p.regs().powers.get(c)!.instead]).toEqual([[true, true], a])
+    // The loans go by the first of them, or by the one that stands there now. One between them is no power any more
+    expect(p.submit(by('ann'), [gives('acct:cem', ['moderate'], 'notes', { from: b })])).toMatchObject(refused('AUTHORITY_ROW_UNKNOWN'))
+    p.ok(by('ann'), [gives('acct:cem', ['moderate'], 'notes', { from: c })])
+    expect([has('cem', 'moderate'), p.regs().powersOf('acct:cem')[0]!.from]).toEqual([true, a])
+    p.ok(p.owner, [end(c)])
+    expect([counts(), has('cem', 'moderate')]).toEqual([[false, false], false])
+    expect(p.submit(p.owner, [{ relation: 'power', who: 'acct:ann', may: [...LETS], at: 'notes', instead: c }])).toMatchObject(refused('AUTHORITY_ROW_UNKNOWN'))
+    expectReplay(p)
+  })
+
+  it('is never lent from what hangs on that one: nobody would have anything by it', () => {
+    const { p, by, has, last } = people({ ann: [LETS, 'notes'], ben: NOBODY, cem: NOBODY }), a = last('ann')
+    p.ok(by('ann'), [gives('acct:ben', LETS, 'notes', { from: a })])
+    const lent = last('ben')
+    p.ok(by('ben'), [gives('acct:cem', LETS, 'notes', { from: lent })])
+    for (const [name, from] of [['ben', lent], ['cem', last('cem')], ['ben', 'me']] as const) {
+      expect(p.submit(by(name), [{ relation: 'power', who: 'acct:ann', may: [...LETS], at: 'notes', from, instead: a }])).toMatchObject(refused('AUTHORITY_LOOP'))
+    }
+    expect(['ann', 'ben', 'cem'].map(name => has(name, 'moderate'))).toEqual([true, true, true])
+    // Two who lend each other have it for as long as one of them was given it
+    p.ok(by('ben'), [loan('acct:ann', LETS, 'topic:notes')])
+    p.ok(p.owner, [end(a)])
+    expect(['ann', 'ben', 'cem'].map(name => has(name, 'moderate'))).toEqual([false, false, false])
+  })
+
+  it('is found to hang on that one through a group in a group, too', () => {
+    const { p, by, has, last } = people({ ann: NOBODY, ben: [LETS, 'notes'] }), a = last('ben')
+    p.ok(p.owner, [member('grp:inner', 'acct:ann'), member('grp:outer', 'grp:inner')])
+    p.ok(by('ben'), [gives('grp:outer', LETS, 'notes', { from: a })])
+    expect(has('ann', 'moderate')).toBe(true)
+    expect(p.submit(by('ann'), [{ relation: 'power', who: 'acct:ben', may: [...LETS], at: 'notes', from: 'me', instead: a }])).toMatchObject(refused('AUTHORITY_LOOP'))
+    expect([has('ann', 'moderate'), has('ben', 'moderate')]).toEqual([true, true])
+  })
+})
+
+describe('whoever gives', () => {
+  it('goes by the powers that they name, and by no others', () => {
+    const { p, by, has } = people({ ann: [LETS, 'games'], ben: NOBODY })
+    p.ok(p.owner, [gives('acct:ann', ['admit', 'write'])])
+    const [games, whole] = p.regs().powersOf('acct:ann').map(power => power.id).sort((a, b) => (p.regs().powers.get(a)!.at === 'games' ? -1 : p.regs().powers.get(b)!.at === 'games' ? 1 : 0)) as [RowId, RowId]
+    const give = only(gives('acct:ben', ['moderate'], 'games'))
+    expect(p.submit(by('ann'), give, undefined, undefined, [whole])).toMatchObject({ ok: false })
+    expect(p.submit(by('ann'), give, undefined, undefined, [games])).toMatchObject({ ok: true })
+    expect([has('ben', 'moderate', 'topic:games'), p.regs().powersOf('acct:ben')[0]!.made.by]).toEqual([true, [games]])
+  })
+
+  it('has it by no loan, and by no power that isn\'t passed on', () => {
+    const { p, by } = people({ ann: [LETS, '/', { lends: 0 }], ben: NOBODY, cem: NOBODY }), [key, link] = [createLogIdentity(), createLogIdentity()]
+    const ways = (): AuthorityAssertion[] => [
+      gives('acct:cem', ['write']), gives('acct:cem', ['write'], '/', { from: 'me' }),
+      { relation: 'invite', publicKeyHex: link.publicKeyHex, people: 1, until: p.now() + HOUR, gives: [{ who: '@guest', may: ['write'], at: '/' }] },
+    ]
+    for (const says of ways()) expect(p.submit(by('ann'), [says])).toMatchObject(refused('AUTHORITY_LENT'))
+    // A loan gives to nobody. It goes on as far as it says
+    p.ok(p.owner, [gives('acct:ben', ['admit', 'write'], '/', { from: 'me', lends: 1 })])
+    const [gift, goesOn, invites] = ways() as [AuthorityAssertion, AuthorityAssertion, AuthorityAssertion]
+    for (const says of [gift, invites]) expect(p.submit(by('ben'), [says])).toMatchObject(refused('AUTHORITY_LENT'))
+    p.ok(by('ben'), [goesOn])
+    expect(p.submit(by('cem'), [gives('acct:dan', ['write'], '/', { from: 'me' })])).toMatchObject({ ok: false })
+    // Nor does it make a device where it goes no further
+    const id = agentOf(key)
+    p.ok(p.owner, [agent(id, 'owner'), rekey(id, 'owner', key), loan(`acct:${id}`, ['device', 'write'], PAGE, { lends: 0 })])
+    expect(p.submit(key, only({ relation: 'admit', key: link.id, at: '/', as: { device: true } }))).toMatchObject(refused('AUTHORITY_LENT'))
+  })
+
+  it('leaves in it the laws of what they have it by', () => {
+    const law = 'c'.repeat(64), other = 'e'.repeat(64), { p, by, has } = people({ ann: [LETS, 'notes', { laws: [law] }], ben: NOBODY, cem: NOBODY })
+    expect(p.submit(by('ann'), [gives('acct:ben', ['moderate'], 'notes')])).toMatchObject(refused('AUTHORITY_LAWS_DROPPED'))
+    expect(p.submit(by('ann'), [gives('acct:ben', ['moderate'], 'notes', { laws: [other] })])).toMatchObject(refused('AUTHORITY_LAWS_DROPPED'))
+    p.ok(by('ann'), [gives('acct:ben', ['moderate'], 'notes', { laws: [law, other] })])
+    // Of two powers the one without laws is enough, and a loan has them by itself
+    p.ok(by('ann'), [loan('acct:cem', ['moderate'], 'topic:notes')])
+    p.ok(p.owner, [gives('acct:ann', LETS, 'notes')])
+    p.ok(by('ann'), [gives('acct:cem', ['moderate'], 'notes')])
+    expect([has('ben', 'moderate'), has('cem', 'moderate')]).toEqual([true, true])
+    expectReplay(p)
+  })
+})
+
+describe('a role that changes', () => {
+  it('is judged for all who have it, as if each were given that anew', () => {
+    const { p, by, has } = people({ gov: [['admit', 'decide', 'govern', 'introduce', 'moderate', 'read', 'write'], 'games'], eve: NOBODY, ben: NOBODY })
+    const says = (may: readonly string[], at: Place = 'games', name = 'helper'): AuthorityAssertion => ({ relation: 'words', at, name, may: [...may].sort() })
+    p.ok(by('gov'), [says(['read'])])
+    // Nobody has it yet, so it may stand for anything that whoever governs there says
+    p.ok(by('gov'), [gives('acct:eve', ['role:helper'], 'games')])
+    expect(p.submit(by('gov'), [says(['bind', 'read'])])).toMatchObject({ ok: false })
+    p.ok(by('gov'), [says(['moderate', 'read'])])
+    expect([has('eve', 'moderate', 'topic:games'), has('eve', 'moderate', PAGE)]).toEqual([true, false])
+    // A role of the page that is given at the place goes along too, and a loan keeps its words
+    p.ok(by('gov'), [gives('acct:ben', ['role:writer'], 'games')])
+    p.ok(p.owner, [says(['moderate', 'read', 'write'], '/', 'writer')])
+    expect(has('ben', 'moderate', 'topic:games')).toBe(true)
+    expect(p.submit(by('gov'), [says(['read'], '/', 'writer')])).toMatchObject({ ok: false })
+    expectReplay(p)
+  })
+})

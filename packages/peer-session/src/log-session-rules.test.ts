@@ -10,7 +10,7 @@ const DAY = 86_400_000
 const p = page()
 /** A log with these rules, each written by an entry of its own, whoever might have. */
 function registers(...rules: readonly Rule[]) {
-  const rows = rules.map((rule, i): RuleRow => ({ ...rule, id: rowIdOf((i + 1).toString(16).padStart(64, '0'), 0), by: null, author: 'acct:ann', madeMs: i }))
+  const rows = rules.map((rule, i): RuleRow => ({ ...rule, id: rowIdOf((i + 1).toString(16).padStart(64, '0'), 0), made: { key: p.owner.id, atMs: i, by: [] } }))
   const regs = p.regs().clone()
   for (const row of rows) regs.setRule(row)
   return { regs, state: p.state(regs), ids: rows.map(({ id }) => id) }

@@ -1,5 +1,5 @@
 import { MemoryBytesStore } from '@chronolog/records'
-import { ANYONE, SIGNED_IN, accountSubject } from '@chronolog/authority'
+import { ANYONE, accountSubject, UNNAMED } from '@chronolog/authority'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { approvedFirst, ruleStatement } from './log-session-rules.js'
@@ -44,14 +44,14 @@ function countedHost(host: LogService) {
   return { proxy, calls }
 }
 
-type Grants = Parameters<typeof createLog>[1]['grants']
+type Gives = Parameters<typeof createLog>[1]['powers']
 
 /** A page its owner made and then closed: the host is the only other party. */
-async function ownerGone(grants: Grants, prepare?: (owner: LogApplicationSession) => Promise<unknown>) {
+async function ownerGone(gives: Gives, prepare?: (owner: LogApplicationSession) => Promise<unknown>) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
-    trustedIssuers: [host.identity.publicKeyHex], ...(grants !== undefined ? { grants } : {}) })
+    trustedIssuers: [host.identity.publicKeyHex], ...(gives !== undefined ? { powers: gives } : {}) })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await app.sync()
   const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
@@ -63,12 +63,12 @@ async function ownerGone(grants: Grants, prepare?: (owner: LogApplicationSession
 }
 
 /** The same with its notes under a group's key, and one written in it. */
-async function sealedPage(grants: Grants, invites = false) {
+async function sealedPage(gives: Gives, invites = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity(), key = generateEpochKey(), group = 'b2'.repeat(32)
   const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
     settings: { '/': { readers: { group } } },
-    trustedIssuers: [host.identity.publicKeyHex], ...(grants !== undefined ? { grants } : {}),
+    trustedIssuers: [host.identity.publicKeyHex], ...(gives !== undefined ? { powers: gives } : {}),
     initialGroups: [groupEpoch(group, key)] })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   app.session.setGroupKey(group, key)
@@ -77,7 +77,7 @@ async function sealedPage(grants: Grants, invites = false) {
   expect((await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
   expect((await (await app.write('notes', 'add', { text: 'before you came' })).materialized()).outcome).toBe('accepted')
   await app.sync()
-  const invite = invites ? (await app.createInvite({ role: 'owner' })).token : undefined
+  const invite = invites ? (await app.createInvite({ gives: [{ may: ['role:owner'], at: '/' }] })).token : undefined
   await app.close()
   return { host, genesis, key, group, invite }
 }
@@ -134,7 +134,7 @@ async function joinAlone(page: Awaited<ReturnType<typeof ownerGone>>, how: (iden
 
 describe('a device joins and writes with no other device online', () => {
   it('an open page: the join resolves and the first write is accepted, in a few host requests', async () => {
-    const page = await ownerGone([{ subject: ANYONE, role: 'writer', target: 'page' }])
+    const page = await ownerGone([{ who: ANYONE, may: ['role:writer'], at: '/' }])
     const { calls, heldOnHost } = await joinAlone(page, () => ({ open: true }))
     expect(heldOnHost).toBe(1)
     expect(calls.filter(c => c === 'selfAdmit')).toHaveLength(1)
@@ -142,7 +142,7 @@ describe('a device joins and writes with no other device online', () => {
   }, 60_000)
 
   it('the host\'s sign-in attestation: the join resolves and the first write is accepted, in a few host requests', async () => {
-    const page = await ownerGone([{ subject: SIGNED_IN, role: 'writer', target: 'page' }])
+    const page = await ownerGone([{ who: UNNAMED, may: ['role:writer'], at: '/' }])
     const { calls, heldOnHost } = await joinAlone(page, identity => ({
       accountId: 'acct:solo', attestation: page.host.issueJoinAttestation(page.genesis.logId, { deviceHex: identity.publicKeyHex, accountId: 'acct:solo', issuedAtMs: Date.now() }),
     }))
@@ -151,7 +151,7 @@ describe('a device joins and writes with no other device online', () => {
   }, 60_000)
 
   it('an invitation made before its maker closed: the join resolves and the first write is accepted, in a few host requests', async () => {
-    const page = await ownerGone(undefined, owner => owner.createInvite({ role: 'writer', maxUses: 1 }))
+    const page = await ownerGone(undefined, owner => owner.createInvite({ gives: [{ may: ['role:writer'], at: '/' }], people: 1 }))
     const invite = page.prepared as { readonly token: string }
     const { calls, heldOnHost } = await joinAlone(page, () => ({ inviteToken: invite.token }))
     expect(heldOnHost).toBe(1)
@@ -160,7 +160,7 @@ describe('a device joins and writes with no other device online', () => {
 
   it('an invitation accepted by an account: its next device comes in by signing in, with the invitation\'s role, though everybody signed in may write', async () => {
     for (const role of ['reader', 'writer', 'admin'] as const) {
-      const page = await ownerGone([{ subject: SIGNED_IN, role: 'writer', target: 'page' }], owner => owner.createInvite({ role, maxUses: 1 }))
+      const page = await ownerGone([{ who: UNNAMED, may: ['role:writer'], at: '/' }], owner => owner.createInvite({ gives: [{ may: [`role:${role}`], at: '/' }], people: 1 }))
       const { token, inviteId } = page.prepared as { readonly token: string; readonly inviteId: string }
       const attested = (deviceHex: string, forInvite?: string) => ({
         accountId: 'acct:ann',
@@ -191,7 +191,7 @@ describe('a device joins and writes with no other device online', () => {
       const owner = createLogIdentity(), key = generateEpochKey(), group = 'b2'.repeat(32)
       const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
         settings: { '/': { readers: { group } } },
-        trustedIssuers: [host.identity.publicKeyHex], grants: [{ subject: SIGNED_IN, role: 'writer', target: 'page' }],
+        trustedIssuers: [host.identity.publicKeyHex], powers: [{ who: UNNAMED, may: ['role:writer'], at: '/' }],
         initialGroups: [groupEpoch(group, key)] })
       const open = (identity: ReturnType<typeof createLogIdentity>, at: LogService) => LogApplicationSession.open({ genesis, identity, host: at, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       const app = await open(owner, host)
@@ -201,7 +201,7 @@ describe('a device joins and writes with no other device online', () => {
       expect((await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
       expect((await (await app.write('notes', 'add', { text: 'before you came' })).materialized()).outcome).toBe('accepted')
       if (approval) await app.session.submitAuthority([ruleStatement(approvedFirst('unnamed'))])
-      const { token, inviteId } = await app.createInvite({ role, maxUses: 1 })
+      const { token, inviteId } = await app.createInvite({ gives: [{ may: [`role:${role}`], at: '/' }], people: 1 })
       await app.sync()
 
       // The service seals the keys to whoever is let in at once, as Tendriller's does
@@ -230,7 +230,7 @@ describe('a device joins and writes with no other device online', () => {
       if (approval) {
         expect(first.device.can('read')).toBe(false)
         await app.sync()
-        await app.approveJoin(first.identity.publicKeyHex)
+        await app.answerJoin(first.identity.publicKeyHex, true)
         await app.sync()
       } else expect(has(first.device), role).toEqual(all)
       await first.device.close()
@@ -246,7 +246,7 @@ describe('a device joins and writes with no other device online', () => {
     // A host that keeps a key courier (Tendriller's central access) answers the join with the page
     // keys sealed to the new device; the device opens them before it pulls on, so nothing it reads
     // stops for a key and it fetches none
-    const { host, genesis, key, group } = await sealedPage([{ subject: SIGNED_IN, role: 'writer', target: 'page' }])
+    const { host, genesis, key, group } = await sealedPage([{ who: UNNAMED, may: ['role:writer'], at: '/' }])
     const identity = createLogIdentity()
     const { proxy, calls } = countedHost(host)
     let midJoin: string[] = []
@@ -288,7 +288,7 @@ describe('a device joins and writes with no other device online', () => {
   it('waits for no request it does not need: what opens beside the join adds none to it', async context => {
     // The owner's own new device on a private page. Each answer takes a while, so whatever starts
     // meanwhile (the signal stream opens once the device is a member, and catches up) shows
-    const page = await sealedPage([{ subject: accountSubject('acct:solo'), role: 'owner', target: 'page' }])
+    const page = await sealedPage([{ who: accountSubject('acct:solo'), may: ['role:owner'], at: '/' }])
     const { calls, open, how } = ownersDevice(page, { delayMs: 30 })
     const device = await open({ syncIntervalMs: 3_000 })
     context.onTestFinished(() => device.close())
@@ -307,7 +307,7 @@ describe('a device joins and writes with no other device online', () => {
     ['its tab is closed right after the join', true],
     ['the requests for it fail', false],
   ])('what an owner\'s new device owes others gets done though %s, and a write made at once lands', async (_, closes) => {
-    const page = await sealedPage([{ subject: SIGNED_IN, role: 'writer', target: 'page' }], true)
+    const page = await sealedPage([{ who: UNNAMED, may: ['role:writer'], at: '/' }], true)
     // Somebody who came in with nobody there to give them the key
     const waiting = await LogApplicationSession.open({ genesis: page.genesis, identity: createLogIdentity(), host: page.host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await waiting.join({ accountId: 'acct:ben', attestation: page.host.issueJoinAttestation(page.genesis.logId, { deviceHex: waiting.identity.publicKeyHex, accountId: 'acct:ben', issuedAtMs: Date.now() }) })
@@ -353,7 +353,7 @@ describe('a device joins and writes with no other device online', () => {
     const host = new LogService({ identity: hostIdentity, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(hostIdentity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner,
-      grants: [{ subject: ANYONE, role: 'writer', target: 'page' }] })
+      powers: [{ who: ANYONE, may: ['role:writer'], at: '/' }] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 20 } })
     context.onTestFinished(() => app.close())
     await app.sync()

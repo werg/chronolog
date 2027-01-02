@@ -285,7 +285,7 @@ describe('restoring a log onto its service', () => {
 
   it('a signing device that lost its store signs no more: what else it signed nobody can say', async () => {
     const service = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
-    const g = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } })
+    const g = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { holders: ['govern'] }, quietMs: 1_000, intervalMs: 0 } })
     const device = await deviceSession(service, g, owner, new MemoryBytesStore())
     await device.bootFromHost()
     clock.ms += 10
@@ -313,7 +313,7 @@ describe('restoring a log onto its service', () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now })
     const host = swappable(first)
     // The owner's device anchors the log with a short window (docs/FINALITY.md)
-    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } })
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { holders: ['govern'] }, quietMs: 1_000, intervalMs: 0 } })
     const open = (identity: LogPrincipalIdentity) => LogApplicationSession.open({
       genesis: g, identity, host: host.api, store: new MemoryBytesStore(), now, syncIntervalMs: 0,
     })

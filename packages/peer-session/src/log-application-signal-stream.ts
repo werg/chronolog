@@ -107,7 +107,7 @@ export class LogSignalStream {
   /** Ends the wait before the next stream, while the loop waits: the tab was shown. */
   #signalRetryNow: (() => void) | null = null
 
-  /** A grant can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
+  /** A power can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
   async #waitForSignalRetry(delayMs: number, deniedAt?: number): Promise<void> {
     if (this.#parts.life.closed || !this.wanted_()) return
     const stop = new AbortController()

@@ -1,5 +1,5 @@
 import { give, written, sealed } from './entries.fixture.js'
-import { SIGNED_IN } from '@chronolog/authority'
+import { SIGNED_IN, type Power } from '@chronolog/authority'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { guestContentStanding, credentialNote } from './authority-credentials.js'
@@ -23,12 +23,12 @@ const OWNER = 'acct:owner'
 interface Book { readonly n: number; readonly last?: string }
 
 /** A page of the owner's account that holds every join for approval, its program bound, and a reader of it on another device. */
-async function page(options: { readonly private?: boolean; readonly grants?: { subject: string; role: string; target: string }[] } = {}) {
+async function page(options: { readonly private?: boolean; readonly powers?: readonly Power[] } = {}) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const [owner, reader] = [createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }),
-    creator: owner, creatorAccountId: OWNER, grants: options.grants ?? [], trustedIssuers: [host.identity.publicKeyHex],
+    creator: owner, creatorAccountId: OWNER, powers: options.powers ?? [], trustedIssuers: [host.identity.publicKeyHex],
     settings: { '/': { ...(options.private === true ? { readers: { group: GROUP } } : {}) } },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -43,7 +43,7 @@ async function page(options: { readonly private?: boolean; readonly grants?: { s
   }
   const a = await open(owner)
   await a.approveNewcomers('every')
-  await a.admitMember({ principalHex: reader.id, role: 'reader', wrapKeyHex: Buffer.from(reader.wrapPublicKey).toString('hex') })
+  await a.admit({ key: reader.id, gives: [{ may: ['role:reader'] }], wrapKeyHex: Buffer.from(reader.wrapPublicKey).toString('hex') })
   await a.write('book', 'sign', 0)
   await a.sync()
   const b = await open(reader)
@@ -71,7 +71,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     await c.join({ accountId: OWNER, attestation: p.attest(phone) })
     expect(c.can('write')).toBe(false)
     await p.a.sync()
-    await p.a.approveJoin(phone.publicKeyHex)
+    await p.a.answerJoin(phone.publicKeyHex, true)
     await c.sync()
     await c.write('book', 'sign', 2)
     await c.sync()
@@ -108,7 +108,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const regs = p.a.session.authority!.latest().registers
     expect(guestContentStanding(authorityGenesisOf(p.genesis), regs, waiting.id, { accountId: OWNER, ...p.attest(waiting) }, Date.now())).toBeUndefined()
     // Let in, it is sealed the group's key like any member
-    await p.a.approveJoin(waiting.publicKeyHex)
+    await p.a.answerJoin(waiting.publicKeyHex, true)
     await c.sync()
     expect(c.session.getGroupKey(GROUP)).not.toBeNull()
     await c.close()
@@ -117,7 +117,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
 
   it('writes as a guest where a topic is open to every sign-in, and a role on the page waits for approval', async () => {
     const p = await page()
-    await p.a.grant({ subject: SIGNED_IN, role: 'writer', target: 'page' })
+    await p.a.give({ who: SIGNED_IN, may: ['role:writer'], at: '/' })
     const fresh = createLogIdentity()
     await p.b.sync()
     for (const app of [p.a, p.b]) {
@@ -125,7 +125,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
       expect((await p.book(app)).last).toBe('member')
       expect((await p.book(app)).n).toBe(1)
     }
-    await p.a.grant({ subject: SIGNED_IN, role: 'writer', target: 'topic:book' })
+    await p.a.give({ who: SIGNED_IN, may: ['role:writer'], at: 'book' })
     await p.b.sync()
     const open = p.write(fresh)
     for (const app of [p.a, p.b]) {

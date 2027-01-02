@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { compareBytes, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
 import { generateMlKemKeyPair } from '@chronolog/crypto'
 import { createInProcessSandbox } from '@chronolog/materializer'
-import { admitAs, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
+import { batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { decode, encode, hex } from '../../he/src/codec.js'
@@ -15,6 +15,7 @@ import { boxId, contributionContext, DAY_MS, domainId, epochId, jobRef, keyId, l
 import { Contribution, type Entry, HeConfig, type HeEpoch, Job, KeyRequest, LabelRequest, LkemCt, readEntry, SealedPayload, writeEntry } from '../../he/src/records.js'
 import { finalState, HeState, StateMovedError } from '../../he/src/state.js'
 import { give } from '../../peer-session/src/entries.fixture.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 const START = 20_000n, NOON = Number(START) * DAY_MS + DAY_MS / 2, WINDOW = DAY_MS / 4
 const SOME = new Uint8Array(32).fill(7), program = new Uint8Array(32).fill(9)
@@ -71,7 +72,7 @@ class Log {
     const begins = Number(START - 2n) * DAY_MS, clock = { now: begins - 60_000 }, cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), owner = createLogIdentity()
     const people = Array.from({ length: 4 }, () => createLogIdentity()).sort((a, b) => compareBytes(hexToBytes(a.id), hexToBytes(b.id)))
     const { genesis, entries } = buildLogGenesis({
-      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.now, finality: { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 }, settings: { '/': { limits: { fuel: 10_000_000 } } },
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.now, finality: { signers: { holders: ['govern'] }, quietMs: 100, intervalMs: 0 }, settings: { '/': { limits: { fuel: 10_000_000 } } },
       initialAuthority: people.flatMap((person, i) => admitAs(person.publicKeyHex, 'writer', `seat-${i}`)),
     })
     const sessions = await Promise.all([owner, ...people].map(identity => LogSession.open({ logId: genesis.logId, genesis, identity, modules: { cas, sandbox }, now: () => clock.now, store: new MemoryBytesStore() })))

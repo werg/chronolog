@@ -7,10 +7,10 @@ import { bytesToHex, perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import { LOG_BATCH_BYTES, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, createPseudonym, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity, metadataHiddenAt, rotateGroupEpoch } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
-import { PAGE } from '@chronolog/authority'
 import { deviceSubjectOf } from './authority-values.js'
 import { signHostRequest } from './authority-fold.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
+import { ending } from './authority-page.fixture.js'
 
 const notes: DomainProgram = {
   hash: '6e'.repeat(32),
@@ -213,14 +213,14 @@ describe('log session robustness', () => {
     const store = new MemoryBytesStore()
     const writer = session(member, store)
     await writer.bootFromHost()
-    // Demoted to reader while it writes offline. Grants add up, so the writer grant is revoked:
+    // Demoted to reader while it writes offline. Powers add up, so the writer's ends:
     // admitting the member again as a reader would leave it a writer
     const admin = session(owner)
     await admin.bootFromHost()
     const subject = deviceSubjectOf(member.publicKeyHex)
     expect((await admin.submitAuthority([
-      { relation: 'revoke_grant', subject, role: 'writer', target: PAGE },
-      { relation: 'grant', subject, role: 'reader', target: PAGE },
+      ...ending(admin.authority!.latest().registers, subject, 'writer'),
+      { relation: 'power', who: subject, may: ['role:reader'], at: '/' },
     ])).ok).toBe(true)
     const { factId } = await writer.authorCommand({ topic: 'notes', command: 'add', input: { text: 'ghost' } })
     expect(texts(writer)).toEqual(['ghost'])

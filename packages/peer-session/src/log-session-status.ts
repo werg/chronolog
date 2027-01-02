@@ -172,7 +172,7 @@ export class SessionStatus {
     const view = this.#parts.authority.view_
     const at = (decided?.finalThroughMs ?? Number.NEGATIVE_INFINITY) + 1
     // Undecided yet, or decided behind where the authority starts here: who signs now
-    const segments = policy === null ? [] : view?.signerSegments(policy, Number.POSITIVE_INFINITY, endsIn(this.#parts.decisions.finalityBindings_(domain))) ?? staticSignerSegments(policy)
+    const segments = policy === null ? [] : view?.signerSegments(domain, policy, Number.POSITIVE_INFINITY, endsIn(this.#parts.decisions.finalityBindings_(domain))) ?? staticSignerSegments(policy)
     let signers: readonly PrincipalId[] = []
     for (const s of segments) if (s.from <= at) signers = s.signers
     const start = this.#parts.lanes.start_(domain)

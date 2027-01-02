@@ -3,14 +3,14 @@
  * goes by as a source, and the topic where a release line stands. Whoever governs there could decide for it by another program, so a change of that ground takes
  * who governs the place that relies on it, too. All of it is read from the registers, and none is there for it.
  */
-import { agreesOf, governsItself, wayTo, type Place, type RowId } from '@chronolog/authority'
+import { agreesOf, governsItself, placeOfNamed, roleOf, wayTo, type Place, type Power, type RowId } from '@chronolog/authority'
 import { holdsAt, placeKey } from '@chronolog/authority/rights'
 import { bytesToHex } from '@chronolog/canonical'
-import { inPlaces, ownOf, rulesAt, targetOf } from './authority-acts.js'
+import { inPlaces, ownOf, rulesAt } from './authority-acts.js'
 import { authorityStateOf, rulesAsked, type AuthorityState } from './authority-rights.js'
 import { partyOf, wordOf } from './authority-rows.js'
 import { votersOf } from './authority-voters.js'
-import { domainSourceKey, type AuthorityRegisters } from './authority-registers.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 import type { AuthorityGenesis } from './authority-statements.js'
 import { equal } from './domain-records.js'
 import { keysChanged, layersNow, sameLayers } from './layered-map.js'
@@ -19,7 +19,7 @@ import { decisionTopic, votesTopics } from './votes-binding.js'
 /** `by` rests on what runs at `topic`, and on what is set there. */
 export interface Relied { readonly by: Place; readonly topic: string; readonly why: 'votes' | 'source' | 'release' }
 
-const SOURCES = ['rules', 'bindings', 'sources', 'domainSources'] as const
+const SOURCES = ['rules', 'bindings', 'sources'] as const
 /** From one entry to the next this hardly ever changes, and a log of many places has many rules. */
 let last: { readonly logId: string | undefined; readonly of: readonly unknown[]; readonly relied: readonly Relied[] } | undefined
 
@@ -29,9 +29,9 @@ export function relied(regs: AuthorityRegisters, logId?: string): readonly Relie
   const out = new Map<string, Relied>(), add = (by: Place, topic: string, why: Relied['why']) => { out.set(JSON.stringify([by, topic, why]), { by, topic, why }) }
   for (const rule of regs.rules.values()) for (const { votes } of agreesOf(rule)) if (votes !== undefined) add(rule.at, votes, 'votes')
   if (logId !== undefined) {
-    for (const { record } of regs.sources.values()) for (const topic of topicsOf((record as { readonly rule: unknown }).rule, logId)) add('/', topic, 'source')
-    for (const { topics, domain, follows } of regs.bindings.values()) {
-      const source = follows === undefined ? undefined : regs.domainSources.get(domainSourceKey(domain, follows.source)) ?? (regs.sources.get(follows.source)?.record as { readonly rule: unknown } | undefined)?.rule
+    for (const [name, { record }] of regs.sources) for (const topic of topicsOf((record as { readonly rule: unknown }).rule, logId)) add(placeOfNamed(name).at, topic, 'source')
+    for (const { topics, follows } of regs.bindings.values()) {
+      const source = follows === undefined ? undefined : (regs.sources.get(follows.source)?.record as { readonly rule: unknown } | undefined)?.rule
       if (source === undefined || domainIn(source, logId) === null || follows!.path[0] !== 'topic' || typeof follows!.path[1] !== 'string') continue
       for (const topic of topics) add(topic, follows!.path[1], 'release')
     }
@@ -73,20 +73,27 @@ function touched(was: AuthorityRegisters, is: AuthorityRegisters): ReadonlySet<s
 
 /** How deep on this way somebody, or whoever is in a set, was given `write` that they have now; -1: nowhere. */
 function writesAt({ rights }: AuthorityState, who: string, way: readonly Place[], atMs: number): number {
-  const there = new Set(rights.given(partyOf(who), wordOf('write')).filter(({ until }) => holdsAt(until, atMs)).map(({ place }) => place))
+  const there = new Set(rights.given(partyOf(who), wordOf('write')).filter(({ until }) => holdsAt(until, atMs)).map(({ first }) => first))
   return way.findLastIndex(place => there.has(placeKey(place)))
 }
-/** Whether an entry took from anybody what lets them write at one of these places. What ends by the clock is nobody's doing. */
+/** Whether a power gives `write`, by itself or by a role that it names. */
+const givesWriting = ({ words }: AuthorityRegisters, { may, except }: Pick<Power, 'may' | 'except'>): boolean => may.some(one => {
+  const role = roleOf(one)
+  return role === null ? one === 'write' || (one === '*' && except?.includes('write') !== true) : words.get(role)?.may.some(word => word === 'write' || word === '*') === true
+})
+/**
+ * Whether an entry may have taken from anybody what lets them write at one of these places: a power there, one that it was lent from among them, a membership, or that they or who
+ * answers for them are in. Who can't write any more is looked at after that. What ends by the clock is nobody's doing.
+ */
 function tookWriting(before: AuthorityState, is: AuthorityRegisters, way: readonly Place[]): boolean {
-  const { regs: was } = before, targets = new Set(way.map(targetOf)), writes = (role: string): boolean => was.roleDefs.get(role)?.caps.includes('write') === true
-  const less = (old: { readonly untilMs?: number } | undefined, now: { readonly untilMs?: number } | undefined): boolean => old !== undefined && (now === undefined || (now.untilMs ?? Infinity) < (old.untilMs ?? Infinity))
-  for (const role of keysChanged(was.roleDefs, is.roleDefs)) if (writes(role) && is.roleDefs.get(role)?.caps.includes('write') !== true) return true
-  for (const key of keysChanged(was.grants, is.grants)) { const old = was.grants.get(key); if (less(old, is.grants.get(key)) && writes(old!.role) && targets.has(old!.target)) return true }
+  const { regs: was } = before
+  for (const name of keysChanged(was.words, is.words)) if (givesWriting(was, { may: [`role:${name}`] }) && !givesWriting(is, { may: [`role:${name}`] })) return true
+  for (const id of keysChanged(was.powers, is.powers)) { const old = was.powers.get(id); if (old !== undefined && way.includes(old.at) && givesWriting(was, old)) return true }
   for (const key of keysChanged(was.groupMembers, is.groupMembers)) {
     const old = was.groupMembers.get(key)
-    if (less(old, is.groupMembers.get(key)) && writesAt(before, old!.group, way, was.timeMs) >= 0) return true
+    if (old !== undefined && writesAt(before, old.group, way, was.timeMs) >= 0) return true
   }
-  return false
+  return [...keysChanged(was.admissions, is.admissions)].some(key => was.admissions.has(key) && !is.admissions.has(key)) || [...keysChanged(was.agents, is.agents)].some(account => was.agents.has(account))
 }
 /** Whether somebody who counts by a rule, and still does, was kept from writing where its voices stand, or has that only from further up. */
 function keptOut(genesis: AuthorityGenesis, was: AuthorityRegisters, is: AuthorityRegisters, { by, topic }: Relied): boolean {
@@ -102,10 +109,13 @@ function keptOut(genesis: AuthorityGenesis, was: AuthorityRegisters, is: Authori
   }))
 }
 
+/** By what it changes who can write. */
+const WRITERS = ['powers', 'words', 'groupMembers', 'admissions', 'agents', 'rules'] as const
+
 /** The rules about `govern` of each place whose ground an entry moved, from `/` down. Whether its author meets one of them by themselves says the rights module, as for any other rule. */
 export function reliedAsks(genesis: AuthorityGenesis, was: AuthorityRegisters, is: AuthorityRegisters): readonly RowId[] {
   const out = new Set<RowId>()
-  const moved = touched(was, is), wrote = [was.grants, was.groupMembers, was.roleDefs, was.rules].some((map, i) => !sameLayers([is.grants, is.groupMembers, is.roleDefs, is.rules][i]!, layersNow(map)))
+  const moved = touched(was, is), wrote = WRITERS.some(name => !sameLayers(is[name], layersNow(was[name])))
   if (moved !== 'all' && moved.size === 0 && !wrote) return []
   for (const on of relied(was, genesis.logId)) {
     const ground = moved === 'all' || moved.has(was.domainOf(on.why === 'votes' ? votesTopics(on.topic)[0] : on.topic))

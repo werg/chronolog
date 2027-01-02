@@ -7,8 +7,9 @@ import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
   aboveOf, all, cbor, fact, get, key, load, MODULE, NOW, PUBLIC, set, settle, Store, topicOf,
 } from '../../materializer/src/batch-program.test-support.js'
-import { admitAs, batchConfig, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, putGenesis } from './index.js'
+import { batchConfig, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, putGenesis } from './index.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
+import { admitAs } from './authority-page.fixture.js'
 
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
 const ABOVE_WASM = aboveOf(WASM)
@@ -102,7 +103,7 @@ describe('programs below a batch program, in a log', () => {
     const clock = { t: 1_800_000_000_000 }, now = () => clock.t
     const owner = createLogIdentity()
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-    const genesis = await createLog(service, { creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 } })
+    const genesis = await createLog(service, { creator: owner, finality: { signers: { holders: ['govern'] }, quietMs: 100, intervalMs: 0 } })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, host: service, modules: { cas, sandbox }, now })
     onTestFinished(() => session.close())
@@ -205,7 +206,7 @@ describe('programs below a batch program, in a log', () => {
   it.each([['public', 'public'], ['private', undefined]] as const)('gets a program that begins below another in a %s domain of a log that is private otherwise', async (_, readers) => {
     const clock = { t: 1_800_000_000_000 }, now = () => clock.t, owner = createLogIdentity(), other = createLogIdentity(), team = 'a1'.repeat(32), teamKey = generateEpochKey()
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-    const finality = { signers: { roles: ['owner'] }, quietMs: 100, intervalMs: 0 } as const
+    const finality = { signers: { holders: ['govern'] }, quietMs: 100, intervalMs: 0 } as const
     const genesis = await createLog(service, { creator: owner, finality, settings: { '/': { readers: { group: team } }, open: { order: finality, ...(readers === undefined ? {} : { readers }) } },
       initialAuthority: admitAs(other.id, 'writer'), initialGroups: [groupEpoch(team, teamKey)] })
     const device = async (identity: typeof owner) => {

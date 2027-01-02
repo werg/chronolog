@@ -417,8 +417,9 @@ export function signersProblem({ devices, proofs, helpers, by, need }: SignersNo
 }
 
 /**
- * What the log knows a key as now; null: nothing, or it was removed, or it only works for somebody. 'held': a keyring that the service has too. 'again': a device of somebody who has one of `beside` too. Asked only about a
- * group, where each person counts once.
+ * What the log knows a key as now; null: nothing, or it was removed, or a loan made it somebody's device, or it is the key of an agent that nobody answers for. The key of
+ * any other agent is a 'device'. 'held': a keyring that the service has too. 'again': somebody has one of `beside` too, by a device of theirs or by an agent that they
+ * answer for. Asked only about a group, where each person counts once.
  */
 export type KeyKind = (key: string, beside?: readonly string[]) => 'device' | 'again' | 'keyring' | 'held' | 'orders' | null
 

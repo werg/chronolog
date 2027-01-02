@@ -5,7 +5,6 @@ import { bytesToHex, sha256Sync, utf8, NO_STEP, AUTHORITY_DOMAIN } from '@chrono
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { authorityRoot, programsRoot } from './authority-roots.js'
-import { admitAs } from './authority-asked.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -19,6 +18,7 @@ import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
 import { giveVotes } from './votes.fixture.js'
+import { admitAs, ending } from './authority-page.fixture.js'
 
 /**
  * A domain on the `settled-sequence` lane in a log session (docs/SOVEREIGN_DOMAINS.md §2, §3, §7):
@@ -31,7 +31,7 @@ const LIST: DomainProgram = {
 }
 /** The authority domain's window: a batch settles only what the authority is final past, so the lane's own is wider. */
 const SLACK = 200
-const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { holders: ['govern'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 const WINDOW = 1_000
 const TIMING = { windowMs: WINDOW, intervalMs: 0, quietMs: 0 } as const
 
@@ -429,7 +429,7 @@ describe('batches and the authority', () => {
     // Two changes that one closing covers share a batch
     for (const principalHex of [writer.id, q.identity.id]) {
       clock.t += 5
-      expect(await m.submitAuthority(principalHex === writer.id ? [{ relation: 'revoke_device', principalHex }] : [{ relation: 'revoke_grant', subject: `pid:${principalHex}`, role: 'reader', target: 'page' }])).toMatchObject({ ok: true })
+      expect(await m.submitAuthority(principalHex === writer.id ? [{ relation: 'revoke_device', principalHex }] : ending(m.authority!.latest().registers, `pid:${principalHex}`, 'reader'))).toMatchObject({ ok: true })
     }
     const removedMs = m.authority!.latestTimeMs
     await order(clock, 1, a, m, q)
@@ -527,7 +527,7 @@ describe('batches and the authority', () => {
     // The owner, who signs for the authority, is gone: what the removed one wrote gets in before the removal does
     expect(accepted(q)).toEqual(['first', 'x'])
     for (const text of ['y', 'z']) {
-      expect(await m.submitAuthority([{ relation: 'grant', subject: `pid:${a.identity.id}`, role: 'reader', target: 'topic:list', ...(text === 'z' ? { untilMs: clock.t + 10_000 } : {}) }])).toMatchObject({ ok: true })
+      expect(await m.submitAuthority([{ relation: 'power', who: `pid:${a.identity.id}`, may: ['role:reader'], at: 'list', ...(text === 'z' ? { until: clock.t + 10_000 } : {}) }])).toMatchObject({ ok: true })
       await write(a, text)
       await order(clock, 1, a, m, q)
       expect(accepted(q)).toContain(text)
@@ -552,7 +552,7 @@ describe('batches and the authority', () => {
 
   it.each([0, 7 * 24 * 60 * 60_000])('judges a right that ends by the clock at the date of the entry, also on a log that was quiet for %i ms', async quiet => {
     const { clock, writer, a, m, w, q } = await governedLog(), ends = clock.t + SLACK + 100
-    expect(await m.submitAuthority([{ relation: 'revoke_grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page' }, { relation: 'grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page', untilMs: ends }])).toMatchObject({ ok: true })
+    expect(await m.submitAuthority([...ending(m.authority!.latest().registers, `pid:${writer.id}`, 'writer'), { relation: 'power', who: `pid:${writer.id}`, may: ['role:writer'], at: '/', until: ends }])).toMatchObject({ ok: true })
     await gossip(a, m, w, q)
     await settle(clock, SLACK + 10, a, m, w, q)
     clock.t = ends - 1

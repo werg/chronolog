@@ -223,7 +223,7 @@ export class SessionDecisions {
     // A segment after another lane's has a verifier instance of its own, seeded from the one book
     const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
     const floors = [...(base ? [base.throughMs] : []), ...(segment !== undefined && Number.isFinite(segment.from) ? [segment.from - 1] : [])]
-    const segmentsOf = (policy: ResolvedSettlement, there = ends) => view?.signerSegments(policy, floors.length > 0 ? Math.max(...floors) + 1 : Number.NEGATIVE_INFINITY, there) ?? staticSignerSegments(policy)
+    const segmentsOf = (policy: ResolvedSettlement, there = ends) => view?.signerSegments(domain, policy, floors.length > 0 ? Math.max(...floors) + 1 : Number.NEGATIVE_INFINITY, there) ?? staticSignerSegments(policy)
     const held = [...facts, ...gone]
     // A withdrawn entry has no effect, and a replica that lacks it never gets it; one that nobody can read is none. So their listings hold
     // nothing, at whatever time they name (one it may be sealed under names none): on every replica,
@@ -392,9 +392,9 @@ export class SessionDecisions {
   #endWithout(domain: string, gone: ReadonlySet<string>): [number, string[]] | null {
     const view = this.#parts.authority.view_, bindings = this.finalityBindings_(domain), last = bindings.at(-1), policy = last === undefined ? null : settlementOf(last.verifier), book = this.#parts.votes.held_(domain)
     // An order goes on from its last batch, and voters who settle topics by themselves, or vote while they are there, need nobody to say where
-    if (view === null || policy === null || policy.roles.length === 0 || policy.oneLiarIn !== null || this.byTopic_(domain)) return null
+    if (view === null || policy === null || policy.holders.length === 0 || policy.oneLiarIn !== null || this.byTopic_(domain)) return null
     const throughMs = Math.max(this.decide_(domain)?.finalThroughMs ?? Number.NEGATIVE_INFINITY, this.#parts.genesis.createdAtMs - 1, last!.from - 1), next = Math.max(throughMs, view.startsAtMs) + 1
-    const segments = view.signerSegments(policy, next, endsIn(bindings)), now = segments.at(-1)!.signers.filter(by => !gone.has(by)), first = segments.findLastIndex(s => s.from <= next)
+    const segments = view.signerSegments(domain, policy, next, endsIn(bindings)), now = segments.at(-1)!.signers.filter(by => !gone.has(by)), first = segments.findLastIndex(s => s.from <= next)
     if (now.length === 0) return null
     const enough = segments.slice(first).every(seg => {
       const { accept, refuse } = voteWeights(policy, seg)
@@ -421,9 +421,9 @@ export class SessionDecisions {
       votersAt: ms => {
         const policy = policyAt(ms)
         // By their roles nobody can tell who voted before the state this device's authority starts from: then it goes on with the next period
-        if (policy === null || policy.closingEveryMs === null || (policy.roles.length > 0 && view !== null && ms <= view.startsAtMs)) return null
-        if (policy.oneLiarIn !== null && view !== null) return ms < view.startsAtMs ? null : { policy, ...view.presentVoters(policy, holdsFromMs(VOTING_PERIODS, ms), ms) }
-        const voters = (view?.signerSegments(policy, ms) ?? staticSignerSegments(policy)).findLast(s => s.from <= ms)
+        if (policy === null || policy.closingEveryMs === null || (policy.holders.length > 0 && view !== null && ms <= view.startsAtMs)) return null
+        if (policy.oneLiarIn !== null && view !== null) return ms < view.startsAtMs ? null : { policy, ...view.presentVoters(domain, policy, holdsFromMs(VOTING_PERIODS, ms), ms) }
+        const voters = (view?.signerSegments(domain, policy, ms) ?? staticSignerSegments(policy)).findLast(s => s.from <= ms)
         return voters === undefined ? null : { policy, groups: [voters], seed: '' }
       },
       entryOf: id => { const entry = known?.get(id); return entry === undefined ? undefined : this.#topicEntry(domain, entry) },

@@ -32,7 +32,7 @@ const table = (list: unknown): Record<string, unknown> => Object.fromEntries((li
 
 const refBytes = (ref: string): Uint8Array => {
   const hash = hexToBytes(ref.slice(REF.length))
-  if (!ref.startsWith(REF) || hash.length !== 32) throw new GenesisError('rights, roles, the interpreter and builtins are named by their content')
+  if (!ref.startsWith(REF) || hash.length !== 32) throw new GenesisError('rights, words, the interpreter and builtins are named by their content')
   return hash
 }
 
@@ -72,13 +72,12 @@ function partsOf(genesis: Omit<DomainLogGenesis, 'logId'>): GenesisParts {
     account: genesis.creatorAccountId ?? null,
     created: genesis.createdAtMs,
     rights: refBytes(genesis.rights),
-    roles: refBytes(genesis.roles),
+    words: refBytes(genesis.words),
     interpreter: refBytes(genesis.interpreter),
     builtins: builtinPairs(genesis.builtins),
-    grants: genesis.grants,
+    powers: genesis.powers,
     signers: { ...signers, proofs: pairs(proofs), helpers: helpers === null ? null : { ...helpers, weights: pairs(helpers.weights) } },
     start: startOf(genesis),
-    issuers: genesis.trustedIssuers,
     skew: genesis.maxAttestationSkewMs,
     rate: genesis.ingressRateLimit ?? null,
     origin: genesis.origin ?? null,
@@ -129,17 +128,16 @@ export function readGenesis(bytes: Uint8Array): DomainLogGenesis {
       ...(account !== null ? { creatorAccountId: account } : {}),
       createdAtMs: at('created'),
       rights: REF + at<string>('rights'),
-      roles: REF + at<string>('roles'),
+      words: REF + at<string>('words'),
       interpreter: REF + at<string>('interpreter'),
       builtins: readBuiltins(parts.get('builtins')),
-      grants: at('grants'),
+      powers: at('powers'),
       signers: {
         ...fromPart(signers) as Omit<GenesisSigners, 'proofs' | 'helpers'>,
         proofs: table(proofs) as GenesisSigners['proofs'],
         helpers: helpers === null ? null : { ...fromPart(helpers) as { threshold: number }, weights: table(helpers.weights) as Record<string, number> },
       },
       settings: Object.fromEntries(genesis.parts.slice(GENESIS_PARTS.length).map(([name, value]) => [name.slice('topic/'.length), fromPart(value) as TopicSettings])),
-      trustedIssuers: at('issuers'),
       maxAttestationSkewMs: at('skew'),
       ...(rate !== null ? { ingressRateLimit: rate } : {}),
       ...(origin !== null ? { origin } : {}),

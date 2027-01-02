@@ -253,7 +253,7 @@ export class LogGroupKeys {
     readonly insteadOf?: string
     readonly shown?: ShownWithKeys
     readonly along?: readonly LogPrincipalIdentity[]
-  } = {}): Promise<{ readonly sent: boolean }> {
+  } = {}): Promise<{ readonly factId: string; readonly sent: boolean }> {
     const at = this.#session.authority!.latest()
     const assertions: AuthorityAssertion[] = [...before]
     const lockboxes: GroupLockbox[] = []
@@ -300,9 +300,11 @@ export class LogGroupKeys {
     // The lockboxes go to the service with it: they are owed where it didn't get there
     this.#parts.delivery.noteDelivered_(ids)
     let sent = false
-    try { ({ sent } = await this.#parts.authority.say_(assertions, { ...rest, lockboxes, epochKeys: started })) }
-    finally { if (!sent) this.#parts.delivery.noteDelivered_(ids, false) }
-    return { sent }
+    try {
+      const said = await this.#parts.authority.say_(assertions, { ...rest, lockboxes, epochKeys: started })
+      ;({ sent } = said)
+      return said
+    } finally { if (!sent) this.#parts.delivery.noteDelivered_(ids, false) }
   }
 
   /** The group keys this device waits for (`LogApplicationStatus.missingKeys`). */

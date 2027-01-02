@@ -117,12 +117,12 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   const { api, service } = serviceOver(transport, () => clock.ms)
   const owner = createLogIdentity()
   // Invitation-only but for the guest grant below: only `book` takes guest writes
-  const genesis = await createLog(api, { creator: owner, grants: [] })
+  const genesis = await createLog(api, { creator: owner, powers: [] })
   const logId = genesis.logId
   const limits = { windowMs: s.windowMs, perKey: s.perKey, perAccount: s.perAccount, perDomain: s.perDomain }
   const opened = await handIn(api, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.ms,
     assertions: [
-      { relation: 'grant', subject: s.who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' },
+      { relation: 'power', who: s.who === 'anyone' ? '@anyone' : '@signed-in', may: ['role:writer'], at: 'book' },
       { relation: 'settings', topic: '/', limits: { guests: limits } },
     ] }) })
   expect(opened.ok, JSON.stringify(opened)).toBe(true)

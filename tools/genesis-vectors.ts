@@ -26,7 +26,7 @@ const ordinary = made(0x61, {
   ingressRateLimit: { maxPerWindow: 600, windowMs: 60_000 },
 })
 const home = made(0x62, {
-  grants: [], signers: { list: { keys: [ada, phone, code].map(k => principalOf(k.publicKeyHex)), quorum: 'any' }, proofs: { [principalOf(code.publicKeyHex)]: 'code' },
+  powers: [], signers: { list: { keys: [ada, phone, code].map(k => principalOf(k.publicKeyHex)), quorum: 'any' }, proofs: { [principalOf(code.publicKeyHex)]: 'code' },
     helpers: { weights: Object.fromEntries([ben, cleo].map(k => [principalOf(k.publicKeyHex), 1])), threshold: 2 } },
 })
 const described = (name: string, genesis: DomainLogGenesis) => {
@@ -39,14 +39,14 @@ const described = (name: string, genesis: DomainLogGenesis) => {
     }),
   }
 }
-const good = [described('an ordinary log', ordinary), described('a Home with the list of its owner\'s keys', home), described('the ordinary log, without its grants', withSeed({ ...ordinary, grants: [] }, 0x61))]
+const good = [described('an ordinary log', ordinary), described('a Home with the list of its owner\'s keys', home), described('the ordinary log, without its powers', withSeed({ ...ordinary, powers: [] }, 0x61))]
 
 const { seed, parts } = decodeGenesis(genesisBytes(ordinary)), at = (name: string) => parts.findIndex(p => p[0] === name)
 const changed = (name: string, value: unknown): EntryPart[] => parts.map(p => p[0] === name ? [name, value] : p)
 const bytes = (list: readonly (readonly unknown[])[], of: unknown = seed) => hex(encodeKernelCbor([of, list]))
 const swapped = [...parts]
-swapped[at('rights')] = parts[at('roles')]!
-swapped[at('roles')] = parts[at('rights')]!
+swapped[at('rights')] = parts[at('words')]!
+swapped[at('words')] = parts[at('rights')]!
 // Of these no device makes an id: they are no genesis
 const refused = [
   { name: 'one part left out', bytes: bytes(parts.filter(p => p[0] !== 'rate')) },

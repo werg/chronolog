@@ -23,13 +23,15 @@ function invocation(envelope, field, entries, ctx) {
 
 /**
  * `needs` of a command is the word its author has to hold at the topic, besides `write`: `retire: { needs: 'bind', run }`. The log asks for it before the
- * program runs, and screens read it in `describe()`.
+ * program runs, and screens read it in `describe()`. `words` of the whole are those that the program makes itself, each `<ns>.<name>`, with a `label` for people and
+ * how far it can be lent: `words: { 'crm.sales': { label: 'Sales', lend: 'never' } }`. The binding of its topic says the same.
  */
 export function defineReducer(spec) {
-  if (!object(spec) || Object.keys(spec).some(key => !['initialState', 'commands', 'queries', 'pre', 'post'].includes(key))) throw new Error('REDUCER_SPEC_INVALID');
+  if (!object(spec) || Object.keys(spec).some(key => !['initialState', 'commands', 'queries', 'words', 'pre', 'post'].includes(key))) throw new Error('REDUCER_SPEC_INVALID');
   const initialState = spec.initialState === undefined ? {} : spec.initialState;
   const commands = object(spec.commands) ? spec.commands : {};
   const queries = object(spec.queries) ? spec.queries : {};
+  if (spec.words !== undefined && !object(spec.words)) throw new Error('REDUCER_SPEC_INVALID: words');
   for (const [entries, fields] of [[commands, COMMAND_FIELDS], [queries, QUERY_FIELDS]]) {
     for (const [name, entry] of Object.entries(entries)) {
       const unknown = object(entry) ? Object.keys(entry).find(key => !fields.includes(key)) : undefined;
@@ -75,7 +77,7 @@ export function defineReducer(spec) {
         input: entry.input || { type: 'object', properties: {} },
         ...(entry.needs === undefined ? {} : { needs: entry.needs }),
       }));
-      return { commands: describe(commands), queries: describe(queries) };
+      return { commands: describe(commands), queries: describe(queries), ...(spec.words === undefined ? {} : { words: spec.words }) };
     },
   };
 }
@@ -110,10 +112,10 @@ export function componentProgram(component) {
   const program = defineReducer({ initialState: null, commands, queries });
   return {
     ...program,
-    // What a command needs may rest on the binding's config: the component is asked again, now that it is there
+    // What a command needs, and the words, may rest on the binding's config: the component is asked again, now that it is there
     describe(state, ctx) {
-      const said = program.describe(), needs = new Map(component.describe(state, ctx).commands.map(command => [command.name, command.needs]));
-      return { ...said, commands: said.commands.map(command => needs.get(command.name) === undefined ? command : { ...command, needs: needs.get(command.name) }) };
+      const said = program.describe(), { commands: now, words } = component.describe(state, ctx), needs = new Map(now.map(command => [command.name, command.needs]));
+      return { ...said, ...(words === undefined ? {} : { words }), commands: said.commands.map(command => needs.get(command.name) === undefined ? command : { ...command, needs: needs.get(command.name) }) };
     },
     query(state, envelope, ctx) {
       // A null topic read is a deliberate diagnostic view, outside named query dispatch.

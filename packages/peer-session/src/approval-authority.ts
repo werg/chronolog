@@ -71,6 +71,8 @@ async function program(a: Said<'bind'> | Said<'rebind'>, object: ObjectReader): 
       ...await bytesChange('Program', was?.module, a.module, source),
       ...(await Promise.all(eachName(was?.imports ?? {}, a.imports).map(name => bytesChange(name, was?.imports[name], a.imports[name], source, '(it imports this)')))).flat(),
       ...valueChange('What it exports', was?.exportName, a.exportName), ...valueChange('Built-in parts', was?.builtins, a.builtins),
+      // (the program that runs now is known by its hash alone, and that says nothing of words)
+      ...valueChange('Words of its own that people can be given', null, a.words),
       ...valueChange('Settings', was?.config, a.config), ...valueChange('Begins with', null, a.initialState),
     ],
   }
@@ -95,27 +97,31 @@ function wayFacts(way: Said<'rule'>['ways'][number]): string {
   ].join('\n')
 }
 
-/** Rules that begin, change or end, each with what it says, as one change. */
+/** Rules that begin or change, and what ends, each with what it says, as one change. */
 function rules(of: readonly (Said<'rule'> | Said<'end'>)[]): Write {
   const facts = of.flatMap((a): (readonly [string, string])[] => {
-    if (a.relation === 'end') return [['Ends this rule', a.id]]
+    if (a.relation === 'end') {
+      if ('madeBy' in a) return [['Ends all that came by this power or key', a.madeBy], ['Since', new Date(a.since).toISOString()]]
+      return [['Ends the rule, power or invitation', a.id]]
+    }
     const { at, may, to, ways, fixed, instead } = a
     return [['At', placeName(at)], ['Holds back', may.join(', ')], ...(to === undefined ? [] : [['Only giving it to', to] as const]), ...(ways.length === 0 ? [['Who can do it', 'nobody'] as const] : ways.map(way => ['Who can do it', wayFacts(way)] as const)),
       ...(fixed === true ? [['Can be changed', 'only from above'] as const] : []), ...(instead === undefined ? [] : [['In the place of the rule', instead] as const])]
   })
   const ends = of.every(a => a.relation === 'end')
   return {
-    title: ends ? 'End these rules?' : 'Change who has to agree to changes?', yes: ends ? 'End them' : 'Change it', facts,
+    title: ends ? 'End this?' : 'Change who has to agree to changes?', yes: ends ? 'End it' : 'Change it', facts,
     warnings: [
       ...(of.some(a => a.relation === 'end' || a.instead !== undefined) ? ['What a rule asked for that ends here, nobody is asked for any more.'] : []),
+      ...(ends ? ['If it is a power, nobody has anything by it any more, nor by what was lent from it. This window can\'t tell which of them a number names.'] : []),
       ...new Set(of.flatMap(a => (a.relation === 'rule' ? ruleWarnings(a) : []))),
     ],
   }
 }
 
 /** What stands behind the name of another log. Bindings here can follow it, or the programs of one domain here (`reader`) get rows of it. */
-function source({ name, rule, domain: reader }: Said<'source'>): Write {
-  const here = [['Name here', name], ...(reader === undefined ? [] : [['For the programs of', reader] as const])] as const
+function source({ at, name, rule, domain: reader }: Said<'source'>): Write {
+  const here = [['Name here', name], ...(at === '/' ? [] : [['At', at] as const]), ...(reader === undefined ? [] : [['For the programs of', reader] as const])] as const
   if (rule === null) return { title: `No longer go by ${name}?`, yes: 'Go by it no longer', facts: here }
   const { of, ...rest } = rule as { readonly of: readonly [Uint8Array, string] }
   return {
@@ -189,9 +195,9 @@ function numbersOf(log: string): NumberAttempts {
 }
 
 /** A device that only signed in gets all that its person may do. */
-async function confirms({ principalHex: device, accountId }: Said<'admit'>, object: ObjectReader, log: string): Promise<Write> {
+async function confirms(device: string, account: string, object: ObjectReader, log: string): Promise<Write> {
   const shown = { title: 'Confirm that this device belongs to this account?', yes: 'Confirm it' }, may = 'After this it may do all that its person may do there, such as letting people in and removing devices.'
-  const facts = [['Account', accountId!], ['Key of the device', device]] as const, numbers = numbersOf(log)
+  const facts = [['Account', account], ['Key of the device', device]] as const, numbers = numbersOf(log)
   // Where the other device isn't there, the page has nothing of it to hand over
   const there = await object({ number: device }).catch((error: unknown) => { if (error instanceof NotShown) return null; throw error })
   if (there === null) return { ...shown, facts, warnings: [may, 'Say yes only if you have just signed in on that device yourself. No number was compared, so this window can\'t tell whether it is the one in front of you.'], agreed: () => { numbers.provenOtherwise() } }
@@ -249,7 +255,7 @@ async function change(a: AuthorityAssertion, object: ObjectReader, log: string):
     case 'bind': case 'rebind': return program(a, object)
     case 'rule': case 'end': return rules([a])
     case 'source': return source(a)
-    case 'admit': return a.accountId === undefined || a.keyringScope !== undefined ? null : confirms(a, object, log)
+    case 'admit': return a.as === undefined || !('account' in a.as) || a.at !== '/' || a.hostKeyHex !== undefined ? null : confirms(a.key, a.as.account, object, log)
     case 'signers_ask': case 'signers_say': return signers(a, object, log)
     default: return null
   }

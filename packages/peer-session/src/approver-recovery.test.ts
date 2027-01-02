@@ -1,8 +1,8 @@
+import { GUEST } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { quorumRule, speaksAs } from './authority-page.fixture.js'
-import { admitAs } from './authority-asked.js'
+import { admitAs, quorumRule, speaksAs, ending, grant, powerId } from './authority-page.fixture.js'
 import { createAuthorityEntry } from './authority-fold.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { proposalIdOf } from './authority-registers.js'
@@ -28,7 +28,7 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const [ada, ben, cem] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, grants: [],
+    finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, powers: [],
     trustedIssuers: options.keysOnly === true ? [] : [host.identity.publicKeyHex],
   })
   const open = async (identity: LogPrincipalIdentity) => {
@@ -45,18 +45,18 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
     const res = await a.session.submitAuthority(assertions)
     if (!res.ok) throw new Error(JSON.stringify(res))
   }
-  expect((await a.enrollKeyring(adaCode, { scope: 'recovery', role: 'owner', hostHeld: false })).accountId).toBe(ADA)
-  await must([{ relation: 'role', name: 'helper', label: 'Helper', caps: ['read', 'write', 'admit'] }])
+  expect((await a.enrollKeyring(adaCode, { scope: 'recovery', may: ['role:owner'], hostHeld: false })).accountId).toBe(ADA)
+  await must([{ relation: 'words', at: '/', name: 'helper', may: ['admit', 'read', 'write'] }])
   await must([...admitAs(ben.publicKeyHex, null, BEN), ...admitAs(cem.publicKeyHex, null, CEM),
-    { relation: 'grant', subject: `acct:${CEM}`, role: 'helper', target: 'page' },
-    ...(options.ben === true ? [{ relation: 'grant', subject: `acct:${BEN}`, role: 'owner', target: 'page' } as const] : [])])
+    { relation: 'power', who: `acct:${CEM}`, may: ['role:helper'], at: '/' },
+    ...(options.ben === true ? [{ relation: 'power', who: `acct:${BEN}`, may: ['role:owner'], at: '/' } as const] : [])])
   const b = await open(ben), c = await open(cem)
-  if (options.ben === true) expect((await b.enrollKeyring(benCode, { scope: 'recovery', role: 'owner', hostHeld: false })).accountId).toBe(BEN)
-  expect((await c.enrollKeyring(cemCode, { scope: 'recovery', role: 'helper', hostHeld: false })).accountId).toBe(CEM)
+  if (options.ben === true) expect((await b.enrollKeyring(benCode, { scope: 'recovery', may: ['role:owner'], hostHeld: false })).accountId).toBe(BEN)
+  expect((await c.enrollKeyring(cemCode, { scope: 'recovery', may: ['role:helper'], hostHeld: false })).accountId).toBe(CEM)
   await a.sync()
   if (options.ordinary !== true && options.keysOnly !== true) await must([ruleStatement(approvedFirst('every'))])
   const people = [ADA, ...(options.ben === true ? [BEN] : []), ...(options.cem === true ? [CEM] : [])]
-  if (options.approvers === GROUP) await must(people.map(p => ({ relation: 'group_member', group: GROUP, member: `acct:${p}` })))
+  if (options.approvers === GROUP) await must(people.map(p => ({ relation: 'group_member', at: '/', group: GROUP, member: `acct:${p}` })))
   if (options.approvers !== 'none') await must([ruleStatement(quorumRule(people.length, { of: [options.approvers] }))])
   await b.sync(); await c.sync()
   const attest = (d: LogPrincipalIdentity, accountId: string) => host.issueJoinAttestation(genesis.logId, { deviceHex: d.publicKeyHex, accountId, issuedAtMs: Date.now() })
@@ -73,7 +73,8 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
   return { host, genesis, open, enter, ada, ben, cem, a, b, c, adaCode, benCode, cemCode, attest, waiting, approves, close, must }
 }
 
-const change: AuthorityAssertion = { relation: 'default_role', role: 'reader' }
+/** What takes `govern`, which the rule is about. */
+const change: AuthorityAssertion = { relation: 'words', at: '/', name: 'guest', may: ['read'] }
 const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e: { code?: string; message: string }) => e.code ?? e.message)
 
 describe('a person who lost every device comes back with a recovery code, on a page that approves each device', () => {
@@ -84,17 +85,17 @@ describe('a person who lost every device comes back with a recovery code, on a p
       if (approvers === 'none') expect(n.approvalByProposal()).toBe(null)
       else expect(n.approvalByProposal()).toEqual({ code: 'APPROVAL_BY_PROPOSAL', principalHex: n.id, accountId: ADA, proposalId: null, endorsements: 0, threshold: 1, missing: 1 })
       // The host's word alone is nothing, and other codes are none of Ada's
-      expect(await codeOf(n.setDefaultRole('reader'))).not.toBe('done')
+      expect(await codeOf(n.defineWords('guest', ['read']))).not.toBe('done')
       expect(await codeOf(n.approveJoinWith(p.cemCode))).toBe('AUTHORITY_UNAUTHORIZED')
       expect(await n.approveJoinWith(p.adaCode)).toEqual({ applied: true })
       expect([n.isMember(), n.can('govern')]).toEqual([true, true])
       expect(n.approvalByProposal()).toBe(null)
-      if (approvers === 'none') await n.setDefaultRole('reader')
+      if (approvers === 'none') await n.defineWords('guest', ['read'])
       else {
         expect(p.approves(n)).toBe(true)
         expect((await n.propose([change])).applied).toBe(true)
       }
-      expect(n.defaultRole).toBe('reader')
+      expect(n.words().get('guest')).toEqual(['read'])
       // The lost device goes on the new one's word, though it made the page
       await n.removeDevice(p.ada.publicKeyHex)
       expect(n.members().map(m => m.principalHex)).not.toContain(p.ada.id)
@@ -135,9 +136,9 @@ describe('a person who lost every device comes back with a recovery code, on a p
     const n = await p.waiting(CEM)
     // The host and the other approver alone do not make it Cem's
     await p.a.sync()
-    expect(await codeOf(p.a.approveJoin(n.id))).toBe('AUTHORITY_RULE_ASKS')
+    expect(await codeOf(p.a.answerJoin(n.id, true))).toBe('AUTHORITY_RULE_ASKS')
     expect(p.a.approvalByProposal(n.id)).toMatchObject({ accountId: CEM, missing: 2 })
-    const { applied } = await p.a.propose([{ relation: 'approve_join', principalHex: n.id }])
+    const { applied } = await p.a.propose([{ relation: 'answer_join', key: n.id, yes: true }])
     expect(applied).toBe(false)
     await n.sync()
     expect(n.isMember()).toBe(false)
@@ -153,7 +154,7 @@ describe('a recovery code belongs to one person', () => {
     const p = await page({ approvers: GROUP, ben: true })
     // Ada's code and a host that says the new device is Ben's
     const n = await p.waiting(BEN)
-    const approve: AuthorityAssertion = { relation: 'approve_join', principalHex: n.id }
+    const approve: AuthorityAssertion = { relation: 'answer_join', key: n.id, yes: true }
     const as = async (id: LogPrincipalIdentity, a: AuthorityAssertion) => { const r = await n.session.submitAuthorityAs(id, [a]); return r.ok ? 'ok' : r.code }
     const propose = (a: AuthorityAssertion, nonce: string): AuthorityAssertion => ({ relation: 'propose', nonce: nonce.repeat(16), expiresAtMs: Date.now() + 1e7, assertions: [a] })
     expect(await as(p.adaCode, approve)).toBe('AUTHORITY_RULE_ASKS')
@@ -172,13 +173,13 @@ describe('a recovery code belongs to one person', () => {
     const mine = await p.waiting(ADA)
     // Ada and Ada's code are one of the two
     await p.a.sync()
-    const own = await p.a.propose([{ relation: 'approve_join', principalHex: mine.id }])
+    const own = await p.a.propose([{ relation: 'answer_join', key: mine.id, yes: true }])
     await mine.sync()
     expect(await mine.approveJoinWith(p.adaCode)).toEqual({ applied: false })
     expect(mine.approvalByProposal()).toMatchObject({ proposalId: own.proposalId, endorsements: 1, missing: 1 })
     // Nor is it a voice for that device with more than it asked for
     await n.sync()
-    expect(await asks({ relation: 'approve_join', principalHex: mine.id, role: 'owner' }, 'a3')).toEqual(['ok', {}])
+    expect(await asks({ relation: 'answer_join', key: mine.id, yes: true, gives: [{ who: GUEST, may: ['role:owner'], at: '/' }] }, 'a3')).toEqual(['ok', {}])
     await p.close(n, mine)
   }, 180_000)
 
@@ -194,7 +195,7 @@ describe('a recovery code belongs to one person', () => {
     const b = await open(phone)
     await b.join({ accountId: ADA, attestation: attest(phone) })
     expect(b.members().find(m => m.principalHex === phone.id)).toMatchObject({ accountId: ADA, attested: true })
-    expect(await codeOf(b.enrollKeyring(code, { scope: 'recovery', role: 'owner', hostHeld: false }))).toBe('AUTHORITY_UNCONFIRMED')
+    expect(await codeOf(b.enrollKeyring(code, { scope: 'recovery', may: ['role:owner'], hostHeld: false }))).toBe('AUTHORITY_UNCONFIRMED')
     const a = await open(ada)
     await a.sync()
     await a.rule(approvedFirst('every'))
@@ -204,7 +205,7 @@ describe('a recovery code belongs to one person', () => {
     expect(await codeOf(n.approveJoinWith(code))).toBe('AUTHORITY_UNAUTHORIZED')
     expect(n.isMember()).toBe(false)
     // Ada makes it hers from a device the page approved
-    await a.enrollKeyring(code, { scope: 'recovery', role: 'owner', hostHeld: false })
+    await a.enrollKeyring(code, { scope: 'recovery', may: ['role:owner'], hostHeld: false })
     await a.rule(quorumRule(1))
     expect(a.keyrings().map(k => k.keyringOwner?.accountId)).toEqual([ADA])
     expect(await n.approveJoinWith(code)).toEqual({ applied: true })
@@ -236,7 +237,7 @@ describe('taking a recovery code back', () => {
   it('its person does, or an owner; then it lets nobody in, and neither does what it signed before and shows only now', async () => {
     const p = await page({ approvers: GROUP })
     const thief = await p.waiting(ADA)
-    const approve: AuthorityAssertion = { relation: 'approve_join', principalHex: thief.id }
+    const approve: AuthorityAssertion = { relation: 'answer_join', key: thief.id, yes: true }
     // Signed with the stolen code, and held back
     const held = createAuthorityEntry({ logId: p.genesis.logId, author: p.adaCode, authorTimeMs: Date.now(), assertions: [{ relation: 'propose', nonce: 'b1'.repeat(16), expiresAtMs: Date.now() + 1e7, assertions: [approve] }] })
     await new Promise(r => setTimeout(r, 5))
@@ -283,8 +284,8 @@ describe('taking a recovery code back', () => {
     const code = await p.open(p.adaCode), next = createLogIdentity()
     await p.a.sync()
     // Neither the code nor Ada's device gives a new key what governs without the other owner
-    for (const app of [code, p.a]) expect(await codeOf(app.enrollKeyring(next, { scope: 'recovery', role: 'owner', hostHeld: false }))).toBe('AUTHORITY_RULE_ASKS')
-    expect(await codeOf(p.a.enrollKeyring(next, { scope: 'recovery', role: 'admin', hostHeld: false }))).toBe('done')
+    for (const app of [code, p.a]) expect(await codeOf(app.enrollKeyring(next, { scope: 'recovery', may: ['role:owner'], hostHeld: false }))).toBe('AUTHORITY_RULE_ASKS')
+    expect(await codeOf(p.a.enrollKeyring(next, { scope: 'recovery', may: ['role:admin'], hostHeld: false }))).toBe('done')
     await code.sync()
     await code.revokeKeyring(p.adaCode.publicKeyHex)
     await p.a.sync()
@@ -325,7 +326,7 @@ describe('one person\'s devices', () => {
     const p = await page({ approvers: 'none' })
     const n = await p.waiting(ADA)
     await p.a.sync()
-    await p.a.approveJoin(n.publicKeyHex)
+    await p.a.answerJoin(n.publicKeyHex, true)
     await n.sync()
     const tries = async (app: LogApplicationSession) => {
       const out: string[] = []
@@ -348,7 +349,7 @@ describe('one person\'s devices', () => {
     const n = await p.open(phone)
     await n.join({ accountId: CEM, attestation: p.attest(phone, CEM) })
     await p.a.sync()
-    await p.a.approveJoin(phone.publicKeyHex)
+    await p.a.answerJoin(phone.publicKeyHex, true)
     await n.sync()
     expect(n.isMember()).toBe(true)
     for (const [app, id] of [[n, phone], [p.c, p.cem]] as const) {
@@ -372,8 +373,8 @@ describe('a keyring whose secret the host has too, enrolled by an approver', () 
       const refused = await enrolled.catch((e: unknown) => e)
       if (asksRules(refused)) expect((await p.a.propose(refused.assertions)).applied).toBe(true)
     }
-    await must(p.a.enrollKeyring(host, { scope: 'central', role: 'reader' }))
-    await must(p.a.enrollKeyring(own, { scope: 'approval', role: 'reader', hostHeld: false }))
+    await must(p.a.enrollKeyring(host, { scope: 'central', may: ['role:reader'] }))
+    await must(p.a.enrollKeyring(own, { scope: 'approval', may: ['role:reader'], hostHeld: false }))
     await p.c.sync()
     // Cem may admit and approves nothing: the passkey keyring speaks for Ada, and the host's keyring for nobody
     expect(await codeOf(p.c.removeDevice(own.publicKeyHex))).toBe('AUTHORITY_RULE_ASKS')
@@ -387,36 +388,36 @@ describe('a keyring whose secret the host has too, enrolled by an approver', () 
 describe('a keyring that manages the page for its person, whose secret no host has', () => {
   const homePage = async (options: Parameters<typeof page>[0]) => {
     const p = await page(options)
-    const home = createLogIdentity(), role = 'owner'
-    const enrolled = await p.a.enrollKeyring(home, { scope: 'home', role, hostHeld: false }).catch((e: unknown) => e)
+    const home = createLogIdentity()
+    const enrolled = await p.a.enrollKeyring(home, { scope: 'home', may: ['role:owner'], hostHeld: false }).catch((e: unknown) => e)
     if (asksRules(enrolled)) expect((await p.a.propose(enrolled.assertions)).applied).toBe(true)
     const h = await p.open(home)
     expect(h.can('govern')).toBe(true)
     /** A device of Ada's that Home lets in by its key. */
     const phone = async () => {
       const identity = createLogIdentity()
-      await h.admitMember({ principalHex: identity.id, role: null, accountId: ADA })
+      await h.admit({ key: identity.id, as: { account: ADA } })
       return p.open(identity)
     }
     const has = async (app: LogApplicationSession, hex: string) => { await app.sync(); return app.members().some(m => m.principalHex === hex) }
     return { ...p, home, h, phone, has }
   }
-  const central = () => { const k = createLogIdentity(); return { hex: k.id, admit: { principalHex: k.id, role: 'reader', keyringScope: 'central', wrapKeyHex: bytesToHex(k.wrapPublicKey) } } }
+  const central = () => { const k = createLogIdentity(); return { hex: k.id, admit: { key: k.id, gives: [{ may: ['role:reader'] }], as: { keyring: 'central' }, wrapKeyHex: bytesToHex(k.wrapPublicKey) } } }
 
   for (const options of [{ ordinary: true }, {}]) {
     const name = 'ordinary' in options ? 'an ordinary page' : 'a page that approves each device'
     it(`lets in and removes devices and other keyrings, and the device that enrolled it removes those keyrings too, on ${name}`, async () => {
       const p = await homePage({ approvers: 'none', ...options })
       const visitor = createLogIdentity()
-      await p.h.admitMember({ principalHex: visitor.id, role: 'reader' })
+      await p.h.admit({ key: visitor.id, gives: [{ may: ['role:reader'] }] })
       await p.h.removeDevice(visitor.publicKeyHex)
       expect(await p.has(p.a, visitor.id)).toBe(false)
       const [first, second] = [central(), central()]
-      await p.h.admitMember(first.admit)
+      await p.h.admit(first.admit)
       expect(p.h.members().find(m => m.principalHex === first.hex)).toMatchObject({ keyringOwner: { accountId: ADA }, returned: { keyringHex: p.home.id } })
       await p.h.removeDevice(first.hex)
       expect(await p.has(p.a, first.hex)).toBe(false)
-      await p.h.admitMember(second.admit)
+      await p.h.admit(second.admit)
       await p.a.sync()
       await p.a.removeDevice(second.hex)
       expect(await p.has(p.h, second.hex)).toBe(false)
@@ -436,9 +437,9 @@ describe('a keyring that manages the page for its person, whose secret no host h
       const p = await homePage({ approvers: 'none', ...options })
       const n = await p.phone()
       const made = createLogIdentity()
-      await n.enrollKeyring(made, { scope: 'recovery', role: 'owner', hostHeld: false })
+      await n.enrollKeyring(made, { scope: 'recovery', may: ['role:owner'], hostHeld: false })
       const k = await p.open(made), below = central()
-      await k.admitMember(below.admit)
+      await k.admit(below.admit)
       await p.a.sync()
       const remove = (principalHex: string) => codeOf(p.a.session.submitAuthority([{ relation: 'revoke_device', principalHex }]).then(r => { if (!r.ok) throw Object.assign(new Error(), { code: r.code }) }))
       for (const hex of [n.publicKeyHex, made.publicKeyHex, below.hex]) {
@@ -466,7 +467,7 @@ describe('a keyring that manages the page for its person, whose secret no host h
       if (options.approvers !== 'none') expect(await codeOf(p.a.propose([{ relation: 'revoke_device', principalHex: n.id }]))).toBe('AUTHORITY_DEVICE_RETURNED')
       await n.removeDevice(p.ada.publicKeyHex)
       // Home comes back on the phone's word; the old device does not
-      const again = await n.enrollKeyring(p.home, { scope: 'home', role: 'owner', hostHeld: false }).catch((e: unknown) => e)
+      const again = await n.enrollKeyring(p.home, { scope: 'home', may: ['role:owner'], hostHeld: false }).catch((e: unknown) => e)
       if (asksRules(again)) expect((await n.propose(again.assertions)).applied).toBe(true)
       await p.a.sync()
       expect([await p.has(n, p.home.id), p.a.isMember()]).toEqual([true, false])
@@ -519,8 +520,8 @@ describe('a keyring that manages the page for its person, whose secret no host h
   it(`an administrator removes the host's keyring that an owner let in, and no code that lets somebody in`, async () => {
     const p = await homePage({ approvers: 'none', ordinary: true })
     const admin = createLogIdentity(), [first, second] = [central(), central()]
-    await p.a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:dora' })
-    for (const k of [first, second]) await p.a.admitMember(k.admit)
+    await p.a.admit({ key: admin.id, gives: [{ may: ['role:admin'] }], as: { account: 'acct:dora' } })
+    for (const k of [first, second]) await p.a.admit(k.admit)
     const d = await p.open(admin)
     await d.removeDevice(first.hex)
     expect(await p.has(p.a, first.hex)).toBe(false)
@@ -538,41 +539,43 @@ describe('a keyring that manages the page for its person, whose secret no host h
   it(`an administrator does not take the way in from another administrator's code first`, async () => {
     const p = await homePage({ approvers: 'none', ordinary: true })
     const [admin, code, late] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    await p.a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:dora' })
-    await p.must([{ relation: 'grant', subject: `acct:${BEN}`, role: 'admin', target: 'page' }])
+    await p.a.admit({ key: admin.id, gives: [{ may: ['role:admin'] }], as: { account: 'acct:dora' } })
+    await p.must([{ relation: 'power', who: `acct:${BEN}`, may: ['role:admin'], at: '/' }])
     await p.b.sync()
-    await p.b.enrollKeyring(code, { scope: 'recovery', role: 'admin', hostHeld: false })
+    await p.b.enrollKeyring(code, { scope: 'recovery', may: ['role:admin'], hostHeld: false })
     await p.b.enrollKeyring(late, { scope: 'paper' })
     const d = await p.open(admin), subject = deviceSubjectOf(code.publicKeyHex)
     const tries = async (assertions: readonly AuthorityAssertion[]) => {
       const r = await d.session.submitAuthority(assertions)
       return r.ok ? 'done' : r.code
     }
-    const grant = { subject, role: 'admin', target: 'page' } as const
+    const had = { who: subject, may: ['role:admin'], at: '/' } as const, regs = () => d.session.authority!.latest().registers
+    /** What ends a role there, by the ids that the administrator's own device has of it. */
+    const ends = (who: string) => ending(regs(), who, 'admin')
     for (const assertions of [
-      [{ relation: 'revoke_grant', ...grant }],
-      [{ relation: 'revoke_grant', ...grant }, { relation: 'revoke_device', principalHex: code.id }],
-      [{ relation: 'revoke_grant', ...grant }, { relation: 'grant', ...grant, role: 'reader' }],
-      [{ relation: 'grant', ...grant, untilMs: Date.now() + 3_600_000 }],
+      ends(subject),
+      [...ends(subject), { relation: 'revoke_device', principalHex: code.id }],
+      [...ends(subject), grant(subject, 'reader')],
+      [{ relation: 'power', ...had, until: Date.now() + 3_600_000, instead: powerId(regs(), subject, 'admin') }],
       [{ relation: 'ban', subject: `pid:${code.id}`, banned: true }],
       [{ relation: 'revoke_keyring', principalHex: code.id, keeps: [] }],
     ] satisfies AuthorityAssertion[][]) expect(await tries(assertions), JSON.stringify(assertions)).toBe('AUTHORITY_UNAUTHORIZED')
-    // Any grant, and one that takes nothing away, is still an administrator's
-    expect(await tries([{ relation: 'grant', ...grant, role: 'reader' }])).toBe('done')
+    // To give something, which takes nothing away, is still an administrator's
+    expect(await tries([grant(subject, 'reader')])).toBe('done')
     // A code that lets nobody in is no way back; one its scope gives `admit` later is, however it got it
-    expect(await tries([{ relation: 'grant', subject: 'keyring:paper', role: 'admin', target: 'page' }])).toBe('done')
-    expect(await tries([{ relation: 'revoke_grant', subject: 'keyring:paper', role: 'admin', target: 'page' }])).toBe('AUTHORITY_UNAUTHORIZED')
+    expect(await tries([{ relation: 'power', who: 'keyring:paper', may: ['role:admin'], at: '/' }])).toBe('done')
+    expect(await tries(ends('keyring:paper'))).toBe('AUTHORITY_UNAUTHORIZED')
     expect(await tries([{ relation: 'revoke_device', principalHex: late.id }])).toBe('AUTHORITY_UNAUTHORIZED')
     // Nor through a group the code's scope is in
-    expect(await tries([{ relation: 'group_member', group: 'grp:codes', member: 'keyring:paper' }])).toBe('done')
-    expect(await tries([{ relation: 'grant', subject: 'grp:codes', role: 'admin', target: 'page' }])).toBe('done')
-    await p.must([{ relation: 'revoke_grant', subject: 'keyring:paper', role: 'admin', target: 'page' }])
+    expect(await tries([{ relation: 'group_member', at: '/', group: 'grp:codes', member: 'keyring:paper' }])).toBe('done')
+    expect(await tries([{ relation: 'power', who: 'grp:codes', may: ['role:admin'], at: '/' }])).toBe('done')
+    await d.sync(); await p.must(ends('keyring:paper'))
     await d.sync()
-    for (const assertion of [{ relation: 'group_member', group: 'grp:codes', member: 'keyring:paper', remove: true }, { relation: 'group_member', group: 'grp:codes', member: 'keyring:paper', untilMs: Date.now() + 3_600_000 },
-      { relation: 'revoke_grant', subject: 'grp:codes', role: 'admin', target: 'page' }] satisfies AuthorityAssertion[]) expect(await tries([assertion]), JSON.stringify(assertion)).toBe('AUTHORITY_UNAUTHORIZED')
+    for (const assertion of [{ relation: 'group_member', at: '/', group: 'grp:codes', member: 'keyring:paper', remove: true }, { relation: 'group_member', at: '/', group: 'grp:codes', member: 'keyring:paper', until: Date.now() + 3_600_000 },
+      ...ends('grp:codes')] satisfies AuthorityAssertion[]) expect(await tries([assertion]), JSON.stringify(assertion)).toBe('AUTHORITY_UNAUTHORIZED')
     // Its person may, whichever way
     await p.b.sync()
-    expect(await p.b.session.submitAuthority([{ relation: 'revoke_grant', ...grant }])).toMatchObject({ ok: true })
+    expect(await p.b.session.submitAuthority(ending(p.b.session.authority!.latest().registers, subject, 'admin'))).toMatchObject({ ok: true })
     await p.b.removeDevice(code.publicKeyHex)
     await d.sync()
     expect(d.keyrings({ accountId: BEN }).map(k => k.principalHex)).toEqual([late.id])
@@ -582,7 +585,7 @@ describe('a keyring that manages the page for its person, whose secret no host h
   it('a code that only reads goes on an administrator\'s word, and its person sees who took it', async () => {
     const p = await homePage({ approvers: 'none', ordinary: true })
     const [admin, code] = [createLogIdentity(), createLogIdentity()]
-    await p.a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:dora' })
+    await p.a.admit({ key: admin.id, gives: [{ may: ['role:admin'] }], as: { account: 'acct:dora' } })
     await p.b.sync()
     await p.a.enrollKeyring(code, { scope: 'paper' })
     const d = await p.open(admin)
@@ -601,9 +604,9 @@ describe('a keyring that manages the page for its person, whose secret no host h
     const p = await homePage({ approvers: 'none', ordinary: true })
     const n = await p.phone()
     const admin = createLogIdentity()
-    await p.a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:dora' })
-    await p.must([{ relation: 'revoke_grant', subject: deviceSubjectOf(p.home.publicKeyHex), role: 'owner', target: 'page' },
-      { relation: 'grant', subject: deviceSubjectOf(p.home.publicKeyHex), role: 'reader', target: 'page' }])
+    await p.a.admit({ key: admin.id, gives: [{ may: ['role:admin'] }], as: { account: 'acct:dora' } })
+    await p.must([...ending(p.a.session.authority!.latest().registers, deviceSubjectOf(p.home.publicKeyHex), 'owner'),
+      { relation: 'power', who: deviceSubjectOf(p.home.publicKeyHex), may: ['role:reader'], at: '/' }])
     const d = await p.open(admin)
     expect(await d.session.submitAuthority([{ relation: 'revoke_keyring', principalHex: p.home.id, keeps: [] }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     // Named, it stays
@@ -615,9 +618,9 @@ describe('a keyring that manages the page for its person, whose secret no host h
   it('taken back, takes along what a keyring it let in admitted, unless named', async () => {
     const p = await homePage({ approvers: 'none', ordinary: true })
     const [below, phone, kept] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    await p.h.admitMember({ principalHex: below.id, role: 'owner', keyringScope: 'recovery', wrapKeyHex: bytesToHex(below.wrapPublicKey) })
+    await p.h.admit({ key: below.id, gives: [{ may: ['role:owner'] }], as: { keyring: 'recovery' }, wrapKeyHex: bytesToHex(below.wrapPublicKey) })
     const k = await p.open(below)
-    for (const d of [phone, kept]) await k.admitMember({ principalHex: d.id, role: null, accountId: ADA })
+    for (const d of [phone, kept]) await k.admit({ key: d.id, as: { account: ADA } })
     await p.a.sync()
     // As from a device that knew only of `kept`
     await p.must([{ relation: 'revoke_keyring', principalHex: p.home.id, keeps: [deviceSubjectOf(kept.publicKeyHex).slice(4)] }])

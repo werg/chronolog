@@ -3,6 +3,8 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { signHostRequest } from './authority-fold.js'
+import { grant } from './authority-page.fixture.js'
+import { founderPower } from './authority-registers.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
@@ -19,7 +21,7 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
   const host = new LogService({ identity: service, store: new MemoryBytesStore() })
   const laptop = createLogIdentity()
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { quietMs: options.quietMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
+    finality: notaryPolicy(host.info().voterId, { quietMs: options.quietMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), powers: [],
     trustedIssuers: [service.publicKeyHex],
   })
   const open = async (identity: LogPrincipalIdentity, on: LogService = host) => {
@@ -32,14 +34,15 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
     const r = await app.session.submitAuthority(assertions)
     return r.ok ? 'done' : r.code
   }
-  expect(await does(a, ...[ADA, BEN].map(who => ({ relation: 'grant', subject: `acct:${who}`, role: 'owner', target: 'page' }) as const))).toBe('done')
+  // Her account has all rights from the start, where the log names it
+  expect(await does(a, ...[...(options.creatorAccount === false ? [ADA] : []), BEN].map(who => grant(`acct:${who}`, 'owner')))).toBe('done')
   const signIn = async (accountId: string, identity = createLogIdentity()) => {
     const app = await open(identity)
     await app.join({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: identity.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
     return app
   }
   const phoneIdentity = createLogIdentity(), phone = await signIn(ADA, phoneIdentity), ben = await signIn(BEN)
-  expect(await does(a, { relation: 'admit', principalHex: phoneIdentity.id, accountId: ADA }, { relation: 'admit', principalHex: ben.id, accountId: BEN })).toBe('done')
+  expect(await does(a, { relation: 'admit', key: phoneIdentity.id, at: '/', as: { account: ADA } }, { relation: 'admit', key: ben.id, at: '/', as: { account: BEN } })).toBe('done')
   if (options.every === true) expect(await does(a, ruleStatement(approvedFirst('every')))).toBe('done')
   const module = `cas:sha256-${await a.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s } } }'), [], 'public')}`
   await a.bindTopic({ topic: 'book', module, initialState: null })
@@ -62,7 +65,7 @@ describe('the device that made the page', () => {
     // It neither writes, nor lets itself in, nor signs in again; and nobody else brings it back
     expect(p.a.isMember()).toBe(false)
     expect((await p.a.write('book', 'sign', 1).then(w => w.finalized())).outcome).toBe('rejected')
-    const admit: AuthorityAssertion = { relation: 'admit', principalHex: p.laptop.id }
+    const admit: AuthorityAssertion = { relation: 'admit', key: p.laptop.id, at: '/' }
     expect(await p.does(p.a, admit)).not.toBe('done')
     expect(await codeOf(p.a.join({ accountId: ADA, attestation: p.host.issueJoinAttestation(p.genesis.logId, { deviceHex: p.laptop.id, accountId: ADA, issuedAtMs: Date.now() }) }))).not.toBe('done')
     for (const app of [p.phone, p.ben]) expect(await p.does(app, admit)).toBe('AUTHORITY_UNAUTHORIZED')
@@ -73,9 +76,9 @@ describe('the device that made the page', () => {
   it('goes on the word of none of its account\'s keyrings, whatever they are for, nor of another\'s', async () => {
     const p = await page()
     const [home, code, bens] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    expect((await p.a.enrollKeyring(home, { scope: 'home', role: 'owner' })).accountId).toBe(ADA)
-    expect((await p.a.enrollKeyring(code, { scope: 'recovery', role: 'owner', hostHeld: false })).accountId).toBe(ADA)
-    expect((await p.ben.enrollKeyring(bens, { scope: 'home', role: 'owner', hostHeld: false })).accountId).toBe(BEN)
+    expect((await p.a.enrollKeyring(home, { scope: 'home', may: ['role:owner'] })).accountId).toBe(ADA)
+    expect((await p.a.enrollKeyring(code, { scope: 'recovery', may: ['role:owner'], hostHeld: false })).accountId).toBe(ADA)
+    expect((await p.ben.enrollKeyring(bens, { scope: 'home', may: ['role:owner'], hostHeld: false })).accountId).toBe(BEN)
     // The one that a host has governs nothing, and could take the last device away that says no to a lying service
     for (const [k, refused] of [[home, 'AUTHORITY_UNAUTHORIZED'], [code, 'AUTHORITY_UNAUTHORIZED'], [bens, 'AUTHORITY_UNAUTHORIZED']] as const) { const app = await p.open(k); expect(await p.does(app, p.remove)).toBe(refused); await app.close() }
     expect(await p.isIn(p.phone)).toBe(true)
@@ -86,7 +89,7 @@ describe('the device that made the page', () => {
     const p = await page(), tablet = await p.signIn(ADA)
     expect(await p.does(tablet, p.remove)).toBe('AUTHORITY_UNCONFIRMED')
     await p.phone.sync()
-    expect(await p.does(p.phone, { relation: 'admit', principalHex: tablet.id, accountId: ADA })).toBe('done')
+    expect(await p.does(p.phone, { relation: 'admit', key: tablet.id, at: '/', as: { account: ADA } })).toBe('done')
     await tablet.sync()
     expect(await p.does(tablet, p.remove)).toBe('done')
     await p.close(tablet)
@@ -100,18 +103,17 @@ describe('the device that made the page', () => {
     }
   }, 180_000)
 
-  it('gone, leaves the owner grant to its account\'s devices, and never to another owner', async () => {
+  it('gone, leaves what the log began with to its account\'s devices, and never to another owner', async () => {
     const p = await page()
-    const grant = { subject: `acct:${ADA}`, role: 'owner', target: 'page' } as const
-    const change: AuthorityAssertion = { relation: 'revoke_grant', ...grant }
-    for (const app of [p.phone, p.ben]) expect(await p.does(app, change)).toBe('AUTHORITY_UNAUTHORIZED')
+    const first = founderPower(p.genesis), change: AuthorityAssertion = { relation: 'end', id: first }
+    for (const [app, refused] of [[p.phone, 'AUTHORITY_UNAUTHORIZED'], [p.ben, 'AUTHORITY_FOUNDER']] as const) expect(await p.does(app, change)).toBe(refused)
     // Not with the removal in one fact either
     expect(await p.does(p.phone, p.remove, change)).toBe('AUTHORITY_UNAUTHORIZED')
     expect(await p.isIn(p.phone)).toBe(true)
     await p.phone.removeDevice(p.laptop.publicKeyHex)
     await p.ben.sync()
-    expect(await p.does(p.ben, change)).toBe('AUTHORITY_UNAUTHORIZED')
-    expect(await p.does(p.ben, { relation: 'grant', ...grant, untilMs: Date.now() + 60_000 })).toBe('AUTHORITY_UNAUTHORIZED')
+    expect(await p.does(p.ben, change)).toBe('AUTHORITY_FOUNDER')
+    expect(await p.does(p.ben, { relation: 'power', who: `acct:${ADA}`, may: ['*'], at: '/', until: Date.now() + 60_000, instead: first })).toBe('AUTHORITY_FOUNDER')
     expect(await p.does(p.phone, change)).toBe('done')
     await p.close()
   }, 180_000)

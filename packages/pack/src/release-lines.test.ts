@@ -1,5 +1,4 @@
 /** Bindings that follow a release line: whoever may write puts in what is out, and nothing but that (docs/SHOWN.md §3). */
-import { PAGE } from '@chronolog/authority'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import {
@@ -55,7 +54,7 @@ async function world(signers?: Parameters<typeof createLog>[1]['signers'], inter
   if (interpreter !== undefined) await page.session.publishContent([(await putBlobDag(page.cas, interpreter, 'public')).hash])
   const says = async (app: LogApplicationSession, ...a: AuthorityAssertion[]) => { const res = await app.session.submitAuthority(a); await app.sync(); return res }
   for (const [who, role] of [[writer, 'writer'], [reader, 'reader']] as const) {
-    expect(await says(page, { relation: 'admit', principalHex: who.id }, { relation: 'grant', subject: `pid:${who.id}`, role, target: PAGE })).toMatchObject({ ok: true })
+    expect(await says(page, { relation: 'admit', key: who.id, at: '/' }, { relation: 'power', who: `pid:${who.id}`, may: [`role:${role}`], at: '/' })).toMatchObject({ ok: true })
   }
   const store = async (app: LogApplicationSession, code: string) => { const hash = await app.cas.put(utf8(code), [], 'public'); await app.session.publishContent([hash]); return casRef(hash) }
   const release = async (version: string, code: string, more: Partial<StageEntryInput> = {}) => {
@@ -110,7 +109,7 @@ describe('a binding that follows a release line', () => {
     const tries = async (app: LogApplicationSession, change: object, options: object = { shown }) => { const res = await app.session.submitAuthority([{ ...says, ...change }], options); return res.ok ? 'in' : res.code }
     expect(await tries(r, {})).toBe('AUTHORITY_UNAUTHORIZED')
     for (const change of [
-      { module: other }, { exportName: 'more' }, { config: { kept: false } }, { builtins: { 'chronolog:more': 'more' } }, { release: { ...says.release!, seq: 2 } },
+      { module: other }, { exportName: 'more' }, { config: { kept: false } }, { builtins: { 'chronolog:more': 'more' } }, { words: { 'crm.sales': { label: 'Sales' } } }, { release: { ...says.release!, seq: 2 } },
       { release: { ...says.release!, stateSchemaVersion: '7' } }, { release: { ...says.release!, withdrawn: '' } },
     ]) expect([change, await tries(a, change)]).toEqual([change, 'AUTHORITY_RELEASE'])
     expect(await tries(a, {}, {})).toBe('AUTHORITY_RELEASE')
@@ -233,7 +232,7 @@ describe('a binding that follows a release line', () => {
 
   it('brings the same to everybody when a device comes back that wrote before a release and between two of them', async () => {
     const w = await world(), a = await w.session(w.genesis, w.writer), away = createLogIdentity()
-    await w.says(w.page, { relation: 'admit', principalHex: away.id }, { relation: 'grant', subject: `pid:${away.id}`, role: 'writer', target: PAGE })
+    await w.says(w.page, { relation: 'admit', key: away.id, at: '/' }, { relation: 'power', who: `pid:${away.id}`, may: ['role:writer'], at: '/' })
     const b = await w.session(w.genesis, away)
     await w.page.close()
     await w.write(a, 'first')

@@ -4,6 +4,7 @@ extern crate alloc;
 
 pub mod gained;
 pub mod index;
+pub mod lines;
 pub mod may;
 pub mod rows;
 pub mod state;

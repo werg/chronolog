@@ -1,8 +1,8 @@
 /** What entries of a log's authority can say, and what a log begins with. How each is written is in `authority-relations.ts`. */
-import type { Place, RowId, Rule, Says, Signers } from '@chronolog/authority'
-import type { PrincipalId } from '@chronolog/canonical'
+import type { EndRow, May, Place, Power, RowId, Rule, Says, Signers, Who } from '@chronolog/authority'
+import type { KeyHex, PrincipalId } from '@chronolog/canonical'
 import type { EntrySealing, GuestLimits } from '@chronolog/kernel'
-import type { AudienceQuestion } from './authority-seats.js'
+import type { DeclaredWords } from '@chronolog/protocol'
 import type { GenesisSigners, SignersAssertion } from './authority-signers.js'
 import type { SeatedAssertion, SourceAssertion } from './authority-sources.js'
 import type { CircleAssertion } from './circles.js'
@@ -13,13 +13,6 @@ import type { Presence } from './member-draw.js'
 import type { RegistryKind } from './program-registry.js'
 import type { FollowedLine, SaidRelease } from './release-lines.js'
 
-/** A grant a page starts with (`AuthorityGenesis.grants`). */
-export interface GenesisGrant {
-  readonly subject: string
-  readonly role: string
-  readonly target: string
-}
-
 /** The parts of a log's genesis that its authority rules read. */
 export interface AuthorityGenesis {
   readonly logId: string
@@ -27,25 +20,24 @@ export interface AuthorityGenesis {
   readonly creatorAccountId?: string
   /** The program that says who may do what (a CAS ref: `RIGHTS_REF`). */
   readonly rights: string
-  /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
-  readonly roles: string
+  /** The roles that `/` has at the start (a CAS ref: `STANDARD_WORDS_REF`). */
+  readonly words: string
   /** The interpreter of JavaScript reducers the log starts with (a CAS ref). */
   readonly interpreter: string
   /** Heavy builtin modules the log starts with (name -> CAS ref; defaults to `{ sqlite: SQLITE_BUILTIN_REF }`). */
   readonly builtins?: Readonly<Record<string, string>>
   /**
-   * What the page grants from its start, besides the creator's `owner` grant on the page (to its
-   * account when it has one, else to its key): a signed-in page grants `@signed-in`, an open page
-   * `@anyone` (docs/AUTHORITY_MODEL.md §4).
+   * The powers it starts with. The first is the creator's, `{ who, may: ['*'], at: '/' }` (`who`: their account where they have one, else their key), and nobody else
+   * ends it. The others say who may come in (`@signed-in`, `@anyone`) and which services say whose a key is (`vouch`). Their ids are
+   * `rowIdOf(logId, MORE_ROWS + index)`. It is read by the form of each (`powerProblem`) and by no right, and names are full: nothing is looked up.
    */
-  readonly grants: readonly GenesisGrant[]
+  readonly powers: readonly Power[]
   /** The rules it starts with (docs/POWERS.md §2.3): so there is no moment without them. Their ids are `rowIdOf(logId, index)`. */
   readonly rules?: readonly Rule[]
   /** Whose keys change who signs for the log. */
   readonly signers: GenesisSigners
   /** What its topics set at the start. Absent: nothing begins a domain. */
   readonly settings?: LogSettings
-  readonly trustedIssuers: readonly string[]
   readonly maxAttestationSkewMs: number
 }
 
@@ -62,7 +54,7 @@ export interface JoinAttestationBody {
   readonly expiresAtMs: number
   /**
    * Organization groups the issuer verified the account belongs to (`github-org:…`, a Google
-   * Workspace domain, …): sorted, distinct. Grants to `org:<group>` reach the account's devices.
+   * Workspace domain, …): sorted, distinct. What `org:<group>` was given reaches the account's devices.
    */
   readonly groups?: readonly string[]
   /**
@@ -70,15 +62,20 @@ export interface JoinAttestationBody {
    * that invitation's redemption. So whoever was invited to read cannot leave the invitation out and come in as anyone signed in.
    */
   readonly inviteId?: string
-  /** The device is no device of the account's: it only works for it, with this and nothing more (docs/AUTHORITY_MODEL.md §2.13). */
-  readonly limit?: KeyLimit
+  /** The key is no device of the account's, but that of an agent that the person makes with this sign-in (docs/POWERS.md §6.1). */
+  readonly agent?: AgentSignIn
 }
 
-/** What a key that works for somebody may do, and the page it is for: ordinary grants, of which nothing is added later. */
-export interface KeyLimit {
-  readonly grants: readonly { readonly role: string; readonly target: string; readonly untilMs?: number }[]
-  /** That page's address, for people to read. At most 255 bytes. */
+/**
+ * What an agent's sign-in says besides whose it is. Its key writes the statements that make it (`agent`, `rekey`) and the loans in one entry, by the service's word, and
+ * names the agent there. The lender is the person. But a sign-in alone says whose the key is, so such a loan has none of the words that a device lacks by that
+ * (`CONFIRMED_CAPABILITIES`), whatever the person has.
+ */
+export interface AgentSignIn {
+  /** The address of the page that it is for, for people to read. At most 255 bytes. */
   readonly page?: string
+  /** What the person lends it: 1 to 16, each with `who: '@guest'` and `from: 'me'`. Their ids count on from `MORE_ROWS`, in this order. */
+  readonly lends: readonly Power[]
 }
 
 /**
@@ -115,6 +112,7 @@ export interface WithdrawnRequest { readonly factId: string; readonly shown: Uin
 
 /** A join attestation as a device carries it to the log (`LogService.issueJoinAttestation`). */
 export interface JoinAttestation {
+  /** The service's whole key: the log knows it by its id, as somebody with `vouch`. */
   readonly issuerHex: string
   readonly issuedAtMs: number
   readonly expiresAtMs: number
@@ -122,8 +120,28 @@ export interface JoinAttestation {
   readonly groups?: readonly string[]
   /** The invitation it is for (`JoinAttestationBody.inviteId`). */
   readonly inviteId?: string
-  /** What the key may do, where it only works for the account (`JoinAttestationBody.limit`). */
-  readonly limit?: KeyLimit
+  /** The key is an agent's (`JoinAttestationBody.agent`). */
+  readonly agent?: AgentSignIn
+}
+
+/**
+ * As what a key is let in, if not as itself. `account`: a device of that person. `keyring`: a key derived from a secret that somebody keeps, a passkey's or a recovery
+ * code, with the scope it serves (`recovery`), through which it has nothing. Both are said at `/` alone. `device`: a device of the person for whom the author counts, by a
+ * loan of the word `device` and as far as that goes. It is nobody's device for votes, guardians and seats.
+ */
+export type AdmittedAs =
+  | { readonly account: string }
+  /** `hostHeld: false`: the service never had its secret. Left out, it has, and then the keyring is no proof of its owner's (docs/AUTHORITY_MODEL.md §2.11). */
+  | { readonly keyring: string; readonly hostHeld?: false }
+  | { readonly device: true }
+
+/** Somebody who is taken out (`remove_person`): by account, or whoever is in by a seat in a source, with whatever keys they came by. The source by its full name. */
+export type Removed = { readonly account: string } | { readonly seat: readonly [source: string, seat: number] }
+
+/** An agent's key: whole, and signed by itself (the log, the agent, who answers for it, the key), so that nobody names a key of somebody else's. */
+export interface AgentKey {
+  readonly keyHex: KeyHex
+  readonly signatureHex: string
 }
 
 // ---------------------------------------------------------------------------
@@ -132,34 +150,37 @@ export interface JoinAttestation {
 
 export type AuthorityAssertion =
   /**
-   * Make a device key known to the page (needs `admit` on the page), optionally bound to the account
-   * it acts for. Binding it to an account the page names in a grant, other than the one its attested
-   * join request verified, or bringing back a removed device, needs dominance over that account or
-   * device (docs/AUTHORITY_MODEL.md §2.5). What the device may do comes from grants (`grant`).
-   * A keyring (a key derived from a secret a person keeps: a passkey's, a recovery code) is admitted
-   * with the scope it serves (`keyringScope`: `recovery`, say) instead of an account: a label only,
-   * through which it holds nothing. A key never has both, and keeps its scope until removed.
+   * Somebody lets somebody do something at a place and below it (docs/POWERS.md §2). Its id is `rowIdOf` of this entry, or of the proposal that it stands in, and its index
+   * there. Without `from` it is given: that takes `admit` there and each word, by a power that was given itself. With it, it is lent. A power that names somebody lets them
+   * in at its place. `instead`: it takes the place of that power, whose loans go on under it.
+   */
+  | ({ readonly relation: 'power'; readonly instead?: RowId } & Power)
+  /**
+   * What a role stands for, at a place and below it (`govern` there, acts `words` and `words:<name>`). What comes to it is judged as if each given power that names it
+   * were written anew. Null: it is gone, which is refused while a given power names it. `may` is words or `*`, and no other role (`wordsProblem`).
+   */
+  | { readonly relation: 'words'; readonly at: Place; readonly name: string; readonly may: readonly May[] | null }
+  /**
+   * Put a key into the log at a place (`admit` there; as a `device`, the word `device`). As what, says `as`; without it the key is somebody by itself. What it may do comes from powers, and one that names a
+   * key lets it in by itself. Saying that it is an account's, which the log names, or bringing back a removed device, takes what that account or device has
+   * (docs/AUTHORITY_MODEL.md §2.5).
    */
   | {
-    readonly relation: 'admit'; readonly principalHex: string; readonly accountId?: string; readonly keyringScope?: string
-    /** The service never had this keyring's secret. Left out, it has, and then the keyring is no proof of its owner's (§2.11). */
-    readonly hostHeld?: false
+    readonly relation: 'admit'; readonly key: PrincipalId; readonly at: Place; readonly as?: AdmittedAs
     /** Another key of this device, by which a service knows it that is not to know the page's people. No rule reads it. */
     readonly hostKeyHex?: string
-    /**
-     * The key works for this person's account and is no device of theirs (§2.13). Their devices let it in, or whoever may let in the
-     * person. What it may do is granted in the same fact, and nothing is added later. `page`: the address of the page that it is for.
-     */
-    readonly worksFor?: string
-    readonly page?: string
   }
   /**
-   * Who answers for a job from now on (§2.13), or nobody. The job is an account of its own, which this makes if it is new. Needs `admit`. Its key ends
-   * with this, and it rests until that person's `accept`; where that came before, there is no rest.
+   * Begin an agent, which is an account of its own (`id`), at a place, or say who answers for it from now on (docs/POWERS.md §6.1). A new one is made by the person, for
+   * themselves, or with `admit` there. For one that is there it takes `admit` and the right to give all that it was given. To name another person is an offer: who
+   * answered until now goes on until the new one signs a `rekey`. Without a person it rests.
    */
-  | { readonly relation: 'responsible'; readonly job: string; readonly person?: string }
-  /** The person who answers for a job gives it its one key, which signs along (`acceptMessage`). Before `responsible` it waits for that. */
-  | { readonly relation: 'accept'; readonly job: string; readonly keyHex: string; readonly signatureHex: string }
+  | { readonly relation: 'agent'; readonly id: string; readonly person: string | null; readonly at: Place; /** The address of the page that it is for. */ readonly page?: string }
+  /**
+   * Another key for an agent (`id`: its account, which keeps all its powers), by the old key or by who answers for it. If the old key didn't sign, the loans end that it
+   * made. Null: it rests until it has one.
+   */
+  | { readonly relation: 'rekey'; readonly id: string; readonly key: AgentKey | null }
   /** Remove a device (itself, or with `admit` on the page and dominance over everything it holds). */
   | { readonly relation: 'revoke_device'; readonly principalHex: string }
   /**
@@ -170,66 +191,26 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'revoke_keyring'; readonly principalHex: string; readonly keeps: readonly string[] }
   /**
-   * Grant `role` on `target` to `subject` until `untilMs` (authority time; none: no expiry). There is
-   * one grant per (subject, role, target): granting again replaces its expiry. Needs `admit` on the
-   * target and every capability of the role there.
+   * Add `member` (a device, account, group or organization group) to the group `group` (`grp:<name>`) that stands at `at`, or take it out (`remove`). Needs `admit`
+   * there and the right to give all that the group has. Groups nest at most `MAX_GROUP_DEPTH` deep and never in a cycle. A member that is a group may have a short name, which
+   * then means the nearest at or above `at`.
    */
-  | { readonly relation: 'grant'; readonly subject: string; readonly role: string; readonly target: string; readonly untilMs?: number }
-  /** Take a grant away (as granting it needs). */
-  | { readonly relation: 'revoke_grant'; readonly subject: string; readonly role: string; readonly target: string }
-  /**
-   * Define or change a role (`govern`, acts `words` and `words:<name>`), or remove it
-   * (`caps: null`; refused while a grant names it).
-   */
-  | { readonly relation: 'role'; readonly name: string; readonly label: string; readonly caps: readonly string[] | null }
-  /**
-   * Declare a program capability `<ns>.<name>` (needs `govern`), adding it to `defaultRoles` as
-   * ordinary role data.
-   */
-  | { readonly relation: 'capability'; readonly name: string; readonly label: string; readonly description?: string; readonly defaultRoles?: readonly string[] }
-  /**
-   * Add `member` (a device, account, group or organization group) to group `group` until `untilMs`,
-   * or take it out (`remove`). Needs `admit` on the page and dominance over everything the group holds.
-   * Groups nest at most `MAX_GROUP_DEPTH` deep and never in a cycle.
-   */
-  | { readonly relation: 'group_member'; readonly group: string; readonly member: string; readonly untilMs?: number; readonly remove?: boolean }
+  | { readonly relation: 'group_member'; readonly at: Place; readonly group: string; readonly member: Who; readonly until?: number; readonly remove?: true }
   /**
    * How something must be done at a place and below it (docs/POWERS.md §2.3). Its id is `rowIdOf` of this entry, or of the proposal that it stands in, and
    * its index there. `instead`: it takes the place of that rule.
    */
   | ({ readonly relation: 'rule'; readonly instead?: RowId } & Rule)
-  /** A rule holds no longer. */
-  | { readonly relation: 'end'; readonly id: RowId }
-  /** Self-admission by the signing device, carrying an issuer's join attestation. */
-  | {
-      readonly relation: 'join'
-      readonly accountId: string
-      readonly issuerHex: string
-      readonly issuedAtMs: number
-      readonly expiresAtMs: number
-      readonly signatureHex: string
-      /** The invitation the attestation is for: its redemption follows in the same fact (`JoinAttestationBody.inviteId`). */
-      readonly inviteId?: string
-      /** The organization groups the attestation names (sorted, distinct). */
-      readonly groups?: readonly string[]
-      /** The device joins to work for the account, with this and nothing more (`JoinAttestationBody.limit`). */
-      readonly limit?: KeyLimit
-    }
+  /** A power, a rule or an invitation ends for good, and with a power all that was lent from it. Or all that was made by a power or a key since a time. */
+  | ({ readonly relation: 'end' } & EndRow)
   /**
-   * Join by the signing device without an attestation, so it receives keys (its wrap key may follow
-   * in the same fact): it holds what the page grants `@anyone`, and is refused when that is nothing.
-   * Where coming in takes an approval it is kept as a join request.
+   * The signing key comes in by itself, at `/`. With an attestation as a device of that person, or as their agent's key. An invitation that the attestation is for is redeemed
+   * in the same entry. Without one it comes in as itself, so that it receives keys (its wrap key may follow in the entry): it has what `@anyone` was given, and is refused
+   * when that is nothing. Where coming in takes an approval, either is kept as a join request.
    */
-  | { readonly relation: 'open_join' }
+  | { readonly relation: 'join'; readonly attestation?: JoinAttestation & { readonly accountId: string } }
   /** How much of the past is kept at a place and below (`govern` there, act `retention`; null: what stands above counts again). */
   | { readonly relation: 'history_retention'; readonly at: Place; readonly retention: HistoryRetention | null }
-  /**
-   * Who confirms from now on which person a device belongs to (`govern` at `/`, act `issuers`): whole keys, in place of all there
-   * were (the genesis's `trustedIssuers` at first). One that is taken off confirms nobody new, and what waits on its word goes. Whom it confirmed before
-   * stays, unless `outFromMs` says otherwise: then those devices are out that rest on its word alone and whose person was not here before that time. A person
-   * among them comes in again by the word of another. A step of the log's signers takes one off at once (`SignerChange.distrust`).
-   */
-  | { readonly relation: 'issuers'; readonly issuers: readonly string[]; readonly outFromMs?: number }
   /** Which hosts keep the log, in order of preference (`govern` at `/`, act `hosts`; null: only the one it was opened at). */
   | { readonly relation: 'hosts'; readonly hosts: readonly LogHost[] | null }
   /**
@@ -238,23 +219,23 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'ban'; readonly subject: string; readonly banned: boolean }
   /**
-   * Take a person off the page (needs `admit` and dominance over the account and each of its devices, or it
-   * is the author's own): all their devices and keyrings, what they were granted, and their groups. No
-   * sign-in, list or older invitation brings them back: only a new grant to the account, or an invitation made since.
-   * `revoke_device` takes one device and leaves the person what they have.
+   * Take somebody out of a place and all below it (needs `admit` there and the right to end each of their powers, or it is the author themselves): the powers
+   * that name them, their admissions and their groups there. What they have elsewhere stays. At `/` it is the log: all their devices and keyrings go too, and no
+   * sign-in, list or older invitation brings them back, only a new power for the account or an invitation made since. `revoke_device` takes one device and leaves the person
+   * what they have.
    */
-  | { readonly relation: 'remove_person'; readonly accountId?: string; /** Or somebody who is in by a seat in a source, with whatever keys they came by. */ readonly seat?: readonly [source: string, seat: number] }
+  | { readonly relation: 'remove_person'; readonly at: Place; readonly who: Removed }
   /**
-   * Ask who has all of `capabilities` on `target`, under a name (needs `govern`), so that members can show it
-   * to others with a short proof (docs/AUTHORITY_MODEL.md §2.10). Each role asks for itself on the page, by its own name. `null` takes the question back.
+   * Ask who has all of `may` at a place, under a name that stands there (needs `govern` there), so that members can show it to others with a short proof
+   * (docs/AUTHORITY_MODEL.md §2.10). 1 to 8 words, no role and no `*`. Each role at `/` asks for itself by its own name. Null takes the question back.
    */
-  | { readonly relation: 'audience'; readonly name: string; readonly question: AudienceQuestion | null }
+  | { readonly relation: 'audience'; readonly at: Place; readonly name: string; readonly may: readonly May[] | null }
   /**
-   * Go by another log under this name, or no longer (needs `govern`): whoever is in one of its audiences is in the group `from:<name>/<audience>` here
-   * (docs/SHOWN.md §1). A name that is pointed at another log starts with nobody in it.
+   * Go by another log under this name, which stands at `at`, or no longer (needs `govern` there): whoever is in one of its audiences is in the group
+   * `from:<name>/<audience>` here (`fromSubject`, docs/SHOWN.md §1). A name that is pointed at another log starts with nobody in it.
    */
   | SourceAssertion
-  /** Somebody shows that they are in an audience of a source. An unknown device comes in by its own; for one that is here, any reader or the host may show it. */
+  /** Somebody shows that they are in an audience of a source, both by their full names. An unknown device comes in by its own; for one that is here, any reader or the host may show it. */
   | SeatedAssertion
   /**
    * Ask for another list of signers after `step`, and say yes or no to what somebody asked: the owner's passkey and recovery
@@ -294,15 +275,12 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'hide'; readonly domain: string; readonly height: number; readonly factIds: readonly string[] }
   /**
-   * An invitation (as granting `role` on the page needs): whoever holds the secret seed of
-   * `publicKeyHex` admits up to `maxUses` devices with `role` until `expiresAtMs` (authority time).
-   * `accountDigest` (sha256 hex of an account id, `inviteAccountDigest`) binds it to whoever signs in
-   * as that account.
+   * An invitation: whoever holds the secret seed of `publicKeyHex` lets in up to `people` until `until` (authority time), each with what `gives` says for good: 1 to 16
+   * powers, whose `who` is `@guest`. It is judged as giving them is, when it is written and when somebody comes. They come in where these powers stand. Its id is
+   * that of its row, as a power's. `accountDigest` (sha256 hex of an account id, `inviteAccountDigest`) binds it to whoever signs in as that account.
    */
-  | { readonly relation: 'invite'; readonly publicKeyHex: string; readonly role: string; readonly maxUses: number; readonly expiresAtMs: number; readonly accountDigest?: string }
-  /** Withdraw an invitation (as revoking its role on the page needs). */
-  | { readonly relation: 'revoke_invite'; readonly inviteId: string }
-  /** Join with an invitation: the invite key's signature over this log, the invite and the signing device. */
+  | { readonly relation: 'invite'; readonly publicKeyHex: string; readonly people: number; readonly until: number; readonly gives: readonly Power[]; readonly accountDigest?: string }
+  /** Join with an invitation: the invite key's signature over this log, the invite and the signing device. The powers it writes are numbered from `MORE_ROWS` on. */
   | { readonly relation: 'redeem'; readonly inviteId: string; readonly signatureHex: string }
   /**
    * Start an epoch of key group `group` (needs `courier` on `keys:<group>`, and `read` there). `epoch` is the commitment to its
@@ -359,6 +337,8 @@ export type AuthorityAssertion =
       readonly follows?: Omit<FollowedLine, 'withdrawn'>
       /** Laws that the bound program must be shown to keep (`AuthorityRegisters.shown`). */
       readonly laws?: readonly string[]
+      /** The words that the program declares (`describe().words`). It answers nothing where it says otherwise itself (`COMMAND_WORDS_NOT_AS_BOUND`). */
+      readonly words?: DeclaredWords
     }
   /**
    * Rebind bound `topics` to another pinned program (needs `bind` on each). It names all that is bound together, and may add names that are not
@@ -396,6 +376,8 @@ export type AuthorityAssertion =
       readonly release?: SaidRelease
       /** Laws that the bound program must be shown to keep (`AuthorityRegisters.shown`). */
       readonly laws?: readonly string[]
+      /** As `bind`'s, of the new program. Left out: it declares none. */
+      readonly words?: DeclaredWords
     }
   /**
    * Publish the signing device's own ML-KEM-768 wrap public key (needs `read`): members seal group
@@ -421,25 +403,12 @@ export type AuthorityAssertion =
    * `link:<id>`, or `default` for everyone else. `branch` null removes the route.
    */
   | { readonly relation: 'route'; readonly key: string; readonly branch: string | null }
-  /** Decline a device's join request (needs `admit` on the page). */
-  | { readonly relation: 'decline_join'; readonly principalHex: string }
   /**
-   * Let a device's join request in (needs `admit` on the page). A signed-in device becomes a joined
-   * device of its attested account (with the organization groups its attestation named), holding
-   * what grants to it, its account and its groups give, now and later. `role` (else the request's
-   * invite role, else the page's `default_role`) is granted to the device on the page as `grant`
-   * would, with the same dominance check; none: nothing beyond what the page already grants.
+   * Answer a device's join request (needs `admit` at `/`). With `yes` it comes in as it asked: a device of its attested account, with the organization groups that its
+   * attestation named, or itself. `gives` (1 to 16 powers for `@guest`, only with `yes`) is given to the account, or to the key where there is none, as `power` would. Left
+   * out: what its invitation gives, else nothing beyond what is there for everybody.
    */
-  | { readonly relation: 'approve_join'; readonly principalHex: string; readonly role?: string }
-  /** The role an approval grants when it names none (`govern` at `/`, act `words`; null: none). */
-  | { readonly relation: 'default_role'; readonly role: string | null }
-  /**
-   * Who may read a published branch (needs `admin`), as a page host serves it: everyone, signed-in
-   * members, or the readers it names (accounts, device keys, links and invites); `hidden` answers
-   * others as if the branch did not exist. `null` removes the policy (everyone reads the branch).
-   * The host enforces it (a service-enforced read rule); a branch's data is the log's either way.
-   */
-  | { readonly relation: 'branch_policy'; readonly branch: string; readonly policy: BranchPolicy | null }
+  | { readonly relation: 'answer_join'; readonly key: PrincipalId; readonly yes: boolean; readonly gives?: readonly Power[] }
   /**
    * Propose what takes the agreement of several: it gets a ballot for each rule that its author doesn't meet (docs/POWERS.md §5), and is refused where
    * no agreement would do. Its id is `proposalIdOf(logId, nonce, assertions)`; where its maker counts they say yes to it. It lapses at `expiresAtMs`
@@ -457,8 +426,8 @@ export type AuthorityAssertion =
   | { readonly relation: 'signers_rule'; readonly rule: SignersRule | null }
   /**
    * Name the page's recovery guardians for the setter's own identity, replace them, or (`null`) clear
-   * them (needs `admit` on the page). A recovered device joins the setter's account and holds what its
-   * grants give; a setter without an account has its key's grants moved to the recovered device. See
+   * them (needs `admit` at `/`). A recovered device joins the setter's account and has what that
+   * has; a setter without an account has its key's powers moved to the recovered device. See
    * `LogGuardiansConfig`. The previous recovery keyring is
    * removed in the same fact, its pending requests with it.
    */
@@ -468,7 +437,7 @@ export type AuthorityAssertion =
    * log has not removed, member or not). `wrapKeyHex` is the device's ML-KEM-768 public key: the
    * guardians reseal their shares to it. When the guardians name an account, only a device signed
    * in as it asks: one the log already knows as that account (an attested join or join request), or
-   * one carrying a trusted issuer's fresh `attestation` of that account for itself. A pending
+   * one carrying a sign-in service's fresh `attestation` of that account for itself. A pending
    * request keeps its time and its shares (retry-safe), and with other `commitments` its numbers begin anew; a full queue refuses new ones
    * (`AUTHORITY_RECOVERY_REQUESTS_FULL`) and never drops a request that holds a share.
    */
@@ -489,7 +458,7 @@ export type AuthorityAssertion =
   /**
    * Complete a recovery (signed by the recovery keyring, which only a holder of the reconstructed
    * secret can sign as): the requesting device joins the guarded account (or takes the guarded key's
-   * grants) with its wrap key, once the request holds shares of at least the
+   * powers) with its wrap key, once the request holds shares of at least the
    * threshold of listed guardians and its delay has passed. The request is used up.
    */
   | { readonly relation: 'recover'; readonly principalHex: string }
@@ -588,7 +557,7 @@ export interface LogGuardian {
 
 /**
  * The log's recovery guardians (`guardians`), "trusted contacts": a recovery keyring (a principal
- * derived from a 32-byte recovery secret, `deriveRecoveryKeyring`) is granted `reader`, sealed every
+ * derived from a 32-byte recovery secret, `deriveRecoveryKeyring`) is given `read`, sealed every
  * epoch's keys like any member, and the secret is Shamir-split `threshold`-of-N among the guardians,
  * each share sealed to its guardian. A device that lost everything asks (`recovery_request`); each
  * guardian, after comparing a four-digit number with the person (`recovery_number`), reseals its share
@@ -620,21 +589,4 @@ export interface ReleaseFile {
   readonly hash: string
   readonly size: number
   readonly type: string
-}
-
-/**
- * Who may read a published branch, as a page host serves it (`branch_policy`): everyone, signed-in
- * members, or the readers it names; `hidden` answers others as if the branch did not exist.
- */
-export interface BranchPolicy {
-  readonly kind?: 'shared' | 'personal'
-  readonly owner?: { readonly accountId?: string; readonly key?: string }
-  readonly read: {
-    readonly mode: 'all' | 'members' | 'restricted'
-    readonly accounts?: readonly string[]
-    readonly keys?: readonly string[]
-    readonly links?: readonly string[]
-    readonly groups?: readonly string[]
-    readonly hidden?: boolean
-  }
 }

@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { admitAs } from './authority-asked.js'
 import { handedOver, saidBy } from './checkpoint-state-fixture.js'
 import { give } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy, settlementPolicyProblem } from './log-anchors.js'
@@ -12,6 +11,7 @@ import { buildLogGenesis, createLog, createLogIdentity, LogSession } from './log
 import { loadCommitteeEngine } from './native.js'
 import { giveVotes } from './votes.fixture.js'
 import { steppedClock } from './stepped-clock.fixture.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /**
  * Domains that settle each topic by itself, in sessions (docs/FINALITY.md#histories-by-topic): four voters, one of whom may lie. All four

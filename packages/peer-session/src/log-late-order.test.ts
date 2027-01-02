@@ -760,7 +760,7 @@ describe('a move is whole, whatever happens to the device', () => {
   }, 590_000)
 
   it('killed while it stores many of them: all are the old ones or all the new ones', async () => {
-    const me = createLogIdentity(), { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: 1, finality: { signers: { roles: ['owner'] }, quietMs: 1, intervalMs: 0 } }), { logId } = genesis
+    const me = createLogIdentity(), { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: 1, finality: { signers: { holders: ['govern'] }, quietMs: 1, intervalMs: 0 } }), { logId } = genesis
     const write = (n: number, authorTime: number) => {
       const own = written(me, { logId, domain: '/', at: authorTime, request: { id: `op${n}` }, commands: [{ topic: 'list', command: 'add', input: `w${n}` }] }), { id, copy } = own.said
       return { domain: '/', entry: own.said, row: { domain: '/', label: 'public', id, copy, at: authorTime, entry: own.entry, unsent: true } as const }

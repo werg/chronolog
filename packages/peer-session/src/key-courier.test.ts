@@ -71,10 +71,10 @@ describe('Milestone 3: narrow courier role', () => {
     })
     await ownerApp.sync()
 
-    // Owner grants `agent:helper` the narrow `courier` role (NOT `admin`!). An account with a role of its own
+    // Owner gives `agent:helper` the narrow `courier` role (NOT `admin`!). An account with a role of its own
     // does not have that of every signed-in one beside it, and a courier alone does not write: so it gets both
-    await ownerApp.grant({ subject: 'acct:agent:helper', role: 'courier' })
-    await ownerApp.grant({ subject: 'acct:agent:helper', role: 'writer' })
+    await ownerApp.give({ who: 'acct:agent:helper', may: ['role:courier'], at: '/' })
+    await ownerApp.give({ who: 'acct:agent:helper', may: ['role:writer'], at: '/' })
 
     // Agent joins via issuer attestation
     const agentApp = await LogApplicationSession.open({
@@ -115,7 +115,7 @@ describe('Milestone 3: narrow courier role', () => {
 
     // Governance escalation is rejected: granting needs admit and every capability of the role
     const escalate = await agentApp.session.submitAuthority([
-      { relation: 'grant', subject: 'acct:bob', role: 'admin', target: 'page' },
+      { relation: 'power', who: 'acct:bob', may: ['role:admin'], at: '/' },
     ])
     expect(escalate.ok).toBe(false)
 
@@ -175,7 +175,7 @@ describe('Milestone 3: narrow courier role', () => {
     await (await ownerApp.write('notes', 'add', { text: 'before the keyring' })).finalized()
     // The keyring is not online: its admitter states its wrap key and seals it the keys at once
     const wrapKeyHex = bytesToHex(keyring.wrapPublicKey)
-    await ownerApp.admitMember({ principalHex: keyring.id, role: 'courier', keyringScope: 'home', wrapKeyHex })
+    await ownerApp.admit({ key: keyring.id, gives: [{ may: ['role:courier'] }], as: { keyring: 'home' }, wrapKeyHex })
     expect(await keptLockbox(host, genesis.logId, 'default', 1, keyring.id, keyring)).not.toBeNull()
     // A wrap key the member published itself is never replaced
     const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.id, wrapKeyHex }])

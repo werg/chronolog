@@ -27,7 +27,7 @@ async function page({ sealed = false, device = false }: Options = {}) {
   const clock = { t: 1_800_000_000_000 }, now = () => clock.t, owner = createLogIdentity(), guest = createLogIdentity(), group = '7'.repeat(64), key = generateEpochKey()
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(service, {
-    creator: owner, createdAtMs: clock.t, grants: [], finality: notaryPolicy(device ? owner.id : service.info().voterId, { quietMs: QUIET, intervalMs: INTERVAL }),
+    creator: owner, createdAtMs: clock.t, powers: [], finality: notaryPolicy(device ? owner.id : service.info().voterId, { quietMs: QUIET, intervalMs: INTERVAL }),
     settings: { '/': { ...(sealed ? { readers: { group } } : {}) } }, ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: guest.publicKeyHex, role: 'writer' })

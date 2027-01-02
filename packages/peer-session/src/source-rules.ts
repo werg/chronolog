@@ -2,7 +2,7 @@
  * What an entry of the authority says of the logs that this one goes by, judged (docs/SHOWN.md §1, `authority-sources.ts`): whose rows they are, who is in by
  * them, who is out, and how far one key's early word goes. Most pages never have such an entry, so this loads with the first one (`AuthorityCheck`).
  */
-import { endMs, fromOf, fromSubject, NEVER, onSignIn, PAGE, readLeft, subjectKind, type LeftSeats } from '@chronolog/authority'
+import { endMs, fromOf, fromSubject, NEVER, onSignIn, readLeft, subjectKind, type LeftSeats, type Made } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, bytesToHex, equalBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { Given, ShownCheck, ShownRows, SignInClaim } from '@chronolog/kernel'
 import { ageOf, heardOf, logOf, type SeatedAssertion, type SeatShown, type SeenSeat, type ShownValues, type SourceRegister } from './authority-sources.js'
@@ -139,7 +139,7 @@ const HEARD_ANEW_MS = 7 * 86_400_000
 /** Whether a root of `atMs` is worth an entry by itself. */
 export const heardLongAgo = (record: unknown, atMs: number): boolean => atMs - (heardOf(record) ?? Number.NEGATIVE_INFINITY) >= HEARD_ANEW_MS
 const sameSeat = (a: SeenSeat, b: SeenSeat): boolean => a.seat === b.seat && a.cohort === b.cohort && a.until === b.until && equalBytes(a.record, b.record)
-const endsAt = (untilMs: number): { readonly untilMs?: number } => (untilMs >= NEVER ? {} : { untilMs })
+const endsAt = (untilMs: number): { readonly until?: number } => (untilMs >= NEVER ? {} : { until: untilMs })
 /** The row that says that a device was removed there. */
 export const removedPath = (device: string): readonly [string, string] => ['registers', `m/revoked/${device}`]
 
@@ -179,9 +179,9 @@ function earlySays(said: Given, under: readonly Given[], record: unknown, check:
   const own = seats.filter(s => s.device === by && s.untilMs > said.by!.throughMs)
   if (own.length === 0) throw no('its author has no seat there')
   const lets = own.some(({ cohort }) => [...rows.values()].some(({ path: [kind, audience, field, i], value }) => {
-    if (kind !== 'audience' || field !== 'caps' || value !== 'admit' || typeof audience !== 'string' || typeof i !== 'number') return false
+    if (kind !== 'audience' || field !== 'may' || value !== 'admit' || typeof audience !== 'string' || typeof i !== 'number') return false
     const until = at('audience', audience, 'cohorts', String(cohort))
-    return at('audience', audience, 'target') === PAGE && typeof until === 'number' && endMs(until) > said.by!.throughMs
+    return at('audience', audience, 'at') === '/' && typeof until === 'number' && endMs(until) > said.by!.throughMs
   }))
   return { mayTake: seat => !kept.has(seat) && (lets || own.some(o => o.seat === seat)) }
 }
@@ -243,19 +243,21 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
     if ((source.record as { readonly steps: unknown }).steps !== (record as { readonly steps: unknown }).steps || heardLongAgo(record, heardOf(source.record) ?? 0)) news = true
     next.sources.set(name, source)
   }
+  // By what another log says, and by nobody's power here
+  const made: Made = { key: author, atMs: nowMs, by: [] }
   const put = (key: string, m: GroupMemberRegister): void => {
     const old = next.groupMembers.get(key)
-    if ((m.untilMs ?? NEVER) < (old?.untilMs ?? 0)) fold.narrows()
-    if (old?.seen === undefined || m.seen!.atMs > old.seen.atMs || !sameSeat(m.seen!, old.seen)) { next.groupMembers.set(key, old?.replaces === undefined ? m : { ...m, replaces: old.replaces }); news = true }
+    if ((m.until ?? NEVER) < (old?.until ?? 0)) fold.narrows()
+    if (old?.seen === undefined || m.seen!.atMs > old.seen.atMs || !sameSeat(m.seen!, old.seen)) { next.groupMembers.set(key, old === undefined ? m : { ...m, made: old.made, ...(old.replaces === undefined ? {} : { replaces: old.replaces }) }); news = true }
   }
   const drop = (key: string): void => { next.groupMembers.delete(key); news = true; fold.narrows() }
 
   /** What an early word leaves of somebody's right: never more than before. */
   const less = (key: string, m: GroupMemberRegister, seen: SeenSeat, untilMs: number): void => {
-    const ends = Math.min(m.untilMs ?? NEVER, untilMs)
-    if (ends === (m.untilMs ?? NEVER) && sameSeat(seen, m.seen!)) return
-    if (ends < (m.untilMs ?? NEVER)) fold.narrows()
-    next.groupMembers.set(key, { group: m.group, member: m.member, ...endsAt(ends), seen, ...(m.replaces === undefined ? {} : { replaces: m.replaces }) })
+    const ends = Math.min(m.until ?? NEVER, untilMs)
+    if (ends === (m.until ?? NEVER) && sameSeat(seen, m.seen!)) return
+    if (ends < (m.until ?? NEVER)) fold.narrows()
+    next.groupMembers.set(key, { group: m.group, member: m.member, ...endsAt(ends), made: m.made, seen, ...(m.replaces === undefined ? {} : { replaces: m.replaces }) })
     news = true
   }
 
@@ -267,7 +269,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
     for (const [key, m] of [...next.groupMembers]) {
       const from = m.seen !== undefined && m.member === deviceSubjectOf(device) ? fromOf(m.group) : null
       if (from?.source !== name) continue
-      held[from.audience] = m.untilMs ?? null
+      held[from.audience] = m.until ?? null
       seat = m.seen!.seat
       drop(key)
     }
@@ -297,7 +299,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
         // It asks to be in the place of their person's lost devices here, with what these have
         const lost = early.signIn.lost.map(id => id as PrincipalId).filter(id => next.devices.has(id) && !next.revoked.has(id) && [...next.groupMembers.values()].some(m => m.member === deviceSubjectOf(id) && m.seen?.seat === seen.seat && fromOf(m.group)?.source === name))
         if (device !== author || next.devices.has(device) || lost.length === 0) return reject('AUTHORITY_SOURCE', 'by a sign-in alone somebody only asks to be in the place of a lost device of theirs')
-        const asked = [...waiting.get(device) ?? [], { group, member: subject, ...endsAt(untilMs), seen: { ...seen, atMs: 0 }, replaces: lost[0]! }], before = next.joinRequests.get(device)
+        const asked = [...waiting.get(device) ?? [], { group, member: subject, ...endsAt(untilMs), made, seen: { ...seen, atMs: 0 }, replaces: lost[0]! }], before = next.joinRequests.get(device)
         if (asked.length === 1) news = before?.signIn === undefined || before.signIn.lost.join() !== lost.join() || before.signIn.step.hash !== early.signIn.step.hash
         waiting.set(device, asked)
         fold.queue(device, { requestedAtMs: nowMs, seats: asked, signIn: { source: name, lost, step: early.signIn.step } })
@@ -313,7 +315,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
         if (!Object.hasOwn(had, audience)) continue
         place = free
         // As if never seen: the next root of enough signers looks at them
-        const theirs: GroupMemberRegister = { group, member: person, ...endsAt(Math.min(had[audience] ?? NEVER, untilMs)), seen: { ...seen, atMs: 0 }, replaces }
+        const theirs: GroupMemberRegister = { group, member: person, ...endsAt(Math.min(had[audience] ?? NEVER, untilMs)), made, seen: { ...seen, atMs: 0 }, replaces }
         if (!next.devices.has(device)) {
           // A page that approves every device approves this one too
           if (waitsToEnter(next, true)) {
@@ -346,7 +348,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
       if (waitsToEnter(next, named)) {
         const asked = waiting.get(device) ?? []
         if (asked.length === 0) news = !(next.joinRequests.get(device)?.seats ?? []).some(m => m.group === group && sameSeat(m.seen!, seen))
-        asked.push({ group, member: subject, ...endsAt(untilMs), seen })
+        asked.push({ group, member: subject, ...endsAt(untilMs), made, seen })
         waiting.set(device, asked)
         fold.queue(device, { requestedAtMs: nowMs, seats: asked })
         continue
@@ -363,7 +365,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
     const key = groupMemberKey(group, person)
     given.add(subject).add(person)
     now.add(key)
-    put(key, { group, member: person, ...endsAt(untilMs), seen })
+    put(key, { group, member: person, ...endsAt(untilMs), made, seen })
   }
 
   if (place !== undefined) {
@@ -388,7 +390,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
     // A seat is also written anew when a device comes. Then nobody goes for it
     if (again === null) { if (early?.proof !== undefined || open(of)) drop(key) }
     else if (again !== undefined && early !== undefined) less(key, m, m.seen!, again.untilMs)
-    else if (again !== undefined) put(key, { group: m.group, member: m.member, ...endsAt(again.untilMs), seen: again.seen })
+    else if (again !== undefined) put(key, { group: m.group, member: m.member, ...endsAt(again.untilMs), made: m.made, seen: again.seen })
   }
   // Who waits is looked at like who is in, only that nobody has to show them: they ask again
   for (const [device, request] of others ? [...next.joinRequests] : []) {
@@ -400,7 +402,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
       const when = shownNow?.lost.get(audience)
       if (shownNow === undefined || when === null) return []
       const again = seenAgain(shownNow, audience, m.seen!)
-      if (again !== undefined && again !== null) return shownNow.early !== undefined ? [m] : [{ group: m.group, member: m.member, ...endsAt(again.untilMs), seen: again.seen }]
+      if (again !== undefined && again !== null) return shownNow.early !== undefined ? [m] : [{ group: m.group, member: m.member, ...endsAt(again.untilMs), made: m.made, seen: again.seen }]
       return again === null && shownNow.early?.proof !== undefined || when !== undefined && mayHaveLost(m.seen!, next.sources.get(source)!.lost[audience] ?? 0, when, shownNow.left.get(audience)) ? [] : [m]
     })
     if (stay === undefined || stay.every((m, i) => m === request.seats![i]) && stay.length === request.seats!.length) continue

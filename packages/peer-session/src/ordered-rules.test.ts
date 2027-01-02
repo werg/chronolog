@@ -3,7 +3,6 @@ import { encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { handedOver } from './checkpoint-state-fixture.js'
-import { admitAs } from './authority-asked.js'
 import { finalityBinding } from './domain-records.js'
 import { give, held } from './entries.fixture.js'
 import type { SettlementPolicy } from './log-anchors.js'
@@ -15,6 +14,7 @@ import type { DomainLogGenesis } from './log-session-types.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, passkeyOf, withPasskey } from './ordering-step.fixture.js'
 import { sequencerPolicy } from './settled-sequence.js'
+import { admitAs } from './authority-page.fixture.js'
 
 /** A log whose rules somebody orders (docs/ONE_TREE.md, "Who orders the rules"). */
 
@@ -24,7 +24,7 @@ const LIST: DomainProgram = {
 }
 const QUIET = 100, WINDOW = 5_000
 const TIMING = { windowMs: WINDOW, intervalMs: 0, quietMs: QUIET } as const
-const VOTES = { signers: { roles: ['owner'] }, quietMs: QUIET, intervalMs: 0 } as const satisfies SettlementPolicy
+const VOTES = { signers: { holders: ['govern'] }, quietMs: QUIET, intervalMs: 0 } as const satisfies SettlementPolicy
 
 type Identity = ReturnType<typeof createLogIdentity>
 interface Clock { t: number }

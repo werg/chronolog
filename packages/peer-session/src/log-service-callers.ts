@@ -1,7 +1,14 @@
 import { workerOf } from './authority-members.js'
 import { can as canOn } from './authority-rights.js'
 import { type LogStanding, standingOf } from './authority-standing.js'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, authorityStateOf, canonicalOrgGroups, capable, deviceSubjectOf, type HostRequestAction, type JoinAttestation, type KeyLimit, MAX_ATTESTED_GROUPS, type SignedHostRequest, signJoinAttestation, validOrgGroups, verifyHostRequestSignature } from './datalog-authority.js'
+import { capable } from './authority-asked.js'
+import { signJoinAttestation } from './authority-credentials.js'
+import { type HostRequestAction, type SignedHostRequest, verifyHostRequestSignature } from './authority-fold.js'
+import { AuthorityRegisters } from './authority-registers.js'
+import { authorityStateOf } from './authority-rights.js'
+import type { JoinAttestation, AgentSignIn } from './authority-statements.js'
+import { canonicalOrgGroups, deviceSubjectOf, MAX_ATTESTED_GROUPS, validOrgGroups } from './authority-values.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { signersIn } from './entry-log.js'
 import { resourceTarget } from './log-authority-view.js'
 import { isLogHost } from './log-hosts.js'
@@ -108,9 +115,9 @@ export class ServiceCallers {
   /** Whether the host suspended the account `principalHex` acts for on this log. */
   isSuspended_({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, principalHex: PrincipalId): boolean {
     if (this.#parts.suspendedAccount === null) return false
-    // With somebody goes what works for them: their limited keys, and the jobs they answer for
+    // With somebody goes what works for them: their agents' keys, and the jobs they answer for
     const account = authority.accounts.get(principalHex), person = workerOf(authority, principalHex)?.person
-    return [account, person].some(who => who !== undefined && this.#parts.suspendedAccount!(genesis.logId, who))
+    return [account, person].some(who => typeof who === 'string' && this.#parts.suspendedAccount!(genesis.logId, who))
   }
 
   /**
@@ -201,7 +208,7 @@ export class ServiceCallers {
   /**
    * The host's sign-in attestation service: after OAuth sign-in (or a passkey keyring check) it
    * signs that `deviceHex` acts for `accountId` on `logId`. It is trusted only when the log names
-   * this host among its `trustedIssuers`, and the log's rules still check freshness and removal.
+   * this host as one that may `vouch`, and the log's rules still check freshness and removal.
    */
   issueJoinAttestation(
     logId: string,
@@ -214,8 +221,8 @@ export class ServiceCallers {
       readonly groups?: readonly string[]
       /** The invitation that lets the account in, where nothing else does: the attestation is then good for its redemption only. */
       readonly inviteId?: string
-      /** What the key may do, where it is none of the person's devices and only works for them. */
-      readonly limit?: KeyLimit
+      /** The key is that of an agent that the person makes with this sign-in, and none of their devices (docs/POWERS.md §6.1). */
+      readonly agent?: AgentSignIn
     },
   ): JoinAttestation {
     const expiresAtMs = params.issuedAtMs + (params.ttlMs ?? 600_000)
@@ -229,11 +236,11 @@ export class ServiceCallers {
       expiresAtMs,
       groups,
       ...(params.inviteId !== undefined ? { inviteId: params.inviteId } : {}),
-      ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      ...(params.agent !== undefined ? { agent: params.agent } : {}),
     })
     return {
       issuerHex: this.#parts.identity.publicKeyHex, issuedAtMs: params.issuedAtMs, expiresAtMs, signatureHex,
-      ...(groups.length > 0 ? { groups } : {}), ...(params.inviteId !== undefined ? { inviteId: params.inviteId } : {}), ...(params.limit !== undefined ? { limit: params.limit } : {}),
+      ...(groups.length > 0 ? { groups } : {}), ...(params.inviteId !== undefined ? { inviteId: params.inviteId } : {}), ...(params.agent !== undefined ? { agent: params.agent } : {}),
     }
   }
 

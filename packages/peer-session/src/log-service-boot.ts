@@ -1,6 +1,7 @@
 import { contentRootOf } from './content-bytes.js'
 import type { ContentHost } from './content-host.js'
-import { AUTHORITY_DOMAIN, entersNamed } from './datalog-authority.js'
+import { entersNamed } from './authority-asked.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { votesDomain, votesTogether } from './entry-log.js'
 import { logTimeKey } from './log-entries.js'
 import type { ServiceCallers } from './log-service-callers.js'

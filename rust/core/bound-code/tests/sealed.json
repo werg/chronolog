@@ -103,6 +103,21 @@
   },
 
   {
+   "name": "who made a seal, when and by which powers isn't asked", "topic": "notes", "domain": "/", "sealed": true,
+   "rules": [{ "id": "r1", "at": "notes", "may": ["bind"], "ways": [], "made": { "key": "k1", "atMs": 7, "by": ["p1", "p2"] } }],
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "bind"]
+   ]
+  },
+  {
+   "name": "who made a seal comes along unasked", "topic": "notes", "domain": "/", "sealed": null,
+   "rows": [
+    [["m/ruleAt/%2F"], null], [["m/ruleAt/*"], null], [["m/ruleAt/notes"], { "list": 1 }], [["m/ruleAt/notes", 0], "r1"],
+    [["m/rules/r1", "ways"], { "list": 0 }], [["m/rules/r1", "to"], null], [["m/rules/r1", "may", 0], "bind"], [["m/rules/r1", "made", "key"], "k1"]
+   ]
+  },
+  {
    "name": "the root is left out", "topic": "notes", "domain": "/", "sealed": null,
    "rows": [[["m/ruleAt/*"], null], [["m/ruleAt/notes"], null]]
   },

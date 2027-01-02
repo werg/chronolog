@@ -1,8 +1,9 @@
 import * as Decides from './authority-decides.js'
 import { readStatement } from './authority-relations.js'
 import { type AuthorityCheck, needsLawProof, needsSources } from './authority-sources.js'
-import type { AuthorityRegisters} from './datalog-authority.js';
-import { AUTHORITY_DOMAIN, needsMore, setsMore } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
+import { needsMore, setsMore } from './authority-fold.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { signersIn } from './entry-log.js'
 import { type LawProofCheckResult, lawProofKey } from './laws.js'
 import { evaluateLogAuthority } from './log-entries.js'
