@@ -1,13 +1,14 @@
 /**
  * One seat of a group, for one attempt of a request (docs/PRIVATE_COMPUTE_PHASE2-4.md §5.5). `step.ts` says what comes next, and this does it.
  *
- *   const seat = takeSplitSeat({ run, place, secretKey, seatKeys, dealings, carrier, engine, store, deliver })
- *   const end = await seat.done        // the sealed output and what to say of the run, or why there is none
+ *   const seat = takeSplitSeat({ run, place, secretKey, seatKeys, dealings, carrier, engine, store })
+ *   const end = await seat.done        // the three hashes that the entry `done` of the program `groups` takes, or why there are none
  *   seat.close()                       // once the others don't need it any more: until then it says again what they lack
+ *   const given = await giveSplitOutput({ run, place, secretKey, store }, agreed)        // the sealed output, once the log has two seats with the same hashes
  *
- * After a crash the same call goes on where the disk ends. That its dealings are those that count, and that no proof speaks against an owner, the caller has seen on the log.
+ * The output leaves by `giveSplitOutput` alone. After a crash the same calls go on where the disk ends. That its dealings are those that count, and that no proof speaks against an owner, the caller has seen on the log.
  */
-import { concatBytes, equalBytes, hexToBytes, sha256Sync } from '@chronolog/canonical'
+import { concatBytes, equalBytes } from '@chronolog/canonical'
 import { circuitShape } from './circuit.js'
 import type { SplitCarrier } from './carrier.js'
 import { engineShares, openDealing, type HeldParts } from './dealing.js'
@@ -17,8 +18,8 @@ import { bodyOf, makeFrame, openFrame, PIECE_BYTES, readHead, sealFrame, type Fr
 import { SplitJournal, type SplitClosed, type SplitStop, type SplitStore } from './journal.js'
 import { sealSplitOutput } from './output.js'
 import { makePairBoxes, PairKeys } from './pairs.js'
-import { splitContext, splitDoneLeaf, splitDraftId, splitRequestId, type SplitRun } from './request.js'
-import { messageDoes, seatDoes, type SeatSeen } from './step.js'
+import { contentHash, splitContext, splitDoneLeaf, splitDraftId, splitRequestId, type SplitRun } from './request.js'
+import { giveDoes, messageDoes, seatDoes, type SeatSeen } from './step.js'
 
 export interface SplitSeatOptions {
   readonly run: SplitRun
@@ -32,17 +33,15 @@ export interface SplitSeatOptions {
   readonly carrier: SplitCarrier
   readonly engine: SplitEngine
   readonly store: SplitStore
-  /** Brings the sealed output to the asker. Called again after a crash, with the same bytes. Without it the output is in the result. */
-  readonly deliver?: (output: Uint8Array) => void
   /** After so long without an answer it is asked for again. */
   readonly againMs?: number
   /** After so long the seat gives up. It has to be longer than a step of the slowest seat. */
   readonly waitMs?: number
 }
 export type SplitEnd =
-  /** `leaf` is what the seat's beat says of the run (`splitDoneLeaf`), or null where not all others said which output they have. */
-  | { readonly ended: 'done'; readonly output: Uint8Array; readonly leaf: Uint8Array | null }
-  /** `who` are places. Those of `gone` are those that this seat waited for, and they may have waited for somebody else. The other seats hear that it stopped and not why. */
+  /** All checks passed. `outputs` are what the three sealed outputs are called as content, as this seat heard them: what it says in its entry `done`, and **not what was agreed on**. A liar can tell each other seat a different one. */
+  | { readonly ended: 'right'; readonly outputs: readonly Uint8Array[] }
+  /** Also where this seat's own checks passed and it didn't hear of the others' outputs. If two others agreed on its output all the same, `giveSplitOutput` gives it. `who` are places. Those of `gone` are those that this seat waited for, and they may have waited for somebody else. The other seats hear that it stopped and not why. */
   | { readonly ended: 'stopped'; readonly why: SplitStop; readonly who: readonly number[] }
 export interface SplitSeat {
   /** Fails where the seat can't go on here, as when a disk or a worker fails. Nothing is lost then. */
@@ -62,9 +61,24 @@ export function takeSplitSeat(options: SplitSeatOptions): SplitSeat {
   return { done: seat.done, close: () => { seat.close() } }
 }
 
+/** What finds a seat's attempt on its disk. */
+export type KeptSeat = Pick<SplitSeatOptions, 'run' | 'place' | 'secretKey' | 'store'>
+const journalOf = ({ run, place, secretKey, store }: KeptSeat): SplitJournal => new SplitJournal(store, splitContext(run), place, secretKey)
+
+/**
+ * The sealed output of a seat, for its entry `give`, and what stands for the run (`splitDoneLeaf`). `agreed` are the three hashes that two seats said alike, **from the log's final state**, null while there are
+ * none: in the program `groups` the last field of the row `run`. Never what `SplitSeat.done` gave, which is one seat's word. The result is null as long as nothing was agreed on, and where this seat has no
+ * output or another than was agreed on. Read from the disk, so it also works after a crash, and gives the same bytes each time.
+ */
+export async function giveSplitOutput(seat: KeptSeat, agreed: readonly Uint8Array[] | null): Promise<{ readonly output: Uint8Array; readonly leaf: Uint8Array } | null> {
+  const end = await journalOf(seat).end()
+  if (end === null || !('output' in end)) return null
+  const on = agreed === null ? 'nothing' : equalBytes(agreed[seat.place] ?? EMPTY, contentHash(end.output)) ? 'this' : 'another'
+  return giveDoes(on) === 'give' ? { output: end.output, leaf: splitDoneLeaf(seat.run, agreed!) } : null
+}
+
 /** Deletes what a seat kept of an attempt. Only when the time of its request is over: an attempt that is begun again afterwards has another seed. */
-export const forgetSplitSeat = ({ run, place, secretKey, store }: Pick<SplitSeatOptions, 'run' | 'place' | 'secretKey' | 'store'>): Promise<void> =>
-  new SplitJournal(store, splitContext(run), place, secretKey).forget()
+export const forgetSplitSeat = (seat: KeptSeat): Promise<void> => journalOf(seat).forget()
 
 class Seat {
   readonly done: Promise<SplitEnd>
@@ -95,7 +109,6 @@ class Seat {
   #sent = false
   #says: 'going' | 'right' | 'wrong' = 'going'
   #closed = false
-  #given = false
 
   /** While what comes next is on disk already. */
   #replays = true
@@ -107,7 +120,8 @@ class Seat {
   #before: readonly Uint8Array[] = []
   /** The engine's, from the check until they are sealed. */
   #shares: Uint8Array = EMPTY
-  #output: Uint8Array = EMPTY
+  /** The hash of the sealed output. */
+  #own: Uint8Array = EMPTY
   #stop: { readonly why: SplitStop; readonly who: readonly number[] } = { why: 'broken', who: [] }
 
   /** When this round began, and when each other seat last sent something new, was asked, and was answered. */
@@ -166,15 +180,14 @@ class Seat {
     const ended = await this.#journal.end()
     if (ended !== null) {
       this.#pairs = new PairKeys(this.#context, place, seatKeys, secretKey, seatKeys.map(() => ({ box: EMPTY, secret: EMPTY })))
-      const leaf = await this.#journal.keptLeaf()
+      const heard = await this.#journal.heard()
       this.#adopt(ended)
-      if ('output' in ended && leaf !== null) {
-        this.#given = true
-        this.#finish({ ended: 'done', output: ended.output, leaf })
+      if ('output' in ended && heard !== null) {
+        this.#sent = true
+        this.#finish({ ended: 'right', outputs: heard })
       }
       return
     }
-    if (!equalBytes(sha256Sync(run.circuit), hexToBytes(run.request.circuit.slice('cas:sha256-'.length)))) throw new SplitFormatError('invalid_circuit', 'not the one that the request names')
     const { inputs, outputs } = circuitShape(run.circuit)
     if (gives.reduce((sum, n) => sum + n, 0) !== inputs.length) throw new SplitFormatError('invalid_circuit', 'the owners give another number of inputs')
     if (runs.opens.length !== outputs.length) throw new SplitFormatError('invalid_circuit', 'it has another number of outputs than the request opens')
@@ -208,7 +221,7 @@ class Seat {
   }
 
   #seen(): SeatSeen {
-    return { round: this.#round, stored: this.#stored, heard: this.#others.filter(p => this.#has(p)).length, others: this.#others.length, sent: this.#sent, says: this.#says, closed: this.#closed, given: this.#given }
+    return { round: this.#round, stored: this.#stored, heard: this.#others.filter(p => this.#has(p)).length, others: this.#others.length, sent: this.#sent, says: this.#says, closed: this.#closed }
   }
 
   async #next(): Promise<void> {
@@ -247,15 +260,10 @@ class Seat {
       case 'close':
         this.#adopt(await this.#journal.close({ keys: this.#pairs.keys, round: this.#round, output: await sealSplitOutput(this.#o.run, this.#o.place, this.#shares), last: this.#before }))
         return
-      case 'give':
-        this.#given = true
-        this.#o.deliver?.(this.#output)
-        this.#tell()
-        return
       case 'end': {
-        const hashes = this.#o.seatKeys.map((_, p) => p === this.#o.place ? sha256Sync(this.#output) : this.#message(p))
-        const leaf = hashes.every(h => h.length === 32) ? await this.#journal.leaf(splitDoneLeaf(this.#o.run, hashes)) : null
-        this.#finish({ ended: 'done', output: this.#output, leaf })
+        const none = this.#others.filter(p => this.#message(p).length !== 32)
+        if (none.length > 0) { this.#halt('message', none); return }
+        this.#finish({ ended: 'right', outputs: await this.#journal.keepHeard(this.#o.seatKeys.map((_, p) => p === this.#o.place ? this.#own : this.#message(p))) })
       }
     }
   }
@@ -288,9 +296,9 @@ class Seat {
     if ('output' in end) {
       this.#says = 'right'
       this.#closed = true
-      this.#output = end.output
+      this.#own = contentHash(end.output)
       this.#before = end.last
-      this.#now = this.#o.seatKeys.map(() => sha256Sync(end.output))
+      this.#now = this.#o.seatKeys.map(() => this.#own)
     } else {
       this.#says = 'wrong'
       this.#finish({ ended: 'stopped', why: end.why, who: end.who })
@@ -301,11 +309,16 @@ class Seat {
     this.#over = true
     this.#settle(end)
   }
-  /** Something other than the engine ends it. An output that was sealed is a good one all the same. */
+  /** Something other than the engine ends it. An output that was sealed is a good one all the same, and the others hear its hash: they may still agree on it. */
   #halt(why: SplitStop, who: readonly number[]): void {
     if (this.#over) return
-    if (this.#closed) this.#finish({ ended: 'done', output: this.#output, leaf: null })
-    else if (this.#says !== 'wrong') {
+    if (this.#closed) {
+      if (!this.#sent) {
+        this.#sent = true
+        this.#tell()
+      }
+      this.#finish({ ended: 'stopped', why, who })
+    } else if (this.#says !== 'wrong') {
       this.#says = 'wrong'
       this.#stop = { why, who }
     }
@@ -410,7 +423,7 @@ class Seat {
   #answer(to: number, round: number): void {
     const now = performance.now(), last = this.#answered.get(to)
     if (last?.round === round && now - last.at < this.#againMs / 2) return
-    const message = round === this.#round && (this.#sent || this.#given) ? this.#now[to] : round === this.#round - 1 ? this.#before[to] : undefined
+    const message = round === this.#round && this.#sent ? this.#now[to] : round === this.#round - 1 ? this.#before[to] : undefined
     if (this.#says !== 'wrong' && message === undefined) return
     this.#answered.set(to, { round, at: now })
     if (this.#says === 'wrong') this.#seal(to, 'stop', 0, EMPTY)

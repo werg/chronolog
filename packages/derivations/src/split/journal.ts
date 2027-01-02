@@ -6,7 +6,7 @@
  * - `pairs`: the keys with the others, once all of them have them.
  * - `0`, `1`, …: the messages of the others in each round. Before the next round's own messages leave.
  * - `end`: the sealed output, or that the seat stopped. Then all of the above is overwritten with nothing. Were it gone, another process could write something else there.
- * - `leaf`: what is said of the run.
+ * - `heard`: the hashes of all three sealed outputs, as this seat heard them.
  *
  * Each is written once. Where something is there already, from another process with the same disk, that counts. All of it is sealed under a key that follows from the seat's own secret key,
  * so neither a seed nor a share lies readable on a disk.
@@ -113,11 +113,11 @@ export class SplitJournal {
   async forget(): Promise<void> {
     const drop = (name: string) => this.#store.delete(`${this.#name}/${name}`, STRICT)
     for (let n = 0; await this.#store.get(`${this.#name}/${n}`) !== null; n++) await drop(String(n))
-    for (const name of ['pairs', 'start', 'leaf', 'end']) await drop(name)
+    for (const name of ['pairs', 'start', 'heard', 'end']) await drop(name)
   }
 
-  async leaf(leaf: Uint8Array): Promise<Uint8Array> { return (await this.#once('leaf', [leaf]))[0]! }
-  async keptLeaf(): Promise<Uint8Array | null> { return (await this.#read('leaf'))?.[0] ?? null }
+  keepHeard(hashes: readonly Uint8Array[]): Promise<readonly Uint8Array[]> { return this.#once('heard', hashes) }
+  heard(): Promise<readonly Uint8Array[] | null> { return this.#read('heard') }
 }
 
 function readClosed([at, pairs, body, last]: readonly Uint8Array[]): SplitClosed {

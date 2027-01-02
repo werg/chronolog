@@ -30,30 +30,42 @@ export interface SeatSeen {
   /** How many of the others were heard in this round, and how many there are. */
   readonly heard: number
   readonly others: number
-  /** This round's own messages went out since the seat started. */
+  /** This round's own messages went out since the seat started. Once the output is on disk they are its hash. */
   readonly sent: boolean
   /** What the engine said last. `right` comes after its check alone. */
   readonly says: 'going' | 'right' | 'wrong'
   /** The sealed output is on disk. */
   readonly closed: boolean
-  /** It went out since the seat started, with its hash to the others. */
-  readonly given: boolean
 }
 
 /**
  * - `send` this round's messages, `wait` for the others', `store` them, `step` the engine with what is on disk.
  * - `stop`: nothing goes out any more but that it stopped.
- * - `close`: seal the output and store it. Sealing takes new random numbers, so a second time would give other bytes. Then `give` it, and `wait` for the hashes of the others' outputs.
+ * - `close`: seal the output and store it. Sealing takes new random numbers, so a second time would give other bytes. Then `send` its hash, `wait` for those of the others, and
+ *   `end`. The output itself stays here: whether it leaves is for `giveDoes`.
  */
-export function seatDoes(s: SeatSeen): 'send' | 'wait' | 'store' | 'step' | 'stop' | 'close' | 'give' | 'end' {
+export function seatDoes(s: SeatSeen): 'send' | 'wait' | 'store' | 'step' | 'stop' | 'close' | 'end' {
   if (s.says === 'wrong') return 'stop'
   if (s.says === 'right') {
     if (!s.closed) return 'close'
-    if (!s.given) return 'give'
+    if (!s.sent) return 'send'
     return s.heard < s.others ? 'wait' : 'end'
   }
   if (s.stored > s.round) return 'step'
   if (!s.sent) return 'send'
   if (s.heard < s.others) return 'wait'
   return 'store'
+}
+
+/** What two seats agreed on in the log: nothing yet, an output of this seat that isn't the one on its disk, or this very one. */
+export type AgreedOn = 'nothing' | 'another' | 'this'
+
+/**
+ * Whether the sealed output may go to the asker. Until two agreed any seat can still end the attempt, and the next one may run on other data: with an output that left before, one request would have
+ * two. Once they agreed there is no other attempt. And in the place of an output that wasn't agreed on, none leaves.
+ */
+export function giveDoes(agreed: AgreedOn): 'give' | 'keep' {
+  if (agreed === 'nothing') return 'keep'
+  if (agreed === 'another') return 'keep'
+  return 'give'
 }

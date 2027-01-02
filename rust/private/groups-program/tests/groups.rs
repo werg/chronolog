@@ -25,7 +25,10 @@ fn reads_one_writing_of_a_request_and_no_other() {
     for (from, to) in [
         ("\"maxFuel\":1000", "\"maxFuel\":0"), ("\"maxFuel\":1000", "\"maxFuel\":01000"), ("\"maxFuel\":1000", "\"maxFuel\":9007199254740992"), ("\"maxFuel\":1000", "\"maxFuel\": 1000"),
         ("\"sealed\":false", "\"sealed\":true"), ("A=\"", "B=\""), ("A=\"", "==\""), ("A=\"", "AA\""), ("\"redos\":2", "\"redos\":8"), ("\"rep3-v1\"", "\"gr32-v1\""), ("cas:sha256-f1", "cas:sha256-F1"),
-        ("\"owners\":[", "\"more\":1,\"owners\":["),
+        ("\"owners\":[", "\"more\":1,\"owners\":["), ("\"gives\":[2],", ""), ("\"gives\":[2]", "\"gives\":[]"), ("\"gives\":[2]", "\"gives\":[0]"), ("\"gives\":[2]", "\"gives\":[02]"),
+        ("\"gives\":[2]", "\"gives\":[2,]"), ("\"gives\":[2]", "\"gives\":[2, 2]"), ("\"gives\":[2]", "\"gives\":[9007199254740992]"), ("\"gives\":[2]", "\"gives\":2"),
+        // One number for each owner
+        ("\"gives\":[2]", "\"gives\":[2,2]"),
     ] {
         assert!(good.contains(from) && read(good.replacen(from, to, 1).as_bytes()).is_none(), "{to}");
     }
@@ -33,7 +36,8 @@ fn reads_one_writing_of_a_request_and_no_other() {
     // The largest that the form of `runs` allows
     let owners: Vec<Id> = (1..=16).map(|i| [i; 32]).collect();
     let opens: Vec<String> = (10..26).map(|i| format!(r#"{{"name":"{}{i}","to":"{}"}}"#, "n".repeat(62), hex(&ANN))).collect();
-    let large = request('A', &runs(&owners, 7).replace(r#"{"name":"out","to":"reply"}"#, &opens.join(",")));
+    let large = request('A', &runs(&owners, 7).replace(r#"{"name":"out","to":"reply"}"#, &opens.join(","))).replace(&gives(16), &format!("\"gives\":[{}]", vec!["9007199254740991"; 16].join(",")));
+    assert!(large.contains("[9007199254740991,"));
     assert!(large.len() <= MOST_JSON && read(large.as_bytes()).is_some(), "{}", large.len());
     let mut w = World::serving();
     w.asked(&large);

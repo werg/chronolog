@@ -55,10 +55,15 @@ fn quoted(ids: &[Id]) -> String {
 pub fn runs(owners: &[Id], redos: u32) -> String {
     format!(r#"{{"group":{{"named":[{}]}},"mode":"split","opens":[{{"name":"out","to":"reply"}}],"owners":[{}],"redos":{redos},"scheme":"rep3-v1"}}"#, quoted(&SEATS), quoted(owners))
 }
+/// Two inputs from each owner.
+pub fn gives(owners: usize) -> String {
+    format!("\"gives\":[{}]", vec!["2"; owners].join(","))
+}
 /// `mark` makes it another request: it stands in the key for the answer, which nobody uses twice.
 pub fn request(mark: char, runs: &str) -> String {
+    let owners = runs.split_once("\"owners\":[").map_or(1, |(_, rest)| rest.split(']').next().expect("a list").split(',').count());
     let reply = format!("{}=", mark.to_string().repeat(1_579));
-    format!(r#"{{"circuit":"cas:sha256-{}","maxFuel":1000,"reply":"{reply}","run":"{}","runs":{runs},"sealed":false,"work":"cas:sha256-{}"}}"#, hex(&CIRCUIT), hex(&[7; 32]), hex(&WORK))
+    format!(r#"{{"circuit":"cas:sha256-{}",{},"maxFuel":1000,"reply":"{reply}","run":"{}","runs":{runs},"sealed":false,"work":"cas:sha256-{}"}}"#, hex(&CIRCUIT), gives(owners), hex(&[7; 32]), hex(&WORK))
 }
 
 pub struct World {

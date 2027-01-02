@@ -1,9 +1,11 @@
 //! A split request: `chronolog-run-request/v1` with the `runs` of docs/PRIVATE_COMPUTE_PHASE2-4.md §5.1, read from the canonical JSON that its id is the hash of. Fields in order, no spaces, each value
-//! written the one way there is. `runs` itself is read by the crate `runs`, as everywhere.
+//! written the one way there is. `runs` itself is read by the crate `runs`, as everywhere. The sessions write it: `splitRequestText` of `@chronolog/derivations/split`.
 //!
 //! ```text
-//! {"circuit":"cas:sha256-…","maxFuel":1…2^53-1,"reply":"base64 of 1,184 B","run":"64 hex","runs":{…},"sealed":false,"work":"cas:sha256-…"}
+//! {"circuit":"cas:sha256-…","gives":[1…2^53-1,…],"maxFuel":1…2^53-1,"reply":"base64 of 1,184 B","run":"64 hex","runs":{…},"sealed":false,"work":"cas:sha256-…"}
 //! ```
+//!
+//! `gives` says how many of the circuit's inputs come from each of the owners of `runs`, in their order. Whether the circuit has so many the seats see.
 //!
 //! The work is public: it holds the program, sizes and public inputs, and hidden ones come as dealings. There is no seal of a work to three seats.
 use crate::cbor::Val;
@@ -17,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 pub const MOST_JSON: usize = 8_192;
 /// What JavaScript counts exactly.
-const MOST_FUEL: u128 = (1 << 53) - 1;
+const MOST: u128 = (1 << 53) - 1;
 /// The base64 of 1,184 bytes, with one `=` at its end.
 const REPLY_CHARS: usize = 1_580;
 const WORK: &[u8] = b",\"work\":\"cas:sha256-";
@@ -52,8 +54,15 @@ pub fn read(json: &[u8]) -> Option<Asked> {
     let mut t = Text(json);
     t.word(b"{\"circuit\":\"cas:sha256-")?;
     let circuit = t.hash()?;
-    t.word(b"\",\"maxFuel\":")?;
-    t.fuel()?;
+    t.word(b"\",\"gives\":[")?;
+    t.count()?;
+    let mut gives = 1;
+    while t.word(b",").is_some() {
+        t.count()?;
+        gives += 1;
+    }
+    t.word(b"],\"maxFuel\":")?;
+    t.count()?;
     t.word(b",\"reply\":\"")?;
     t.reply()?;
     t.word(b"\",\"run\":\"")?;
@@ -62,6 +71,10 @@ pub fn read(json: &[u8]) -> Option<Asked> {
     // All that comes after `runs` has one length
     let after = SEALED.len() + WORK.len() + 64 + 2;
     let how = runs::form::read(t.take(t.0.len().checked_sub(after)?)?, Place::Request)?;
+    // Another mode names no owners, and is refused for its mode
+    if !how.owners.is_empty() && gives != how.owners.len() {
+        return None;
+    }
     t.word(SEALED.as_bytes())?;
     let without_work = &json[..json.len() - t.0.len()];
     t.word(WORK)?;
@@ -93,12 +106,13 @@ impl<'a> Text<'a> {
         }
         Some(out)
     }
-    fn fuel(&mut self) -> Option<()> {
+    /// A whole number from 1 on.
+    fn count(&mut self) -> Option<()> {
         let digits = self.0.iter().take_while(|b| b.is_ascii_digit()).count();
         let mut number = Cursor::new(self.take(digits)?);
-        let fuel = number.number(MOST_FUEL)?;
+        let n = number.number(MOST)?;
         number.end()?;
-        (fuel > 0).then_some(())
+        (n > 0).then_some(())
     }
     /// Canonical base64: what is left over in the last character is zero.
     fn reply(&mut self) -> Option<()> {

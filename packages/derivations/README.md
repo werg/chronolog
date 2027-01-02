@@ -85,11 +85,17 @@ Runs that three named seats do on shares of hidden inputs, so that none of them 
 | | |
 |---|---|
 | `splitRequest`, `splitDraftId`, `splitRequestId` | what is asked, and the ids that follow from it |
-| `sealDealing`, `openDealing` | an owner's inputs, sealed for the three seats. Every attempt needs a dealing of its own |
-| `takeSplitSeat` | a seat: it runs the engine (`splitEngine`, or `workerEngine` with `./split/worker`), talks over the ways it is given (`linkWay`, `streamWay`, `SeatWays`), keeps on disk what a restart needs, and seals its output for the asker |
+| `splitRequestText`, `parseSplitRequest` | the one writing of a request, which its id is the hash of and which the log gets |
+| `sealDealing`, `openDealing`, `dealingNames` | an owner's inputs, sealed for the three seats. Every attempt needs a dealing of its own |
+| `takeSplitSeat` | a seat: it runs the engine (`splitEngine`, or `workerEngine` with `./split/worker`), talks over the ways it is given (`linkWay`, `streamWay`, `SeatWays`), keeps on disk what a restart needs, and seals its output for the asker. It ends with the hashes of the three sealed outputs, as it heard them, and hands out none |
+| `giveSplitOutput` | the seat's sealed output, once the log has the word of two seats for the same hashes |
 | `openSplitOutput` | reads the three sealed outputs, or says which seats don't fit |
 
-The seat checks the circuit's hash and no more: that the dealings are the ones that count, and that the circuit is what the compiler makes of the work, is for the caller. It stops without saying why, and `gone` names whom it was waiting for, which is not blame. **Not here yet:** drawn groups, and outputs that go to the log or to another than the asker.
+**Nothing goes to the asker before the log says that the attempt is done.** Until then any seat can end it, and the next one may run on other data: one request would have two outputs. The program `groups` ([§6.6](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE_PHASE2-4.md)) is that log's side. A seat writes `done` with the hashes that it ended with, and `giveSplitOutput` takes those that the program has as agreed on, from its final state. They are never the seat's own: a liar can tell each seat another hash.
+
+Circuit and outputs are named as a log names content (`putBlobDag`), which isn't the SHA-256 of their bytes.
+
+The seat checks the circuit's name and no more: that the dealings are the ones that count and have the `dealingNames` that their entries say, and that the circuit is what the compiler makes of the work, is for the caller. It stops without saying why, and `gone` names whom it was waiting for, which is not blame. **Not here yet:** drawn groups, and outputs that go to the log or to another than the asker.
 
 **The protocol over our ring is our own composition and has had no review from outside.** Until it has, use it for your own data only.
 

@@ -3,6 +3,9 @@
 \* Seat p has parts p and p + 1 of each dealing (after 3 comes 1), and of each output. Two seats have all three parts. Places 1, 2 and 3 are those of the group, and person 4 wasn't asked for. What is known of an output is no more than
 \* whether it is the right one (1) or one that somebody spoiled (2).
 \*
+\* A seat says done with the hashes of all three sealed outputs, as it heard them from the others. A bad seat can tell each honest one another hash of its own. So for each output there are two words: with the one or with the other.
+\* An honest seat gives out what it has if the hash in its own place is the one that was agreed on, whichever of the two words that is (`giveSplitOutput` of packages/derivations/src/split).
+\*
 \* `Bad` work together, with the asker too, keep every part they ever had and say anything or nothing. That a seat erases is asked of nobody: that is why only one of the three may be bad. Time may run out at any moment.
 \* The owner may deal other data with each try. Dealing ahead isn't told apart from dealing when the try begins: what counts is which keys serve for what.
 \*
@@ -32,7 +35,7 @@ VARIABLES
   group,    \* 0: the one that was asked for. 1: with 4 in place 2
   dealt,    \* <<k, v, g>>: data v was dealt with the keys k to group g
   spoiled,  \* somebody cheated in this try, and all checks will find it
-  words,    \* what each place said of it: 0 nothing, 1 and 2 done with that output, 3 failed, 10 + q that q is gone
+  words,    \* what each place said of it: 0 nothing, 1 and 2 done with that output, 4 and 5 the same with the other hash of a bad seat, 3 failed, 10 + q that q is gone
   opened    \* <<a, v>>: an honest seat gave out its part of output v of try a
 
 vars == <<try, state, group, dealt, spoiled, words, opened>>
@@ -41,8 +44,10 @@ Places == {1, 2, 3}
 After(p) == IF p = 3 THEN 1 ELSE p + 1
 Sits(g, p) == IF g = 1 /\ p = 2 THEN 4 ELSE p
 IsBad(p) == Sits(group, p) \in Bad
-IsNo(x) == x >= 3
+Done == {1, 2, 4, 5}
+IsNo(x) == x = 3 \/ x > 10
 Output == IF spoiled THEN 2 ELSE 1
+Told(v) == {v, v + 3}
 
 Init ==
   /\ try = 0 /\ state = "waiting" /\ group = 0 /\ dealt = {} /\ spoiled = FALSE
@@ -70,12 +75,12 @@ Expire ==
 
 \* ---- What the program takes ----
 
-Agreed(w, v) ==
-  IF TwoAgree THEN \E p \in Places : \E q \in Places : p # q /\ w[p] = v /\ w[q] = v
-  ELSE \E p \in Places : w[p] = v
+Agreed(w, x) ==
+  IF TwoAgree THEN \E p \in Places : \E q \in Places : p # q /\ w[p] = x /\ w[q] = x
+  ELSE \E p \in Places : w[p] = x
 Becomes(w) ==
   IF state = "done" THEN "failed"
-  ELSE IF Agreed(w, 1) \/ Agreed(w, 2) THEN "done"
+  ELSE IF \E x \in Done : Agreed(w, x) THEN "done"
   ELSE IF \E p \in Places : IsNo(w[p]) THEN "failed"
   ELSE state
 Say(p, x) ==
@@ -97,15 +102,15 @@ Again ==
 
 HonestSays(p) ==
   /\ ~IsBad(p)
-  /\ \/ state = "running" /\ (Checks => ~spoiled) /\ Say(p, Output)
+  /\ \/ state = "running" /\ (Checks => ~spoiled) /\ \E x \in Told(Output) : Say(p, x)
      \/ spoiled /\ Say(p, 3)
      \/ \E q \in Places : IsBad(q) /\ Say(p, 10 + q)
-BadSays(p) == IsBad(p) /\ \E x \in {1, 2, 3} \cup {10 + q : q \in Places \ {p}} : Say(p, x)
+BadSays(p) == IsBad(p) /\ \E x \in Done \cup {3} \cup {10 + q : q \in Places \ {p}} : Say(p, x)
 
 \* An honest seat gives its part of what it worked out itself, if that is what was agreed on
 Open(p) ==
   /\ ~IsBad(p)
-  /\ IF WaitsForDone THEN state = "done" /\ Agreed(words, Output) /\ (Checks => ~spoiled) ELSE words[p] = Output
+  /\ IF WaitsForDone THEN state = "done" /\ (\E x \in Told(Output) : Agreed(words, x)) /\ (Checks => ~spoiled) ELSE words[p] \in Told(Output)
   /\ opened' = opened \cup {<<try, Output>>}
   /\ UNCHANGED <<try, state, group, dealt, spoiled, words>>
 
@@ -116,7 +121,7 @@ Next ==
 
 TypeOK ==
   /\ try \in 0..Most /\ state \in {"waiting", "running", "late", "failed", "done"} /\ group \in {0, 1} /\ spoiled \in BOOLEAN
-  /\ \A p \in Places : words[p] \in {0, 1, 2, 3, 11, 12, 13}
+  /\ \A p \in Places : words[p] \in {0, 3, 11, 12, 13} \cup Done
   /\ \A d \in dealt : d[1] \in 0..Most /\ d[2] \in {0, 1} /\ d[3] \in {0, 1}
   /\ \A o \in opened : o[1] \in 0..try /\ o[2] \in {1, 2}
 
@@ -130,7 +135,7 @@ Hidden ==
 OneOutput == \A o \in opened : \A q \in opened : o[1] = q[1]
 \* And nothing that was spoiled.
 RightOrNothing == \A o \in opened : o[2] = 1
-HonestBehindDone == state = "done" => \E p \in Places : ~IsBad(p) /\ words[p] \in {1, 2} /\ Agreed(words, words[p])
+HonestBehindDone == state = "done" => \E p \in Places : ~IsBad(p) /\ words[p] \in Done /\ Agreed(words, words[p])
 Missed(q) ==
   IF BothMiss THEN \A p \in Places : p # q => words[p] = 10 + q
   ELSE \E p \in Places : words[p] = 10 + q

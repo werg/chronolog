@@ -46,6 +46,10 @@ const CONTROLS: readonly Control[] = [
   { without: 'the seed on disk', breaks: 'oneMessage', in: MODEL, find: "  engine = SEED\n  here = NONE\n", put: "  engine = SEED + crashes\n  here = NONE\n" },
   { without: 'taking from disk what was stored', breaks: 'oneMessage', in: MODEL, find: 'stored > round ? disk : here', put: 'here.p > 0 && here.q > 0 ? here : disk' },
   { without: 'the sealed output on disk', breaks: 'oneOutput', find: "    if (!s.closed) return 'close'\n", put: '' },
+  { without: 'waiting until two agreed', breaks: 'oneGiven', find: "  if (agreed === 'nothing') return 'keep'\n", put: '' },
+  { without: 'looking at which output was agreed on', breaks: 'oneGiven', find: "  if (agreed === 'another') return 'keep'\n", put: '' },
+  // The log's own rule, which GroupLife-after takes away too
+  { without: 'that what is done stays done', breaks: 'oneGiven', in: MODEL, find: "  if (attempt === 2 || agreed !== 0) return\n  attempt = 2\n", put: "  if (attempt === 2) return\n  agreed = 0\n  attempt = 2\n" },
   { without: 'heeding the check', breaks: 'checkedFirst', find: "  if (s.says === 'wrong') return 'stop'\n  if (s.says === 'right') {\n", put: "  if (s.says !== 'going') {\n" },
 ]
 for (const control of CONTROLS) {

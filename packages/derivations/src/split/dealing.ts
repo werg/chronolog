@@ -155,6 +155,12 @@ export async function openDealing(bytes: Uint8Array, to: DealingFor, widths: rea
   try { return { own: part(seat, keys.subarray(0, KEY_BYTES)), next: part(seat % 3 + 1, keys.subarray(KEY_BYTES)) } } finally { keys.fill(0) }
 }
 
+/** The names of the three keys, as the entry `deal` of the program `groups` has them. A seat takes no dealing whose entry says other ones. */
+export function dealingNames(bytes: Uint8Array): Uint8Array[] {
+  if (bytes.length < BODY_AT || !equalBytes(bytes.subarray(0, DEALING.length), DEALING)) throw new SplitFormatError('unreadable', 'that is no dealing')
+  return [0, 1, 2].map(i => bytes.slice(NAMES_AT + i * KEY_BYTES, NAMES_AT + (i + 1) * KEY_BYTES))
+}
+
 /** A seat's shares of all inputs as the engine takes them: the count of words, two parts for each, and a byte for each bit with its two parts. In the order of the owners. */
 export function engineShares(held: readonly { readonly parts: HeldParts; readonly widths: readonly number[] }[]): Uint8Array {
   const sizes = held.map(({ widths }) => sizeOf(widths)), words = sizes.reduce((sum, s) => sum + s.words, 0), bits = sizes.reduce((sum, s) => sum + s.bits, 0)

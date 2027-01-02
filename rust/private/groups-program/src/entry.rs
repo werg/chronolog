@@ -12,7 +12,7 @@ pub const WHY: [&str; 7] = ["check", "unreadable", "other_circuit", "incomplete"
 /// What a seat says of a try.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said {
-    /// The hashes of what the three seats give out, in their order.
+    /// The hashes of what the three seats give out, in their order: their names as content, or no `give` could declare them.
     Done([Id; 3]),
     Fail(&'static str),
     Gone(u8),

@@ -11,7 +11,7 @@ import { preloadStateTree } from '../../state-tree/src/index.js'
 
 /**
  * The program `groups` as it is built (rust/private/groups-program, docs/PRIVATE_COMPUTE_PHASE2-4.md §6.6; `node tools/build-groups-program.ts`). First against a second writing of what its `lib.rs` says, on random entries: that one keeps
- * every dealing and every word of every try, and works out the rest from those each time. Then on a log of four devices. Its rules one by one are tested in rust/private/groups-program/tests.
+ * every dealing and every word of every try, and works out the rest from those each time. Then on a log of four devices. With real seats it runs in groups-program-seats.test.ts. Its rules one by one are tested in rust/private/groups-program/tests.
  */
 const WASM = new Uint8Array(readFileSync(new URL('../../../rust/private/groups-program/program.wasm', import.meta.url)))
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR, START = 500_000 * HOUR, DEAL = HOUR, RUN = 2 * HOUR, KEPT = 30 * DAY
@@ -29,7 +29,7 @@ const SEATS = ['eve', 'fay', 'gus'] as const satisfies readonly Who[]
 const idOf = (who: Who) => fill(PEOPLE.indexOf(who) + 1), WORK = fill(0xf0), CIRCUIT = fill(0xf1), FILE = fill(0xe0)
 const cas = (hash: Uint8Array) => `cas:sha256-${bytesToHex(hash)}`
 const requestOf = (seats: readonly Uint8Array[], owners: readonly Uint8Array[], redos: number, work = WORK, circuit = CIRCUIT): Uint8Array => utf8(canonicalJson({
-  circuit: cas(circuit), maxFuel: 1_000, reply: `${'A'.repeat(1_579)}=`, run: 'a'.repeat(64), sealed: false, work: cas(work),
+  circuit: cas(circuit), gives: owners.map(() => 1), maxFuel: 1_000, reply: `${'A'.repeat(1_579)}=`, run: 'a'.repeat(64), sealed: false, work: cas(work),
   runs: { group: { named: seats.map(bytesToHex) }, mode: 'split', opens: [{ name: 'out', to: 'reply' }], owners: owners.map(bytesToHex), redos, scheme: 'rep3-v1' },
 }))
 const requestId = (json: Uint8Array) => sha256Sync(concatBytes(utf8('chronolog-run-request/v1\0'), json))

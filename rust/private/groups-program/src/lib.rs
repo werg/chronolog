@@ -25,7 +25,7 @@
 //! | `["leave"]` | a seat | isn't asked any more. What it was asked before goes on |
 //! | `["ask", request]` | the asker | `request`: the bytes of the canonical JSON that its id is the hash of (ask.rs). The entry declares the work and the circuit. All three seats serve, and it isn't below the domain's minimum |
 //! | `["deal", id, try, [name, name, name], file]` | each owner | declares `file`, a `chronolog-split-dealing/v1` for this try. The names are those of its keys. Also ahead, for tries to come |
-//! | `["done", id, try, [hash, hash, hash]]` | a seat | all checks passed, and these are the hashes of what the three seats give out |
+//! | `["done", id, try, [hash, hash, hash]]` | a seat | all checks passed, and these are the names, as content, of what the three seats give out |
 //! | `["fail", id, try, why]` | a seat | it doesn't go on. `why` is one of `entry::WHY` |
 //! | `["gone", id, try, seat]` | another seat | it doesn't go on, since that one is silent |
 //! | `["again", id, try]` | asker, owner or seat | the next try, after `try` failed or ran out of time |

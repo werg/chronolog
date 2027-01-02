@@ -7,19 +7,23 @@ import { build } from 'esbuild'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, concatBytes, hexToBytes, utf8 } from '@chronolog/canonical'
 import { aes256GcmSealSync, generateMlKemKeyPair, mlkemSealBase } from '@chronolog/crypto'
-import { MemoryBytesStore } from '@chronolog/records'
+import { computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { ownedTempDir } from '../../../../tools/lib/owned-temp.ts'
 import { readRunRequest } from '../runs.js'
 import { u32be } from './form.js'
-import { readHead } from './frame.js'
+import { readHead, sealFrame } from './frame.js'
+import { SplitJournal } from './journal.js'
 import { sealSplitOutput } from './output.js'
+import { PairKeys } from './pairs.js'
+import { contentHash } from './request.js'
 import {
-  circuitShape, forgetSplitSeat, linkWay, openDealing, openSplitOutput, readSplitRequest, sealDealing, SeatWays, splitDoneLeaf, splitDraftId, splitEngine, splitRequest, splitRequestId, streamWay,
+  circuitShape, dealingNames, forgetSplitSeat, giveSplitOutput, linkWay, openDealing, openSplitOutput, parseSplitRequest, readSplitRequest, sealDealing, SeatWays, splitContext, splitDoneLeaf, splitDraftId,
+  splitEngine, splitRequest, splitRequestId, splitRequestText, streamWay,
   takeSplitSeat, workerEngine, type HeldParts, type SplitCarrier, type SplitDraft, type SplitEnd, type SplitEngine, type SplitPart, type SplitRun, type SplitSeat,
 } from './index.js'
 
 const sha = (bytes: Uint8Array): Uint8Array => new Uint8Array(createHash('sha256').update(bytes).digest())
-const ref = (bytes: Uint8Array): string => `cas:sha256-${bytesToHex(sha(bytes))}`
+const ref = (bytes: Uint8Array): string => `cas:sha256-${computeBlobDagHash(bytes)}`
 const OWNERS = ['a1'.repeat(32), 'b2'.repeat(32)], NAMED = ['01'.repeat(32), '02'.repeat(32), '03'.repeat(32)]
 
 /** Two words of 64 bits and eight bits: the product of the words, the eight bits, and the product of the first two of them. */
@@ -87,16 +91,23 @@ function network(loses: (n: number) => boolean = () => false): SeatWays[] {
   return ways
 }
 
-interface Given { readonly carrier: SplitCarrier; readonly store?: MemoryBytesStore; readonly engine?: SplitEngine; readonly dealings?: readonly Uint8Array[]; readonly waitMs?: number; readonly of?: SplitRun; readonly deliver?: (output: Uint8Array) => void }
-const sit = (place: number, { carrier, store = new MemoryBytesStore(), engine: on = engine, dealings: dealt = dealings, waitMs = 30_000, of = run, deliver }: Given): SplitSeat => takeSplitSeat({
-  run: of, place, secretKey: seats[place]!.secretKey, seatKeys: seats.map(s => s.publicKey), dealings: dealt, carrier, engine: on, store, againMs: 20, waitMs, ...deliver === undefined ? {} : { deliver },
+interface Given { readonly carrier: SplitCarrier; readonly store?: MemoryBytesStore; readonly engine?: SplitEngine; readonly dealings?: readonly Uint8Array[]; readonly waitMs?: number; readonly of?: SplitRun }
+const sit = (place: number, { carrier, store = new MemoryBytesStore(), engine: on = engine, dealings: dealt = dealings, waitMs = 30_000, of = run }: Given): SplitSeat => takeSplitSeat({
+  run: of, place, secretKey: seats[place]!.secretKey, seatKeys: seats.map(s => s.publicKey), dealings: dealt, carrier, engine: on, store, againMs: 20, waitMs,
 })
-function outputsOf(ends: readonly SplitEnd[]): Uint8Array[] {
-  return ends.map(end => {
-    if (end.ended !== 'done') throw new Error(`stopped: ${end.why} ${end.who.join()}`)
-    return end.output
-  })
+function hashesOf(end: SplitEnd): readonly Uint8Array[] {
+  if (end.ended !== 'right') throw new Error(`stopped: ${end.why} ${end.who.join()}`)
+  return end.outputs
 }
+/** What a seat gives once `agreed` is in the log. */
+const gives = (place: number, store: MemoryBytesStore, agreed: readonly Uint8Array[] | null, of = run) => giveSplitOutput({ run: of, place, secretKey: seats[place]!.secretKey, store }, agreed)
+/** The outputs of all three, who all heard the same. */
+async function outputsOf(ends: readonly SplitEnd[], stores: readonly MemoryBytesStore[], of = run): Promise<Uint8Array[]> {
+  const agreed = hashesOf(ends[0]!)
+  for (const end of ends) expect(hashesOf(end)).toEqual(agreed)
+  return Promise.all(stores.map(async (store, place) => (await gives(place, store, agreed, of))!.output))
+}
+const disks = (): MemoryBytesStore[] => [new MemoryBytesStore(), new MemoryBytesStore(), new MemoryBytesStore()]
 
 describe('a dealing', () => {
   const vectors = (JSON.parse(readFileSync(new URL('../../../../rust/private/shares/ref/vectors.json', import.meta.url), 'utf8')) as {
@@ -144,6 +155,9 @@ describe('a dealing', () => {
     other[27 + 68 + 8]! ^= 1 // the name of the first part, which seats 1 and 3 have
     await expect(openDealing(other, to, widths, 1, seats[0]!.secretKey)).rejects.toEqual(unreadable)
     await expect(openDealing(other, to, widths, 2, seats[1]!.secretKey)).resolves.toBeDefined()
+    expect(dealingNames(dealing)[0]).not.toEqual(dealingNames(other)[0])
+    expect(dealingNames(dealing).slice(1)).toEqual(dealingNames(other).slice(1))
+    expect(() => dealingNames(dealing.subarray(1))).toThrow('unreadable')
     await expect(sealDealing(to, [8], [256n], seats.map(s => s.publicKey))).rejects.toEqual(expect.objectContaining({ code: 'invalid_input' }))
   })
 })
@@ -156,6 +170,20 @@ describe('a request', () => {
     expect(splitRequestId({ ...request, work: `cas:sha256-${'6'.repeat(64)}` })).not.toBe(splitRequestId(request))
     expect(splitDraftId({ ...request, gives: [1, 2] })).not.toBe(splitDraftId(request))
     expect(() => readRunRequest(request)).toThrow()
+  })
+  it('has one writing, which its id is the hash of', () => {
+    const { request } = run, text = splitRequestText(request), written = new TextDecoder().decode(text)
+    expect(parseSplitRequest(text)).toEqual(request)
+    expect(splitRequestId(request)).toBe(bytesToHex(sha(concatBytes(utf8('chronolog-run-request/v1\0'), text))))
+    expect(splitDraftId(request)).toBe(bytesToHex(sha(utf8(`chronolog-run-draft/v1\0${written.replace(`,"work":"${request.work}"`, '')}`))))
+    for (const wrong of ['', 'null', ` ${written}`, written.replace('{', '{"format":"chronolog-run-request/v1",'), written.replace('"gives":[2,1],', ''), written.replace('[2,1]', '[2, 1]'), written.replace('[2,1]', '[2.0,1]')]) {
+      expect(() => parseSplitRequest(utf8(wrong))).toThrow('invalid_request')
+    }
+  })
+  it('names its circuit as a log does, also one of more than one piece', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    for (const bytes of [CIRCUIT, new Uint8Array(200_000).fill(3)]) expect(bytesToHex(contentHash(bytes))).toBe((await putBlobDag(cas, bytes, 'public')).hash)
+    expect(() => splitContext({ ...run, circuit: CIRCUIT.slice(1) })).toThrow('invalid_circuit')
   })
   it('is refused where something is missing, or nothing here does it', () => {
     const { request } = run, { runs } = request
@@ -171,12 +199,47 @@ describe('a request', () => {
 
 describe('three seats', () => {
   it('give the output, one through another and with frames lost', async () => {
-    const ways = network(n => n % 7 === 3), delivered: Uint8Array[] = [], open = ways.map((carrier, place) => sit(place, { carrier, deliver: output => { delivered[place] = output } }))
-    const ends = await Promise.all(open.map(s => s.done)), outputs = outputsOf(ends)
-    expect(delivered).toEqual(outputs)
+    const ways = network(n => n % 7 === 3), stores = disks(), open = ways.map((carrier, place) => sit(place, { carrier, store: stores[place]! }))
+    const ends = await Promise.all(open.map(s => s.done)), agreed = hashesOf(ends[0]!)
+    // Before two agreed there is nothing for the asker
+    expect(await Promise.all(stores.map((store, place) => gives(place, store, null)))).toEqual([null, null, null])
+    const outputs = await outputsOf(ends, stores)
+    expect(outputs.map(contentHash)).toEqual(agreed)
     expect(await openSplitOutput(run, outputs, asker.secretKey)).toEqual({ values: RIGHT })
-    const leaf = splitDoneLeaf(run, outputs.map(sha))
-    for (const end of ends) expect(end.ended === 'done' && end.leaf).toEqual(leaf)
+    for (const [place, store] of stores.entries()) expect(await gives(place, store, agreed)).toEqual({ output: outputs[place], leaf: splitDoneLeaf(run, agreed) })
+    // Nor where something else was agreed on in its place
+    expect(await gives(0, stores[0]!, [agreed[1]!, agreed[0]!, agreed[2]!])).toBe(null)
+    for (const s of open) s.close()
+    for (const w of ways) w.close()
+  }, 60_000)
+
+  it('go by what was agreed on, where a liar tells each another hash', async () => {
+    const ways = network(), stores = disks(), { secretKey } = seats[1]!, context = splitContext(run), journal = new SplitJournal(stores[1]!, context, 1, secretKey), other = sha(utf8('another output'))
+    /** Seat 1 computes as it should, and tells seat 2 of an output that it doesn't have. */
+    const liar: SplitCarrier = {
+      receive: take => ways[1]!.receive(take),
+      send(to, frame) {
+        void (async () => {
+          const head = readHead(frame)!, end = to === 2 && head.kind === 'message' ? await journal.end() : null
+          if (end === null || head.round !== end.round) { ways[1]!.send(to, frame); return }
+          const pairs = new PairKeys(context, 1, seats.map(s => s.publicKey), secretKey, [])
+          pairs.restore(end.keys)
+          ways[1]!.send(to, sealFrame(pairs.way(2, 'out')!, context, head, other))
+        })()
+      },
+    }
+    const open = ways.map((carrier, place) => sit(place, { carrier: place === 1 ? liar : carrier, store: stores[place]! }))
+    const [first, second, third] = (await Promise.all(open.map(s => s.done))).map(hashesOf)
+    expect(third).toEqual([first![0], other, first![2]])
+    expect(second).toEqual(first)
+    // Whichever of the two honest ones the liar agrees with in the log, both give, and say the same of the run
+    for (const agreed of [first!, third!]) {
+      const [a, c] = [await gives(0, stores[0]!, agreed), await gives(2, stores[2]!, agreed)]
+      expect([a!.leaf, c!.leaf]).toEqual([splitDoneLeaf(run, agreed), splitDoneLeaf(run, agreed)])
+    }
+    // With the hash that it made up it has nothing to give, and the asker sees whose output is missing
+    expect(await gives(1, stores[1]!, third!)).toBe(null)
+    expect(await openSplitOutput(run, [(await gives(0, stores[0]!, third!))!.output, null, (await gives(2, stores[2]!, third!))!.output], asker.secretKey)).toEqual({ misfits: [1] })
     for (const s of open) s.close()
     for (const w of ways) w.close()
   }, 60_000)
@@ -184,7 +247,7 @@ describe('three seats', () => {
   it('say the same again after a crash, wherever it comes', async () => {
     const rounds = Number((await engine.cost(CIRCUIT)).rounds)
     for (const at of [1, 2, 5, rounds, 2 * rounds]) {
-      const ways = network(), store = new MemoryBytesStore(), told = new Map<string, string>()
+      const ways = network(), stores = disks(), store = stores[1]!, told = new Map<string, string>()
       let sent = 0, seat: SplitSeat | null = null
       const carrier: SplitCarrier = {
         receive: take => ways[1]!.receive(take),
@@ -199,13 +262,13 @@ describe('three seats', () => {
           ways[1]!.send(to, frame)
         },
       }
-      const others = [0, 2].map(place => sit(place, { carrier: ways[place]! }))
+      const others = [0, 2].map(place => sit(place, { carrier: ways[place]!, store: stores[place]! }))
       seat = sit(1, { carrier, store })
       // It may have been through already
       await seat.done.catch((error: unknown) => { expect(String(error)).toContain('SPLIT_SEAT_CLOSED') })
       seat.close()
       const again = sit(1, { carrier, store }), [first, third] = await Promise.all(others.map(s => s.done)), second = await again.done
-      const outputs = outputsOf([first!, second, third!])
+      const outputs = await outputsOf([first!, second, third!], stores)
       expect(await openSplitOutput(run, outputs, asker.secretKey)).toEqual({ values: RIGHT })
       again.close()
 
@@ -213,6 +276,7 @@ describe('three seats', () => {
       const last = sit(1, { carrier, store })
       expect(await last.done).toEqual(second)
       last.close()
+      expect((await gives(1, store, hashesOf(second)))!.output).toEqual(outputs[1])
       await forgetSplitSeat({ run, place: 1, secretKey: seats[1]!.secretKey, store })
       expect(await store.keys()).toEqual([])
       for (const s of others) s.close()
@@ -233,10 +297,12 @@ describe('three seats', () => {
           return { says: 'going', messages: said.messages.map(m => m.map((b, i) => i === 0 ? b ^ 1 : b)) }
         },
       }
-      const ways = network(), open = ways.map((carrier, place) => sit(place, { carrier, ...place === 1 ? { engine: liar } : {} }))
+      const ways = network(), stores = disks(), open = ways.map((carrier, place) => sit(place, { carrier, store: stores[place]!, ...place === 1 ? { engine: liar } : {} }))
       const ends = await Promise.all(open.map(s => s.done))
       expect(lied).toBe(true)
       expect([ends[0]!.ended, ends[2]!.ended]).toEqual(['stopped', 'stopped'])
+      // Whatever somebody says was agreed on
+      for (const place of [0, 2]) expect(await gives(place, stores[place]!, [0, 1, 2].map(() => sha(utf8('anything'))))).toBe(null)
       for (const s of open) s.close()
       for (const w of ways) w.close()
     }
@@ -260,8 +326,8 @@ describe('three seats', () => {
     await expect(seat.done).rejects.toThrow('SPLIT_SEAT_CLOSED')
     await expect(sit(0, { carrier: ways[0]!, store, dealings: await deal(0) }).done).rejects.toThrow('other_dealing')
     await expect(sit(0, { carrier: ways[0]!, store, of: { ...run, attempt: 1 } }).done).rejects.toThrow('unreadable')
-    const next = { ...run, attempt: 1 }, dealt = await deal(1), open = ways.map((carrier, place) => sit(place, { carrier, of: next, dealings: dealt, ...place === 0 ? { store } : {} }))
-    const outputs = outputsOf(await Promise.all(open.map(s => s.done)))
+    const next = { ...run, attempt: 1 }, dealt = await deal(1), stores = [store, new MemoryBytesStore(), new MemoryBytesStore()], open = ways.map((carrier, place) => sit(place, { carrier, of: next, dealings: dealt, store: stores[place]! }))
+    const outputs = await outputsOf(await Promise.all(open.map(s => s.done)), stores, next)
     expect(await openSplitOutput(next, outputs, asker.secretKey)).toEqual({ values: RIGHT })
     // For another attempt they are nothing
     expect(await openSplitOutput(run, outputs, asker.secretKey)).toEqual({ misfits: [0, 1, 2] })
