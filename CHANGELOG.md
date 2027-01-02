@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- Fixed in `@chronolog/ui`: in Chromium a longer command, such as a payment, could not be sent (“Maximum call stack size exceeded”): the Guard's second computation counted bytes one stack frame at a time.
 - Runs on split data: `@chronolog/derivations/split` deals hidden inputs to three named seats, runs them and reads
   what they give back. Its protocol has had no review from outside.
 - **Breaking: who counts for a rule is worked out in one place**, by the module that decides rights. A rule's row also
