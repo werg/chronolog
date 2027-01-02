@@ -30,6 +30,10 @@ const prove = async (input: Parameters<typeof proveCardSays>[0]) => {
   return proved
 }
 
+/** One proof of each predicate, by its kind: what the sizes of other openings are held against. */
+const proofs = new Map<string, Awaited<ReturnType<typeof proveCardSays>>>()
+const COUNTRIES = ['AT', 'BE', 'CH', 'DE', 'ES', 'FR', 'IT', 'NL']
+
 const salt = (seed: number): Uint8Array => {
   const out = new Uint8Array(32)
   for (let i = 0; i < 32; i++) out[i] = ((seed + i * 7) & 0xff) | 1
@@ -298,7 +302,7 @@ describe('card-says.wasm execution and hiding wasm-native/v1 proofs', () => {
         wrongPredicate: bornBeforePredicate('2000-03-02'),
       },
       {
-        statement: { root: tree.root, case: c, predicate: countryInPredicate(['AT', 'CH', 'DE', 'NL']) },
+        statement: { root: tree.root, case: c, predicate: countryInPredicate(COUNTRIES) },
         opening: openEvidenceField(tree, 'doc_country'),
         wrongPredicate: countryInPredicate(['AT', 'CH', 'DE']),
       },
@@ -315,6 +319,8 @@ describe('card-says.wasm execution and hiding wasm-native/v1 proofs', () => {
         format: CARD_SAYS_FORMAT,
         ...item.statement,
       })
+
+      proofs.set(item.statement.predicate.kind, proved)
 
       // Refused for another card's root
       await expectAsyncCode(() => verifyCardSaysProof(proved.bundle, { ...item.statement, root: otherTree.root }), 'CARD_SAYS_STATEMENT')
@@ -373,85 +379,61 @@ describe('card-says.wasm execution and hiding wasm-native/v1 proofs', () => {
     const module = loadModule()
     const c = caseId(0x51)
 
-    // 1. name_eq: 2-byte name at index 0 vs 200-byte multi-script name at index 15
-    const shortName = 'Li'
+    // 1. name_eq: a 200-byte multi-script name at index 15, held against the short one above
     const longName = `${'Álexander-佐藤-'.repeat(11)}End` // ~190 UTF-8 bytes
     expect(utf8(longName).length).toBeGreaterThan(150)
     expect(utf8(longName).length).toBeLessThanOrEqual(CARD_SAYS_MAX_VALUE_BYTES)
-    const tShortName = buildEvidenceTree([{ name: 'legal_name', value: shortName, salt: salt(60) }], { preserveOrder: true })
     const tLongName = buildEvidenceTree([
       ...Array.from({ length: 15 }, (_, i) => ({ name: `pad_${i}`, value: 'x', salt: salt(70 + i) })),
       { name: 'legal_name', value: longName, salt: salt(90) },
     ], { preserveOrder: true })
-    expect(openEvidenceField(tShortName, 'legal_name').index).toBe(0)
     expect(openEvidenceField(tLongName, 'legal_name').index).toBe(15)
 
-    const pShortName = await prove({
-      module,
-      statement: { root: tShortName.root, case: c, predicate: nameEqPredicate(shortName) },
-      opening: openEvidenceField(tShortName, 'legal_name'),
-      expectedProgramRef: CARD_SAYS_REF,
-    })
     const pLongName = await prove({
       module,
       statement: { root: tLongName.root, case: c, predicate: nameEqPredicate(longName) },
       opening: openEvidenceField(tLongName, 'legal_name'),
       expectedProgramRef: CARD_SAYS_REF,
     })
-    expect(pShortName.proofBytes).toBe(pLongName.proofBytes)
-    expect(pShortName.runBytes).toBe(pLongName.runBytes)
-    expect(pShortName.bundleBytes).toBe(pLongName.bundleBytes)
-    expect(await verifyCardSaysProof(pShortName.bundle, { root: tShortName.root, case: c, predicate: nameEqPredicate(shortName) })).toBeTruthy()
+    const first = (kind: string) => proofs.get(kind)!
+    const same = (kind: string, other: Awaited<ReturnType<typeof proveCardSays>>) => {
+      expect(other.proofBytes).toBe(first(kind).proofBytes)
+      expect(other.runBytes).toBe(first(kind).runBytes)
+      expect(other.bundleBytes).toBe(first(kind).bundleBytes)
+    }
+    same('name_eq', pLongName)
     expect(await verifyCardSaysProof(pLongName.bundle, { root: tLongName.root, case: c, predicate: nameEqPredicate(longName) })).toBeTruthy()
 
-    // 2. country_in: first country at index 0 vs last country at index 13
-    const list = countryInPredicate(['AT', 'BE', 'CH', 'DE', 'ES', 'FR', 'IT', 'NL'])
-    const tFirst = buildEvidenceTree([{ name: 'doc_country', value: 'AT', salt: salt(100) }], { preserveOrder: true })
+    // 2. country_in: the last country of the list at index 13
+    const list = countryInPredicate(COUNTRIES)
     const tLast = buildEvidenceTree([
       ...Array.from({ length: 13 }, (_, i) => ({ name: `pad_${i}`, value: 'x', salt: salt(110 + i) })),
       { name: 'doc_country', value: 'NL', salt: salt(130) },
     ], { preserveOrder: true })
-    const pFirst = await prove({
-      module,
-      statement: { root: tFirst.root, case: c, predicate: list },
-      opening: openEvidenceField(tFirst, 'doc_country'),
-      expectedProgramRef: CARD_SAYS_REF,
-    })
     const pLast = await prove({
       module,
       statement: { root: tLast.root, case: c, predicate: list },
       opening: openEvidenceField(tLast, 'doc_country'),
       expectedProgramRef: CARD_SAYS_REF,
     })
-    expect(pFirst.proofBytes).toBe(pLast.proofBytes)
-    expect(pFirst.runBytes).toBe(pLast.runBytes)
-    expect(pFirst.bundleBytes).toBe(pLast.bundleBytes)
+    same('country_in', pLast)
 
-    // 3. born_before: early date at index 0 vs late date at index 14
-    const before = bornBeforePredicate('2000-01-01')
-    const tEarly = buildEvidenceTree([{ name: 'birth_date', value: '1920-01-01', salt: salt(140) }], { preserveOrder: true })
+    // 3. born_before: a late date at index 14
+    const before = bornBeforePredicate('2000-03-01')
     const tLate = buildEvidenceTree([
       ...Array.from({ length: 14 }, (_, i) => ({ name: `pad_${i}`, value: 'x', salt: salt(150 + i) })),
       { name: 'birth_date', value: '1999-12-31', salt: salt(170) },
     ], { preserveOrder: true })
-    const pEarly = await prove({
-      module,
-      statement: { root: tEarly.root, case: c, predicate: before },
-      opening: openEvidenceField(tEarly, 'birth_date'),
-      expectedProgramRef: CARD_SAYS_REF,
-    })
     const pLate = await prove({
       module,
       statement: { root: tLate.root, case: c, predicate: before },
       opening: openEvidenceField(tLate, 'birth_date'),
       expectedProgramRef: CARD_SAYS_REF,
     })
-    expect(pEarly.proofBytes).toBe(pLate.proofBytes)
-    expect(pEarly.runBytes).toBe(pLate.runBytes)
-    expect(pEarly.bundleBytes).toBe(pLate.bundleBytes)
+    same('born_before', pLate)
     // Also cross-predicate: cardNameHash makes name_eq fixed-size regardless of name length, and
     // constant SHA-256 block budget keeps born_before / country_in / name_eq in the same wasm-native class.
-    expect(pEarly.proofBytes).toBe(pShortName.proofBytes)
-    expect(pFirst.proofBytes).toBe(pShortName.proofBytes)
+    expect(first('born_before').proofBytes).toBe(first('name_eq').proofBytes)
+    expect(first('country_in').proofBytes).toBe(first('name_eq').proofBytes)
   }, 300_000)
 })
