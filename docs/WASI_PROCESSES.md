@@ -269,7 +269,7 @@ When a decision selects an input cut, changes authoritative state or releases an
 
 The authority of a command's starting state is a separate application policy. Page-log readers (`LogSession` / `LogApplicationSession`) start from acceptable owner/admin-trusted checkpoints by default and process the needed tail; they do not replay all earlier jobs or facts merely to restore that accepted seed. Full genesis replay is opt-in through `checkpoints: { trust: 'none' }` (including Paranoid pages), or a fallback when no acceptable checkpoint exists. A subsequent process derivation binds that seed as an explicit input and can prove its output relative to it; this does not assert independent proof of the seed's history. See [the page-log checkpoint contract](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them).
 
-A program gets the files and process calls of WASI Preview 1 and the [local POSIX imports](#local-posix-imports-in-wasi-proc-v3). There are no Linux system calls and no threads. A batch `poll_oneoff` answers ready descriptors and lets a lone timeout elapse at once, since nothing else can happen while the process waits; waiting on descriptors that no one can make ready returns `DEADLK` (16).
+A program gets the files and process calls of WASI Preview 1 and the [local POSIX imports](#local-posix-imports-in-wasi-proc-v3). There are no Linux system calls. Threads are those of `wasi-threads` ([threads](THREADS.md)). A batch `poll_oneoff` answers ready descriptors and lets a lone timeout elapse at once, since nothing else can happen while the process waits; waiting on descriptors that no one can make ready returns `DEADLK` (16).
 
 ## The time of a run
 
@@ -1406,8 +1406,6 @@ device gives the same checkpoint:
 - at most 8 processes have run since `base` and are alive (`REPLAY_MAX_PROCESSES`), with at most 128 MiB of memory
   between them (`REPLAY_MAX_MEMORY_BYTES`), which every device can keep. Those that have had no turn since `base` are not
   counted: they stay where they are saved;
-- **ran out of fuel:** the process tree asks for it (`quantum.noted`, `chronolog/proc-tree` since release 21). What a step gives is in the
-  steps after it, so in a log with an older release of the program each such step saves, as it did when it was written;
 - it read nothing of the log or the accounts, was given no answer over HTTP (whose body its note would not name), made no
   source fork, asks for no HTTP exchange, holds no process back for another account's step, and `quantum.save` is not set;
 - where it leaves one process by itself (with no pipes, its usual descriptors and no `proc_exec` behind it), it went on

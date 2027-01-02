@@ -1,6 +1,6 @@
 /**
  * Protocol constants with no dependencies, shared verbatim by host code and the standard
- * programs that run on the log (`std/programs/*`, bundled by `tools/compile-std-programs.mjs`).
+ * programs that run on the log (`std/programs/*`, bundled by `tools/compile-std-programs.ts`).
  * Import nothing here: every reducer that names one of these bundles this file as is.
  */
 

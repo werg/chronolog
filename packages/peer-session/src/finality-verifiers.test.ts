@@ -9,7 +9,7 @@ import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-anchor-quorum.js'
 import { decodeVoteState, decodeWaitingOn, encodeVoteContext, encodeVoteEvidence, encodeVoteState, VoteChains, voteJetCall, type Listing, type VoteContext, type VoteEvidence } from './vote-decision.js'
 
 /**
- * The standard finality verifier programs as built (tools/build-finality-verifiers.mjs): the
+ * The standard finality verifier programs as built (tools/build-finality-verifiers.ts): the
  * strict profile they run in, and one call each through the byte ABI.
  */
 

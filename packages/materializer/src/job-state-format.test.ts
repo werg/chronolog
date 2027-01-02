@@ -103,8 +103,7 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
           memoryBase: 65536,
           tableBase: 32,
           needed: [],
-          // An older checkpoint has the calls that the runtime gives here as well
-          bindings: [['env.foo', -1], ['env.dlopen', -2], ['GOT.mem.x', 65600]],
+          bindings: [['env.foo', -1], ['GOT.mem.x', 65600]],
         }],
         slots: [[63, 0, 'bar']],
       },

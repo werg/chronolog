@@ -1103,8 +1103,7 @@ export function decodeLinkRow(bytes: Uint8Array): { state: DynamicLinkState; com
     return {
       path: text(m[0]), hash: text(m[1]), global: m[3] as boolean, refs: int(m[4]),
       memoryBase: int(m[5]), tableBase: int(m[6]), needed,
-      // Older checkpoints say -2 of the dl calls, which are the host's whether that is said or not
-      bindings: list(m[8]).map(b => { const [key, v] = list(b); return [text(key), Number(typeof v === 'bigint' ? v : fail('CHECKPOINT_LINK'))] as const }).filter(([, by]) => by !== -2),
+      bindings: list(m[8]).map(b => { const [key, v] = list(b); return [text(key), Number(typeof v === 'bigint' ? v : fail('CHECKPOINT_LINK'))] as const }),
     }
   })
   const slots = list(top[1]).map(value => {
@@ -1244,34 +1243,37 @@ async function tryCompileEmitted(bytes: Uint8Array<ArrayBuffer>, variant: Emitte
   }
 }
 
+/** The form `variant` of a program: from `emittedBuilds` where it has one, else made here, unless one is only looked for (`findOnly`). */
+async function formOf(program: WasmContinuationProgram, variant: EmittedModuleVariant, emittedBuilds?: EmittedModuleBuilds, findOnly = false): Promise<WebAssembly.Module> {
+  if (emittedBuilds !== undefined) {
+    const stored = await emittedBuilds.find(program.preparedHash, variant).catch(() => undefined)
+    if (stored !== undefined) {
+      const compiledStored = await tryCompileEmitted(stored, variant)
+      if (compiledStored !== null) {
+        perfCount('wasm-continuation.emitted-build-hit')
+        return compiledStored
+      }
+    }
+  }
+  if (findOnly) throw new Error('WASM_EMITTED_BUILD_ABSENT')
+  let bytes: Uint8Array<ArrayBuffer> | null = null
+  if (emittedBuilds?.emit !== undefined) {
+    bytes = await emittedBuilds.emit(program.prepared, variant).catch(() => null)
+  }
+  if (bytes === null) {
+    bytes = emitWasmContinuationModule(program, variant)
+  }
+  const module = await WebAssembly.compile(bytes)
+  emittedBuilds?.made?.(program.preparedHash, variant, bytes)
+  return module
+}
+
 /** Lazily emit and compile the exact-trap form of a program on its first trap. */
 function compileExactTrap(program: WasmContinuationProgram, pages: boolean, emittedBuilds?: EmittedModuleBuilds): Promise<WebAssembly.Module> {
   const key = exactTrapKeyOf(program.preparedHash, pages), cached = compiled.get(key)
   if (cached !== undefined) return cached
   const variant: EmittedModuleVariant = { pages, exactTrap: true, importMemory: false }
-  const make = async (): Promise<WebAssembly.Module> => {
-    if (emittedBuilds !== undefined) {
-      const stored = await emittedBuilds.find(program.preparedHash, variant).catch(() => undefined)
-      if (stored !== undefined) {
-        const compiledStored = await tryCompileEmitted(stored, variant)
-        if (compiledStored !== null) {
-          perfCount('wasm-continuation.emitted-build-hit')
-          return compiledStored
-        }
-      }
-    }
-    let bytes: Uint8Array<ArrayBuffer> | null = null
-    if (emittedBuilds?.emit !== undefined) {
-      bytes = await emittedBuilds.emit(program.prepared, variant).catch(() => null)
-    }
-    if (bytes === null) {
-      bytes = emitWasmContinuationModule(program, variant)
-    }
-    const module = await WebAssembly.compile(bytes)
-    emittedBuilds?.made?.(program.preparedHash, variant, bytes)
-    return module
-  }
-  const pending = make().catch((error: unknown) => {
+  const pending = formOf(program, variant, emittedBuilds).catch((error: unknown) => {
     if (compiled.get(key) === pending) {
       compiled.delete(key)
       compiledReady.delete(key)
@@ -1317,30 +1319,7 @@ function compileUnguarded(program: WasmContinuationProgram, emittedBuilds?: Emit
   const key = unguardedKeyOf(program.preparedHash), cached = compiled.get(key)
   if (cached !== undefined) return cached
   const variant: EmittedModuleVariant = { pages: false, exactTrap: false, importMemory: true }
-  const make = async (): Promise<WebAssembly.Module> => {
-    if (emittedBuilds !== undefined) {
-      const stored = await emittedBuilds.find(program.preparedHash, variant).catch(() => undefined)
-      if (stored !== undefined) {
-        const compiledStored = await tryCompileEmitted(stored, variant)
-        if (compiledStored !== null) {
-          perfCount('wasm-continuation.emitted-build-hit')
-          return compiledStored
-        }
-      }
-    }
-    if (findOnly) throw new Error('WASM_EMITTED_BUILD_ABSENT')
-    let bytes: Uint8Array<ArrayBuffer> | null = null
-    if (emittedBuilds?.emit !== undefined) {
-      bytes = await emittedBuilds.emit(program.prepared, variant).catch(() => null)
-    }
-    if (bytes === null) {
-      bytes = stoppableProgram(program, false, false, true).code.emit()
-    }
-    const module = await WebAssembly.compile(bytes)
-    emittedBuilds?.made?.(program.preparedHash, variant, bytes)
-    return module
-  }
-  const pending = make().then(module => {
+  const pending = formOf(program, variant, emittedBuilds, findOnly).then(module => {
     try { onCompiledModule?.(key, module) } catch { /* sharing is optional */ }
     return module
   }, (error: unknown) => {
@@ -1609,8 +1588,8 @@ export async function runContinuationParts(
   }
   /**
    * Whether the step ends at this stop, made to go over to the other form, as it would in the one form alone. That asks where the slice's fuel ends, where
-   * the host has said so, and where the program may wait. At any other place it goes on, also if the host would say yes: a call of `await_input` that the
-   * program was told to make again and that had nothing still counts as waiting there. Only the functions that wait for the program weigh nothing.
+   * the host has said so, and where the program may wait. At any other place it goes on, also if the host would say yes: it may
+   * still wait, after a call of `await_input` that the program couldn't stop in. Only the functions that wait for the program weigh nothing.
    */
   const endsAt = (frames: Uint8Array): boolean =>
     (hostAsks || (fuelGlobal.value as bigint) <= sliceMark || modules.frames.frames(frames).at(-1)?.weight === 0) && ends()

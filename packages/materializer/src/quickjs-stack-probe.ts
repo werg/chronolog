@@ -1,6 +1,6 @@
 /**
  * Stack-depth probe of the deterministic QuickJS budget (`QUICKJS_STACK_BYTES`), shared by the unit
- * test (Node) and `tools/test-quickjs-stack.mjs` (Node, Chromium, Firefox, WebKit, workerd). Every
+ * test (Node) and `tools/test-quickjs-stack.ts` (Node, Chromium, Firefox, WebKit, workerd). Every
  * host must report the identical result: the same trap depths and the same QuickJS errors, never a
  * host-native overflow.
  */

@@ -296,6 +296,16 @@ describe('one pool: scheduling', () => {
     expect(workers[1]!.started).toContain('b-again')
   })
 
+  it('gives a call to another worker when its own ended before it got there', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1, hold: false })
+    await opened(host)
+    // The worker is taken, and ends before the call is posted
+    const call = started(host.runTask(SIGNATURE_RECEIPTS_TASK, []))
+    workers[0]!.crash()
+    expect(await settles(call)).toEqual([])
+    expect(workers[0]!.started).toEqual([])
+  })
+
   it('runs own and ingest work in process when every worker the cap allows runs long; backlog work waits', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1, spareAfterMs: 0 })
     await opened(host)

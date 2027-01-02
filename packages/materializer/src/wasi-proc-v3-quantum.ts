@@ -311,7 +311,7 @@ interface StoredWasiHostState {
   readonly locks?: readonly (readonly [fd: number, exclusive: boolean])[]
   /** The PID the next child gets, once there was one. */
   readonly nextPid?: number
-  /** Since when the only process waits in a `poll`, in ms from the job's start. */
+  /** Since when the only process waits in a `poll`, in ms from the job's start. 0 in `await_input`. */
   readonly pollSince?: number
   /** The views that its processes have (`FileView.text`), which `StoredJobProcess.view` counts. */
   readonly views?: readonly string[]
@@ -408,7 +408,7 @@ type ChildProgram = { readonly command: string } | { readonly programRef: string
 
 /** What the host has of one thread of a process. */
 interface HostThread {
-  /** Since when it waits in a `poll` or for a word, in milliseconds. */
+  /** Since when it waits in a `poll` or for a word, in milliseconds. In `await_input` it is 0: there it only says that it has stopped. */
   pollSince: number | undefined
   /** The answer to what it has stopped for to start, for when it asks again. */
   started: number | { readonly pid: number } | undefined
@@ -4649,7 +4649,12 @@ function buildQuantumWasiHost(init: {
       return writeOut(bytes, outPtr, outCap)
     },
     await_input: (timeoutMs: number) => {
+      const asked = me.pollSince !== undefined
+      me.pollSince = undefined
       if (inbox.length > 0 || me.ext.table.signals.next(me.tid) !== 0 || stdinOff < stdinBuf.byteLength) return 1
+      // It has waited here and makes the call again: nothing came, and it goes on. To want the same once more would have it sleep while it works
+      if (asked && me.wants === null) return 0
+      me.pollSince = 0
       me.wants = { event: true, stdin: true, ...(timeoutMs > 0 ? { until: init.elapsedMs + timeoutMs } : {}) }
       return 0
     },
@@ -7067,7 +7072,7 @@ async function runStep(
   const noLogOrUserReads = reads.log.length === 0 && (reads.users === undefined || Object.keys(reads.users).length === 0)
   // An answer over HTTP may name its body in its text, where a note's links do not find it: the step that takes one saves
   const answered = Array.isArray(quantum.deliveries) && (quantum.deliveries as ProcInboxDelivery[]).some(({ kind }) => kind === 'http')
-  const canNoteQuantumBase = waiting.waitReason === 'quantum' && quantum.noted === true && quantum.save !== true && host !== null && noLogOrUserReads &&
+  const canNoteQuantumBase = waiting.waitReason === 'quantum' && quantum.save !== true && host !== null && noLogOrUserReads &&
     !effectsTooLarge && quantum.forks === undefined && !answered
   const buildNote = (isQuantum: boolean): ReplayNote | undefined => {
     const { checkpointRoot: _, ...given } = quantum

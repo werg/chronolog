@@ -191,9 +191,13 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: W
   }
   return {
     prove(asked, signal) {
-      const next = proving.then(() => prove(asked, signal))
-      proving = next.catch(() => undefined)
-      return next
+      return new Promise((resolve, reject) => {
+        // One that still waits for those before it ends at once too
+        const onAbort = (): void => { reject(signal.reason) }
+        if (signal.aborted) { onAbort(); return }
+        signal.addEventListener('abort', onAbort, { once: true })
+        proving = proving.then(() => prove(asked, signal)).then(resolve, reject).finally(() => { signal.removeEventListener('abort', onAbort) })
+      })
     },
     run(job, signal) {
       signal.throwIfAborted()

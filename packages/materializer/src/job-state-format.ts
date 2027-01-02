@@ -427,21 +427,7 @@ export async function encodeCheckpointProcessState(
   sw.bytes(hostBytes)
   const stateBytes = sw.finish()
 
-  const u64Le = (v: bigint): Uint8Array => {
-    const out = new Uint8Array(8)
-    new DataView(out.buffer).setBigUint64(0, v, true)
-    return out
-  }
-  const stateName = sha256Sync(concatBytes(
-    PROCESS_STATE_DOMAIN,
-    salt,
-    memoryName,
-    sha256Sync(frames),
-    sha256Sync(mainGlobals),
-    u64Le(slices),
-    u64Le(fuel),
-    hostDigest,
-  ))
+  const stateName = nameOfState({ salt, memoryRootHash: memoryName, frames, globals: mainGlobals, slices, fuel, hostDigest })
 
   return { stateBytes, hostBytes, hostDigest, stateName }
 }
@@ -647,32 +633,26 @@ export function decodeHostProcessState(bytes: Uint8Array): DecodedHostProcessSta
   }
 }
 
-/** Computes `ProcessState::name()` from a canonical binary `HostProcessState`. */
-export function processStateNameV2(params: {
+interface NamedState {
   readonly salt: Uint8Array
   readonly memoryRootHash: Uint8Array
   readonly frames: Uint8Array
   readonly globals: Uint8Array
   readonly slices: bigint
   readonly fuel: bigint
-  readonly hostBytes: Uint8Array
-}): Uint8Array {
-  const hostDigest = sha256Sync(concatBytes(HOST_STATE_DOMAIN, params.hostBytes))
-  const u64Le = (v: bigint): Uint8Array => {
-    const out = new Uint8Array(8)
-    new DataView(out.buffer).setBigUint64(0, v, true)
-    return out
-  }
-  return sha256Sync(concatBytes(
-    PROCESS_STATE_DOMAIN,
-    params.salt,
-    params.memoryRootHash,
-    sha256Sync(params.frames),
-    sha256Sync(params.globals),
-    u64Le(params.slices),
-    u64Le(params.fuel),
-    hostDigest,
-  ))
+}
+
+/** `ProcessState::name()` of the Rust rules. */
+function nameOfState({ salt, memoryRootHash, frames, globals, slices, fuel, hostDigest }: NamedState & { readonly hostDigest: Uint8Array }): Uint8Array {
+  const counts = new Uint8Array(16), view = new DataView(counts.buffer)
+  view.setBigUint64(0, slices, true)
+  view.setBigUint64(8, fuel, true)
+  return sha256Sync(concatBytes(PROCESS_STATE_DOMAIN, salt, memoryRootHash, sha256Sync(frames), sha256Sync(globals), counts, hostDigest))
+}
+
+/** Computes `ProcessState::name()` from a canonical binary `HostProcessState`. */
+export function processStateNameV2({ hostBytes, ...state }: NamedState & { readonly hostBytes: Uint8Array }): Uint8Array {
+  return nameOfState({ ...state, hostDigest: sha256Sync(concatBytes(HOST_STATE_DOMAIN, hostBytes)) })
 }
 
 /** Stores a `linkRoot` CAS node using canonical CBOR `encodeLinkRow` matching `wasi-proc-v3-quantum.ts`. */

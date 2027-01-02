@@ -518,7 +518,7 @@ function resumesAt(job: DerivationJob): string | undefined {
 /** Host reads that run more work on the pool while the asking call keeps its worker. */
 const NESTING_READS: ReadonlySet<HostReadKind> = new Set<HostReadKind>(['derive', 'topicQuery'])
 
-/** The host gave up on workers (they could not start): the call runs in process instead. */
+/** The worker was gone before it got the call, or the host gave up on workers (they could not start): the call goes to another one, or runs in process. */
 class WorkersUnavailableError extends Error {
   constructor(cause: string) { super(`REDUCER_WORKERS_UNAVAILABLE: ${cause}`); this.name = 'WorkersUnavailableError' }
 }
@@ -796,7 +796,7 @@ class PoolWorker {
 
   call(id: number, context: HostReadContext, cas: ContentAddressedStore | null, message: ToWorker, sid: number, options: { readonly transfer?: readonly ArrayBuffer[]; readonly topicsRead?: Pending['topicsRead'] } = {}): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
     return new Promise((resolve, reject) => {
-      if (this.#dead) { reject(new Error('REDUCER_WORKER_FAILED: stopped')); return }
+      if (this.#dead) { reject(new WorkersUnavailableError('stopped')); return }
       if (this.#live() === 0) this.endpoint.setBusy?.(true)
       this.#pending.set(id, { context, cas, sid, resolve, reject, ...(options.topicsRead === undefined ? {} : { topicsRead: options.topicsRead }) })
       try { this.#send(message, id, this.loopback ? undefined : options.transfer) } catch (error) {
@@ -1004,7 +1004,7 @@ class WorkerSandbox implements ReducerSandbox {
         return await this.#invokeOn(worker, input)
       } catch (error) {
         if (error instanceof InProcessOnly) { inProcess = true; continue }
-        // Workers proved unable to start while the call waited on one: it runs in process
+        // The worker ended, or none could start, while the call waited on one: it waits for another, or runs in process
         if (!(error instanceof WorkersUnavailableError) || worker.loopback) throw error
       } finally {
         this.#host.release(worker)

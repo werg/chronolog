@@ -47,7 +47,7 @@ export const STANDARD_PROGRAMS: readonly StandardProgramEntry[] = [
   { name: 'chronolog/accounts', release: 6, file: 'accounts.mjs', builtins: [] },
   { name: 'chronolog/workflow', release: 5, file: 'workflow.mjs', builtins: [] },
   { name: 'chronolog/vfs', release: 13, file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:crypto', 'chronolog:blob'] },
-  { name: 'chronolog/proc-tree', release: 28, file: 'proc-tree.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
+  { name: 'chronolog/proc-tree', release: 29, file: 'proc-tree.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
   { name: 'chronolog/source', release: 10, file: 'source.mjs', builtins: ['chronolog:sqlite', 'chronolog:prolly', 'chronolog:crypto'] },
   { name: 'chronolog/builders', release: 9, file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/registry', release: 6, file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:prolly', 'chronolog:crypto'] },
