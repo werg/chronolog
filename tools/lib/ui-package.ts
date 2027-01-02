@@ -10,13 +10,14 @@ import { execNpmSync } from './npm-cli.ts'
 import { LEAN_CHECKER_MANIFESTS } from './wasm-artifacts.ts'
 
 const root = resolve(import.meta.dirname, '../..'), home = 'packages/ui'
-const manifest = JSON.parse(readFileSync(join(root, home, 'package.json'), 'utf8')) as { readonly version: string; readonly dependencies: Readonly<Record<string, string>> }
+const manifest = JSON.parse(readFileSync(join(root, home, 'package.json'), 'utf8')) as { readonly version: string; readonly exports: Readonly<Record<string, string>>; readonly dependencies: Readonly<Record<string, string>> }
 /** What it has beside Chronolog. One Chronolog has to be in a page, so that is a peer. */
 const dependencies = Object.fromEntries(Object.entries(manifest.dependencies).filter(([name]) => !name.startsWith('@chronolog/')))
 const files = (folder: string): string[] => readdirSync(join(root, home, folder), { withFileTypes: true }).flatMap(f => (f.name === 'out' || f.name.startsWith('.') ? [] : f.isDirectory() ? files(`${folder}/${f.name}`) : [`${folder}/${f.name}`]))
 const copied = (src: string, dest = src.replace(/^src\//u, 'dist/')) => ({ src: `${home}/${src}`, dest })
 const LEAN = '@chronolog/ui/lean'
-const NAMES = ['translate', 'app', 'device', 'guard', 'guard-wasm', 'workers', 'check', 'local-verify', 'web/theme', 'web/index', 'serve', 'bind', 'release', 'owner', 'lean', 'build', 'cli', 'try', 'testing', 'tendriller/worker', 'tendriller/owner', 'tendriller/tab', 'try-page']
+/** Every module that the package exports as source, and the page of `try`, which `build` alone loads: one list, so that nothing exported is left out of what is published. */
+const NAMES = [...Object.values(manifest.exports).filter(path => path.endsWith('.ts')).map(path => path.replace(/^\.\/src\/|\.ts$/gu, '')), 'try-page']
 
 /** Runs in the folder where the package is installed. */
 const node = (dir: string, code: string): string => execFileSync(process.execPath, ['--input-type=module', '-e', code], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })

@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **`@chronolog/ui/proofs` is published** (`@chronolog/ui`): 0.23.0 exports it in its source and left it out of the package. What is published is now every module the package exports.
 - **A proved app in several languages** (`@chronolog/ui`): the owner's words may be in several (`langs`), `means` and `why` are told who reads and in which language (`Reader`: `me.who`, `me.lang`), and `SameEffect` holds for each. The Guard picks the best that somebody reads, marks each sentence with its language for screen readers (`Sentence` in Lean has no `lang` any more), and sends nothing that was read in another one. Below the app there is a field to change it (`app.speak`). Specs and releases have to be made anew.
 - **An app's rules say why something can't be sent** (`@chronolog/ui`): `why` beside `means`, such as "You have 50.00". The page shows it beside the button that can't be pressed, and screen readers say it there. It is shown only for what `means` refuses, in any app. Specs and releases have to be made anew.
 - **Typing and pressing in a proved app** (`@chronolog/ui`): a field may say which keys a phone shows for it (`inputMode`: `decimal`, `numeric`, `tel`, `email`, `url`, `search`). A press that is left out because the button had only just come up now says so, instead of doing nothing. The page asks the browser not to translate it: a translated page would show words that nobody proved anything about.
