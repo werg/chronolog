@@ -17,7 +17,8 @@ const COST: Readonly<Record<string, readonly [requests: string, up: number, down
   'write in private': ['submitEntries newsSince pullAfter', 103, 8],
   'sync with nothing new': ['newsSince', 59, 3],
   'let a device in': ['submitEntries', 41, 8],
-  'that device opens': ['boot submitEntries submitEntries', 168, 438],
+  // A new device names every standard program it holds when it boots: 19 bytes each
+  'that device opens': ['boot submitEntries submitEntries', 169, 438],
   'give it the keys': ['newsSince pullAfter lockboxPresence storeLockboxes', 188, 115],
   'it reads': ['newsSince fetchLockbox newsSince', 121, 18],
   'make an invitation': ['submitEntries', 60, 8],
