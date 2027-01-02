@@ -365,6 +365,7 @@ export function judgeIdentity(act: Acting, a: Said): AuthorityRejected | null | 
       const removed = next.revoked.has(key)
       // Whoever has an account adds devices to it by themselves (the word `device`). That lets nobody in either: they are in where they are
       // (a key that is somebody already, or asks as somebody else, brings more than itself: that is for who lets people in. A device that only signed in lacks `device` until it is confirmed)
+      // While statements are judged, every writer of group memberships also adds to `given` (settleSources writes without it, but runs after them all).
       const fresh = (): boolean => {
         const subject = deviceSubjectOf(key)
         return !act.met(key) && next.powersOf(subject).length === 0
