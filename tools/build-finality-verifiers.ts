@@ -31,6 +31,7 @@ import type { casRef, computeBlobDagHash } from '../packages/records/src/cas-obj
 import { BUILT_ON, builtHere, HERE, NOT_TO_COMMIT } from './lib/built-on.ts'
 import { lockedFor } from './lib/crate-lock.ts'
 import { sourceConstants } from './lib/pinned-source.ts'
+import { sourceBytes } from './lib/workspace-source.ts'
 
 interface FinalityProgramSpec {
   readonly name: string
@@ -87,7 +88,7 @@ async function sourceDigest(): Promise<{ readonly files: string[]; readonly sha2
   const h = createHash('sha256')
   for (const f of files) {
     h.update(`${f}\0`)
-    h.update(await readFile(join(root, f)))
+    h.update(sourceBytes(f, await readFile(join(root, f))))
     h.update('\0')
   }
   h.update(lockedFor(await readFile(join(root, 'rust/core/Cargo.lock'), 'utf8'), ['chronolog-finality-verifiers']))
