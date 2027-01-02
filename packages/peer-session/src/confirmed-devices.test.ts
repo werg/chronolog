@@ -164,9 +164,12 @@ describe('a service that lies', () => {
     return taken
   }
 
-  it('signs devices of its own in for anybody, and reaches no right but reading and writing, in no order', () => {
+  it('signs devices of its own in for anybody, and reaches no right but reading and writing, in no order', async () => {
     let taken = 0
-    for (let seed = 1; seed <= 40; seed++) taken += attack(seed)
+    for (let seed = 1; seed <= 40; seed++) {
+      await new Promise<void>(done => { setImmediate(done) })
+      taken += attack(seed)
+    }
     // It did get entries in, so the rounds say something
     expect(taken).toBeGreaterThan(200)
   }, 120_000)

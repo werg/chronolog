@@ -613,7 +613,7 @@ describe('what a key is given', () => {
 
 describe('what a change writes', () => {
   /** A page whose group `all` has `n` people with a device each, and what each change of it writes. */
-  const measure = (n: number) => {
+  const measure = async (n: number) => {
     const owner = createLogIdentity(), logId = n.toString(16).padStart(64, 'c')
     const genesis: AuthorityGenesis = {
       logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', rights: RIGHTS_REF, words: STANDARD_WORDS_REF, interpreter: QUICKJS_INTERPRETER_REF,
@@ -628,6 +628,7 @@ describe('what a change writes', () => {
     }
     const key = (i: number) => (i + 1).toString(16).padStart(64, '0') as PrincipalId
     for (let i = 0; i < n; i += 250) {
+      await new Promise<void>(done => { setImmediate(done) })
       regs = apply(Array.from({ length: Math.min(250, n - i) }, (_, k) => i + k).flatMap(p => [{ relation: 'admit' as const, key: key(p), at: '/', as: { account: `p${p}` } }, member('grp:all', `acct:p${p}`)]))
     }
     regs = apply([ask('notes', 'notes', 'write'), role('odd', ['read', 'write'])])
@@ -661,14 +662,13 @@ describe('what a change writes', () => {
       oneLess: write('one less', leave('grp:all', 'acct:p0')),
       removeDevice: write('device', { relation: 'revoke_device', principalHex: device }),
     }
+    const shown = roots.treeOf(regs).show('notes@notes', 'acct:p1', deviceSubjectOf(key(1)), at)!
     roots.close()
-    const tree = AuthorityTree.of(regs), shown = tree.show('notes@notes', 'acct:p1', deviceSubjectOf(key(1)), at)!
-    tree.release()
     return { writes, ms, shown: shown.proof.length + shown.slots.length }
   }
 
-  it('is the same with 1,000 and with 20,000 members of a group', () => {
-    const [small, large] = [measure(1_000), measure(20_000)]
+  it('is the same with 1,000 and with 20,000 members of a group', async () => {
+    const [small, large] = [await measure(1_000), await measure(20_000)]
     expect(large.writes).toEqual(small.writes)
     // The writer's role leads to that of readers and couriers too, and to the topic. There the group has another role later, which it loses nothing by
     expect(small.writes).toMatchObject({
@@ -676,6 +676,6 @@ describe('what a change writes', () => {
       revokeFromGroup: { seats: 0, audiences: 3 }, oneMore: { seats: 1, audiences: 0 }, oneLess: { seats: 1, audiences: 1 }, removeDevice: { seats: 1, audiences: 1 },
     })
     expect(large.shown).toBeLessThan(1_500)
-    if (process.env['SEATS_COST'] !== undefined) console.info(JSON.stringify([small, large, measure(Number(process.env['SEATS_COST']))], null, 1))
+    if (process.env['SEATS_COST'] !== undefined) console.info(JSON.stringify([small, large, await measure(Number(process.env['SEATS_COST']))], null, 1))
   }, 300_000)
 })

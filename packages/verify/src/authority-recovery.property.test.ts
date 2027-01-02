@@ -102,6 +102,7 @@ describe('guardian recovery (Layer 3)', () => {
     const sealedShare = sets[0]!.config.guardians[0]!.sealedShare
     let recoveries = 0
     await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(step, { minLength: 8, maxLength: 24 }), async (withAccount, steps) => {
+      await new Promise(resolve => { setImmediate(resolve) })
       // With an account, the owner's guardians recover it: only a device signed in as it asks
       const genesis: AuthorityGenesis = {
         logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),

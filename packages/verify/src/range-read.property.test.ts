@@ -93,6 +93,8 @@ const scene = fc.record({
 it('what a device has in memory never decides how a call ends, what it costs or what it used', async () => {
   const seen = { ok: 0, refused: 0, fuel: 0, absent: 0, device: 0 }
   await fc.assert(fc.asyncProperty(scene, async s => {
+    // MemoryBytesStore and cached QuickJS resolve as microtasks alone, which would starve the worker's event loop across 1,200 runs
+    await new Promise(resolve => { setImmediate(resolve) })
     const count = treeOf(s.sizes, s.perLeaf, s.perBranch, null).nodes.length - 1, values = s.sizes.length
     // Half of the harm above the values: there are fewer nodes there, and more hangs on each
     const harm: Harm = s.harm === null ? null : { kind: s.harm.kind, at: s.harm.upper ? values + Math.floor(s.harm.place * (count - values)) : Math.floor(s.harm.place * count) }

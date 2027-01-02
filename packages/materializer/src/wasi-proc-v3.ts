@@ -3743,6 +3743,9 @@ function* runJob(
     ...(halts === undefined ? {} : { halts: () => { halts('a stopped process') } }),
   }, () => net.terminals(), net.hungUp)
 
+  /** Descriptor tables of all live processes, without copying into an array on every file write. */
+  const tables = function* (): Generator<ExtDescriptors<OpenFd>> { for (const p of procs.values()) yield p.state.table }
+
   /** `from`: what a `fork` copies. `was`: the state of the program that this one takes the place of. */
   const make = (pid: number, resolved: ResolvedProgram, given: ProcessLaunch, budget: FuelBudget, table: ExtDescriptors<OpenFd>, from?: JobProcess, was?: ProcessState): JobProcess => {
     const exact = resolved.mod.stoppable !== undefined && (shared.exactTraps || crashedPrograms.has(resolved.mod.key))
@@ -3763,7 +3766,7 @@ function* runJob(
         stays: own.mod.runsWhole === true && !shared.exactTraps,
         time: shared.time,
         signalled: () => table.signals.next(schedule.thread ?? pid) !== 0,
-        tables: () => [...procs.values()].map(p => p.state.table),
+        tables,
         root,
         leave() {
           host.syncFuelFromWasm()
@@ -3824,7 +3827,7 @@ function* runJob(
     const host = buildProcessHost(shared, own, given, level, budget, state, turn)
     const tree: ProcTree = new ProcFs({
       table, schedule, parts: net.parts, halts, isTerminal: () => false, mounts: () => ALL_MOUNTS,
-      tables: () => [...procs.values()].map(p => p.state.table), launchOf: at => procs.get(at)?.launch, isCommand: name => Object.hasOwn(shared.packages, name),
+      tables, launchOf: at => procs.get(at)?.launch, isCommand: name => Object.hasOwn(shared.packages, name),
       memory: () => host.runtime.memory?.buffer.byteLength ?? 0, memoryLimit: own.memory,
       clock: () => ({ now: shared.time.ns, busy: shared.time.workNs }), beganMs: () => shared.timeMs, bootId: () => shared.intentId.slice(0, 32).padStart(32, '0'),
     })
@@ -4279,6 +4282,7 @@ function* runJob(
 
   /** Runs who is next until it is `until`'s turn or nobody is left. */
   const go = function* (until?: JobProcess): Generator<JobWait, void> {
+    let yieldAt = level === 0 ? performance.now() + 50 : Number.POSITIVE_INFINITY
     while (done === null && (until === undefined || schedule.live(until.pid))) {
       // Of a process that is in such a call, no thread can go on but the one that made it
       const below = new Set(stack.flatMap(({ proc, tid }) => schedule.threadsOf(proc.pid).filter(t => proc !== until || t !== tid)))
@@ -4294,6 +4298,12 @@ function* runJob(
       if (signal !== 0 && schedule.live(proc.pid)) finish(procs.get(proc.pid)!, { exitCode: 0, signal })
       // Neither waits for an answer, so what it computes next it may compute while others have their turns
       if ((proc.turn.stop === 'over' || proc.turn.stop === 'yields') && proc.away === null && schedule.live(proc.pid)) yield* sendAway(proc)
+      // Many turns whose calls never suspend run as microtasks alone and would starve the host event loop
+      if (level === 0 && stack.length === 0 && performance.now() >= yieldAt) {
+        const immediate = (globalThis as { setImmediate?: (cb: () => void) => unknown }).setImmediate
+        yield new Promise<void>(resolve => { if (typeof immediate === 'function') immediate(resolve); else setTimeout(resolve, 0) })
+        yieldAt = performance.now() + 50
+      }
     }
   }
 

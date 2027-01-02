@@ -275,7 +275,9 @@ describe('the program and a second writing of it', () => {
   it('take the same entries and count the same', async () => {
     await preloadStateTree()
     const counted = new Map<string, number>()
-    fc.assert(fc.property(fc.boolean(), fc.array(steps, { minLength: 20, maxLength: 70 }), (ready, more) => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(steps, { minLength: 20, maxLength: 70 }), async (ready, more) => {
+      // A run takes long enough that all of them together would leave the worker deaf to its runner
+      await new Promise(resolve => { setImmediate(resolve) })
       const topic = new Topic(), second = new Second()
       let now = START
       for (const said of [...ready ? begins : [], ...more]) {

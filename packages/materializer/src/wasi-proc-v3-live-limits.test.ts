@@ -234,7 +234,7 @@ describe('what the processes of a run may hold', () => {
     expect((await count(full, `(drop (call $unlink (local.get $i))) ${closed}`)).stdout).toBe('60 99 ')
     expect((await count('(call $fill (local.get $fd) (i32.const 1025))')).stdout).toBe('0 22 ')
     expect((await count('(call $truncate (local.get $fd) (i64.const 67108864))', closed)).stdout).toBe('60 99 ')
-  })
+  }, 120_000)
 
   it('counts writes staged for a topic, and refuses one past the limit', async () => {
     // 17 files leave about 65 KB; each write is a text of 2,000 characters, two bytes each

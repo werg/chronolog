@@ -365,8 +365,12 @@ export function judgeIdentity(act: Acting, a: Said): AuthorityRejected | null | 
       const removed = next.revoked.has(key)
       // Whoever has an account adds devices to it by themselves (the word `device`). That lets nobody in either: they are in where they are
       // (a key that is somebody already, or asks as somebody else, brings more than itself: that is for who lets people in. A device that only signed in lacks `device` until it is confirmed)
-      const fresh = !act.met(key) && next.powersOf(deviceSubjectOf(key)).length === 0 && (memberIndex(next).memberOf.get(deviceSubjectOf(key)) ?? []).length === 0
-      const own = account !== undefined && account === (owner ?? next.accounts.get(author)) && !removed && (held === account || fresh) && (!next.joinRequests.has(key) || next.joinRequests.get(key)!.accountId === account)
+      const fresh = (): boolean => {
+        const subject = deviceSubjectOf(key)
+        return !act.met(key) && next.powersOf(subject).length === 0
+          && (!(given.has(subject) || memberIndex(regs).memberOf.has(subject)) || (memberIndex(next).memberOf.get(subject) ?? []).length === 0)
+      }
+      const own = account !== undefined && account === (owner ?? next.accounts.get(author)) && !removed && (held === account || fresh()) && (!next.joinRequests.has(key) || next.joinRequests.get(key)!.accountId === account)
       const refused = own ? act.need('device', PAGE, 'adding a device') : act.letting(key, 'admitting a key')
       if (refused !== null) return refused
       if (keyring !== undefined && keyring.hostHeld !== false && key in next.signers.proofs) return reject('SIGNERS_BY_STEP', "one of the owner's proofs is no key that the service has too")

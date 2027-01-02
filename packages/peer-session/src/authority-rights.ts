@@ -272,13 +272,31 @@ export function narrowedIn(regs: AuthorityRegisters): readonly string[] {
 }
 /** So many lines that end in one power are kept apart (`MAX_LINES` of the rights module). */
 const MAX_LINES = 64
+const NOBODY_PERSON: Party = `\x02${'\0'.repeat(32)}`, NOBODY_KEY: Party = `\x03${'\0'.repeat(32)}`
+const TOPIC_OWNERS = new WeakMap<RegisterRows, ReadonlySet<Party>>()
+function topicOwners(rows: RegisterRows): ReadonlySet<Party> {
+  let owners = TOPIC_OWNERS.get(rows)
+  if (owners === undefined) {
+    const found = new Set<Party>()
+    for (const { from: { owner } } of rows.topics.values()) if (owner !== undefined) found.add(owner)
+    TOPIC_OWNERS.set(rows, owners = found)
+  }
+  return owners
+}
+/** A person or key that has no row of its own and owns no topic has the same rights as any other such one, so `Rights` caches them together. */
+function canonicalUnknown(rows: RegisterRows, who: Subject): Subject {
+  if (typeof who !== 'string' || (who[0] !== '\x02' && who[0] !== '\x03') || rows.who.has(who)) return who
+  const owners = topicOwners(rows), nobody = who[0] === '\x02' ? NOBODY_PERSON : NOBODY_KEY
+  if (owners.has(who) || rows.who.has(nobody) || owners.has(nobody)) return who
+  return nobody
+}
 
 /**
  * The first thing that somebody has at `at` and that `has` doesn't, or null: wherever they were given something, and where something is kept back below that. What they have only
  * narrowed `has` is asked about with the narrowings of the line (`only`), which are none for what they have in full.
  */
 export function lacksOf(state: AuthorityState, subject: string, at: number, has: (cap: string, target: string, only: readonly Narrowing[]) => boolean): { readonly cap: string; readonly target: string } | null {
-  const who = isSomebody(subject) ? subjectOf(state, subject) : setParty(SETS.of(subject)), { rights, rows } = state, seen = new Set<string>(), kinds = narrowedIn(state.regs)
+  const { rights, rows } = state, who = canonicalUnknown(rows, isSomebody(subject) ? subjectOf(state, subject) : setParty(SETS.of(subject))), seen = new Set<string>(), kinds = narrowedIn(state.regs)
   for (const [cap, word] of [...rows.words].map(word => [capOf(word), word] as const).sort(([a], [b]) => (a < b ? -1 : 1))) {
     const given = new Set(rights.given(who, word, [], kinds).map(s => s.place))
     if (given.size === 0) continue

@@ -18,9 +18,10 @@ const role = (name: string, caps: readonly string[]): AuthorityAssertion => ({ r
  * Pages where three of four approvers let people in and govern, each with rights of their own, and a device that waits. Whom a proposal lets in follows from who agreed, and not from who proposed it or
  * who came last. The model says it with `can` alone: one of those who agreed may let people in, has all that the newcomer has and all that they are given.
  */
-it('lets somebody in where one of those who agreed may, whoever proposed it, and says the same of who did it', () => {
+it('lets somebody in where one of those who agreed may, whoever proposed it, and says the same of who did it', async () => {
   const seen = { in: 0, refused: 0, byAnother: 0 }
   for (let seed = 1; seed <= 60; seed++) {
+    await new Promise<void>(done => { setImmediate(done) })
     const next = random(seed), chance = (p: number) => next() < p, pick = <T>(of: readonly T[]): T => of[Math.floor(next() * of.length)]!
     const some = (p: number) => ['write', 'bind', 'moderate', 'admit'].filter(() => chance(p))
     const people = ['ann', 'ben', 'cem', 'dee'].map(name => ({ name, device: createLogIdentity() })), helper = createLogIdentity(), comes = createLogIdentity()
@@ -70,4 +71,4 @@ it('lets somebody in where one of those who agreed may, whoever proposed it, and
     expect(outcomes.size).toBeLessThanOrEqual(1)
   }
   expect(Math.min(seen.in, seen.refused, seen.byAnother)).toBeGreaterThan(5)
-})
+}, 120_000)

@@ -67,7 +67,9 @@ const axiom = fc.oneof(
 
 it('axioms hold for the program just where they hold for another reading of them', async () => {
   const seen = { yes: 0, no: 0 }
+  let runs = 0
   await fc.assert(fc.asyncProperty(holder, fc.option(holder, { nil: undefined }), axiom, async (input, other, one) => {
+    if (++runs % 50 === 0) await new Promise(resolve => { setImmediate(resolve) })
     const output = other ?? input
     let so: boolean
     try { so = holds(one, { input, output }) } catch { so = false }

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { mostLiars, piecesOf } from './group-size.js'
 import { HEARD_MS, presenceDue, rightly, turnMs, TURN_MS } from './member-call.js'
-import { afterPresence, afterStanding, AGED, ASKED, askedAt, CHAIN, isNumber, KEPT, nextSeed, OPENERS, ownNumber, presenceOf, type Presence, type PresentVoters, type Validators } from './member-draw.js'
+import { afterPresence, afterStanding, AGED, ASKED, askedAt, CHAIN, isNumber, KEPT, nextSeed, OPENERS, ownNumber, presenceOf, type Presence, type PresentVoters, type Standing, type Validators } from './member-draw.js'
 import { groupOfTopic } from './member-groups.js'
 import { ANSWER_MS, CALL_MS, nextCall, VOTING_PERIODS } from './periods.js'
 
@@ -70,23 +70,37 @@ describe('members who validate while they are there', () => {
     expect([less.draw!.made, nextSeed(less.draw!.seed, []) === less.draw!.seed]).toEqual([2, false])
   })
 
-  it('asks about two thousand of many, draws them anew each hour, and nobody by a chain begun after a seed was known', () => {
-    const { keys, validators, now } = world(3_000, 1), at = (from: number) => askedAt(validators, now, from, HOUR), first = at(FROM + HOUR), second = at(FROM + 2 * HOUR)
+  it('asks about two thousand of many, draws them anew each hour, and nobody by a chain begun after a seed was known', async () => {
+    const yieldLoop = (): Promise<void> => new Promise(done => { setImmediate(done) })
+    const keys = Array.from({ length: 3_000 }, (_, i) => key(`m${i}`))
+    const standing = new Map<PrincipalId, Standing>()
+    for (let i = 0; i < keys.length; i++) {
+      if (i % 500 === 0) await yieldLoop()
+      const k = keys[i]!
+      standing.set(k, { person: `acct:${i}`, first: FROM, made: -AGED, from: FROM, number: number(k, FROM) })
+    }
+    const validators: Validators = { standing, draw: { from: FROM, seed: '02'.repeat(32), made: 1 }, voters: [] }
+    const now: PresentVoters = { from: Number.NEGATIVE_INFINITY, seed: '0'.repeat(64), groups: [keys.slice(0, 5).sort()], liars: 1 }
+    const at = (from: number) => askedAt(validators, now, from, HOUR), first = at(FROM + HOUR), second = at(FROM + 2 * HOUR)
     for (const { devices, asks, enrolled } of [first, second]) { expect([asks, enrolled]).toEqual([ASKED, 3_000]); expect(Math.abs(devices.length - ASKED)).toBeLessThan(130) }
     const both = new Set(first.devices.map(d => d.key)), again = second.devices.filter(d => both.has(d.key)).length
     expect(again).toBeLessThan(1_600)
     // Half of them sleep: the groups are cut from those who are there, and nobody else's place changes by it
-    const awake = keys.filter((_, i) => i % 2 === 0), young = awake.slice(0, 100), said = (standing: Validators['standing'], who: readonly PrincipalId[], groups = 1) => {
-      const mine = { ...validators, standing }, asked = askedAt(mine, now, FROM + HOUR, HOUR)
-      return (afterPresence(mine, now, presenceOf(asked, new Map(asked.devices.filter(d => who.includes(d.key)).map(d => [d.key, number(d.key, FROM + HOUR)])), HOUR), may, { ...RULES, groups }) as Validators).voters[0]!
+    const awake = keys.filter((_, i) => i % 2 === 0), young = awake.slice(0, 100), said = async (standing: Validators['standing'], who: readonly PrincipalId[], groups = 1) => {
+      const mine = { ...validators, standing }, asked = askedAt(mine, now, FROM + HOUR, HOUR), numbers = new Map<PrincipalId, string>()
+      for (const [i, d] of asked.devices.entries()) {
+        if (i % 500 === 0) await yieldLoop()
+        if (who.includes(d.key)) numbers.set(d.key, number(d.key, FROM + HOUR))
+      }
+      return (afterPresence(mine, now, presenceOf(asked, numbers, HOUR), may, { ...RULES, groups }) as Validators).voters[0]!
     }
-    const all = said(validators.standing, keys, 64), some = said(validators.standing, awake, 64)
+    const all = await said(validators.standing, keys, 64), some = await said(validators.standing, awake, 64)
     expect(all.groups.length).toBeGreaterThan(some.groups.length)
     for (const v of [all, some]) for (const g of v.groups) expect(g.length).toBeGreaterThan(5 * v.liars)
-    expect(said(validators.standing, awake).groups).toEqual([some.groups[0]])
+    expect((await said(validators.standing, awake)).groups).toEqual([some.groups[0]])
     const later = new Map(validators.standing)
     for (const k of young) later.set(k, { ...later.get(k)!, made: 0 })
-    expect(said(later, awake, 64).groups.flat().filter(k => young.includes(k))).toEqual([])
+    expect((await said(later, awake, 64)).groups.flat().filter(k => young.includes(k))).toEqual([])
   }, 60_000)
 
   it('counts a person once, with the device that votes already, and opens with the one that stands the longest', () => {

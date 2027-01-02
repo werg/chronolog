@@ -287,11 +287,14 @@ describe('the pausing pass', () => {
     }
   })
 
-  it('goes on under thousands of blocks in a function no engine would take with a table in each', () => {
+  it('goes on under thousands of blocks in a function no engine would take with a table in each', async () => {
     const N = 4000, bytes = nestedModule(N)
     const { bytes: resumed } = compilePausing(bytes, OPTIONS).resumeModule()
     expect(resumed.length).toBeLessThan(200 * N)
-    for (const x of [0, N - 5]) expect(compareCall(bytes, 'run', [x], 500_000n, 4)).toBe('returned')
+    for (const x of [0, N - 5]) {
+      await breathe()
+      expect(compareCall(bytes, 'run', [x], 500_000n, 4)).toBe('returned')
+    }
   }, 60_000)
 
   it('writes the frames of a function with many stops in several places, each as the canonical module goes on', () => {

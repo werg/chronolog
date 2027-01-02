@@ -40,9 +40,10 @@ const setting = fc.record({
 })
 
 describe('the histories that votes show', () => {
-  it('have one answer in each place, by votes or settled, whatever a reader lacks and whatever liars showed it', () => {
-    let byVotes = 0, bySettlement = 0, listed = 0
-    fc.assert(fc.property(setting, ({ size: { n, l }, words, lies, holds }) => {
+  it('have one answer in each place, by votes or settled, whatever a reader lacks and whatever liars showed it', async () => {
+    let byVotes = 0, bySettlement = 0, listed = 0, runs = 0
+    await fc.assert(fc.asyncProperty(setting, async ({ size: { n, l }, words, lies, holds }) => {
+      if (++runs % 100 === 0) await new Promise(resolve => { setImmediate(resolve) })
       const stretch = stretchOf(n, l), who = members(n)
       const votesOf = ({ has, story }: (typeof holds)[number]) => who.flatMap((by, i) => has[i] === 0 ? [] : [i < l ? vote(by, lies[i]![story[i]!]!, story[i]!) : vote(by, words[i]!, 0)])
       const [proposer, ...readers] = holds, first = bookOf(votesOf(proposer!)), own = reader(stretch)

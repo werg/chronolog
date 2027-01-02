@@ -313,6 +313,7 @@ export class PagedFile {
     if (held !== undefined && this.#roomFor(index, end)) return held
     const page = new Uint8Array(this.#pageSize(index, end))
     if (held !== undefined) page.set(held)
+    else if (this.#base === null || index * PAGE >= this.#live) this.#stored += PAGE
     else {
       this.#baseInto(index * PAGE, page)
       if (isZero(page)) this.#stored += PAGE

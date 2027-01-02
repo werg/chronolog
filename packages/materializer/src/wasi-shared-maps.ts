@@ -171,19 +171,25 @@ export class SharedMaps<F extends SharedFile> {
     if (rc !== 0) return rc
     const before = content.byteLength
     write()
-    const after = content.byteLength, sizes = before === after ? [] : [before, after], places = length > 0 ? [offset, offset + length] : []
-    this.#changed(content, Math.min(...sizes, ...places), Math.max(...sizes, ...places))
+    const after = content.byteLength
+    let from = Infinity, to = -Infinity
+    if (before !== after) { from = Math.min(before, after); to = Math.max(before, after) }
+    if (length > 0) { from = Math.min(from, offset); to = Math.max(to, offset + length) }
+    this.#changed(content, from, to)
     return 0
   }
 
   /** Notes that the bytes from `from` to `to` of `content` have changed, for each map that shows them. */
   #changed(content: SharedContent, from: number, to: number): void {
-    for (const maps of this.host.all()) for (const map of maps.values()) {
-      if ((maps === this.maps && map.addr === this.#from) || map.shared.content !== content || from >= reach(map) || to <= map.offset) continue
-      const [a, b] = map.behind ?? [from, to]
-      maps.set(map.addr, { ...map, behind: [Math.min(a, from), Math.max(b, to)] })
+    for (const maps of this.host.all()) {
+      if (maps.size === 0) continue
+      for (const map of maps.values()) {
+        if ((maps === this.maps && map.addr === this.#from) || map.shared.content !== content || from >= reach(map) || to <= map.offset) continue
+        const [a, b] = map.behind ?? [from, to]
+        maps.set(map.addr, { ...map, behind: [Math.min(a, from), Math.max(b, to)] })
+      }
     }
-    this.take()
+    if (this.maps.size > 0) this.take()
   }
 
   #giveOf(from: number, to: number): number {
