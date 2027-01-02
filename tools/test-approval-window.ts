@@ -248,7 +248,8 @@ async function runLog(name: keyof typeof engines): Promise<void> {
 
     await tab.click('#later')
     const [treeRoot, later] = await answerOf('later') as [string, unknown]
-    assert.deepEqual(later, { release: treeRoot, route: 'other', need: 2, signs: true })
+    // `need` counts the rules at the branch: the one the window is asked by, and with two to approve one more for each passkey, which asks for another than it
+    assert.deepEqual(later, { release: treeRoot, route: 'other', need: 3, signs: true })
     assert.deepEqual(problems, [])
     console.log(`${name} ${browser.version()}: a log in a Worker, approved in windows ok${published === undefined ? '' : ', from the package'}`)
   } catch (error) {
