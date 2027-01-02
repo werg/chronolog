@@ -3,7 +3,7 @@
  * is the specification. Hashes, references and canonical JSON are as in `@chronolog/derivations/runs`.
  */
 import { areSteps, bytesToHex, concatBytes, hexToBytes, JSON_VALUE_LIMITS, sha256Sync, throwHostFault, utf8, type Path } from '@chronolog/canonical'
-import { RUN_SAID_BYTES, type RunWorkRecord } from '@chronolog/derivations/runs'
+import { RUN_SAID_BYTES, type RunWorkRecord } from '../runs.js'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 
 export const TASK_FORMAT = 'chronolog-task/v1'

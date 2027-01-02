@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { generateMlKemKeyPair } from '@chronolog/crypto'
-import { encodeRunWork, openOutput, runSalt, sealOutput, type RunWork, type RunWorkRecord } from '@chronolog/derivations/runs'
+import { encodeRunWork, openOutput, runSalt, sealOutput, type RunWork, type RunWorkRecord } from '../runs.js'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   actHash, freshOf, openTaskWork, openTaskWorkWith, readTask, recordOf, sealTaskWork, standingTask, taskDraftId, taskId, taskSlotKey, taskWorkKey,

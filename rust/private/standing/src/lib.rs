@@ -1,6 +1,6 @@
 //! What every program about standing tasks goes by (docs/PRIVATE_COMPUTE_PHASE2-4.md §4): when a slot is due, whose turn it is, whether it may act, and the
 //! bytes of its leaf. Times are whole milliseconds. Who wrote an entry, and which rows a state has, the program sees to. What is proved about these functions
-//! stands in `proof/`. The forms, ids and keys of a task are in `packages/standing`, which gives the same numbers on the same vectors.
+//! stands in `proof/`. The forms, ids and keys of a task are in `packages/derivations/src/standing`, which gives the same numbers on the same vectors.
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;

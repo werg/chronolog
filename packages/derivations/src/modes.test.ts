@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { readRunRequest } from '../../derivations/src/runs.js'
+import { readRunRequest } from './runs.js'
 import {
   claimCounts, mayFollow, meetsMinimum, noWeaker, readersOf, readRuns, readTaskRuns, RunsFormError, SealContext, sealFor, shapeOf, type DrawnRuns, type KeyedRuns, type NamedRuns, type StandingRuns,
   type StrictRuns, type TrustedRuns,
-} from './index.js'
+} from './modes.js'
 
 const vectors = JSON.parse(readFileSync(new URL('./trusted.vectors.json', import.meta.url), 'utf8')) as { readonly takes: readonly unknown[]; readonly refuses: readonly unknown[] }
 const [A, B, C, D] = ['a', 'b', 'c', 'd'].map(c => c.repeat(64)) as [string, string, string, string]

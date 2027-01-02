@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Writes the test vectors of standing tasks, from docs/PRIVATE_COMPUTE_PHASE2-4.md §4 alone: nothing here is taken from the Rust or the TypeScript.
 
-python3 packages/standing/ref/vectors.py           compares them with the files that are there
-python3 packages/standing/ref/vectors.py --write   writes them anew, after a change of a format
+python3 packages/derivations/ref/vectors.py           compares them with the files that are there
+python3 packages/derivations/ref/vectors.py --write   writes them anew, after a change of a format
 """
 import hashlib, hmac, json, pathlib, sys
 
-src = pathlib.Path(__file__).resolve().parent.parent / 'src'
+src = pathlib.Path(__file__).resolve().parent.parent / 'src' / 'standing'
 sha = lambda *parts: hashlib.sha256(b''.join(parts)).digest()
 tagged = lambda tag, *parts: sha(tag.encode(), b'\0', *parts)
 be = lambda n: n.to_bytes(8, 'big')

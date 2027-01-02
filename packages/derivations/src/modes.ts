@@ -77,7 +77,7 @@ interface RunsExports {
 }
 let compiled: WebAssembly.Module | null = null
 let loaded: RunsExports | null = null
-/** For a runtime that compiles nothing while it runs (workerd): the module that it imported from `@chronolog/runs/runs.wasm`. */
+/** For a runtime that compiles nothing while it runs (workerd): the module that it imported from `@chronolog/derivations/runs.wasm`. */
 export function useRunsModule(module: WebAssembly.Module): void {
   compiled = module
   loaded = null

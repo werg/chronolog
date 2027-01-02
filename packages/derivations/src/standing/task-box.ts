@@ -11,7 +11,7 @@
  */
 import { concatBytes, equalBytes, hexToBytes, throwHostFault, utf8 } from '@chronolog/canonical'
 import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256, MLKEM_ENCAPSULATED_KEY_BYTES, mlkemOpenBase, mlkemSealBase } from '@chronolog/crypto'
-import { encodeRunWork, MAX_RUN_CONTENT_BYTES, readRunWork, runCommitment, runSalt, type RunWork } from '@chronolog/derivations/runs'
+import { encodeRunWork, MAX_RUN_CONTENT_BYTES, readRunWork, runCommitment, runSalt, type RunWork } from '../runs.js'
 import { ProtocolError } from '@chronolog/protocol'
 import { readTask, readTaskDraft, seatsOf, taskDraftId, TaskFormatError, u64be, type StandingTask, type TaskDraft } from './task.js'
 

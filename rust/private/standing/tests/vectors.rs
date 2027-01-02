@@ -1,7 +1,7 @@
-//! The same vectors as `packages/standing` checks. Each line: what is asked, what it is given, `=`, and what comes of it; `-` is none.
+//! The same vectors as `@chronolog/derivations/standing` checks. Each line: what is asked, what it is given, `=`, and what comes of it; `-` is none.
 use standing::{changed, due, leaf_text, may_act, turn, Every, Leaf, OnChange, Slots, LEAF_TAG};
 
-const VECTORS: &str = include_str!("../../../../packages/standing/src/standing.vectors.txt");
+const VECTORS: &str = include_str!("../../../../packages/derivations/src/standing/standing.vectors.txt");
 
 fn number(text: &str) -> u64 { text.parse().unwrap() }
 fn bytes(hex: &str) -> Vec<u8> { (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect() }

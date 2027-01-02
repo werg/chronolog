@@ -297,16 +297,32 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       index: 'packages/derivations/src/index.ts',
       'clean-fork': 'packages/derivations/src/clean-fork.ts',
       runs: 'packages/derivations/src/runs.ts',
+      modes: 'packages/derivations/src/modes.ts',
+      standing: 'packages/derivations/src/standing/index.ts',
     },
-    portableEntries: ['index', 'clean-fork', 'runs'],
+    portableEntries: ['index', 'clean-fork', 'runs', 'modes', 'standing'],
+    assets: [
+      { src: 'packages/derivations/wasm/runs.wasm', dest: 'wasm/runs.wasm' },
+      { src: 'packages/derivations/wasm/runs.manifest.json', dest: 'wasm/runs.manifest.json' },
+    ],
+    extraExports: { './runs.wasm': './wasm/runs.wasm' },
+    extraInputs: ['rust/private/Cargo.toml', 'rust/private/runs/Cargo.toml'],
     keywords: ['chronolog', 'derivations', 'attestations', 'clean-fork', 'sqlite'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { evaluateClaims } from '@chronolog/derivations'
         import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
+        import { readFile } from 'node:fs/promises'
+        import { readRuns, useRunsModule } from '@chronolog/derivations/modes'
+        import { standingTask } from '@chronolog/derivations/standing'
         assert.equal(typeof evaluateClaims, 'function')
         assert.equal(typeof reconstructCleanForkDb, 'function')
+        assert.equal(typeof standingTask, 'function')
+        const runs = { mode: 'trusted', executor: 'a'.repeat(64) }
+        assert.deepEqual(readRuns(runs), runs)
+        useRunsModule(new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/runs.wasm')))))
+        assert.deepEqual(readRuns(runs), runs)
       `)
     },
   },

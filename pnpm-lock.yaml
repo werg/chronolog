@@ -331,15 +331,6 @@ importers:
         specifier: workspace:*
         version: link:../crypto
 
-  packages/runs:
-    dependencies:
-      '@chronolog/canonical':
-        specifier: workspace:*
-        version: link:../canonical
-      '@chronolog/protocol':
-        specifier: workspace:*
-        version: link:../protocol
-
   packages/sqlite-cas:
     dependencies:
       '@chronolog/canonical':
@@ -354,21 +345,6 @@ importers:
       '@chronolog/records':
         specifier: workspace:*
         version: link:../records
-
-  packages/standing:
-    dependencies:
-      '@chronolog/canonical':
-        specifier: workspace:*
-        version: link:../canonical
-      '@chronolog/crypto':
-        specifier: workspace:*
-        version: link:../crypto
-      '@chronolog/derivations':
-        specifier: workspace:*
-        version: link:../derivations
-      '@chronolog/protocol':
-        specifier: workspace:*
-        version: link:../protocol
 
   packages/state-tree:
     dependencies:
