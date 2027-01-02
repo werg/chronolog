@@ -59,7 +59,7 @@ interface NodeFetchOptions {
 
 /** What `SessionContent` uses of the session. */
 export interface SessionContentParts extends Pick<SessionBase, 'logId' | 'modulePrograms' | 'now' | 'states'> {
-  readonly host: Pick<SessionHost, 'alsoHosts_' | 'at_' | 'firstHost_' | 'host' | 'metered_' | 'noteHostFault_' | 'watch_'>
+  readonly host: Pick<SessionHost, 'alsoHosts_' | 'at_' | 'firstHost_' | 'host' | 'metered_' | 'noteProblem_'>
   readonly idle: Pick<SessionIdle, 'idleRequests_' | 'reading_'>
   readonly programs: Pick<SessionPrograms, 'takeStandardPrograms'>
   readonly authority: Pick<SessionAuthority, 'view_'>
@@ -552,13 +552,8 @@ export class SessionContent {
             // A node linked only by a refused one is left for the next round
             if (dropped) continue
             const bad = new Error('CONTENT_FETCH_RESPONSE_INVALID')
-            this.#parts.host.watch_?.hostProblem?.('content', '', bad)
-            this.#parts.host.noteHostFault_('invalid-response', bad.message)
-            if (fallback) {
-              for (const h of requested) missing.add(h)
-              hostError ??= bad
-              return
-            }
+            await this.#parts.host.noteProblem_('content', '', bad)
+            if (fallback) { for (const h of requested) missing.add(h); hostError ??= bad; return }
             throw bad
           }
           const cachedNode = cachedNodes.get(at)
@@ -572,11 +567,7 @@ export class SessionContent {
           }
           const bytes = plainByIndex.get(at)!
           if (!casNodeNamed(n.hash, bytes)) {
-            if (state.refused === null) {
-              const mismatch = new Error(`CAS_NODE_HASH_MISMATCH:${n.hash}`)
-              this.#parts.host.watch_?.hostProblem?.('content', '', mismatch)
-              this.#parts.host.noteHostFault_('invalid-response', mismatch.message)
-            }
+            if (state.refused === null) await this.#parts.host.noteProblem_('content', '', new Error(`CAS_NODE_HASH_MISMATCH:${n.hash}`))
             state.refused ??= n.hash
             dropped = true
             if (requested.has(n.hash)) missing.add(n.hash)
@@ -730,11 +721,9 @@ export class SessionContent {
   /** The hosts that the log lists beside the one in use, in their order (plus any `also` addresses). */
   #otherHosts(): readonly { readonly api: LogServiceApi; readonly keeps: LogHost['keeps'] }[] {
     const first = this.#parts.host.firstHost_, listed = this.#parts.authority.view_?.latest().registers.hosts ?? []
-    const seen = new Set(listed.map(h => h.address))
-    const all: readonly { readonly address: string; readonly keeps: LogHost['keeps'] }[] = [
-      ...listed,
-      ...this.#parts.host.alsoHosts_.filter(address => !seen.has(address)).map(address => ({ address, keeps: 'all' as const })),
-    ]
+    const all: readonly { readonly address: string; readonly keeps: LogHost['keeps'] }[] = this.#parts.host.alsoHosts_.length === 0
+      ? listed
+      : [...listed, ...this.#parts.host.alsoHosts_.filter(a => !listed.some(h => h.address === a)).map(address => ({ address, keeps: 'all' as const }))]
     return all.flatMap(({ address, keeps }) => {
       if (address === this.#parts.host.host?.url || (address !== first?.url && first?.at === undefined)) return []
       let api = address === first.url ? first : this.#hostsByAddress.get(address)

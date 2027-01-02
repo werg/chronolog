@@ -3,7 +3,7 @@ import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { type HostRequestAction, type SignedHostRequest, signHostRequest } from './authority-fold.js'
 import { domainLabel } from './domain-records.js'
 import { meteredHost } from './log-costs.js'
-import type { HostFault, HostFaultKind } from './log-hosts.js'
+import type { HostFault } from './log-hosts.js'
 import { wholeKeys } from './log-keys.js'
 import type { LogReader, LogServiceApi } from './log-service-runtime.js'
 import type { SessionAuthority } from './log-session-authority-state.js'
@@ -79,7 +79,7 @@ export class SessionHost {
   #hostWatch: HostWatch | null = null
   get watch_(): HostWatch | null { return this.#hostWatch }
   alsoHosts_: readonly string[] = []
-  #faultListener: ((fault: HostFault) => void) | null = null
+  #faultListener: ((fault: HostFault) => void | Promise<void>) | null = null
 
   /** Tell `watch` of calls that wait long. What takes this device's copy to another host is loaded now: the one that keeps silent then may be the one it comes from. */
   watchHost(watch: HostWatch, also?: readonly string[]): void {
@@ -90,20 +90,19 @@ export class SessionHost {
   }
 
   /** Register a listener notified when this session detects a verified fault from the active host. */
-  setHostFaultListener(listener: ((fault: HostFault) => void) | null): void {
+  setHostFaultListener(listener: ((fault: HostFault) => void | Promise<void>) | null): void {
     this.#faultListener = listener
   }
 
-  /** Report a verified fault observed from the active host (works on single-host and multi-host logs alike). */
-  noteHostFault_(kind: HostFaultKind, reason: string, extra?: { readonly domain?: string; readonly stateRoot?: string; readonly throughMs?: number }): void {
+  /** Report a host-level submit, content, or echo-drop problem (delegates to the host watcher, or loads fault classification lazily on single-host sessions). */
+  async noteProblem_(kind: 'submit' | 'content' | 'dropped', domain: string, detail: unknown): Promise<void> {
+    if (kind === 'dropped') this.at_.submitError ??= new Error(`WRITE_DROPPED:${typeof detail === 'string' ? detail : ''}`)
+    else if (kind === 'submit') this.at_.submitError ??= detail
+    if (this.#hostWatch?.hostProblem !== undefined) { await this.#hostWatch.hostProblem(kind, domain, detail); return }
     const address = this.host?.url ?? this.host?.address
-    if (address === undefined) return
-    this.#faultListener?.({
-      address, kind, reason, atMs: this.#parts.now(),
-      ...(extra?.domain !== undefined ? { domain: extra.domain } : {}),
-      ...(extra?.stateRoot !== undefined ? { stateRoot: extra.stateRoot } : {}),
-      ...(extra?.throughMs !== undefined ? { throughMs: extra.throughMs } : {}),
-    })
+    if (address === undefined || this.#faultListener === null) return
+    const fault = (await import('./log-application-host-faults.js')).classifyHostProblem(address, kind, domain, detail, this.#parts.now())
+    if (fault !== null) await this.#faultListener(fault)
   }
 
   /** Active host's current pull cursors for `domain`. */

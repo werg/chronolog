@@ -11,18 +11,14 @@ import type { LogPeers } from './log-application-peers.js'
 import type { LogStatusFeed } from './log-application-status.js'
 import type { LogSync } from './log-application-sync.js'
 import type { LogVoting } from './log-application-voting.js'
-import { isHostCheckpointFault } from './log-hosts.js'
+import type { CheckpointFailure, PeerCheckpointFallback } from './log-application-host-faults.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { BootCheckpoint, BootResponse, DomainLogGenesis, LogSession } from './log-session.js'
 import { signedPicture } from './published-picture.js'
-import { rootNamed } from './signed-root.js'
 import { perfCount, perfTimeAsync, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 
 /** How long an empty domain waits for the service's checkpoint before it reads from its linked peers (`checkpoints.serviceWaitMs`). */
 export const DEFAULT_CHECKPOINT_SERVICE_WAIT_MS = 10_000
-
-/** How long a peer checkpoint attempt waits for the links to carry the authority in first. */
-const PEER_CHECKPOINT_SETTLE_MS = 5_000
 
 function concatParts(parts: readonly Uint8Array[]): Uint8Array {
   if (parts.length === 1) return parts[0]!
@@ -45,7 +41,7 @@ export interface LogCheckpointStartsParts {
   readonly due: DueWork
   readonly boot: Pick<LogBoot, 'again_' | 'answered_' | 'failed_'>
   readonly content: Pick<LogContentStore, 'api_' | 'store_'>
-  readonly hosts: Pick<LogHostDesk, 'choose_' | 'hasOther_' | 'noteCheckpointFault_' | 'noteCheckpointInstalled_' | 'wentOn_'>
+  readonly hosts: Pick<LogHostDesk, 'choose_' | 'faultBook_' | 'hasOther_' | 'noteCheckpointInstalled_' | 'wentOn_'>
   readonly peers: Pick<LogPeers, 'enabled_' | 'reconcileDomain_'>
   readonly publishing: Pick<LogCheckpointPublishing, 'noteCheckpoint_' | 'scheduleDue_'>
   readonly status: Pick<LogStatusFeed, 'emit_'>
@@ -75,22 +71,20 @@ export class LogCheckpointStarts {
 
   /** The service did not answer within `checkpoints.serviceWaitMs` of open. */
   #serviceWaitOver = false
+  get serviceWaitOver_(): boolean { return this.#serviceWaitOver }
 
   #peerRun: Promise<void> | null = null
 
   #peerAgain = false
 
-  /** Checkpoints peers offered, by domain, kept for a retry once the authority reaches their cuts (their nodes are in the CAS). */
-  readonly #peerOffers = new Map<string, BootCheckpoint[]>()
+  #peerStarts: PeerCheckpointFallback | null = null
+  #peerStartsLoading: Promise<PeerCheckpointFallback> | null = null
 
-  /** Peers already asked for `domain` so newly attached peers are still queried instead of being shadowed by an earlier lying peer. */
-  readonly #askedPeers = new Map<string, WeakSet<object>>()
-
-  /** Domains falling back to peers after a host served a forged or withheld checkpoint. */
-  readonly #peerFallbackDomains = new Set<string>()
-
-  /** A peer's checkpoint waits for the authority's final prefix to reach its cut: try again when the authority moves. */
-  #peerWaitsForAuthority = false
+  /** Load peer-checkpoint fallback and checkpoint-failure failover on first use. */
+  #peerLoader(): Promise<PeerCheckpointFallback> {
+    if (this.#peerStarts !== null) return Promise.resolve(this.#peerStarts)
+    return this.#peerStartsLoading ??= import('./log-application-host-faults.js').then(({ PeerCheckpointFallback }) => this.#peerStarts = new PeerCheckpointFallback(this.#parts, this), (err: unknown) => { this.#peerStartsLoading = null; throw err })
+  }
 
   /**
    * Start each empty domain from a linked peer's checkpoint while the service does not answer, and
@@ -109,27 +103,28 @@ export class LogCheckpointStarts {
       this.#session.onPeerSource(() => this.startFromPeers_()),
       // A key a link brought makes a held private domain readable
       this.#session.onPeerKeys(() => this.startFromPeers_()),
-      this.#session.onPeerFacts(event => { if (event.domain === AUTHORITY_DOMAIN && this.#peerWaitsForAuthority) this.startFromPeers_() }),
-      this.#session.onEvidence(domains => { if (domains.includes(AUTHORITY_DOMAIN) && this.#peerWaitsForAuthority) this.startFromPeers_() }),
+      this.#session.onPeerFacts(event => { if (event.domain === AUTHORITY_DOMAIN && this.#peerStarts?.waitsForAuthority_ === true) this.startFromPeers_() }),
+      this.#session.onEvidence(domains => { if (domains.includes(AUTHORITY_DOMAIN) && this.#peerStarts?.waitsForAuthority_ === true) this.startFromPeers_() }),
     ]
     this.#parts.life.signal.addEventListener('abort', () => { for (const off of offs) off() }, { once: true })
   }
 
   /** Held domains this device reads now that hold nothing yet. */
-  #heldReadable(): string[] {
+  heldReadable_(): string[] {
     return this.#session.peerDomains().map(spec => spec.domain).filter(d =>
       this.#session.heldForCheckpoint(d) && this.readable_(d) && this.#session.checkpointBaseOf(d) === undefined)
   }
 
   /** Whether the service is not answering: no host, offline, a failed boot, or no answer within the wait. */
-  #serviceOut(): boolean {
+  serviceOut_(): boolean {
     return this.#session.host === null || !this.#session.online || this.#parts.boot.failed_ || this.#serviceWaitOver
   }
 
   startFromPeers_(): void {
-    if (this.#parts.life.closed || this.#checkpointTrust === 'none' || (!this.#serviceOut() && this.#peerFallbackDomains.size === 0) || this.#heldReadable().length === 0) return
+    if (this.#parts.life.closed || this.#checkpointTrust === 'none' || (!this.serviceOut_() && this.#peerStarts?.hasFallback_ !== true) || this.heldReadable_().length === 0) return
     if (this.#peerRun !== null) { this.#peerAgain = true; return }
-    this.#peerRun = this.#startFromPeersNow().then(() => undefined, () => undefined).finally(() => {
+    if (this.#session.checkpointPeers().length === 0) return
+    this.#peerRun = this.#peerLoader().then(p => p.run_()).then(() => undefined, () => undefined).finally(() => {
       this.#peerRun = null
       if (this.#peerAgain) { this.#peerAgain = false; this.startFromPeers_() }
     })
@@ -137,86 +132,8 @@ export class LogCheckpointStarts {
 
   /** Try installing checkpoints from linked peers for pruned domains (`historyLost_`). */
   async rebaseFromPeers_(domains: ReadonlySet<string>): Promise<boolean> {
-    if (this.#parts.life.closed || this.#checkpointTrust === 'none' || domains.size === 0) return false
-    return (await this.#startFromPeersNow(domains, true)).size > 0
-  }
-
-  async #startFromPeersNow(onlyDomains?: ReadonlySet<string>, force = false): Promise<ReadonlySet<string>> {
-    const installedDomains = new Set<string>()
-    const sources = this.#session.checkpointPeers()
-    // No link: nothing can arrive, so the domains stay held until a link or the service comes
-    if (sources.length === 0) return installedDomains
-    // The authority first: a checkpoint is checked against the authority's final prefix at its cut
-    let settleTimer: ReturnType<typeof setTimeout> | undefined
-    await Promise.race([
-      Promise.all(sources.map(source => source.settled().catch(() => undefined))),
-      new Promise<void>(resolve => { settleTimer = setTimeout(resolve, PEER_CHECKPOINT_SETTLE_MS) }),
-    ])
-    clearTimeout(settleTimer)
-    this.#peerWaitsForAuthority = false
-    // What it only votes on, it needs no state for
-    const released = onlyDomains !== undefined ? [] : this.#session.peerDomains().map(spec => spec.domain).filter(d => this.#session.heldForCheckpoint(d) && !this.readable_(d) && this.takes_(d))
-    const targets = onlyDomains !== undefined
-      ? [...onlyDomains].filter(d => this.readable_(d))
-      : this.#heldReadable().filter(d => force || this.#serviceOut() || this.#peerFallbackDomains.has(d))
-    await Promise.all(targets.map(async domain => {
-      let asked = this.#askedPeers.get(domain)
-      if (asked === undefined) this.#askedPeers.set(domain, asked = new WeakSet())
-      const freshSources = sources.filter(s => !asked.has(s))
-      for (const s of freshSources) asked.add(s)
-      let offers = this.#peerOffers.get(domain) ?? []
-      if (freshSources.length > 0) {
-        const answers = await Promise.all(freshSources.map(source => source.fetchCheckpoint(domain, { signal: this.#parts.life.signal }).catch(() => null)))
-        // Key by root AND bundle roots so a lying peer offering a genuine root with a forged bundle cannot shadow an honest peer
-        const offerKey = (cp: BootCheckpoint): string | null => {
-          const root = rootNamed(cp.votes)
-          return root === null ? null : `${root.cut.throughMs}:${root.cut.authorityMs}:${root.stateRoot}:${(cp.bundle?.roots ?? []).join(',')}`
-        }
-        const byOffer = new Map<string, BootCheckpoint>()
-        for (const existing of offers) { const k = offerKey(existing); if (k !== null) byOffer.set(k, existing) }
-        for (const cp of answers) {
-          if (cp === null) continue
-          const k = offerKey(cp)
-          if (k !== null && !byOffer.has(k)) byOffer.set(k, cp)
-        }
-        offers = [...byOffer.values()].sort((a, b) => b.throughMs - a.throughMs)
-        if (offers.length > 0) this.#peerOffers.set(domain, offers)
-      }
-      const rebasing = onlyDomains !== undefined && !this.#session.heldForCheckpoint(domain)
-      let installed = false
-      let waits = false
-      for (const checkpoint of offers) {
-        if (this.#parts.life.closed || (!rebasing && (!this.#session.heldForCheckpoint(domain) || this.#session.checkpointBaseOf(domain) !== undefined))) break
-        // The bundle from this device's own store: its nodes came with the offer, checked against their hashes
-        const bundle = await this.readBundle_(checkpoint, true)
-        if (bundle === null) { this.notes_.set(domain, 'CHECKPOINT_BUNDLE_UNAVAILABLE'); continue }
-        const res = await this.install_([{ checkpoint, bundle }], rebasing ? { rebase: new Set([domain]) } : undefined)
-        if (res.installed.includes(domain)) { installed = true; installedDomains.add(domain); break }
-        if (res.refused.some(r => r.reason === 'CHECKPOINT_AUTHORITY_AHEAD')) waits = true
-      }
-      if (installed) {
-        // When the service was out, boot once it returns so pulls start after the peer checkpoint rather than genesis
-        if (this.#serviceOut()) this.#parts.boot.again_()
-        this.#peerOffers.delete(domain)
-        this.#askedPeers.delete(domain)
-        this.#peerFallbackDomains.delete(domain)
-        if (this.#session.heldForCheckpoint(domain)) released.push(domain)
-      } else if (waits) {
-        // The authority has not reached the cut yet: held, tried again as it moves
-        this.#peerWaitsForAuthority = true
-      } else if (force || this.#serviceWaitOver || this.#session.host === null) {
-        // Nothing to start from here, and the service did not answer in time: read the domain from the peers
-        this.#peerOffers.delete(domain)
-        this.#peerFallbackDomains.delete(domain)
-        if (this.#session.heldForCheckpoint(domain)) released.push(domain)
-      }
-    }))
-    for (const domain of released) {
-      this.#session.holdForCheckpoint(domain, false)
-      this.#released(domain)
-    }
-    if (released.length > 0 || installedDomains.size > 0) this.#parts.status.emit_()
-    return installedDomains
+    if (this.#parts.life.closed || this.#checkpointTrust === 'none' || domains.size === 0 || this.#session.checkpointPeers().length === 0) return false
+    return (await (await this.#peerLoader()).run_(domains, true)).size > 0
   }
 
   /**
@@ -363,48 +280,35 @@ export class LogCheckpointStarts {
   async startFromBoot_(response: BootResponse): Promise<void | { readonly installing: Promise<void> }> {
     if (this.#checkpointTrust === 'none') return
     void this.#showPictures(response)
-    const reads = Object.entries(response.bestCheckpoints).some(([domain, cp]) => cp !== null && cp.bundle !== undefined &&
-      this.#session.heldForCheckpoint(domain) && this.#session.checkpointBaseOf(domain) === undefined)
-    const peerFallback = this.#session.checkpointPeers().length > 0 && Object.entries(response.bestCheckpoints).some(([domain, cp]) =>
-      cp === null && response.firstPages[domain]?.more === true && this.#session.heldForCheckpoint(domain) && this.readable_(domain) && this.#session.checkpointBaseOf(domain) === undefined)
+    const hasPeers = this.#session.checkpointPeers().length > 0
+    const reads = Object.entries(response.bestCheckpoints).some(([domain, cp]) =>
+      this.#session.heldForCheckpoint(domain) && this.#session.checkpointBaseOf(domain) === undefined &&
+      (cp?.bundle !== undefined || (hasPeers && cp === null && response.firstPages[domain]?.more === true && this.readable_(domain))))
     // What it shows stays until all of the newer state is here, and then goes over to it at once
     const ahead = new Set(this.#session.signedAhead(response).filter(domain => this.readable_(domain)))
-    if (ahead.size > 0) await this.#startFromCheckpointsNow(response, ahead)
-    if (!reads && !peerFallback) return this.startFrom_(response)
+    if (ahead.size > 0) {
+      const bootHost = this.#session.host
+      const { failures } = await this.#startFromCheckpointsNow(response, ahead)
+      if (failures.length > 0) await (await this.#peerLoader()).afterBootCheckpoints_(response, bootHost, failures, false)
+    }
+    if (!reads) return this.startFrom_(response)
     // One read at a time: a held domain it leaves readable is due again once it ends
     if (this.#checkpointRun !== null) return { installing: this.#checkpointRun }
     const held = this.#session.peerDomains().map(spec => spec.domain).filter(domain => this.#session.heldForCheckpoint(domain))
     const bootHost = this.#session.host
     let caughtUpCleanly = true
+    const fail = async (err: unknown): Promise<void> => {
+      caughtUpCleanly = false
+      if (!this.#parts.life.closed && !await this.#parts.hosts.wentOn_(bootHost, err)) this.#parts.sync.failed_(err)
+    }
     const run = (async () => {
-      const release = new Set<string>()
-      const peerInstalled = new Set<string>()
-      try {
-        await this.startFrom_(response, undefined, release, peerInstalled)
-      } catch (err) {
-        caughtUpCleanly = false
-        if (this.#parts.life.closed) return
-        if (!await this.#parts.hosts.wentOn_(bootHost, err)) this.#parts.sync.failed_(err)
-      }
+      const release = new Set<string>(), peerInstalled = new Set<string>()
+      try { await this.startFrom_(response, undefined, release, peerInstalled) } catch (err) { await fail(err) }
       await Promise.all(held.map(async domain => {
         if (this.#parts.life.closed) return
-        if (peerInstalled.has(domain)) {
-          const base = this.#session.checkpointBaseOf(domain)
-          if (base !== undefined && response.bestCheckpoints[domain]?.throughMs === base.throughMs) {
-            try { await this.#session.catchUpFromBoot(response, domain) } catch (err) {
-              caughtUpCleanly = false
-              if (!this.#parts.life.closed && !await this.#parts.hosts.wentOn_(bootHost, err)) this.#parts.sync.failed_(err)
-            }
-          }
-          if (!this.#parts.life.closed) this.#released(domain)
-          return
-        }
-        if (!release.has(domain)) { caughtUpCleanly = false; return }
-        try { await this.#session.catchUpFromBoot(response, domain) } catch (err) {
-          caughtUpCleanly = false
-          if (!this.#parts.life.closed && !await this.#parts.hosts.wentOn_(bootHost, err)) this.#parts.sync.failed_(err)
-        }
-        if (!this.#parts.life.closed) this.#released(domain)
+        if (!release.has(domain)) { if (!peerInstalled.has(domain)) caughtUpCleanly = false; return }
+        try { await this.#session.catchUpFromBoot(response, domain) } catch (err) { await fail(err) }
+        if (!this.#parts.life.closed) this.released_(domain)
       }))
     })()
     this.#checkpointRun = run.finally(() => {
@@ -459,23 +363,10 @@ export class LogCheckpointStarts {
     try {
       const res = await this.#startFromCheckpointsNow(response, rebase)
       sealed = res.sealed
-      if (res.badHost.size > 0) {
-        await this.#parts.hosts.choose_()
-        if (this.#parts.hosts.hasOther_()) {
-          const firstReason = res.badHost.values().next().value!
-          if (await this.#parts.hosts.wentOn_(bootHost, new Error(firstReason))) deferDomains = new Set(this.#session.peerDomains().map(s => s.domain))
-        } else if (this.#session.checkpointPeers().length > 0) {
-          const badSet = new Set(res.badHost.keys())
-          for (const d of badSet) this.#peerFallbackDomains.add(d)
-          for (const d of await this.#startFromPeersNow(badSet, true)) peerInstalled?.add(d)
-        }
-      } else if (rebase === undefined && this.#session.checkpointPeers().length > 0) {
-        const withheld = this.#heldReadable().filter(d => response.bestCheckpoints[d] === null && response.firstPages[d]?.more === true)
-        if (withheld.length > 0) {
-          const withheldSet = new Set(withheld)
-          for (const d of withheldSet) this.#peerFallbackDomains.add(d)
-          for (const d of await this.#startFromPeersNow(withheldSet, true)) peerInstalled?.add(d)
-        }
+      const withheld = rebase === undefined && this.#session.checkpointPeers().length > 0 &&
+        this.heldReadable_().some(d => response.bestCheckpoints[d] === null && response.firstPages[d]?.more === true)
+      if (res.failures.length > 0 || withheld) {
+        deferDomains = await (await this.#peerLoader()).afterBootCheckpoints_(response, bootHost, res.failures, withheld, release, peerInstalled)
       }
     } finally {
       this.#readingCheckpoints -= 1
@@ -491,16 +382,14 @@ export class LogCheckpointStarts {
         if (this.#session.checkpointBaseOf(spec.domain) === undefined) perfCount('session.checkpoint.replayFromGenesis')
         if (release !== undefined) { release.add(spec.domain); continue }
         this.#session.holdForCheckpoint(spec.domain, false)
-        this.#released(spec.domain)
+        this.released_(spec.domain)
       }
     }
   }
 
   /** `domain` is held for no checkpoint any more: the linked peers bring what it lacks, too. */
-  #released(domain: string): void {
-    this.#peerOffers.delete(domain)
-    this.#askedPeers.delete(domain)
-    this.#peerFallbackDomains.delete(domain)
+  released_(domain: string): void {
+    this.#peerStarts?.clearDomain_(domain)
     if (this.#parts.peers.enabled_) this.#parts.peers.reconcileDomain_(domain)
     else for (const peer of this.#session.checkpointPeers()) peer.reconcile?.(domain)
   }
@@ -534,10 +423,9 @@ export class LogCheckpointStarts {
     return (checkpoint.bundle?.refs ?? []).every(ref => !isPrivateContentReference(ref) || ref.group === undefined || this.#session.getGroupKey(ref.group, ref.epoch)?.epoch === ref.epoch)
   }
 
-  /** Returns the checkpoints it could not read for lack of keys, and any domains where the host served an objectively invalid/forged checkpoint. */
-  async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<{ readonly sealed: ReadonlyMap<string, BootCheckpoint>; readonly badHost: ReadonlyMap<string, string> }> {
-    const sealed = new Map<string, BootCheckpoint>()
-    const badHost = new Map<string, string>()
+  /** Returns the checkpoints it could not read for lack of keys, and any read/install failures for lazy fault handling. */
+  async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<{ readonly sealed: ReadonlyMap<string, BootCheckpoint>; readonly failures: readonly CheckpointFailure[] }> {
+    const sealed = new Map<string, BootCheckpoint>(), failures: CheckpointFailure[] = []
     const hostAddr = this.#session.host?.url ?? this.#session.host?.address ?? ''
     const results = await Promise.all(Object.entries(response.bestCheckpoints).map(async ([domain, cp]) => {
       if (cp === null || cp.bundle === undefined) return
@@ -556,10 +444,7 @@ export class LogCheckpointStarts {
         perfCount(`session.checkpoint.unreadable:${msg.split(':')[0]}`)
         this.#parts.sync.noteRetryAfter_(err)
         if (!opened) sealed.set(domain, cp)
-        else if (!this.#parts.life.closed && (err as { status?: unknown } | null)?.status !== 429 && isHostCheckpointFault(msg)) {
-          this.#parts.hosts.noteCheckpointFault_(domain, cp, msg, hostAddr)
-          badHost.set(domain, msg)
-        }
+        else if (!this.#parts.life.closed && (err as { status?: unknown } | null)?.status !== 429) failures.push({ domain, cp, reason: msg })
         return { domain, error: msg }
       }
     }))
@@ -578,13 +463,9 @@ export class LogCheckpointStarts {
         const cp = candidates.find(c => c.checkpoint.domain === domain)?.checkpoint
         if (cp !== undefined) this.#parts.hosts.noteCheckpointInstalled_(domain, cp, hostAddr)
       }
-      for (const r of res.refused) {
-        if (!isHostCheckpointFault(r.reason)) continue
-        this.#parts.hosts.noteCheckpointFault_(r.domain, candidates.find(c => c.checkpoint.domain === r.domain)?.checkpoint, r.reason, hostAddr)
-        badHost.set(r.domain, r.reason)
-      }
+      for (const r of res.refused) failures.push({ domain: r.domain, cp: candidates.find(c => c.checkpoint.domain === r.domain)?.checkpoint, reason: r.reason })
     }
-    return { sealed, badHost }
+    return { sealed, failures }
   }
 
   /** Whether a checkpoint is being read: private content opens then by the key alone. */

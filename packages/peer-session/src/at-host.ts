@@ -12,16 +12,12 @@ export interface HostWatch {
   readonly patienceMs: number
   /** A call has waited that long. `stalled`: it stayed silent past repeated checks even if `info()` still answers. `address`: the host whose call waited. */
   silent(stalled?: boolean, address?: string): void
-  /** Whether another listed host that has not refused `factId` exists (`publishOutbox`). */
-  hasOtherForWrite?(factId: string): boolean
-  /** The active host refused a write (`publishOutbox`). */
-  writeRefused?(domain: string, factId: string, code: string, reason?: string): void
+  /** The active host refused a write (`publishOutbox`); returns true while another host remains to try, else clears tracking. */
+  writeRefused?(domain: string, factId: string, code: string, reason?: string): boolean
   /** The active host accepted a write (`publishOutbox`): catches an earlier host that falsely refused it. */
-  writeAccepted?(domain: string, factId: string): void
-  /** Every known host refused `factId`: forget its per-host refusal tracking. */
-  writeFinalizedRefused?(factId: string): void
+  writeAccepted?(domain: string, factId: string): void | Promise<void>
   /** A host-level failure occurred while submitting writes, fetching content, or verifying an acknowledged write. */
-  hostProblem?(kind: 'submit' | 'content' | 'dropped', domain: string, detail: unknown): void
+  hostProblem?(kind: 'submit' | 'content' | 'dropped', domain: string, detail: unknown): void | Promise<void>
 }
 
 /**
@@ -44,14 +40,12 @@ export class AtHost {
 
   #left = false
   /** What waits for an answer: how it ends without one, and how it begins to be watched. */
-  readonly #calls = new Map<(why: Error) => void, () => void>()
+  readonly #calls = new Map<(why: unknown) => void, () => void>()
 
   /** Go no further with this host: whatever still waits for it ends now. */
   leave(): void {
     this.#left = true
-    const calls = [...this.#calls.keys()]
-    this.#calls.clear()
-    for (const end of calls) end(new Error(LEFT))
+    for (const end of [...this.#calls.keys()]) end(new Error(LEFT))
   }
 
   /** The log has another host to go to from now on: what waits already is watched too. */
@@ -70,34 +64,21 @@ export class AtHost {
           const answer = (value as (...a: unknown[]) => unknown).apply(target, args)
           if (!(answer instanceof Promise)) return answer
           return new Promise((resolve, reject) => {
-            let timer: ReturnType<typeof setTimeout> | undefined
-            let ticks = 0
-            let done = false
-            const finish = (): void => {
-              if (done) return
-              done = true
-              this.#calls.delete(stop)
-              clearTimeout(timer)
-            }
-            const stop = (err: Error): void => { finish(); reject(err) }
+            let timer: ReturnType<typeof setTimeout> | undefined, ticks = 0
+            const stop = (err: unknown): void => { if (this.#calls.delete(stop)) { clearTimeout(timer); reject(err) } }
             const begin = (): void => {
               const watching = watch()
               // A stream of signals stays open, and says nothing for hours; `info` has its own patience bound
-              if (this.#left || done || watching === null || timer !== undefined || prop === 'watchSignals' || prop === 'info') return
+              if (this.#left || !this.#calls.has(stop) || watching === null || timer !== undefined || prop === 'watchSignals' || prop === 'info') return
               const again = (ms: number) => {
-                timer = setTimeout(() => {
-                  if (this.#left || done) return
-                  ticks += 1
-                  again(2 * ms)
-                  watching.silent(ticks >= 3, address)
-                }, ms)
+                timer = setTimeout(() => { if (!this.#left && this.#calls.has(stop)) { again(2 * ms); watching.silent(++ticks >= 3, address) } }, ms)
                 ;(timer as { unref?: () => void }).unref?.()
               }
               again(watching.patienceMs)
             }
             this.#calls.set(stop, begin)
             begin()
-            void answer.then((v: unknown) => { finish(); resolve(v) }, (err: unknown) => { finish(); reject(err) })
+            void answer.then((v: unknown) => { if (this.#calls.delete(stop)) { clearTimeout(timer); resolve(v) } }, stop)
           })
         }
       },

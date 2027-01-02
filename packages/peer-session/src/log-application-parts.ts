@@ -137,7 +137,7 @@ export function applicationEvents(parts: ApplicationParts): () => void {
   const { session, life, sync, views, operations, writes, drafts, delivery, hosts, status, entering, voting, removals } = parts
   const emit = (): void => { if (!life.closed) status.emit_() }
   session.renewChanges = () => removals.renewChanges_()
-  session.setHostFaultListener(fault => { hosts.noteFault_(fault) })
+  session.setHostFaultListener(fault => hosts.noteFault_(fault))
   const stops = [
     () => { session.setHostFaultListener(null) },
     session.onChange((domains, source) => {

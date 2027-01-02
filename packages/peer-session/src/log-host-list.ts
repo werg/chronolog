@@ -153,8 +153,9 @@ export async function checkHosts(
   session: LogSession,
   first: LogServiceApi,
   options: {
-    readonly also?: readonly string[]
-    readonly patienceMs?: number
+    readonly also?: readonly string[] | undefined
+    readonly patienceMs?: number | undefined
+    readonly checkAfterMs?: number | false | undefined
     readonly noteFault: (fault: HostFault) => void
     readonly switchTo?: (api: LogServiceApi) => void
     readonly seenRoots?: Map<string, { readonly stateRoot: string; readonly address: string }>

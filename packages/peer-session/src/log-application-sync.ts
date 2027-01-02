@@ -65,7 +65,7 @@ export interface LogSyncParts {
   readonly devices: Pick<LogDevices, 'askToSign_' | 'deviceActsComing_' | 'loadNeeds_' | 'tendSigners_'>
   readonly entering: Pick<LogEntering, 'joinsUnderWay_'>
   readonly groups: Pick<LogGroupKeys, 'missingKeys_' | 'rotateStale_'>
-  readonly hosts: Pick<LogHostDesk, 'addToRestored_' | 'checkSoon_' | 'settle_' | 'wentOn_'>
+  readonly hosts: Pick<LogHostDesk, 'addToRestored_' | 'settle_' | 'wentOn_'>
   readonly operations: Pick<LogOperations, 'awaitedDomains_' | 'awaitingFinality_' | 'wakeFinal_'>
   readonly outbox: Pick<LogOutbox, 'schedule_'>
   readonly peers: Pick<LogPeers, 'pause_' | 'resume_'>
@@ -493,7 +493,6 @@ export class LogSync {
 
   /** Give the log its interpreter and heavy builtins if it lacks them (`LogSession.carryInterpreter`, `LogSession.carryBuiltins`), and check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
   #checkSoon(): void {
-    this.#parts.hosts.checkSoon_()
     const checkAfterMs = this.#parts.options.checkpoints?.checkAfterMs ?? CHECK_AFTER_MS
     if (this.#checking || this.#parts.life.closed || (this.#roomMade && this.#session.entriesUnchecked() === 0 && !this.#session.owesInterpreter && !this.#session.owesBuiltins)) return
     const check = async (): Promise<void> => {
@@ -538,8 +537,7 @@ export class LogSync {
         if (adding) await this.#parts.hosts.addToRestored_()
         adding = false
         if (!(await this.#session.standing()).reads) {
-          if (await this.#parts.hosts.wentOn_(host, new Error('LOG_PRIVATE'))) return
-          this.#syncError = null
+          if (!await this.#parts.hosts.wentOn_(host, new Error('LOG_PRIVATE'))) this.#syncError = null
           return
         }
       }
@@ -575,8 +573,7 @@ export class LogSync {
       const submitErr = this.#session.takeHostSubmitError()
       if (submitErr !== null && await this.#parts.hosts.wentOn_(host, submitErr)) return
       if (this.#session.outside !== null) {
-        if (await this.#parts.hosts.wentOn_(host, new Error('LOG_PRIVATE'))) return
-        this.#heardOutside(known)
+        if (!await this.#parts.hosts.wentOn_(host, new Error('LOG_PRIVATE'))) this.#heardOutside(known)
         return
       }
       // The service no longer keeps history some domain had not read (its retention): start those

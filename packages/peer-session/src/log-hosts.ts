@@ -70,7 +70,3 @@ export function readHosts(value: unknown, keyOf: (v: unknown) => string | undefi
 
 /** Whether `key` is that of a host which keeps the whole log. */
 export const isLogHost = (hosts: readonly LogHost[] | null, key: string): boolean => hosts?.some(h => h.keeps === 'all' && h.key === key) === true
-
-/** Whether a checkpoint refusal or bundle read error indicates an objective fault of the serving host. */
-export const isHostCheckpointFault = (reason: string): boolean =>
-  /^(?:CHECKPOINT_(?:VOTES_INVALID|STATE_INVALID|CUT_INVALID|NOT_THIS_LOG|BUNDLE_UNAVAILABLE)|PATH_|CAS_NODE_HASH_MISMATCH|CONTENT_FETCH_RESPONSE_INVALID|CONTENT_MISSING:)/u.test(reason)

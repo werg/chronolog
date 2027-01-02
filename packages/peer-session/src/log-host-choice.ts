@@ -49,7 +49,9 @@ export class HostChoice implements HostWatch {
   readonly #session: LogSession
   readonly #first: LogServiceApi
   readonly #also: readonly string[]
-  readonly #onFault: ((fault: HostFault) => void) | undefined
+  readonly #onFault: ((fault: HostFault) => Promise<void> | undefined) | undefined
+  readonly #checkAfterMs: number | false | undefined
+  readonly #scheduleCheck: ((afterMs: number) => void) | undefined
   readonly #apis = new Map<string, LogServiceApi>()
   /** The one in use. */
   #here: LogServiceApi
@@ -66,17 +68,21 @@ export class HostChoice implements HostWatch {
   /** The one to go to, where the one in use kept silent. */
   #next: LogServiceApi | null = null
   #asking = false
+  #checked = false
 
   constructor(
     session: LogSession,
     first: LogServiceApi,
-    { also = [], patienceMs = HOST_PATIENCE_MS }: LogHostsOptions = {},
-    onFault?: (fault: HostFault) => void,
+    { also = [], patienceMs = HOST_PATIENCE_MS, checkAfterMs }: LogHostsOptions = {},
+    onFault?: (fault: HostFault) => Promise<void> | undefined,
+    scheduleCheck?: (afterMs: number) => void,
   ) {
     this.#session = session
     this.#first = this.#here = first
     this.#also = also
+    this.#checkAfterMs = checkAfterMs
     this.#onFault = onFault
+    this.#scheduleCheck = scheduleCheck
     this.patienceMs = patienceMs
   }
 
@@ -115,47 +121,51 @@ export class HostChoice implements HostWatch {
   /** Whether another listed/known host besides the one currently in use exists and has not already failed this round. */
   hasOther(exclude?: ReadonlySet<string>): boolean { return this.#others(exclude).length > 0 }
 
-  /** Whether another listed host that has not already refused `factId` exists. */
-  hasOtherForWrite(factId: string): boolean {
+  /** Record a write refusal from the active host; returns true while another host remains to try, else clears tracking. */
+  writeRefused(_domain: string, factId: string, code: string): boolean {
     const refused = this.#refusedWrites.get(factId)
-    return this.#others(refused === undefined ? undefined : new Set(refused.keys())).length > 0
-  }
-
-  writeRefused(_domain: string, factId: string, code: string): void {
-    let byHost = this.#refusedWrites.get(factId)
+    if (!this.hasOther(refused === undefined ? undefined : new Set(refused.keys()))) {
+      this.#refusedWrites.delete(factId)
+      return false
+    }
+    let byHost = refused
     if (byHost === undefined) this.#refusedWrites.set(factId, byHost = new Map<string, string>())
     byHost.set(this.#addressOf(this.#here), code)
+    return true
   }
 
-  writeAccepted(domain: string, factId: string): void {
+  writeAccepted(domain: string, factId: string): Promise<void> | undefined {
     const byHost = this.#refusedWrites.get(factId)
-    if (byHost === undefined) return
+    if (byHost === undefined) return undefined
     this.#refusedWrites.delete(factId)
     const hereAddr = this.#addressOf(this.#here)
+    const pending: Promise<void>[] = []
     for (const [badAddr, badCode] of byHost) {
-      if (badAddr !== hereAddr) this.distrust(badAddr, 'withholding', `WRITE_REFUSED:${badCode}`, { domain })
+      if (badAddr !== hereAddr) {
+        const res = this.distrust(badAddr, 'withholding', `WRITE_REFUSED:${badCode}`, { domain })
+        if (res !== undefined) pending.push(res)
+      }
     }
+    return pending.length > 0 ? Promise.all(pending).then(() => undefined) : undefined
   }
-
-  writeFinalizedRefused(factId: string): void { this.#refusedWrites.delete(factId) }
 
   /** Mark `address` distrusted without re-emitting a fault callback. */
   markDistrusted(address: string): void { this.#distrusted.add(address) }
 
-  hostProblem(kind: 'submit' | 'content' | 'dropped', domain: string, detail: unknown): void {
+  hostProblem(kind: 'submit' | 'content' | 'dropped', domain: string, detail: unknown): Promise<void> | undefined {
     const addr = this.#addressOf(this.#here)
     if (kind === 'dropped') {
-      this.distrust(addr, 'withholding', `WRITE_DROPPED:${String(detail)}`, { domain })
-      return
+      const copy = typeof detail === 'string' ? detail : errorMessage(detail)
+      return this.distrust(addr, 'withholding', `WRITE_DROPPED:${copy}`, { domain })
     }
     const faultKind = hostFaultKindOf(detail)
-    if (faultKind !== null) this.distrust(addr, faultKind, errorMessage(detail), domain === '' ? undefined : { domain })
+    return faultKind === null ? undefined : this.distrust(addr, faultKind, errorMessage(detail), domain === '' ? undefined : { domain })
   }
 
   /** Record a verified fault against `address` and distrust it so clean hosts are preferred and `served()` never bounces back to it. */
-  distrust(address: string, kind: HostFaultKind, reason: string, extra?: { readonly domain?: string; readonly stateRoot?: string; readonly throughMs?: number }): void {
+  distrust(address: string, kind: HostFaultKind, reason: string, extra?: { readonly domain?: string; readonly stateRoot?: string; readonly throughMs?: number }): Promise<void> | undefined {
     this.#distrusted.add(address)
-    this.#onFault?.({
+    return this.#onFault?.({
       address,
       kind,
       reason,
@@ -214,9 +224,10 @@ export class HostChoice implements HostWatch {
     const probe = stalled
       ? this.#answering().then(next => [false, next] as const)
       : Promise.all([this.#answers(here), this.#answering()] as const)
-    void probe.then(([alive, next]) => {
+    void probe.then(async ([alive, next]) => {
       if (this.#here !== here || alive || next === null) return
-      if (stalled) this.distrust(hereAddr, 'stalled', 'HOST_STALLED: request remained silent while another host answered')
+      if (stalled) await this.distrust(hereAddr, 'stalled', 'HOST_STALLED: request remained silent while another host answered')
+      if (this.#here !== here) return
       this.#next = next
       this.#session.leaveHost()
     }).finally(() => { this.#asking = false })
@@ -226,10 +237,14 @@ export class HostChoice implements HostWatch {
   async served(): Promise<boolean> {
     this.#failed.clear()
     this.#failures = 0
+    if (!this.#checked && this.#checkAfterMs !== false && this.#scheduleCheck !== undefined) {
+      this.#checked = true
+      this.#scheduleCheck(Math.max(0, this.#checkAfterMs ?? HOST_CHECK_AFTER_MS))
+    }
     if (this.#shutOutBy.size > 0 && this.#session.outside === null) {
       const hereAddr = this.#addressOf(this.#here)
       for (const bad of this.#shutOutBy) {
-        if (bad !== hereAddr) this.distrust(bad, 'withholding', 'ACCESS_WITHHELD: host denied read access that another host granted', { domain: AUTHORITY_DOMAIN })
+        if (bad !== hereAddr) await this.distrust(bad, 'withholding', 'ACCESS_WITHHELD: host denied read access that another host granted', { domain: AUTHORITY_DOMAIN })
       }
       this.#shutOutBy.clear()
     }
@@ -247,7 +262,7 @@ export class HostChoice implements HostWatch {
     if ((err as { status?: unknown } | null)?.status === 429) return false
     const here = this.#here, hereAddr = this.#addressOf(here), msg = errorMessage(err)
     const faultKind = hostFaultKindOf(err)
-    if (faultKind !== null) this.distrust(hereAddr, faultKind, msg)
+    if (faultKind !== null) await this.distrust(hereAddr, faultKind, msg)
     const shutOut = /^(?:LOG_PRIVATE|REQUEST_UNAUTHORIZED|PULL_UNAUTHORIZED)\b/u.test(msg)
     if (shutOut) this.#shutOutBy.add(hereAddr)
     const immediate = faultKind !== null || shutOut || /^(?:LOG_NOT_FOUND|LOG_GONE|HOST_LEFT|HISTORY_PRUNED|WRITE_REFUSED|WRITE_DROPPED)\b/u.test(msg)
