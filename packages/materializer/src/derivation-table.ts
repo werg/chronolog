@@ -190,16 +190,13 @@ export interface DerivationAnswer {
   readonly usage?: UsageVector
 }
 
-/**
- * An answer without what its two roots name in the store: how it was obtained, and what it came to. One that was not run here
- * has its request, so that it can still be checked.
- */
-export type SettledAnswer = Omit<DerivationAnswer, 'request' | 'output' | 'reads'> & { readonly request?: DeriveRequest }
+/** An answer without what its two roots name in the store: what was asked, how it was answered, and what it came to. */
+export type SettledAnswer = Omit<DerivationAnswer, 'output' | 'reads' | 'view'> & { readonly view?: DerivationAnswer['view'] }
 
 export function settledAnswer(answer: DerivationAnswer): SettledAnswer {
-  const { request, output, reads: _reads, view, ...rest } = answer
+  const { output, reads: _reads, view, ...rest } = answer
   const usage = rest.usage ?? (output as { readonly usage?: UsageVector } | null)?.usage
-  return { ...rest, ...(usage === undefined ? {} : { usage }), ...(answer.basis === 'executed' ? {} : { request, ...(view === undefined ? {} : { view }) }) }
+  return { ...rest, ...(usage === undefined ? {} : { usage }), ...(answer.basis === 'executed' || view === undefined ? {} : { view }) }
 }
 
 /** Whether two answers to one request are the same, however much of each is held. */
@@ -1378,7 +1375,7 @@ export class DerivationTable implements DeriveHost {
     let checked = 0, failed = 0
     const all: readonly (readonly [string, SettledAnswer])[] = [...this.#answers, ...this.#settled]
     for (const [execKey, a] of all) {
-      if (a.basis !== 'proven' || a.request === undefined || (select !== undefined && !select(execKey))) continue
+      if (a.basis !== 'proven' || (select !== undefined && !select(execKey))) continue
       const d = await this.#descriptor(a.request.fn)
       checked++
       const again = d.profile === WASI_PROC_V3_PROFILE && this.#options.proofs !== undefined
@@ -1402,9 +1399,8 @@ export class DerivationTable implements DeriveHost {
   async verifyClaimed(select?: (answer: SettledAnswer) => boolean, tally: VerifyTally = { verified: 0, overturned: [] }): Promise<{ readonly verified: number; readonly overturned: readonly DerivationOverturn[] }> {
     const all: readonly SettledAnswer[] = [...this.#displaced, ...this.#answers.values(), ...this.#settled.values()]
     for (const a of all) {
-      const { request } = a
-      if (a.basis !== 'claimed' || request === undefined || (select !== undefined && !select(a))) continue
-      const overturn = await this.#verifyAnswer(a, request)
+      if (a.basis !== 'claimed' || (select !== undefined && !select(a))) continue
+      const overturn = await this.#verifyAnswer(a, a.request)
       if (overturn === null) {
         tally.verified++
         continue
