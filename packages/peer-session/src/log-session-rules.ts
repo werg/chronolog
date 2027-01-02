@@ -49,6 +49,8 @@ export function ruleWarnings(rule: Rule, there?: PeopleThere): readonly string[]
   const out: string[] = [], root = rule.at === TOP, people = agreesOf(rule)
   if (sealed(rule)) out.push(root ? 'Nobody can ever lift this.' : 'Only whoever governs above can lift this.')
   else if (rule.fixed === true) out.push(root ? 'Nobody can ever change or end this rule.' : 'Only whoever governs above can change or end this rule.')
+  // A write is no proposal: nobody can be asked for it beforehand, so the log takes it and the program is what refuses it
+  if (people.length > 0 && people.length === rule.ways.length && rule.may.some(word => word === 'write' || word.startsWith('do:'))) out.push('The log takes writes all the same: a program has to refuse them where `tx.approved` is false.')
   if (there !== undefined) for (const enough of people) {
     const count = there.voters(enough), need = fewest(decidingOf(enough, there.signers), count)
     if (need > count) out.push(`As things are nobody can agree by it: it takes ${need}, and ${count === 0 ? 'nobody counts' : count === 1 ? 'one person counts' : `${count} count`} there.`)

@@ -70,9 +70,14 @@ describe('what an app writes', () => {
     expect(ruleStatement(onlyHere('games/7'))).toMatchObject({ at: 'games/7', may: ['*'], ways: ['here', 'above'] })
   })
 
+  it('says that a rule which only asks people to agree to writes is for the program to enforce', () => {
+    const agreed = agree({ of: ['has:write'], need: 2 }), says = (may: Rule['may'], ways: Rule['ways']) => ruleWarnings({ at: 'notes', may, ways }).some(line => line.includes('tx.approved'))
+    expect([says(['write'], [agreed]), says(['do:pay'], [agreed]), says(['write'], ['above', agreed]), says(['bind'], [agreed])]).toEqual([true, true, false, false])
+  })
+
   it('says beforehand what can\'t be taken back, and who decides alone', () => {
     const says = (rule: Partial<Rule>) => ruleWarnings({ at: '/', may: ['govern'], ways: [two], ...rule }).length
-    expect([says({}), says({ ways: [] }), says({ fixed: true }), says({ ways: [waits(1)] }), says({ may: ['write'], ways: [waits(1)] })]).toEqual([0, 1, 1, 1, 0])
+    expect([says({}), says({ ways: [] }), says({ fixed: true }), says({ ways: [waits(1)] }), says({ may: ['bind'], ways: [waits(1)] })]).toEqual([0, 1, 1, 1, 0])
     expect(ruleWarnings({ at: 'games/7', may: ['bind'], ways: [] })).not.toEqual(ruleWarnings({ at: '/', may: ['bind'], ways: [] }))
   })
   it('and where too few are there to agree, at any place', () => {
