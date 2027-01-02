@@ -33,7 +33,7 @@ import {
 import { AUTHORITY_DOMAIN, bytesToHex, principalOf, hexToBytes, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
-import { placeOfDomain, sealedAt } from './authority-acts.js'
+import { keepsSetting } from './authority-acts.js'
 import { workerOf } from './authority-members.js'
 import type { LogSettings, TopicSettings, VerifierBinding } from './log-session-types.js'
 import { domainsOf, finalityFrom, hasOrder, LogDomains, sameFinality, settlesTopics, verifierBindingProblem, whoOrders, withSegment } from './domain-records.js'
@@ -180,7 +180,7 @@ export function orderingNow(regs: AuthorityRegisters): Ordering {
 export function orderProblem(regs: AuthorityRegisters, { now, ever }: Ordering, domain: string, segments: readonly FinalitySegment[], next: FinalitySegment): string | null {
   const last = segments.at(-1)!
   // What goes back with a step may leave other times to be set again, and no sealed rule keeps a thief in for that
-  if (whoOrders(last.verifier) !== whoOrders(next.verifier) && sealedAt(regs, null, placeOfDomain(domain), ['settings.order']) !== undefined) return `who orders ${domain} is sealed`
+  if (whoOrders(last.verifier) !== whoOrders(next.verifier) && keepsSetting(regs, domain, 'settings.order')) return `who orders ${domain} is sealed`
   const here = new Set(orderersOf(segments)), stay = new Set(orderersOf([last]))
   // Its old batches would stand beside its new ones, and it was let go for a reason
   const back = orderersOf([next]).find(key => !stay.has(key) && (here.has(key) || (ever.has(key) && !now.has(key))))

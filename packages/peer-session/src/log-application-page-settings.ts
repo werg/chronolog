@@ -1,10 +1,10 @@
 import { heardOf } from './authority-sources.js'
-import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, DEFAULT_HISTORY_RETENTION, entersNamed, guestLimitsOf, historyRetentionOf, trusting, type AuthorityAssertion, type BranchPolicy, type HistoryRetention, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, DEFAULT_HISTORY_RETENTION, entersNamed, guestLimitsOf, historyRetentionOf, trusting, waitsToEnter, type AuthorityAssertion, type BranchPolicy, type HistoryRetention, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import type { LogAuthorityWriter } from './log-application-authority.js'
 import type { LogRights } from './log-application-rights.js'
 import type { DecidedOptions, LogProposalResult, LogRules } from './log-application-rules.js'
 import type { Approver } from './log-approver.js'
-import { approvedFirst, ruleStatement, rulesAsked } from './log-session-rules.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { withApproval, type LogSession } from './log-session.js'
 import { releaseDigest } from './named-bytes.js'
 import type { AskedFirst } from './session-approvals.js'
@@ -60,7 +60,7 @@ export class LogPageSettings {
   /** Who waits for somebody to let them in, though a sign-in service of the log speaks for them: whoever wasn't given `read` by name, everybody, or nobody (null). */
   get approvesNewcomers(): 'unnamed' | 'every' | null {
     const regs = this.#session.authority?.latest().registers
-    return regs === undefined || rulesAsked(regs, ENTERS, '/').length === 0 ? null : entersNamed(regs) ? 'unnamed' : 'every'
+    return regs === undefined || !waitsToEnter(regs, false) ? null : entersNamed(regs) ? 'unnamed' : 'every'
   }
 
   /**

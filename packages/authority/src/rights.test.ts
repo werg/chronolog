@@ -77,6 +77,17 @@ describe('what somebody may do', () => {
   })
 })
 
+describe('which rules are asked', () => {
+  it('are those from the nearest place that governs itself down, for a power from above it those above too, and a seal always', () => {
+    const r = rights([], {
+      '/': [rule({ id: id(1), words: 1 << GOVERN, ways: [two] }), rule({ id: id(2), ways: [] })],
+      gämes: [rule({ id: id(3), words: 1 << GOVERN, ways: [[0]] }), rule({ id: id(4), words: 0, apps: [40], ways: [[0]] })],
+    }), at = placeKey('gämes/a')
+    expect([r.asks(GOVERN, at), r.asks(GOVERN, at, [], '/'), r.asks(GOVERN, at, [40])]).toEqual([[id(3)], [id(1), id(3)], [id(3), id(4)]])
+    expect([r.asks(WRITE, at), r.asks(GOVERN, 'other'), r.asks(ENTER, '/')]).toEqual([[id(2)], [id(1)], []])
+  })
+})
+
 describe('a change', () => {
   const writes = (r: Rights, at: string, now: readonly RowRule[], met: readonly string[] = []) => r.gained({ author, along: [], at: 5, facts: [], edits: [[rulesKey(placeKey(at)), packRules(now)]], met })
   it('that leaves out those above is not for the place alone to make', () => {

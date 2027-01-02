@@ -3,7 +3,7 @@
  * leaves out follows the nearest topic above, so one change can reach several domains, and each of them gets a new segment of what changed there.
  */
 import { AUTHORITY_DOMAIN, isTemplate, ROOT_TOPIC } from '@chronolog/canonical'
-import { placeOfDomain, sealedAt } from './authority-acts.js'
+import { keepsSetting } from './authority-acts.js'
 import { orderProblem, orderingNow } from './authority-signers.js'
 import type { AuthorityAssertion, AuthorityRegisters, SegmentMade } from './datalog-authority.js'
 import type { SettingName } from './authority-values.js'
@@ -25,7 +25,7 @@ export function followSettings(regs: AuthorityRegisters, before: Before, from: n
   const changed: string[] = []
   for (const [domain, was] of before) {
     const record = regs.domains.get(domain)!, { privacy, uses, limits } = record
-    const sealed = (name: SettingName): SettingsRefusal | null => (sealedAt(regs, null, placeOfDomain(domain), [name]) !== undefined ? { code: 'AUTHORITY_SEALED', reason: `${name} of ${domain} is sealed` } : null)
+    const sealed = (name: SettingName): SettingsRefusal | null => (keepsSetting(regs, domain, name) ? { code: 'AUTHORITY_SEALED', reason: `${name} of ${domain} is sealed` } : null)
     let refused = limitsTogetherProblem(record) === null ? null : { code: 'AUTHORITY_MALFORMED' as const, reason: limitsTogetherProblem(record)! } as SettingsRefusal
     const finality = regs.domainFinality.get(domain)!, next = finalityFrom(record, regs.settings.get(domain)!, from, by)
     if (!sameFinality(finality.at(-1)!, next)) {

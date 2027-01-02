@@ -16,6 +16,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   because of the kind of key it asks for, and so is taking the last such key away. A rule met by using a word asks
   nobody who has the word, and an app may still propose it: the proposer's own voice passes it. `ruleWarnings` says
   where too few are there to agree.
+- **Security: a seal on how the log's signers make their steps holds.** Under a rule at `/` without ways about `signers`, `govern` or `*`, a step of the signers could still change how many of them it takes, who counts
+  the days and how long one key waits. It is refused now (`AUTHORITY_SEALED`). Who the signers are still changes by their steps.
+- **Breaking: which rules are asked about something is worked out by the rights module alone.** `registers.isBindSealed(name)` is `session.authority.isBindSealed(name)`, and `whoDecides('withdraw')` names the rules about `moderate`, which it takes.
 - **Breaking:** a grant or a rule may name a place with one `*`, at its end. One at `a/*/*` is refused. Binding or
   rebinding the program of a template also asks the rules of the topics below it.
 - **What became of what somebody sent** (`@chronolog/ui`): below each proved app stands whether the last command is pending, provisional, final or refused, and why, and in a fold all that was sent from this device, in the words that the Guard had on it, with time and entry id, to copy or save as a receipt. Only the log's own finality makes one final (`World.follow`, `followEntry`). `Kept` has `add` and `last` and moved with `keptHere` and `keptInProfile` to `@chronolog/ui/kept`.

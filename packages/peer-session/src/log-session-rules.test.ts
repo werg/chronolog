@@ -1,22 +1,27 @@
 import { describe, expect, it } from 'vitest'
 import { rowIdOf, type Enough, type Place, type Rule, type RuleRow } from '@chronolog/authority'
-import { agree, approvedFirst, holdsBack, isSealedAt, onlyHere, rulesAsked, ruleStatement, ruleWarnings, shortestWaitMs, waitsToEnter } from './log-session-rules.js'
+import { page } from './authority-page.fixture.js'
+import { rulesAsked } from './authority-rights.js'
+import { waitsToEnter } from './datalog-authority.js'
+import { shortestWaitMs } from './log-application-rules.js'
+import { agree, approvedFirst, onlyHere, ruleStatement, ruleWarnings } from './log-session-rules.js'
 
 const DAY = 86_400_000
-/** Registers with these rules, each written by an entry of its own. */
+const p = page()
+/** A log with these rules, each written by an entry of its own, whoever might have. */
 function registers(...rules: readonly Rule[]) {
   const rows = rules.map((rule, i): RuleRow => ({ ...rule, id: rowIdOf((i + 1).toString(16).padStart(64, '0'), 0), by: null, author: 'acct:ann', madeMs: i }))
-  const ruleAt = new Map<Place, readonly string[]>()
-  for (const { at, id } of rows) ruleAt.set(at, [...ruleAt.get(at) ?? [], id].sort())
-  return { regs: { rules: new Map(rows.map(row => [row.id, row])), ruleAt }, ids: rows.map(({ id }) => id) }
+  const regs = p.regs().clone()
+  for (const row of rows) regs.setRule(row)
+  return { regs, state: p.state(regs), ids: rows.map(({ id }) => id) }
 }
 const two = agree({ of: ['acct:ben', 'acct:ann'], need: 2 }), waits = (days: number) => agree({ of: ['acct:ann'], need: 1, waitMs: days * DAY })
 
 describe('which rules are asked', () => {
   it('are those from the nearest place that governs itself down, for a power from above it those above too, and a sealed one always', () => {
-    const { regs, ids: [root, own, sealed, writes] } = registers(
+    const { state, ids: [root, own, sealed, writes] } = registers(
       { at: '/', may: ['govern'], ways: [two] }, { at: 'games/7', may: ['govern'], ways: [two] }, { at: '/', may: ['settings.order'], ways: [] }, { at: 'games/7', may: ['write'], ways: ['here'] })
-    const asked = (held: string, at: Place, given: Place = at) => rulesAsked(regs, held, at, given).map(({ id }) => id).sort()
+    const asked = (held: string, at: Place, given: Place = at) => rulesAsked(state, held, at, given).map(({ id }) => id).sort()
     expect(asked('govern', 'games/8')).toEqual([root])
     expect(asked('govern', 'games/7')).toEqual([own])
     expect(asked('govern', 'games/7/hall')).toEqual([own])
@@ -24,17 +29,17 @@ describe('which rules are asked', () => {
     expect(asked('settings.order', 'games/7')).toEqual([own, sealed].sort())
     expect(asked('write', 'games/7')).toEqual([writes])
     expect(asked('bind', 'games/7')).toEqual([])
-    expect([isSealedAt(regs, 'settings.order', 'games/7'), isSealedAt(regs, 'govern', 'games/7')]).toEqual([true, false])
   })
 
   it('hold back a word, the acts that take it, and nothing that a rule about giving it names', () => {
-    const rule = (...may: readonly string[]): Pick<Rule, 'may' | 'to'> => ({ may })
-    expect(['registry:sequencer', 'registry', 'settings.order'].map(held => holdsBack(rule('registry'), held))).toEqual([true, true, false])
-    expect([holdsBack(rule('registry:sequencer'), 'registry:sequencer'), holdsBack(rule('registry:sequencer'), 'registry:other')]).toEqual([true, false])
-    expect([holdsBack(rule('govern'), 'route'), holdsBack(rule('bind'), 'release'), holdsBack(rule('govern'), 'release'), holdsBack(rule('govern'), 'renew')]).toEqual([true, true, false, false])
+    /** Whether a rule at `/` about these is asked for each. */
+    const asked = (rule: Partial<Rule> & Pick<Rule, 'may'>, ...held: readonly string[]) => { const { state } = registers({ at: '/', ways: [two], ...rule }); return held.map(what => rulesAsked(state, what, '/').length === 1) }
+    expect(asked({ may: ['registry'] }, 'registry:sequencer', 'registry', 'settings.order')).toEqual([true, true, false])
+    expect(asked({ may: ['registry:sequencer'] }, 'registry:sequencer', 'registry:other')).toEqual([true, false])
+    expect([asked({ may: ['govern'] }, 'route', 'release', 'renew', 'withdraw'), asked({ may: ['bind'] }, 'release'), asked({ may: ['moderate'] }, 'withdraw')]).toEqual([[true, false, false, false], [true], [true]])
     // `*` is every word, and doesn't keep anybody from coming in
-    expect([holdsBack(rule('*'), 'write'), holdsBack(rule('*'), 'route'), holdsBack(rule('*'), 'enter')]).toEqual([true, true, false])
-    expect(holdsBack({ may: ['write'], to: 'org:*' }, 'write')).toBe(false)
+    expect(asked({ may: ['*'] }, 'write', 'route', 'enter')).toEqual([true, true, false])
+    expect(asked({ may: ['write'], to: 'org:*' }, 'write')).toEqual([false])
   })
 
   it('let whoever comes in wait, all of them or those nobody named', () => {
@@ -45,7 +50,7 @@ describe('which rules are asked', () => {
 
 describe('how soon something can change at a place', () => {
   it('is the shortest way of anybody, from `/` down', () => {
-    const days = (at: Place, ...rules: readonly Rule[]) => { const ms = shortestWaitMs(registers(...rules).regs, at); return ms === null ? null : ms / DAY }
+    const days = (at: Place, ...rules: readonly Rule[]) => { const ms = shortestWaitMs(registers(...rules).state, at); return ms === null ? null : ms / DAY }
     const all = ['bind', 'govern', 'seal'], root: Rule = { at: '/', may: all, ways: [waits(7)] }
     expect(days('games/7')).toBe(0)
     expect(days('games/7', root)).toBe(7)

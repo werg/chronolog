@@ -1,10 +1,10 @@
 /**
  * What each statement of the authority takes: which word, where, and which act it is (docs/POWERS.md §2.3, §5), in one table that the fold asks
- * (`datalog-authority.ts`). And the rules that stand on the way to a place, as far as the fold itself goes by them. Whether an act passes says the
- * rights module alone.
+ * (`datalog-authority.ts`). And the rules that stand on the way to a place, as they are read there. Which of them are asked about something (`rulesAsked`), and
+ * whether it passes, says the rights module alone.
  */
 import {
-  depthOf, governsItself, isWithinName, PAGE, placeOfName, placeOfTarget, topicTarget, wayTo, type Act, type Held, type Place, type RowId, type Rule, type RuleRow,
+  ACTS, depthOf, governsItself, isWithinName, PAGE, placeOfName, placeOfTarget, sealed, topicTarget, wayTo, type Act, type Held, type Place, type RowId, type RuleRow,
 } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, isTemplate, ROOT_TOPIC } from '@chronolog/canonical'
 import { templateAbove } from './domain-records.js'
@@ -54,11 +54,12 @@ export const rulesAt = ({ rules, ruleAt }: RuleRegisters, at: Place): readonly R
 export const rulesOnTheWay = (regs: RuleRegisters, at: Place): readonly RuleRow[] => (regs.rules.size === 0 ? [] : wayTo(at).flatMap(place => rulesAt(regs, place)))
 /** The nearest place at or above `at` that governs itself. */
 export const ownOf = (regs: RuleRegisters, at: Place): Place => rulesOnTheWay(regs, at).findLast(governsItself)?.at ?? ROOT
-/** Whether a rule holds back `held`, from whoever: itself, the act that it is one name of, or as a word every one of them. */
-const names = (rule: Rule, held: Held, word: boolean): boolean => rule.to === undefined && (rule.may.includes(held) || (/^(?:registry|words):/u.test(held) && rule.may.includes(held.slice(0, held.indexOf(':')))) || (word && rule.may.includes('*')))
-/** The rule without any way that keeps everybody from doing `word` at `at`, or one of these acts. Null: whatever the word. */
-export const sealedAt = (regs: RuleRegisters, word: string | null, at: Place, acts: readonly Held[] = []): RuleRow | undefined =>
-  rulesOnTheWay(regs, at).find(rule => rule.ways.length === 0 && ((word !== null && names(rule, word, true)) || acts.some(act => names(rule, act, false))))
+/**
+ * Whether a rule without ways keeps this part of what a domain sets as it is, whoever would change it: what a topic above says, or a step of the signers. It has to name that part: one
+ * about `govern` or `*` holds back whoever governs there, and nobody further up. So this isn't whether somebody may, which the rights module says, and the fold looks it up in registers that it is still writing.
+ */
+export const keepsSetting = (regs: RuleRegisters, domain: string, part: SettingName): boolean =>
+  rulesOnTheWay(regs, placeOfDomain(domain)).some(rule => sealed(rule) && rule.to === undefined && rule.may.includes(part))
 
 /** The one thing that those who stand by can do about a rule whose people can't decide any more: the same rule with them in it, more than two thirds. Null: nobody stands by. */
 export function fallbackOf({ id, at, may, to, ways, fixed }: RuleRow): Extract<AuthorityAssertion, { readonly relation: 'rule' }> | null {
@@ -77,6 +78,14 @@ export function fallbackOf({ id, at, may, to, ways, fixed }: RuleRow): Extract<A
 
 /** `word` on `target`, done under these names at once: whoever has the word may, or whom a rule about one of the acts lets, and every rule about one of them is asked. */
 export interface Taken { readonly word: string; readonly target: string; readonly acts: readonly Held[] }
+/** What doing `held` at a place takes, where that is a word or the name of an act: the word, and the act that is done by it. */
+export function heldAs(held: Held, at: Place): Pick<Taken, 'word' | 'acts'> {
+  const act = /^(?:registry|words)(?=:)/u.exec(held)?.[0] ?? held
+  if (!(ACTS as readonly string[]).includes(act)) return { word: held, acts: [] }
+  // (renewing one's own keyring takes no word)
+  if (act === 'renew') return { word: 'act:renew', acts: [] }
+  return { word: act === 'rebind' || act === 'release' || (act === 'sources' && at !== ROOT) ? 'bind' : act === 'withdraw' ? 'moderate' : 'govern', acts: [held] }
+}
 type Of<R extends AuthorityAssertion['relation']> = Extract<AuthorityAssertion, { readonly relation: R }>
 /** A statement whose word doesn't follow from it alone has a sentence in place of a line: who judges it instead. */
 type Line<R extends AuthorityAssertion['relation']> = ((a: Of<R>, regs: AuthorityRegisters, before: AuthorityRegisters) => readonly Taken[]) | string

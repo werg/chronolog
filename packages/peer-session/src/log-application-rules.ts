@@ -1,4 +1,5 @@
 import { fallbackOf, rulesOnTheWay } from './authority-acts.js'
+import { rulesAsked, type AuthorityState } from './authority-rights.js'
 import { MAX_PROPOSAL_TTL_MS, PROPOSAL_TTL_MS, approverKey, oldestFirst, proposalIdOf, voterName, type AuthorityAssertion, type ProposalRegister } from './datalog-authority.js'
 import { beginning, type LogAuthorityWriter } from './log-application-authority.js'
 import type { LogGroupKeys } from './log-application-group-keys.js'
@@ -8,11 +9,11 @@ import type { LogViews } from './log-application-views.js'
 import type { LogWrites } from './log-application-writes.js'
 import type { LogApplicationSession } from './log-application.js'
 import type { Approver } from './log-approver.js'
-import { ruleStatement, ruleWarnings, rulesAsked, shortestWaitMs, type RuleParams, type WhoDecides } from './log-session-rules.js'
+import { ruleStatement, ruleWarnings, type RuleParams, type WhoDecides } from './log-session-rules.js'
 import type { ShownWithKeys, TopicOptions } from './log-session-types.js'
 import { withApproval, type DomainLogGenesis, type LogPrincipalIdentity, type LogSession } from './log-session.js'
 import { decisionTopic, outcomePath } from './votes-binding.js'
-import { agreesOf, decidingOf, fewest, rowIdOf, tally, voiceShard, type Held, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
+import { agreesOf, decidingOf, fewest, rowIdOf, tally, voiceShard, wayTo, type Held, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 
@@ -75,6 +76,22 @@ export function asksRules(err: unknown): err is RuleAsksError {
   return err instanceof Error && (err as { code?: unknown }).code === 'AUTHORITY_RULE_ASKS'
 }
 
+/** Whoever has one of these can change what holds at a place. */
+const CHANGES_RULES: readonly Held[] = ['bind', 'govern', 'seal']
+/**
+ * How long it takes at least until somebody, wherever their power is from, can change who governs at `at` or what runs there: what people are promised there,
+ * from `/` down. 0 where somebody can do it at once, and null where nobody can at all.
+ */
+export function shortestWaitMs(state: AuthorityState, at: Place): number | null {
+  const way = wayTo(at)
+  const takes = (rule: RuleRow, given: Place): number => {
+    const over = way.indexOf(given) - way.indexOf(rule.at)
+    return Math.min(Number.POSITIVE_INFINITY, ...rule.ways.map(w => (typeof w === 'object' ? w.agree.waitMs ?? 0 : (w === 'here' && over >= 0) || (w === 'above' && over < 0) ? 0 : Number.POSITIVE_INFINITY)))
+  }
+  const least = Math.min(...CHANGES_RULES.flatMap(held => way.map(given => Math.max(0, ...rulesAsked(state, held, at, given).map(rule => takes(rule, given))))))
+  return least === Number.POSITIVE_INFINITY ? null : least
+}
+
 /** What `LogRules` works with. */
 export interface LogRulesParts {
   readonly session: LogSession
@@ -129,8 +146,8 @@ export class LogRules {
   async whoDecides(held: Held, at: Place = '/'): Promise<WhoDecides> {
     const { registers, state, timeMs } = this.#session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
     return {
-      shortestWaitMs: shortestWaitMs(registers, at),
-      rules: rulesAsked(registers, held, at).map(({ id, at, may, ways, fixed }) => ({
+      shortestWaitMs: shortestWaitMs(state, at),
+      rules: rulesAsked(state, held, at).map(({ id, at, may, ways, fixed }) => ({
         id, at, may, ...(fixed === undefined ? {} : { fixed }),
         ways: ways.map(way => {
           if (typeof way !== 'object') return { way }

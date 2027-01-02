@@ -5,7 +5,7 @@ import { evaluateLogAuthority } from './log-entries.js'
 import { describe, expect, it } from 'vitest'
 import { agreesOf, ANYONE, NEVER, PAGE, SIGNED_IN, STANDARD_ROLES_REF, type Held, type Place, type Rule, type RuleRow } from '@chronolog/authority'
 import { RIGHTS_REF, rightsWork } from '@chronolog/authority/rights'
-import { capsOf, cohortUntil } from './authority-rights.js'
+import { capsOf, cohortUntil, rulesAsked } from './authority-rights.js'
 import {
   admitAs,
   admitKeyringAs,
@@ -36,7 +36,7 @@ import {
 import { genesisSigners } from './authority-signers.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, proposalIdOf, signHostRequest } from './datalog-authority.js'
 import { writeStatement } from './authority-relations.js'
-import { rulesAt, sealedAt } from './authority-acts.js'
+import { rulesAt } from './authority-acts.js'
 import { wholeCheck } from './authority-page.fixture.js'
 import { votersOf } from './authority-voters.js'
 import { approvedFirst, onlyHere, ruleStatement } from './log-session-rules.js'
@@ -2132,7 +2132,7 @@ describe('grants and rules of a place', () => {
     const seal = rule(AT_KEYS, ['admit'], [])
     expect(s.submit(admin, [seal])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(s.submit(s.owner, [seal]).ok).toBe(true)
-    expect([sealedAt(s.regs(), 'admit', AT_KEYS)?.at, sealedAt(s.regs(), 'admit', '/')]).toEqual([AT_KEYS, undefined])
+    expect([AT_KEYS, '/'].map(at => rulesAsked(authorityStateOf(s.genesis, s.regs()), 'admit', at).map(rule => rule.at))).toEqual([[AT_KEYS], []])
     expect(s.submit(s.owner, [grant(account('acct:other'), 'reader', KEYS)])).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
     expect(s.submit(s.owner, [revokeGrant(account('acct:ally'), 'reader', KEYS)])).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
     // Other targets stay open

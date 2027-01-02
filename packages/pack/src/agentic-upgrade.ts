@@ -263,7 +263,7 @@ export function buildAgenticUpgradePlan(input: BuildAgenticUpgradePlanInput): Ag
     if (!entriesByKey.has(k)) entriesByKey.set(k, v)
   }
 
-  const registers = input.session?.session.authority?.latest().registers
+  const authority = input.session?.session.authority
   const sealed = new Set<string>(input.sealed ?? [])
   const detached = new Set<string>(input.detachedTargets ?? [])
 
@@ -434,7 +434,7 @@ export function buildAgenticUpgradePlan(input: BuildAgenticUpgradePlanInput): Ag
 
     const targetName = key.startsWith('std/') ? `topic:${key.slice(4)}` : key.startsWith('template/') ? `branch:${key.slice(9)}` : key
     // A rebind changes all topics of a binding, so a seal on any of them holds it back
-    const isSealed = sealed.has(key) || (registers !== undefined && (binding?.topics ?? (topic === null ? [] : [topic])).some(name => registers.isBindSealed(name)))
+    const isSealed = sealed.has(key) || (binding?.topics ?? (topic === null ? [] : [topic])).some(name => authority?.isBindSealed(name) === true)
 
     const isDetached = detached.has(key) || detached.has(targetName) || (topic !== null && detached.has(`topic:${topic}`))
     const interpreterRef = input.interpreterRef ?? binding?.interpreterRef ?? null

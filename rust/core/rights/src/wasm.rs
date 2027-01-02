@@ -245,6 +245,7 @@ fn put_ids(out: &mut Vec<u8>, ids: &[Id]) {
 /// 10: until when somebody may do this there by the rules that are met, and which others it takes.
 /// 11: everybody who counts where enough have to agree (`poll`, then 0, or 1 and the key that asks for it; each as in 2, without an end). 12: for whom a key speaks
 /// there (`poll`, the key, and 1 if what is said only lets a device of its person back in; somebody, or nothing).
+/// 13: which rules are asked there, whoever acts.
 ///
 /// ```text
 /// 3, 4   asks      the change (`change`)
@@ -253,6 +254,8 @@ fn put_ids(out: &mut Vec<u8>, ids: &[Id]) {
 /// 10     asks      who (as in 1), word u32, n u8, n acts (u32 each), place (size u16, name), at i64,
 ///                  met (n u16, n ids), from (0, or 1 and a place), proposed u8 (as in a change)
 ///        answers   until i64, n u16, n ids (32 each)     with ids `until` is -1. With none it is the end, which may be over, or -1: nobody's agreement helps
+/// 13     asks      word u32, n u8, n acts (u32 each), place (size u16, name), the place on the way to it where the power was given (size u16, name)
+///        answers   n u16, n ids (32 each)     one without ways among them is a seal: nobody meets it
 /// ```
 ///
 /// The ids stand by place from `/` down, and then by id. `acts` are names that the word is done under at once (`registry` and `registry:x`, `settings.order`):
@@ -335,6 +338,14 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
             for who in some {
                 out.extend(&who.key()[1..])
             }
+        }
+        13 => {
+            let mut words = vec![r.u32()];
+            for _ in 0..r.u8() {
+                words.push(r.u32())
+            }
+            let (place, given) = (r.bytes(), r.bytes());
+            put_ids(&mut out, &Side::new(&state, None).asks(&words, place, depth(given)))
         }
         3 | 4 => {
             let c = change(&mut r);

@@ -1490,6 +1490,17 @@ fn m_id((until, asks): (i64, Vec<u8>)) -> (i64, Vec<Id>) {
     (until, asks.iter().map(|n| [*n; 32]).collect())
 }
 
+/// Those from the nearest place that governs itself down, for a power from above it those above too, and a seal always.
+#[test]
+fn which_rules_are_asked_goes_by_where_the_power_was_given() {
+    let mut m = page();
+    m.put(rule("/", vec![only(1, 1 << GOVERN, vec![holders(GOVERN, 2)]), only(2, 1 << WRITE, vec![])]));
+    m.put(rule("g", vec![only(3, 1 << GOVERN, vec![Way::Here]), Rule { apps: Apps::These(vec![40]), ..plain(4, 0, vec![Way::Here]) }, Rule { to: TEAM, ..only(5, 1 << GOVERN, vec![]) }]));
+    let asks = |words: &[Word], at: &str, given: &str| -> Vec<u8> { Side::new(&m, None).asks(words, at.as_bytes(), depth(given.as_bytes())).iter().map(|id| id[0]).collect() };
+    assert_eq!([asks(&[GOVERN], "g/x", "g/x"), asks(&[GOVERN], "g/x", "g"), asks(&[GOVERN], "g/x", "/"), asks(&[GOVERN], "h", "h")], [vec![3], vec![3], vec![1, 3], vec![1]]);
+    assert_eq!([asks(&[GOVERN, 40], "g", "g"), asks(&[40], "g", "g"), asks(&[WRITE], "g/x", "g/x"), asks(&[BIND], "g", "/")], [vec![3, 4], vec![4], vec![2], vec![]]);
+}
+
 #[test]
 fn so_many_rules_stand_at_one_place() {
     let m = page();

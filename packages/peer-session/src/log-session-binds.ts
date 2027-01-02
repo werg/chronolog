@@ -291,7 +291,7 @@ export class SessionBinds {
     // its seal first, so a caller without `bind`, or a sealed binding, submits and gets the fold's refusal
     const view = this.#parts.authority.view, topics = namesOf(params)
     const mayNoOp = view !== null && topics.join() === bound.topics.join() && topics.every(t =>
-      view.can(this.#parts.identity.publicKeyHex, 'bind', targetOfName(t), Number.MAX_SAFE_INTEGER) && !view.latest().registers.isBindSealed(t))
+      view.can(this.#parts.identity.publicKeyHex, 'bind', targetOfName(t), Number.MAX_SAFE_INTEGER) && !view.isBindSealed(t))
     const { withdrawn: _, ...line } = bound.follows ?? {}, follows = params.follows === undefined && params.module === bound.module && bound.follows ? line as Omit<FollowedLine, 'withdrawn'> : params.follows ?? undefined
     if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState) && sameJsonValue(follows ?? null, bound.follows ? line : null) && (params.laws ?? []).every(law => bound.laws?.includes(law) === true)) return { ok: true, submitted: false, programHash }
     const assertion = {

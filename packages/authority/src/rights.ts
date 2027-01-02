@@ -290,6 +290,15 @@ export class Rights {
     for (const act of acts) question.u32(act)
     return this.#ask(question.name(place).u64(at).ids(met).from(from).u8(proposed ? 1 : 0), said => ({ until: said.i64(), asks: said.ids() }))
   }
+  /**
+   * Which rules have to be met by whoever does this at a place, from `/` down and then by id. `acts`: as in `may`. `given`: where the power was given that they do it by, a place on the
+   * way; without it there itself. One without ways is asked wherever it stands, and nobody meets it.
+   */
+  asks(word: number, place: string, acts: readonly number[] = [], given = place): readonly RowId[] {
+    const question = new Pack().u8(13).u32(word).u8(acts.length)
+    for (const act of acts) question.u32(act)
+    return this.#ask(question.name(place).name(given), said => said.ids())
+  }
   /** Everybody who counts where enough have to agree, each once: people, and agents that the rule names or counts by the head. `author`: the key that asks for it. */
   voters(poll: Poll, author?: string): readonly Party[] {
     const question = packPoll(new Pack().u8(11), poll)
