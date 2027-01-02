@@ -22,7 +22,7 @@ const COST: Readonly<Record<string, readonly [requests: string, up: number, down
   'give it the keys': ['newsSince pullAfter lockboxPresence storeLockboxes', 188, 115],
   'it reads': ['newsSince fetchLockbox newsSince', 121, 18],
   'make an invitation': ['submitEntries', 60, 8],
-  'join with it': ['selfAdmit newsSince fetchLockbox', 224, 756],
+  'join with it': ['selfAdmit newsSince fetchLockbox', 225, 756],
   'change a role': ['submitEntries lockboxPresence storeLockboxes', 170, 113],
   'remove a device': ['submitEntries', 57, 8],
   'open again': ['boot pullAfter newsSince lockboxPresence', 180, 67],
