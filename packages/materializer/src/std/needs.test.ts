@@ -72,6 +72,11 @@ it.each([['defineReducer', reducerWith], ['defineSqlReducer', sqlWith]] as const
   try { await expect(program.describe()).rejects.toThrow(/INVALID: retire\.onlyFor/u) } finally { program.dispose() }
 })
 
+it.each([['defineReducer', reducerWith], ['defineSqlReducer', sqlWith]] as const)('%s says which kinds of narrowings a command reads', async (_name, source) => {
+  const program = await oneProgram(source(`reads: ['path'],`))
+  try { expect((await program.describe()).commands.map(({ name, reads }) => [name, reads])).toEqual([['retire', ['path']], ['add', undefined]]) } finally { program.dispose() }
+})
+
 const BINDER = 'a'.repeat(64), KEEPER = 'b'.repeat(64), WORD = 'app.keeper'
 /** The programs whose config can name a word in place of `bind`, each with one of its commands. */
 const TAKES_A_WORD: readonly (readonly [string, string, JsonValue])[] = [

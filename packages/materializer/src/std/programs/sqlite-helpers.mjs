@@ -23,7 +23,7 @@ export function defineSqlComponent(spec) {
   if (content === null) throw new Error('SQL_CONTENT_COLUMNS_INVALID');
   for (const [name, entry] of Object.entries(commands)) {
     // A condition under a name that nobody reads would be none
-    const unknown = typeof entry === 'object' && entry !== null ? Object.keys(entry).find(key => !['description', 'input', 'needs', 'run'].includes(key)) : undefined;
+    const unknown = typeof entry === 'object' && entry !== null ? Object.keys(entry).find(key => !['description', 'input', 'needs', 'reads', 'run'].includes(key)) : undefined;
     if (unknown !== undefined) throw new Error('SQL_COMMAND_INVALID: ' + name + '.' + unknown);
   }
 
@@ -110,12 +110,14 @@ export function defineSqlComponent(spec) {
           description: (entry && entry.description) || '',
           input: (entry && entry.input) || { type: 'object', properties: {} },
           ...(entry && entry.needs !== undefined ? { needs: entry.needs } : {}),
+          ...(entry && entry.reads !== undefined ? { reads: entry.reads } : {}),
         })),
         queries: [
           ...Object.entries(queries).map(([name, entry]) => ({
             name,
             description: (entry && entry.description) || '',
             input: (entry && entry.input) || { type: 'object', properties: {} },
+            ...(entry && entry.reads !== undefined ? { reads: entry.reads } : {}),
           })),
           // The built-in introspection queries, unless the application defines its own of that name.
           ...[

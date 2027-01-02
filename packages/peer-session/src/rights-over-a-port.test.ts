@@ -72,6 +72,18 @@ describe('a client of a session in another tab', () => {
     expect(await ownersTab.rights({ at: 'nothing-here' })).toContain('write')
   }, 120_000)
 
+  it('asks the session what a word is narrowed to, by the kinds that it reads', async () => {
+    const { ann, owners, ownersTab } = await page(), docs = { of: 'table', any: ['orders'] }
+    await owners.give({ who: ann.id, may: ['crm.sales'], at: 'crm', only: [docs] })
+    await owners.sync()
+    const asking = { who: ann.id, at: 'crm' }
+    for (const app of [owners, ownersTab]) {
+      expect([await app.only('crm.sales', { ...asking, reads: ['table'] }), await app.only('crm.sales', asking), await app.only('bind', asking)]).toEqual([[[docs]], [], [[]]])
+    }
+    expect([owners.can('crm.sales', asking), owners.rights(asking).includes('crm.sales')]).toEqual([false, false])
+    expect(() => owners.only('crm.sales', { ...asking, reads: 'table' as never })).toThrow('capability:asking')
+  }, 120_000)
+
   it('takes a question that is none for a mistake, as the session does', async () => {
     const { ann, owners, ownersTab } = await page(), view = await ownersTab.readView()
     onTestFinished(() => { view.release() })

@@ -1,11 +1,11 @@
-import { describe, expect, it } from 'vitest'
-import { ALL_JOINED, PAGE, type Place, type Power, type RowId } from '@chronolog/authority'
+import { describe, expect, it, vi } from 'vitest'
+import { ALL_JOINED, GUEST, isMeant, PAGE, type Narrowing, type Place, type Power, type RowId } from '@chronolog/authority'
 import { signInviteRedeem } from './authority-credentials.js'
 import type { AuthorityAssertion } from './authority-statements.js'
 import { admitAs, agent, agentOf, expectReplay, given, HOUR, inviteOf, loan, LOG, member, NO_ROW, only, openTo, page, pid, powerId, quorumRule, rekey } from './authority-page.fixture.js'
 import { AuthorityRegisters, groupMemberKey } from './authority-registers.js'
 import { madeSince } from './judge-powers.js'
-import { can } from './authority-rights.js'
+import { can, lacksOf, onlyOf } from './authority-rights.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { approvedFirst, ruleStatement } from './log-session-rules.js'
 
@@ -246,6 +246,82 @@ describe('whoever gives', () => {
     p.ok(by('ann'), [gives('acct:cem', ['moderate'], 'notes')])
     expect([has('ben', 'moderate'), has('cem', 'moderate')]).toEqual([true, true])
     expectReplay(p)
+  })
+})
+
+describe('a narrowed power', () => {
+  const EDIT = 'wiki.edit', docs: Narrowing = { of: 'path', any: ['docs'] }, blog: Narrowing = { of: 'path', any: ['blog'] }, host: Narrowing = { of: 'host', any: ['a.example'] }
+  /** Ann lets in, writes, and edits only what `only` says. */
+  function wiki() {
+    const made = people({ ann: [['admit', 'write'], 'notes'], ben: NOBODY, cem: NOBODY }), { p } = made
+    p.ok(p.owner, [gives('acct:ann', [EDIT], 'notes', { only: [docs] })])
+    const may = (name: string, reads: readonly string[], word = EDIT) => can(p.state(), `acct:${name}`, word, 'topic:notes', p.now(), reads)
+    const lines = (name: string, reads: readonly string[] = ['path'], word = EDIT) => onlyOf(p.state(), `acct:${name}`, word, 'topic:notes', p.now(), reads)
+    return { ...made, may, lines }
+  }
+
+  it('counts where its kind is read, and nowhere else', () => {
+    const { p, has, may, lines } = wiki()
+    expect([has('ann', EDIT), may('ann', []), may('ann', ['host']), may('ann', ['path']), may('ann', ['host', 'path'])]).toEqual([false, false, false, true, true])
+    expect([lines('ann', []), lines('ann', ['host']), lines('ann'), lines('ben')]).toEqual([[], [], [[docs]], []])
+    expect([isMeant(lines('ann'), { path: 'docs' }), isMeant(lines('ann'), { path: 'blog' })]).toEqual([true, false])
+    // What somebody has in full is one line without any
+    expect(lines('ann', [], 'write')).toEqual([[]])
+    expectReplay(p)
+  })
+
+  it('leaves its narrowings in all that is given by it', () => {
+    const { p, by, lines } = wiki()
+    const invite = (more: Partial<Power>): AuthorityAssertion => ({ relation: 'invite', publicKeyHex: createLogIdentity().publicKeyHex, people: 1, until: p.now() + HOUR, gives: [{ who: GUEST, may: [EDIT], at: 'notes', ...more }] })
+    for (const more of [{}, { only: [blog] }, { only: [host] }, { only: [{ of: 'path', any: ['blog', 'docs'] }] }]) {
+      expect(p.submit(by('ann'), [gives('acct:ben', [EDIT], 'notes', more)])).toMatchObject(refused('AUTHORITY_ONLY_DROPPED'))
+      expect(p.submit(by('ann'), [invite(more)])).toMatchObject(refused('AUTHORITY_ONLY_DROPPED'))
+    }
+    p.ok(by('ann'), [invite({ only: [docs] })])
+    p.ok(by('ann'), [gives('acct:ben', [EDIT], 'notes', { only: [host, docs] })])
+    expect(lines('ben', ['host', 'path'])).toEqual([[host, docs]])
+    expect(lines('ben')).toEqual([])
+    expectReplay(p)
+  })
+
+  it('goes on into a loan, which adds its own', () => {
+    const { p, by, may, lines } = wiki()
+    p.ok(by('ann'), [loan('acct:ben', [EDIT], 'topic:notes'), loan('acct:cem', [EDIT], 'topic:notes', { only: [host] })])
+    expect([may('ben', []), lines('ben')]).toEqual([false, [[docs]]])
+    expect([lines('cem'), lines('cem', ['host', 'path'])]).toEqual([[], [[host, docs]]])
+  })
+
+  it('stands beside others: each line is a way to have it', () => {
+    const { p, lines } = wiki()
+    p.ok(p.owner, [gives('acct:ann', [EDIT], 'notes', { only: [host, blog] })])
+    const both = lines('ann', ['host', 'path'])
+    expect(both).toHaveLength(2)
+    expect([{ path: 'docs' }, { path: 'blog' }, { path: 'blog', host: 'a.example' }, { path: 'docs', host: 'b.example' }].map(what => isMeant(both, what))).toEqual([true, false, true, true])
+    expect(lines('ann')).toEqual([[docs]])
+  })
+
+  it('is asked for with what hangs on it, and of nobody else', () => {
+    const { p, by } = wiki()
+    p.ok(by('ann'), [loan('acct:ben', [EDIT], 'topic:notes/sub')])
+    p.ok(p.owner, [gives('acct:cem', [EDIT], 'other', { only: [blog] })])
+    const state = p.state(), via = vi.spyOn(state.rights, 'via')
+    // The loan stands below the power that it comes from
+    expect(lacksOf(state, 'acct:ben', p.now(), cap => cap !== EDIT)).toEqual({ cap: EDIT, target: 'topic:notes/sub' })
+    expect(lacksOf(state, 'acct:ben', p.now(), () => true)).toBeNull()
+    expect(new Set(via.mock.calls.map(([, , place]) => place))).toEqual(new Set(['notes/sub']))
+  })
+
+  it('lets nobody say anything, and is not the same as having it in full', () => {
+    const { p, by } = people({ ann: [['*'], '/', { only: [docs] }], ben: NOBODY })
+    for (const says of [gives('acct:ben', ['write']), gives('acct:ben', ['write'], '/', { only: [docs] }), loan('acct:ben', ['write'], PAGE),
+      { relation: 'words', at: '/', name: 'helper', may: ['read'] }, { relation: 'remove_person', at: '/', who: { account: 'ben' } }] satisfies AuthorityAssertion[]) {
+      expect(p.submit(by('ann'), [says])).toMatchObject({ ok: false })
+    }
+    // Whoever is asked to have all that somebody has is asked for this too
+    expect(lacksOf(p.state(), 'acct:ann', p.now(), () => false)).not.toBeNull()
+    const asked: (readonly Narrowing[])[] = []
+    lacksOf(p.state(), 'acct:ann', p.now(), (_cap, _target, only) => { asked.push(only); return true })
+    expect(asked).toContainEqual([docs])
   })
 })
 

@@ -23,7 +23,7 @@ const rights = (powers: readonly RowPower[], rules: Readonly<Record<string, read
   return new Rights(kept)
 }
 const power = (place: string, caps: readonly string[], until = NEVER, more: Partial<RowPower> = {}): RowPower =>
-  ({ who: key, all: false, role: false, words: maskOf(caps), apps: [], except: { words: 0, apps: [] }, until, place: placeKey(place), lends: 8, ends: false, tied: false, laws: [], ...more })
+  ({ who: key, all: false, role: false, words: maskOf(caps), apps: [], except: { words: 0, apps: [] }, until, place: placeKey(place), lends: 8, ends: false, tied: false, laws: [], only: [], ...more })
 /** An `agree` that says no more than whom it counts, and how many of them it takes. */
 const plain: RowMore = { least: 0, leastParts: 0, keys: 0, says: 0 }
 const two = [2, 2, 0, [[0, 18]], [], plain] as const
@@ -55,12 +55,12 @@ describe('the other rows', () => {
     expect(packRow({ ...one, in: [...one.in].reverse(), sets: [...one.sets].reverse(), may: [...one.may].reverse() })).toBe(packRow(one))
   })
   it('of powers have one form', () => {
-    const given = power('/', ['read'], 9, { who: setParty(18), all: true, role: true, apps: [41, 40], except: { words: 1 << WRITE, apps: [50] }, lends: 0, laws: [id(8), id(7)] })
-    expect(bytes(packPower(given))).toEqual([1, 18, 0, 0, 0, 33, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 40, 0, 0, 0, 41, 0, 0, 0, 2, 0, 0, 0, 1, 0, 50, 0, 0, 0, 1, 0, 47, ...ids(7, 8)])
+    const given = power('/', ['read'], 9, { who: setParty(18), all: true, role: true, apps: [41, 40], except: { words: 1 << WRITE, apps: [50] }, lends: 0, laws: [id(8), id(7)], only: [{ of: 'path', any: ['a'] }] })
+    expect(bytes(packPower(given))).toEqual([1, 18, 0, 0, 0, 33, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 40, 0, 0, 0, 41, 0, 0, 0, 2, 0, 0, 0, 1, 0, 50, 0, 0, 0, 1, 0, 47, ...ids(7, 8), 1, 0, 4, 0, ...bytes('path'), 3, 0, 1, 0, 97])
     const lent = power('a', ['write'], 9, { lender: keyParty(id(2)), from: id(4), tied: true, lends: 3 }), head = [3, ...Array<number>(32).fill(1)], words = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 97]
-    expect(bytes(packPower(lent))).toEqual([...head, 12, 3, 9, 0, 0, 0, 0, 0, 0, 0, ...words, 3, ...Array<number>(32).fill(2), ...Array<number>(32).fill(4), 0, 0])
+    expect(bytes(packPower(lent))).toEqual([...head, 12, 3, 9, 0, 0, 0, 0, 0, 0, 0, ...words, 3, ...Array<number>(32).fill(2), ...Array<number>(32).fill(4), 0, 0, 0, 0])
     const { from: _, ...mine } = lent
-    expect(bytes(packPower(mine))).toEqual([...head, 10, 3, 9, 0, 0, 0, 0, 0, 0, 0, ...words, 3, ...Array<number>(32).fill(2), 0, 0])
+    expect(bytes(packPower(mine))).toEqual([...head, 10, 3, 9, 0, 0, 0, 0, 0, 0, 0, ...words, 3, ...Array<number>(32).fill(2), 0, 0, 0, 0])
     expect(() => packPower({ ...power('a', ['write']), from: id(4) })).toThrow(RangeError)
   })
   it('of topics have one form', () => {
@@ -117,7 +117,7 @@ describe('a loan', () => {
   const other = keyParty(id(2)), lent = power('games', ['write'], 80, { who: other, lender: key, laws: [id(9)] })
   it('is a line with the power that it comes from, and goes with it', () => {
     const r = rights([power('/', ['write'], 90), lent])
-    expect(r.via(other, WRITE, 'games/a', 5)).toEqual([{ id: nth(1), links: [nth(0), nth(1)], until: 80, first: '/', loans: 1, tied: false, head: key, laws: [id(9)] }])
+    expect(r.via(other, WRITE, 'games/a', 5)).toEqual([{ id: nth(1), links: [nth(0), nth(1)], until: 80, first: '/', loans: 1, tied: false, head: key, laws: [id(9)], only: [] }])
     expect([r.until(other, WRITE, 'games'), r.until(other, WRITE, 'other'), r.given(other, WRITE)]).toEqual([80, NOT_HELD, [{ place: 'games', until: 80, first: '/' }]])
     // Lent for everywhere by somebody who has it in one place: there, and not where the loan stands
     expect(rights([power('games', ['write'], 90), { ...lent, place: placeKey('/') }]).given(other, WRITE)).toEqual([{ place: 'games', until: 80, first: 'games' }])
@@ -130,6 +130,23 @@ describe('a loan', () => {
   it('counts only where somebody goes by it, if they name powers', () => {
     const r = rights([power('/', ['write'], 90), lent, power('/', ['read'], NEVER, { who: other })])
     expect([r.until(other, WRITE, 'games', [nth(1)]), r.until(other, WRITE, 'games', [nth(2)]), r.until(other, runtimeWord('read')!, '/', [nth(1)])]).toEqual([80, NOT_HELD, NOT_HELD])
+  })
+})
+
+describe('a narrowed power', () => {
+  const other = keyParty(id(2)), path = { of: 'path', any: ['docs', 'gämes'] }, run = { of: 'command', any: ['run'] }, lent = power('/', ['write'], 80, { who: other, lender: key, only: [run] })
+  const r = rights([power('/', ['write'], 90, { only: [path] }), lent])
+  it('counts where its kinds are read, and nowhere else', () => {
+    expect([[], ['command'], ['path'], ['command', 'path']].map(reads => [r.until(key, WRITE, 'a', [], reads), r.until(other, WRITE, 'a', [], reads)])).toEqual([[NOT_HELD, NOT_HELD], [NOT_HELD, NOT_HELD], [90, NOT_HELD], [90, 80]])
+    expect([r.may(key, WRITE, 'a', 5, []).until, r.holders(WRITE, 'a', 5).size, r.given(key, WRITE), r.named(key, 5)]).toEqual([NOT_HELD, 0, [], false])
+    // Also what hangs on it further down is found
+    const low = rights([power('/', ['write'], 90, { only: [path] }), { ...lent, place: placeKey('gämes') }])
+    expect([low.given(other, WRITE), low.given(other, WRITE, [], ['command', 'path']).map(({ place, until }) => [place, until])]).toEqual([[], [[placeKey('gämes'), 80]]])
+    expect([r.words(key, 'a').has(WRITE), r.words(key, 'a', [], ['path']).get(WRITE)]).toEqual([false, 90])
+  })
+  it('is told with the whole line', () => {
+    expect([r.via(other, WRITE, 'a', 5), r.via(other, WRITE, 'a', 5, [], ['path', 'command']).map(({ only }) => only)]).toEqual([[], [[run, path]]])
+    expect(rights([power('/', ['write'], 90, { only: [path] }), power('/', ['write'], 90, { only: [run] })]).via(key, WRITE, 'a', 5, [], ['path', 'command']).map(({ only }) => only)).toEqual([[path], [run]])
   })
 })
 

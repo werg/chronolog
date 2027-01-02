@@ -12,7 +12,7 @@ const LOG = 'ab'.repeat(32), SQLITE = DEFAULT_RUNTIME_MANIFEST.builtins['chronol
 const NO_DERIVATIONS: DeriveHost = { answer: () => undefined, resolve: () => Promise.reject(new Error('NO_DERIVATIONS')) }
 
 export interface ProgramDescription {
-  readonly commands: readonly { readonly name: string; readonly description: string; readonly input: JsonValue; readonly needs?: string }[]
+  readonly commands: readonly { readonly name: string; readonly description: string; readonly input: JsonValue; readonly needs?: string; readonly reads?: readonly string[] }[]
 }
 export interface ProgramAnswer { readonly ok: boolean; readonly code?: string; readonly state?: JsonValue; readonly lacks?: Lacks }
 interface Call {

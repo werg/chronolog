@@ -35,7 +35,7 @@ const SAID: { readonly [R in Relation]: readonly Fields<Extract<AuthorityAsserti
   power: [
     { who: 'acct:ann', may: ['*'], at: '/' }, { who: `pid:${ann}`, may: ['read', 'role:writer'], at: 'notes', until: T0, lends: 0, laws: [hash('law')], instead: hash('power') },
     ...['@anyone', '@signed-in', '@joined', '@unnamed', '@owner', 'org:github:choir', 'link:a7', 'grp:choir@notes', 'from:home/admins'].map(who => ({ who, may: ['read'], at: 'notes' })),
-    { who: 'acct:agent:7', may: ['*', 'os.sudo'], at: 'notes', except: ['govern'], from: 'me' as const, tied: true as const, endsWithPerson: true as const }, { who: 'grp:choir', may: ['do:post'], at: 'branch beta', from: hash('power') },
+    { who: 'acct:agent:7', may: ['*', 'os.sudo'], at: 'notes', except: ['govern'], from: 'me' as const, tied: true as const, endsWithPerson: true as const }, { who: 'grp:choir', may: ['do:post'], at: 'branch beta', from: hash('power'), only: [{ of: 'host', any: ['a.example', 'b.example'] }, { of: 'path', any: ['docs'] }] },
   ],
   words: [{ at: '/', name: 'helper', may: ['read', 'write'] }, { at: 'notes', name: 'helper', may: null }],
   admit: [

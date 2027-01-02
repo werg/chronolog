@@ -18,8 +18,9 @@ import { wordsKnown } from './authority-rights.js'
 import { withApproval } from './log-session-changes.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import type { DomainLogGenesis, LogPrincipalIdentity, LogSession } from './log-session.js'
+import { SessionError } from './operation-error.js'
 import {
-  accountSubject, isAtOrBelow, MAX_LOANS, NEVER, PAGE, fromOf, placeOfNamed, rowIdOf, type EndRow, type Made, type May, type Place, type Power, type PowerRow, type RowId, type Who,
+  accountSubject, isAtOrBelow, isKind, MAX_LOANS, NEVER, PAGE, fromOf, placeOfNamed, rowIdOf, type EndRow, type Made, type May, type OnlyLines, type Place, type Power, type PowerRow, type RowId, type Who,
 } from '@chronolog/authority'
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
 import { PROGRAM_WORD } from '@chronolog/protocol'
@@ -106,6 +107,21 @@ export class LogRights {
   can(word: string, asking?: AskingRight): boolean {
     const asked = askedRight(asking, this.#parts.identity.id), whoMay = this.#session.authority?.whoMay(Number.MAX_SAFE_INTEGER)
     return whoMay === undefined ? mayWithout(false, word) : mayBy(whoMay, word, asked)
+  }
+
+  /**
+   * What somebody's `word` at a place is narrowed to, for whoever reads the kinds in `reads` and holds what is done to them: of each line by which they have it all its narrowings
+   * (`Power.only`), for `isMeant`. An empty line is the word in full, and no line is no right. A power with a kind that isn't read counts for nothing, here as in `can`, which reads none.
+   *
+   *     isMeant(app.only('db.read', { at: 'crm', who, reads: ['table'] }), { table: 'orders' })
+   */
+  only(word: string, { reads = [], ...asking }: AskingRight & { readonly reads?: readonly string[] } = {}): OnlyLines {
+    const { at, who } = askedRight(asking, this.#parts.identity.id), whoMay = this.#session.authority?.whoMay(Number.MAX_SAFE_INTEGER)
+    if (!Array.isArray(reads) || !reads.every(isKind)) throw new SessionError('capability:asking', 'capability:asking: `reads` names kinds of narrowings')
+    // A word that the log doesn't know is a mistake here too
+    if (whoMay === undefined) mayWithout(false, word)
+    else mayBy(whoMay, word, { at, who })
+    return whoMay?.only(who, word, at, reads) ?? []
   }
 
   /** All words of somebody at a place, sorted (`can`). */
@@ -240,7 +256,7 @@ export class LogRights {
     // A loan with a limit changes nothing beside one without it
     const mine = (p: PowerRow): boolean => p.lender === deviceSubjectOf(me) || (account !== undefined && p.lender === accountSubject(account))
     const more = power.from === undefined ? undefined : regs.powersOf(power.who).find(p => p.id !== instead && p.from === power.from && mine(p) && isAtOrBelow(power.at, p.at) &&
-      (p.until ?? NEVER) >= (power.until ?? NEVER) && p.except === undefined && p.laws === undefined && p.tied === undefined && (p.lends ?? MAX_LOANS) >= (power.lends ?? MAX_LOANS) && (p.may.includes('*') || power.may.every(word => p.may.includes(word))))
+      (p.until ?? NEVER) >= (power.until ?? NEVER) && p.except === undefined && p.laws === undefined && p.only === undefined && p.tied === undefined && (p.lends ?? MAX_LOANS) >= (power.lends ?? MAX_LOANS) && (p.may.includes('*') || power.may.every(word => p.may.includes(word))))
     return [
       ...unknown.map(word => `no program here declares \`${word}\` yet: it means nothing until one does`),
       ...(more === undefined ? [] : [`they have all of this already by ${more.id}, so this changes nothing: name that one in \`instead\``]),
@@ -359,4 +375,4 @@ function groupAt(group: string, at?: Place): { readonly group: string; readonly 
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */
-export type LogRightsCalls = Pick<LogRights, 'can' | 'rights' | 'needOf' | 'isMember' | 'members' | 'keyrings' | 'removedKeyrings' | 'setDisplayName' | 'powers' | 'give' | 'lend' | 'delegate' | 'end' | 'words' | 'defineWords' | 'groupMembers' | 'addGroupMember' | 'removeGroupMember' | 'audiences' | 'declareAudience' | 'banned' | 'ban' | 'admit' | 'newSeat' | 'invites'>
+export type LogRightsCalls = Pick<LogRights, 'can' | 'only' | 'rights' | 'needOf' | 'isMember' | 'members' | 'keyrings' | 'removedKeyrings' | 'setDisplayName' | 'powers' | 'give' | 'lend' | 'delegate' | 'end' | 'words' | 'defineWords' | 'groupMembers' | 'addGroupMember' | 'removeGroupMember' | 'audiences' | 'declareAudience' | 'banned' | 'ban' | 'admit' | 'newSeat' | 'invites'>

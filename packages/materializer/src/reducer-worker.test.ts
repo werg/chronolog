@@ -41,10 +41,11 @@ const RIGHTS: WhoMay = {
   holders: (word, at) => (at === 'page' ? PAGE : HERE).holders(word, at),
   inCircle: (who, circle) => circle === CIRCLE && Number(who.slice(1)) % 5 === 0,
   via: (who, word, at) => (at === 'page' ? PAGE : HERE).via(who, word, at),
+  only: (who, word, at, reads) => (at === 'page' ? PAGE : HERE).only(who, word, at, reads),
 }
 
 /** Calls `ask(who, ctx)` for each of `names`, on a worker and on a bare sandbox, which have to agree. */
-async function both(context: TestContext, ask: string) {
+async function both(context: TestContext, ask: string, more: { readonly whoMay?: WhoMay; readonly reads?: readonly string[] } = {}) {
   const reads: HostRead[] = []
   const host = createWorkerReducerHost({ spawn: () => clonedWorker(reads), maxWorkers: 1, startupTimeoutMs: 20_000 }), there = host.sandbox({}), here = new QuickJsSandbox()
   context.onTestFinished(async () => { there.dispose(); here.dispose(); await host.close() })
@@ -57,7 +58,7 @@ async function both(context: TestContext, ask: string) {
       imports: { 'app/asks': ref }, builtins: {}, moduleSpecifier: 'app/asks', exportName: 'default',
       method: 'reduce', logId: 'aa'.repeat(32), topic: 't', state: null, payload: names, topics: {}, whoMay: RIGHTS,
       tx: { author: AUTHOR, opId: 'bb'.repeat(32), operationId: 'op', authorTimestampMs: 1 },
-      cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 50_000_000, reportUsage: true,
+      cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 50_000_000, reportUsage: true, ...more,
     })
     const before = host.poolStats()
     reads.length = 0
@@ -85,6 +86,16 @@ it('a worker answers about rights as the process does, and asks for everybody at
   // What the author holds where the program runs came with the call
   expect((await call([AUTHOR])).reads).toEqual([{ kind: 'can', payload: { who: AUTHOR, word: 'bind', at: 'page' } }])
 }, 60_000)
+
+it.for([[['path'], [[false, false, [[{ of: 'path', any: ['docs'] }]]], [false, false, []]]], [[], [[false, false, []], [false, false, []]]]] as const)('what is narrowed is told by `ctx.only` to a call that reads %j and counts for nothing else, on a worker too', { timeout: 60_000 }, async ([reads, answers], context) => {
+  const docs = [[{ of: 'path', any: ['docs'] }]], read = (who: string, word: string, kinds: readonly string[] = []) => who === AUTHOR && word === 'bind' && kinds.includes('path')
+  const whoMay: WhoMay = {
+    ...mayAll({}), can: (who, word, _at, kinds) => read(who, word, kinds), via: (who, word, _at, kinds) => (read(who, word, kinds) ? { power: 'f'.repeat(64), head: null } : null),
+    only: (who, word, _at, kinds) => (read(who, word, kinds) ? docs : []),
+  }
+  const call = await both(context, `(who, ctx) => [ctx.can('bind', { who }), ctx.via('bind', { who }) !== null, ctx.only('bind', { who })]`, { whoMay, reads })
+  expect((await call([AUTHOR, 'p1'])).state).toEqual(answers)
+})
 
 it('a word that the log does not know is an error for everybody, however many a call asks about', async context => {
   const call = await both(context, `(who, ctx) => ctx.can('crm.nowhere', { who })`)

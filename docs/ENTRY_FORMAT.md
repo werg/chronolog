@@ -656,7 +656,7 @@ enters it in the authority first.
 
 | relation | fields |
 |---|---|
-| `power` | `who`, `may`, `at`, `until?`, `except?`, `lends?`, `laws?`, `endsWithPerson?`, `from?` (a power's id or `"me"`), `tied?`, `instead?` ([powers](AUTHORITY_MODEL.md#25-powers)) |
+| `power` | `who`, `may`, `at`, `until?`, `except?`, `lends?`, `laws?`, `only?` [{ `of`, `any` }], `endsWithPerson?`, `from?` (a power's id or `"me"`), `tied?`, `instead?` ([powers](AUTHORITY_MODEL.md#25-powers)) |
 | `words` | `at`, `name`, `may?` (*none*: the role goes) |
 | `rule` | `at` (a place: `/`, a topic, `games/*`, `keys <group>`, `branch <name>`), `may` (words and acts), `to?`, `ways`, `fixed?` (`true`), `instead?` (the id of a rule). A way is `"above"`, `"here"`, `"named"` or { `agree`: { `of`, `need`, … } } ([rules](AUTHORITY_MODEL.md#27-rules)). No `ways`: nobody may |
 | `end` | `id` (of a power, a rule or an invitation), or `madeBy` and `since` |

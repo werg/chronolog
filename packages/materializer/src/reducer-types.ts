@@ -3,6 +3,8 @@
  * SQL components, interpretation programs, and admission modules.
  */
 
+import type { OnlyLines } from '@chronolog/authority'
+
 export type ReducerJsonPrimitive = string | number | boolean | null
 export type ReducerJsonValue = ReducerJsonPrimitive | ReducerJsonObject | ReducerJsonArray
 export type ReducerJsonObject = { readonly [key: string]: ReducerJsonValue }
@@ -172,6 +174,11 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
    * So a program that keeps something for a person asks for whom an agent acts.
    */
   via(word: Word, asking?: Asking): { readonly power: string; readonly head: string | null } | null
+  /**
+   * What a right is narrowed to (`only` of a power): of each line by which somebody has it all its narrowings, for `isMeant`. An empty line is the right in full, and no line is no
+   * right. Lines with a kind that this command or query doesn't declare (`reads`) count for nothing. `can`, `need` and `via` count none that is narrowed: only here the program sees by what.
+   */
+  only(word: Word, asking?: Asking): OnlyLines
   /** Check whether `program` is shown (and unconvicted) to keep `law` in the log's authority (`AuthorityRegisters.shown`). */
   lawShown(program: string, law: string): { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null
   /** Immediately reject the current operation with a deterministic machine code. */
@@ -284,6 +291,8 @@ export interface ReducerCommandDescription {
   readonly input?: ChronologInputSchema
   /** Of a command: the word that it needs at its topic besides `write`. The log asks before the program runs. */
   readonly needs?: Word
+  /** The kinds of narrowings that its run reads with `ctx.only`, and holds what it does to. Its `needs` is met by a right narrowed by these kinds, and by no other narrowed one. */
+  readonly reads?: readonly string[]
 }
 
 export interface ReducerDescription {
@@ -369,6 +378,8 @@ export interface ChronologDefinedCommand<
   readonly input?: ChronologInputSchema
   /** The word that the command needs at its topic besides `write`. The log asks before the program runs. */
   readonly needs?: Word
+  /** The kinds of narrowings that its run reads with `ctx.only`, and holds what it does to. Its `needs` is met by a right narrowed by these kinds, and by no other narrowed one. */
+  readonly reads?: readonly string[]
   readonly pre?:
     | ((state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext<TConfig>) => boolean | ReducerOutcome<TState> | void)
     | readonly ((state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext<TConfig>) => boolean | ReducerOutcome<TState> | void)[]

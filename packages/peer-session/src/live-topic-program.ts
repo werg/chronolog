@@ -112,7 +112,7 @@ export function reducerProgram(reduce: LiveReduce): LiveProgram {
  * told nothing that would be otherwise in the log: no author, no time, no other topic and no rights. `heavy` hears the fuel of a tick.
  */
 export function boundReduce(programOf: () => ModuleProgram, at: { readonly domain: string; readonly topic: string; readonly label: FactLabel; readonly command: string; readonly named?: boolean; readonly maxFuel: number }, spent?: (fuelPerTick: number) => void): LiveReduce {
-  const none: ReadonlyMap<string, string> = new Map(), nobody: WhoMay = { can: () => false, words: () => [], holders: () => [], inCircle: () => false, via: () => null }, heads = { known: false, topics: new Map(), authors: new Map() } as unknown as DomainFoldHeads
+  const none: ReadonlyMap<string, string> = new Map(), nobody: WhoMay = { can: () => false, words: () => [], holders: () => [], inCircle: () => false, via: () => null, only: () => [], narrowed: false }, heads = { known: false, topics: new Map(), authors: new Map() } as unknown as DomainFoldHeads
   const { domain, topic, label, command, named, maxFuel } = at
   return async (state, said) => {
     const input = named === true ? { command, arguments: said } : said

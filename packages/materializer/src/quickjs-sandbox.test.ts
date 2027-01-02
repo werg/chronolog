@@ -163,7 +163,7 @@ describe('QuickJsSandbox ctx', () => {
   /** Rights that differ by the place. */
   const mayAt = (places: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>): WhoMay => {
     const at = (place: string) => mayAll(places[place] ?? {})
-    return { can: (who, word, place) => at(place).can(who, word, place), words: (who, place) => at(place).words(who, place), holders: (word, place) => at(place).holders(word, place), inCircle: () => false, via: (who, word, place) => at(place).via(who, word, place) }
+    return { can: (who, word, place) => at(place).can(who, word, place), words: (who, place) => at(place).words(who, place), holders: (word, place) => at(place).holders(word, place), inCircle: () => false, via: (who, word, place) => at(place).via(who, word, place), only: (who, word, place, reads) => at(place).only(who, word, place, reads) }
   }
 
   it('asks for a right where the program runs, and in a nested query where that one is', async context => {

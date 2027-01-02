@@ -185,7 +185,7 @@ edit. `courier` does not write: an agent that couriers keys and also writes gets
 A **power** lets somebody do something:
 
 ```
-{ relation: 'power', who, may, at, until?, except?, lends?, laws?, endsWithPerson?, from?, tied?, instead? }
+{ relation: 'power', who, may, at, until?, except?, lends?, laws?, only?, endsWithPerson?, from?, tied?, instead? }
 { relation: 'end', id }   |   { relation: 'end', madeBy, since }
 ```
 
@@ -197,6 +197,7 @@ A **power** lets somebody do something:
 | `until` | through this time of the log; left out: without end |
 | `lends` | how many loans may follow, 0 to 8. 0 also keeps from giving and from making devices |
 | `laws` | laws that whatever is bound or begun by it must keep |
+| `only` | what is done by it has to be one of these things: 1 to 8 narrowings `{ of, any }`, by kind and then by values (below) |
 | `from`, `tied` | lent, and not given (§2.13) |
 | `endsWithPerson` | for an agent (§2.13) |
 | `instead` | the power in whose place it stands |
@@ -211,7 +212,19 @@ above it lives and its lender has what it lends. Two people who lend each other 
 **Who writes a power.** Nobody gives what they don't have: to give takes `admit` at the place and each word there, for at least as
 long as it is given. A program's words, and what acts are called, are for whoever governs there to give; `vouch` is for whoever has
 it or governs the page. A gift has to carry the `laws` under which its author has the
-word (`AUTHORITY_LAWS_DROPPED`), and what they have only as a loan can't be given (`AUTHORITY_LENT`). To lend: §2.13.
+word (`AUTHORITY_LAWS_DROPPED`), and its narrowings (`AUTHORITY_ONLY_DROPPED`), and what they have only as a loan can't be given (`AUTHORITY_LENT`). To lend: §2.13.
+
+**Narrowed powers.** `only: [{ of: 'path', any: ['docs'] }]` says what is meant: `of` is a kind (small letters, digits, `-`), and `any` has 1 to 64
+values of up to 256 characters, and all of it is 4096 bytes at most. The log compares narrowings and doesn't know what they mean.
+
+- All narrowings of a line hold together, those of its loans too. Each line is another way to have the word: somebody may do what any one of theirs lets them.
+- A line counts only for whoever reads every kind that it has: a program for a command or a query that declares `reads`
+  ([how](RIGHTS_IN_PROGRAMS.md#a-right-for-some-things-only)), or an application that asks `app.only(word, { at, who, reads })`. `app.can` and `app.rights` read none.
+- **The log reads none.** By a narrowed power nobody writes, gives, lends, lets in, votes, opens a key group or says anything else, and no rule is met by it. So `write` is given in full
+  beside a narrowed word of a program.
+- What is given by a narrowed line, by an invitation or an answer too, has each narrowing of it exactly as it is. The log can't tell that fewer values are less, so more narrowings are added beside: the same kind may
+  stand there twice. A loan has those of its line by itself, and adds its own.
+- It makes no cohort that another log is shown (§2.10), and whoever must hold all that somebody has (to ban, say) is asked for it with its narrowings.
 
 **Ending.** `end { id }` ends a power, a rule or an invitation, and with a power all that was lent from it. It is for whom the power
 names (itself, alone: a group or `@joined` names nobody), whoever has one above it on its line, whoever governs its place, and
@@ -677,7 +690,7 @@ there is one rule for what somebody may do, not two.
 - **`audience/<name>`** is one row for each question: who was given all of these words there?
 
 Between the two stand **cohorts**, numbered groups of people who come to their rights in the same way: a group, a sign-in, what a list gives, or everybody who was given the
-same (the same words at the same place, with the same `except` and `laws`). Agents have cohorts of their own, and loans make none: what was lent shows nothing to another log.
+same (the same words at the same place, with the same `except` and `laws`). Agents have cohorts of their own, and loans and narrowed powers make none: what was lent shows nothing to another log.
 Cohorts 0 to 3 are everybody signed in, the agents, `@unnamed` and `@joined`. A seat says which cohorts its person is in, a row which cohorts are enough. So a power for a group of
 100,000 writes the rows it touches and no seat.
 
@@ -880,7 +893,7 @@ await app.delegate('acct:agent:helper', { at: 'crm' })                          
 ```
 
 - **It lives** while what it is lent from lives and its lender has it. A line is a given power and at most 8 loans. It has the least
-  of its links in words, place, end and `lends`, all of their laws, and is tied if any link is. Whether a loan lives goes by powers
+  of its links in words, place, end and `lends`, all of their laws and narrowings, and is tied if any link is. Whether a loan lives goes by powers
   alone, never by a rule; the rules are asked at each use, about the place where the line's first power was given.
 - **Lending** takes each word, the right to pass it on (`lends`), and `admit`, except to an agent that one answers for. The lender is
   the author's person, or the key itself where it isn't one of a person's confirmed devices. It goes to somebody or to a group.

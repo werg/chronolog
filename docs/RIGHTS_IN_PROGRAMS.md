@@ -10,6 +10,7 @@ in [One authority model](AUTHORITY_MODEL.md).
 | to know it about somebody else | `ctx.can('write', { who: id })`, `chronolog_can('write', id)` |
 | a command only for who holds a word | `commands: { retire: { needs: 'bind', run } }` |
 | the same in the middle of a command | `ctx.need('bind')` |
+| to let somebody do it for some things only | `reads: ['path']`, and `isMeant(ctx.only('wiki.edit'), { path })` |
 | to know who is in a circle | `ctx.inCircle(id)`, `chronolog_in_circle(id)` |
 | a button that works when it is pressed | `app.can('write', { at: 'crm' })`, `await app.needOf('crm', 'retire')` |
 | to say why something was refused | `lacks` of the outcome |
@@ -58,6 +59,37 @@ await app.give({ who: ann.id, may: ['role:seller'], at: 'crm' })
   id of who was given the power that its line begins with, or null where that is a set or a group. A program that counts per power, such as a budget, counts by it. `chronolog_via_head(word, who, at)`
   gives the head in SQL, where the arguments after the word may be left out.
 - **`tx.answers`** is the principal id of who answers for the author's agent.
+
+## A right for some things only
+
+A power can be narrowed: `only: [{ of: 'path', any: ['docs'] }]`. The log doesn't know what a path is, so **only who reads a kind counts such a power**. A command that doesn't look refuses, as if they had nothing.
+
+```js
+import { defineReducer, isMeant } from 'chronolog/reducer'
+
+edit: {
+  needs: 'wiki.edit', reads: ['path'],
+  run(state, { path, text }, tx, ctx) {
+    if (!isMeant(ctx.only('wiki.edit'), { path })) ctx.reject('not_yours')
+    return { state: { ...state, [path]: text } }
+  },
+}
+```
+
+```ts
+await app.give({ who: ann.id, may: ['wiki.edit'], at: 'wiki', only: [{ of: 'path', any: ['docs', 'help'] }] })
+```
+
+- **`reads`** of a command or a query names the kinds, for its `needs` and for `ctx.only`. **`needs` says yes before the program has looked:** whoever declares a kind compares what it does with `ctx.only`.
+  A command that it sends elsewhere is judged with what both it and that topic's `applyFrom` read. A query of another topic counts nothing narrowed.
+- **`ctx.can`, `ctx.need` and `ctx.via` count nothing that is narrowed,** whatever the command reads, nor do `chronolog_can` and `chronolog_via_head`: they ask for the word in full.
+- **`ctx.only(word, { at, who })`** gives the narrowings of each line by which they have the word: `[[{ of: 'path', any: ['docs', 'help'] }]]`. An empty line, `[[]]`, is the word in full, and `[]` is no right.
+- **`isMeant(lines, what)`** is yes where one line takes all that is meant. Name a value for each kind that the command reads.
+- An entry goes by one command. Where its names differ (`command` of the entry, and `command` or `action` in the input), only the kinds that all of them read count.
+- Commands that other topics send run as `applyFrom`. Their `needs` are met by what is narrowed only if the command and `applyFrom` both read the kind: declare it for both if `applyFrom` looks.
+- The word is one of the program's own. `write` itself is the log's question, so give that in full beside it.
+
+An application that is no program asks the session: `app.only('db.read', { at, who, reads: ['table'] })`, with `isMeant` of `@chronolog/authority`. In SQL there is no such question.
 
 ## Places
 
@@ -246,5 +278,6 @@ What `release-channel` sends to `source` runs with the author's rights there, so
 | `capability:place`, `capability:asking` | `at` is no place; the second argument isn't `{ at, who }` |
 | `capability:circle` | `inCircle` was asked about something that is no circle's id |
 | `capability:nobody` | `need` in a query without `who` |
+| `COMMAND_READS_INVALID` | `reads` isn't a list of kinds (small letters, digits, `-`) |
 | `COMMAND_NEEDS_INVALID`, `COMMAND_NEED_UNKNOWN:<word>` | the program declares a need that is no word, or one that the log doesn't know |
 | `program:reserved_code` | a program rejected with a code that begins with `AUTHORITY_ASK`: use `ctx.need` |

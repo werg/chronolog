@@ -6,7 +6,7 @@
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ANYONE, isSomebody, NEVER, NOT_HELD, PAGE, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget } from '@chronolog/authority'
 import { targetOf } from './authority-acts.js'
-import { cohortsOf, rightUntil, authorityStateOf } from './authority-rights.js'
+import { cohortsOf, narrowedIn, rightUntil, authorityStateOf, viaOf } from './authority-rights.js'
 import { entersNamed } from './authority-asked.js'
 import { capOf } from './authority-rows.js'
 import { admissionOf, memberIndex, type AuthorityRegisters } from './authority-registers.js'
@@ -58,18 +58,20 @@ export function endsIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, doma
   for (const who of ending) add(who)
   people.add(ANYONE).add(SIGNED_IN)
 
-  const ends = new Set<number>(), seen = new Set<string>()
+  const ends = new Set<number>(), seen = new Set<string>(), kinds = narrowedIn(regs)
   for (const who of people) {
     // (a group acts by who is in it)
     if (subjectKind(who) === 'group') continue
     // Everybody who is in the same sets and was given the same has the same rights. Loans are of one each, and an agent's go by who answers for it
     const own = regs.powersOf(who), loner = own.some(p => p.lender !== undefined) || (who.startsWith('acct:') && regs.agents.has(who.slice(5)))
-    const alike = loner || !isSomebody(who) ? who : JSON.stringify([cohortsOf(state, who).filter(([set]) => set !== who), own.map(({ may, at, until, except }) => [may, at, until, except])])
+    const alike = loner || !isSomebody(who) ? who : JSON.stringify([cohortsOf(state, who).filter(([set]) => set !== who), own.map(({ may, at, until, except, only }) => [may, at, until, except, only])])
     if (seen.has(alike)) continue
     seen.add(alike)
     for (const [cap, target] of asked) {
       const until = rightUntil(state, who, cap, target)
       if (until !== NEVER && until !== NOT_HELD) ends.add(until)
+      // Of what they have narrowed each line: one that lasts longer may be for something else
+      if (kinds.length > 0) for (const line of viaOf(state, who, cap, target, 0, kinds)) if (line.until > until && line.until !== NEVER) ends.add(line.until)
     }
   }
   const sorted = [...ends].sort((a, b) => a - b)

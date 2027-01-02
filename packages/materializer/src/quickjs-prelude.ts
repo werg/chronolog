@@ -55,7 +55,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, need, inCircle, via, lawShown, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, before, deadline, domainTopic, domainQuery, config, logId, hasDomain, txShown) => {
+  (topic, query, can, need, inCircle, via, only, lawShown, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, before, deadline, domainTopic, domainQuery, config, logId, hasDomain, txShown) => {
     const _ofMatch = (of, f) => {
       if (!f) return true;
       if (f.source !== undefined) return of === f.source;
@@ -116,7 +116,7 @@ ${VIEW_PRELUDE}
       }
       return null;
     };
-    return _freeze({ logId, topic, query, can, inCircle, via, lawShown, before, deadline, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, shownRow, shownZk, config,
+    return _freeze({ logId, topic, query, can, inCircle, via, only, lawShown, before, deadline, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, shownRow, shownZk, config,
       ...(hasDomain ? { domain: (name) => _freeze({ topic: (t) => domainTopic(name, t), query: (t, q) => domainQuery(name, t, q) }) } : {}),
       // The host keeps what was missing, and makes the refusal of this code. By itself the code says nothing
       need(word, asking) { if (!need(word, asking)) __reject('AUTHORITY_ASK'); },

@@ -61,8 +61,9 @@ export interface DomainRules {
 const byName = <T>(entries: Iterable<readonly [string, T]>): (readonly [string, T])[] => [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
 const least = (a?: number, b?: number): number | undefined => (a === undefined ? b : b === undefined ? a : Math.min(a, b))
 
-/** The words of a power that give a say. */
-function sayOf(regs: AuthorityRegisters, { may, except = [] }: PowerRow): readonly string[] {
+/** The words of a power that give a say: none of a narrowed one. */
+function sayOf(regs: AuthorityRegisters, { may, except = [], only }: PowerRow): readonly string[] {
+  if (only !== undefined) return []
   const words = new Set(may.flatMap(word => { const role = roleOf(word); return role === null ? [word] : regs.words.get(role)?.may ?? [] }))
   return SAY.filter(word => words.has(word) || (words.has('*') && !PAGE_WORDS.has(word) && !except.includes(word)))
 }

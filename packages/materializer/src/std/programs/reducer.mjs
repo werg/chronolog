@@ -5,8 +5,8 @@ const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const list = value => Array.isArray(value) ? value : value ? [value] : [];
 /** What a command and a query may say of themselves. Anything else is refused: a condition under a name that nobody reads would be none. */
-const COMMAND_FIELDS = ['description', 'input', 'needs', 'pre', 'post', 'run'];
-const QUERY_FIELDS = ['description', 'input', 'run'];
+const COMMAND_FIELDS = ['description', 'input', 'needs', 'reads', 'pre', 'post', 'run'];
+const QUERY_FIELDS = ['description', 'input', 'reads', 'run'];
 
 function invocation(envelope, field, entries, ctx) {
   if (!object(envelope) || Object.keys(envelope).length !== 2 || !own(envelope, field) || !own(envelope, 'arguments'))
@@ -24,7 +24,8 @@ function invocation(envelope, field, entries, ctx) {
 /**
  * `needs` of a command is the word its author has to hold at the topic, besides `write`: `retire: { needs: 'bind', run }`. The log asks for it before the
  * program runs, and screens read it in `describe()`. `words` of the whole are those that the program makes itself, each `<ns>.<name>`, with a `label` for people and
- * how far it can be lent: `words: { 'crm.sales': { label: 'Sales', lend: 'never' } }`. The binding of its topic says the same.
+ * how far it can be lent: `words: { 'crm.sales': { label: 'Sales', lend: 'never' } }`. The binding of its topic says the same. `reads` of a command or a query are the
+ * kinds of narrowings that it looks at: `edit: { needs: 'wiki.edit', reads: ['path'], run }`, where `run` asks `isMeant(ctx.only('wiki.edit'), { path: args.path })`.
  */
 export function defineReducer(spec) {
   if (!object(spec) || Object.keys(spec).some(key => !['initialState', 'commands', 'queries', 'words', 'pre', 'post'].includes(key))) throw new Error('REDUCER_SPEC_INVALID');
@@ -76,11 +77,14 @@ export function defineReducer(spec) {
         name, description: entry.description || '',
         input: entry.input || { type: 'object', properties: {} },
         ...(entry.needs === undefined ? {} : { needs: entry.needs }),
+        ...(entry.reads === undefined ? {} : { reads: entry.reads }),
       }));
       return { commands: describe(commands), queries: describe(queries), ...(spec.words === undefined ? {} : { words: spec.words }) };
     },
   };
 }
+/** Whether one of these lines (`ctx.only`) lets somebody mean this, which names a value of each kind that is meant. The same as `isMeant` of `@chronolog/authority`. */
+export const isMeant = (lines, what) => lines.some(line => line.every(({ of, any }) => own(what, of) && any.includes(what[of])));
 /** Lift one explicitly raw component into the canonical named application ABI. */
 export function componentProgram(component) {
   if (!object(component) || typeof component.describe !== 'function') throw new Error('COMPONENT_DESCRIPTION_REQUIRED');

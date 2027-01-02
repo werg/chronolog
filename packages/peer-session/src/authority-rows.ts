@@ -100,7 +100,7 @@ export function powerRow(regs: Pick<AuthorityRegisters, 'words' | 'powerNamed'>,
   const may = p.may.flatMap(one => { const role = roleOf(one); return role === null ? [one] : regs.words.get(role)?.may ?? [] }).filter(word => p.at === '/' || !PAGE_WORDS.has(word))
   return {
     who, all: may.includes('*'), role: p.may.some(one => roleOf(one) !== null), ...wordsIn(may), except: wordsIn(p.except ?? []), place: placeKey(p.at), until: p.until ?? NEVER,
-    lends: p.lends ?? MAX_LOANS, ends: p.endsWithPerson === true, tied: p.tied === true, laws: p.laws ?? [],
+    lends: p.lends ?? MAX_LOANS, ends: p.endsWithPerson === true, tied: p.tied === true, laws: p.laws ?? [], only: p.only ?? [],
     ...(p.lender === undefined ? {} : { lender: partyOf(p.lender) }), ...(p.from === undefined || p.from === 'me' ? {} : { from: regs.powerNamed(p.from)?.id ?? p.from }),
   }
 }

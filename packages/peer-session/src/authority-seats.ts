@@ -6,6 +6,7 @@
  *
  * A cohort is a set that somebody is in, or everybody who was given the same: the same words at the same place under the same laws (`Gives`). A thousand people with
  * `role:writer` at one place are in one. What is lent makes none, so no other log is told that a right is a loan, or takes it for one that lasts.
+ * What is narrowed (`Power.only`) makes none either: no other log reads the narrowings.
  *
  * Where a cohort leads says `cohortUntil` of `authority-rights.ts`, by the rows that rights are judged by: there is no second rule for who may do what.
  */
@@ -221,7 +222,7 @@ function ownCohorts(numbers: Map<string, CohortRegister>, after: Settled, who: s
   const { state } = after, account = who.startsWith('acct:') ? who.slice(5) : undefined, agent = account !== undefined && isAgentAccount(state.regs, account)
   // An agent is in no set here: what it has is what it was given itself
   const own: (readonly [name: string, until: number, gives?: Gives])[] = agent ? [[AGENTS, NEVER]] : cohortsOf(state, who).filter(([set]) => set !== ANYONE && !isSomebody(set))
-  const given = givenTo(state.regs, who).map(p => {
+  const given = givenTo(state.regs, who).filter(p => p.only === undefined).map(p => {
     const gives = givesOf(p), until = p.until ?? NEVER
     return [givenCohort(gives, agent), agent ? Math.min(until, answeredUntil(after, account, p.at)) : until, gives] as const
   })

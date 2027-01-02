@@ -12,7 +12,7 @@
  */
 import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, HostFaultError, optionKeys, perfCount } from '@chronolog/canonical'
-import { TopicPage, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, type ByPower, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type TopicSource, type WhoMay } from '@chronolog/kernel'
+import { TopicPage, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, type ByPower, type NarrowedLines, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type TopicSource, type WhoMay } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
@@ -253,6 +253,7 @@ export type FromWorker =
  *   lists the topics (`chronolog_topics` in SQL).
  * - `can`: whether `who` holds `word` at `at` by the call's `whoMay`, or null for a word that the log doesn't know. `holders`:
  *   everybody who does, for a call that asks about many. `inCircle`: whether `who` is in `circle`. `via`: by which power `who` has `word` at `at`, or null.
+ * - `only`: the narrowings of each line by which they have it, of the kinds in `reads`.
  * - `topicQuery`: a WASI derivation job's `chronolog_proc.log_query`, answered by the job's
  *   `queryTopic(topic, query)` (the asking reducer's view, through the topic's program).
  * - `programBuild`: a WASI derivation job's builds (`WasiProgramBuilds`): with `key` (and
@@ -276,6 +277,7 @@ export interface HostReadPayloads {
   readonly holders: { readonly word: string; readonly at: string }
   readonly inCircle: { readonly who: string; readonly circle: string }
   readonly via: { readonly who: string; readonly word: string; readonly at: string }
+  readonly only: { readonly who: string; readonly word: string; readonly at: string; readonly reads: readonly string[] }
   readonly lawShown: { readonly program: string; readonly law: string }
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string; readonly own?: true } | { readonly key: string; readonly programRef: string; readonly format?: string }
@@ -387,6 +389,10 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
   via: {
     offered: (context: HostReadContext): boolean => context.input?.whoMay !== undefined,
     async serve(context: HostReadContext, { who, word, at }: HostReadPayloads['via']): Promise<ByPower | null> { return rightsOf(context).via(who, word, at) },
+  },
+  only: {
+    offered: (context: HostReadContext): boolean => context.input?.whoMay !== undefined,
+    async serve(context: HostReadContext, { who, word, at, reads }: HostReadPayloads['only']): Promise<NarrowedLines> { return rightsOf(context).only(who, word, at, reads) },
   },
   lawShown: {
     offered: (context: HostReadContext): boolean => context.input?.lawShown !== undefined,

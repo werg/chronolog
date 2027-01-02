@@ -17,5 +17,6 @@ export function mayAll(table: Readonly<Record<string, readonly string[]>>, circl
     holders: word => Object.keys(table).filter(who => can(who, word) === true).sort(),
     inCircle: (who, circle) => Object.hasOwn(circles, circle) && circles[circle]!.includes(who),
     via: (who, word) => can(who, word) === true ? powers[who]?.[word] ?? { power: '0'.repeat(64), head: null } : null,
+    only: (who, word) => can(who, word) === true ? [[]] : [],
   }
 }

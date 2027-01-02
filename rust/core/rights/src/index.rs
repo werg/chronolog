@@ -1,7 +1,7 @@
 //! What follows from the rows and is kept beside them, so that nobody has to look through all people: who is in a set, which powers give a word at a place, and
 //! how many, what was lent by a power or by somebody, which keys a person has, and where people are counted. Nobody writes these rows but `follow`.
 use crate::gained::Why;
-use crate::lines::Sought;
+use crate::lines::{Narrowed, Sought};
 use crate::may::{governs, latest, Counting};
 use crate::rows::*;
 use crate::state::{Edits, Side, State};
@@ -230,14 +230,14 @@ pub fn given(side: &Side, w: Word, places: &[Vec<u8>]) -> (Vec<u32>, Vec<Who>) {
 }
 
 /// By what somebody may have a word that was given on the way to a place, and still holds: where that was, whether each power on the line gives `govern` too, and until
-/// when. Each once, whoever it is. It looks at every power there, so only somebody who hasn't got a word themselves makes a change of rules ask.
+/// when. A narrowed one is there as any other: whoever reads its kind asks the same rules. Each once, whoever it is. It looks at every power there, so only somebody who hasn't got a word themselves makes a change of rules ask.
 pub fn on_the_way(side: &Side, w: Word, place: &[u8], now: i64) -> BTreeSet<(Depth, bool, i64)> {
     let mut all = BTreeSet::new();
     for (id, p) in powers_at(side, w, &way(place)) {
         if p.given() {
-            all.insert((depth(&p.place), p.gives(GOVERN), p.until));
+            all.insert((depth(&p.place), p.governs(), p.until));
         } else {
-            all.extend(side.lines_of(&id, &Sought::of(w, place)).iter().map(|c| (c.line.first, c.line.governs, c.line.until)))
+            all.extend(side.lines_of(&id, &Sought { only: Narrowed::Any, ..Sought::of(w, place) }).iter().map(|c| (c.line.first, c.line.governs, c.line.until)))
         }
     }
     all.retain(|p| p.2 >= now);

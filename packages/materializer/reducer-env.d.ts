@@ -366,6 +366,12 @@ declare module 'chronolog/reducer' {
      */
     readonly ballot?: ReducerBallot
   }
+  /** What is done has to be one of `any` (docs/POWERS.md §2): `{ of: 'path', any: ['docs'] }`. */
+  export interface Narrowing { readonly of: string; readonly any: readonly string[] }
+  /** Of each line by which somebody has a right all its narrowings. */
+  export type OnlyLines = readonly (readonly Narrowing[])[]
+  /** Whether one of these lines lets somebody mean this, which names a value of each kind that is meant: `isMeant(ctx.only('wiki.edit'), { path: 'docs' })`. A kind that it doesn't name is not meant. */
+  export function isMeant(lines: OnlyLines, what: Readonly<Record<string, string>>): boolean
   export interface ReducerContext<TConfig = unknown> {
     readonly logId: string | null
     readonly config: TConfig
@@ -383,6 +389,11 @@ declare module 'chronolog/reducer' {
      * So a program that keeps something for a person asks for whom an agent acts.
      */
     via(word: Word, asking?: Asking): { readonly power: string; readonly head: string | null } | null
+    /**
+     * What a right is narrowed to (`only` of a power): of each line by which somebody has it all its narrowings, for `isMeant`. An empty line is the right in full, and no line is no
+     * right. Lines with a kind that this command or query doesn't declare (`reads`) count for nothing. `can`, `need` and `via` count none that is narrowed: only here the program sees by what.
+     */
+    only(word: Word, asking?: Asking): OnlyLines
     reject(code: string, detail?: string): never
     /** Inside a write, as before it. Page log: a fact id (compare with `tx.factId`). */
     topicLastOpId(topic: string): string | null
@@ -454,6 +465,8 @@ declare module 'chronolog/reducer' {
     readonly input?: TSchema
     /** The word that the command needs at its topic besides `write`. The log asks before the program runs. */
     readonly needs?: Word
+    /** The kinds of narrowings that its run reads with `ctx.only`, and holds what it does to. Its `needs` is met by a right narrowed by these kinds, and by no other narrowed one. */
+    readonly reads?: readonly string[]
     readonly pre?: unknown
     readonly post?: unknown
     run(state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext): TState | ReducerOutcome<TState> | { readonly state: TState; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly TopicCommands[] }
@@ -461,6 +474,8 @@ declare module 'chronolog/reducer' {
   export interface QuerySpec<TState = unknown, TArgs = Record<string, unknown>, TOut = unknown, TSchema extends InputSchema = InputSchema> {
     readonly description?: string
     readonly input?: TSchema
+    /** The kinds of narrowings that its run reads with `ctx.only`, and holds what it does to. Its `needs` is met by a right narrowed by these kinds, and by no other narrowed one. */
+    readonly reads?: readonly string[]
     run(state: TState, args: TArgs, ctx: ReducerContext): TOut
   }
   export type CommandHandler<TState = unknown, TArgs = Record<string, unknown>> =
@@ -492,8 +507,8 @@ declare module 'chronolog/reducer' {
     reduce(state: TState | null, tx: ReducerTx, ctx: ReducerContext): ReducerOutcome<TState>
     query(state: TState | null, envelope: unknown, ctx: ReducerContext): unknown
     describe(): {
-      readonly commands: readonly { readonly name: string; readonly description: string; readonly input: InputSchema; readonly needs?: Word }[]
-      readonly queries: readonly { readonly name: string; readonly description: string; readonly input: InputSchema }[]
+      readonly commands: readonly { readonly name: string; readonly description: string; readonly input: InputSchema; readonly needs?: Word; readonly reads?: readonly string[] }[]
+      readonly queries: readonly { readonly name: string; readonly description: string; readonly input: InputSchema; readonly reads?: readonly string[] }[]
       readonly words?: Readonly<Record<string, WordDescription>>
     }
   }
@@ -520,7 +535,7 @@ declare module 'chronolog/reducer' {
     reduce?(state: unknown, tx: ReducerTx, ctx: ReducerContext): unknown
     query?(state: unknown, input: unknown, ctx: ReducerContext): unknown
     /** `input` is an `InputSchema`; typed `object` so plain JavaScript literals (`type: string`) fit. What a command needs may rest on `ctx.config`; `ctx` is missing where only names and inputs are read. */
-    describe(state?: unknown, ctx?: ReducerContext): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object; readonly needs?: string }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object }[]; readonly words?: Readonly<Record<string, { readonly label?: string; readonly lend?: string }>> }
+    describe(state?: unknown, ctx?: ReducerContext): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object; readonly needs?: string; readonly reads?: readonly string[] }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object; readonly reads?: readonly string[] }[]; readonly words?: Readonly<Record<string, { readonly label?: string; readonly lend?: string }>> }
   }): BuiltReducer
   export default defineReducer
 }
@@ -572,11 +587,15 @@ declare module 'chronolog/sqlite-helpers' {
     readonly input?: TSchema
     /** The word that the command needs at its topic besides `write`. The log asks before the program runs. */
     readonly needs?: Word
+    /** The kinds of narrowings that its run reads with `ctx.only`, and holds what it does to. Its `needs` is met by a right narrowed by these kinds, and by no other narrowed one. */
+    readonly reads?: readonly string[]
     run(db: SqliteDb, args: TArgs, tx: ReducerTx, ctx: ReducerContext): unknown
   }
   export interface SqlQuerySpec<TArgs = Record<string, unknown>, TOut = unknown, TSchema extends InputSchema = InputSchema> {
     readonly description?: string
     readonly input?: TSchema
+    /** The kinds of narrowings that its run reads with `ctx.only`, and holds what it does to. Its `needs` is met by a right narrowed by these kinds, and by no other narrowed one. */
+    readonly reads?: readonly string[]
     run(db: SqliteDb, args: TArgs, ctx: ReducerContext): TOut
   }
   export type SqlCommandHandler<TArgs = Record<string, unknown>> =

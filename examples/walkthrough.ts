@@ -170,7 +170,7 @@ engine.bindInitial('counter', counter.hash, { count: 4 })
 
 const everybody: LogRules = {
   admit: () => ({}), standsAs: () => ({}), fuel: () => 1_000,
-  can: () => true, words: () => ['write'], holders: () => [], inCircle: () => false, via: () => null,
+  can: () => true, words: () => ['write'], holders: () => [], inCircle: () => false, via: () => null, only: () => [[]],
 }
 
 // A command that runs out of fuel leaves the state as it was, and is still charged

@@ -1,7 +1,7 @@
 //! The detours by which somebody could get what nobody may give them, each with the nearest change that is allowed.
-use crate::{gained::{self, Change, Fact, Verdict, Why}, index, lines::{Chain, Sought, MAX_LINES}, may::{Counting, Given, Use}, rows::*, state::*, voters::{Poll, Seen}};
+use crate::{gained::{self, Change, Fact, Verdict, Why}, index, lines::{Chain, Narrowed, Sought, MAX_LINES}, may::{Counting, Given, Use}, rows::*, state::*, voters::{Poll, Seen}};
 use chronolog_grants::{self as grants, Lend, Line, Link, ANY, MAX_LOANS};
-use std::{cell::{Cell, RefCell}, collections::{hash_map::DefaultHasher, BTreeMap}, hash::{Hash, Hasher}};
+use std::{cell::{Cell, RefCell}, collections::{hash_map::DefaultHasher, BTreeMap}, hash::{Hash, Hasher}, rc::Rc};
 
 #[derive(Default, Clone)]
 struct Map(BTreeMap<Vec<u8>, Vec<u8>>);
@@ -48,7 +48,12 @@ impl Map {
     }
     fn via(&self, who: Who, w: Word, at: &str) -> Vec<Chain> {
         let s = Side::new(self, None);
-        s.via(&s.reach(&who), w, at.as_bytes(), NOW)
+        s.via(&s.reach(&who), w, at.as_bytes(), NOW, Narrowed::NONE)
+    }
+    /// Of each line that counts for whoever reads these kinds what it is narrowed to.
+    fn only(&self, who: Who, w: Word, at: &str, kinds: &[&str]) -> Vec<Vec<Rc<Narrowing>>> {
+        let (s, kinds) = (Side::new(self, None), kinds.iter().map(|k| k.as_bytes().to_vec()).collect::<Vec<_>>());
+        s.via(&s.reach(&who), w, at.as_bytes(), NOW, Narrowed::Read(&kinds)).into_iter().map(|c| c.only).collect()
     }
     fn until(&self, who: Who, w: Word, at: &str) -> i64 {
         let s = Side::new(self, None);
@@ -117,7 +122,7 @@ fn person(n: u8) -> Who {
     Who::Person([100 + n; 32])
 }
 fn gives(words: u32, place: &str, until: i64) -> Power {
-    Power { who: Who::Set(0), all: false, words, apps: vec![], but: 0, but_apps: vec![], until, lends: ANY, ends: false, role: false, place: place.into(), laws: vec![], loan: None }
+    Power { who: Who::Set(0), all: false, words, apps: vec![], but: 0, but_apps: vec![], until, lends: ANY, ends: false, role: false, place: place.into(), laws: vec![], only: vec![], loan: None }
 }
 /// The same, lent by this one: by all that they have, or by the power with this number.
 fn lends(lender: Who, from: Option<u8>, p: Power) -> Power {
@@ -1065,19 +1070,19 @@ fn whoever_is_about_to_come_in_is_judged_as_if_they_were_there() {
     let shown = side.reach_of(&Subject::As(person(90), row(vec![(TEAM, 5000)], vec![])));
     let bare = side.reach_of(&Subject::Of(person(90)));
     let place = b"/";
-    let team: Vec<_> = words(&side, &side.reach(&Who::Set(TEAM)), place);
+    let team: Vec<_> = words(&side, &side.reach(&Who::Set(TEAM)), place, Narrowed::NONE);
     assert!(!team.is_empty());
     for (w, _) in &team {
         assert!(side.until(&shown, *w, place, &Counting::Aside) >= 5000.min(side.until(&bare, *w, place, &Counting::Aside)));
-        assert!(side.via(&shown, *w, place, NOW).iter().any(|c| c.via == TEAM && c.line.until == 5000));
+        assert!(side.via(&shown, *w, place, NOW, Narrowed::NONE).iter().any(|c| c.via == TEAM && c.line.until == 5000));
     }
     // One power alone, whoever has it: only what it gives, and only where
     let role = side.reach_of(&Subject::As(person(90), row(vec![], vec![shop])));
     assert_eq!(side.until(&role, WRITE, b"shop/7", &Counting::Aside), 7000);
-    let lines: Vec<_> = side.via(&role, WRITE, b"shop/7", NOW).into_iter().map(|c| (c.via, c.first, c.line.until)).collect();
+    let lines: Vec<_> = side.via(&role, WRITE, b"shop/7", NOW, Narrowed::NONE).into_iter().map(|c| (c.via, c.first, c.line.until)).collect();
     assert_eq!(lines, vec![(0, b"shop".to_vec(), 7000)]);
     assert_eq!(side.until(&role, WRITE, b"market", &Counting::Aside), side.until(&bare, WRITE, b"market", &Counting::Aside));
-    assert_eq!(given(&side, &role, WRITE), vec![(b"shop".to_vec(), 7000, b"shop".to_vec())]);
+    assert_eq!(given(&side, &role, WRITE, Narrowed::NONE), vec![(b"shop".to_vec(), 7000, b"shop".to_vec())]);
     let only = side.reach_of(&Subject::As(Who::Set(0), row(vec![], vec![shop])));
     assert!(only.sets.is_empty() && only.has.len() == 1);
     // The log names whoever has a power to read or is in the team, for as long as they are, and nobody for being signed in
@@ -1896,6 +1901,139 @@ fn a_gift_keeps_the_laws_of_what_it_comes_from() {
     assert_eq!(m.change(ANN, vec![], gift(gives(EDIT, "g", NEVER))), OK);
 }
 
+fn narrowing(of: &str, any: &str) -> Rc<Narrowing> {
+    Rc::new(Narrowing { of: of.into(), any: any.into() })
+}
+fn narrowed(only: &[&Rc<Narrowing>], p: Power) -> Power {
+    Power { only: only.iter().map(|n| Rc::clone(n)).collect(), ..p }
+}
+/// What is narrowed counts for whoever reads its kind, along the whole line, and for nobody else. Of two lines each is enough.
+#[test]
+fn a_narrowed_power_counts_where_its_kind_is_read() {
+    let mut m = page();
+    let (docs, apps, run) = (narrowing("path", "docs"), narrowing("path", "apps"), narrowing("command", "run"));
+    m.put(to(vec![(person(ANN), has(&[], vec![]))]));
+    m.put(with(&m, 1, person(ANN), narrowed(&[&docs], gives(LETS | 1 << GOVERN, "/", NEVER))));
+    assert_eq!([WRITE, ADMIT, GOVERN].map(|w| m.until(key(ANN), w, "/")), [NOT_HELD; 3]);
+    assert_eq!(m.may(key(ANN), WRITE, "/", &[], None), (NOT_HELD, vec![]));
+    assert!(m.via(key(ANN), WRITE, "/").is_empty() && m.only(key(ANN), WRITE, "/", &["command"]).is_empty());
+    assert_eq!(m.only(key(ANN), WRITE, "g", &["command", "path"]), vec![vec![docs.clone()]]);
+    // A loan adds its own: whoever reads one of the two kinds alone isn't told that there is another
+    m.put(with(&m, 2, person(BEN), narrowed(&[&run], lends(person(ANN), Some(1), gives(EDIT, "/", NEVER)))));
+    m.put(to(vec![(person(33), has(&[], vec![lends(person(BEN), Some(2), gives(EDIT, "/", NEVER))]))]));
+    assert!(["path", "command"].iter().all(|kind| m.only(person(33), WRITE, "/", &[*kind]).is_empty()));
+    assert_eq!(m.only(person(33), WRITE, "/", &["command", "path"]), vec![vec![run.clone(), docs.clone()]]);
+    // Two lines are two ways to have it, and by one without narrowings somebody has it whole
+    m.put(with(&m, 3, person(ANN), narrowed(&[&apps], gives(EDIT, "/", NEVER))));
+    m.put(to(vec![(person(34), has(&[], vec![lends(person(ANN), None, gives(EDIT, "/", NEVER))]))]));
+    let mut both = m.only(person(34), WRITE, "/", &["path"]);
+    both.sort();
+    assert_eq!(both, vec![vec![apps], vec![docs]]);
+    m.put(with(&m, 4, person(ANN), gives(EDIT, "/", NEVER)));
+    assert_eq!(m.only(person(34), WRITE, "/", &["path"]), vec![Vec::new()]);
+    assert_eq!(m.until(person(34), WRITE, "/"), NEVER);
+}
+/// Nobody gets rid of a narrowing by giving on what they have, nor by a group, nor by a loan.
+#[test]
+fn a_gift_keeps_the_narrowings_of_what_it_comes_from() {
+    let mut m = page();
+    let (docs, run) = (narrowing("path", "docs"), narrowing("command", "run"));
+    let small = |p: Power| narrowed(&[&docs], p);
+    m.put(to(vec![(person(ANN), has(&[], vec![small(gives(EDIT, "/", NEVER)), gives(1 << ADMIT, "/", NEVER)]))]));
+    let gift = |p: Power| m.change(ANN, vec![], to(vec![(person(33), has(&[], vec![p]))]));
+    let edit = || gives(EDIT, "/", NEVER);
+    assert_eq!([gift(edit()), gift(narrowed(&[&run], edit()))], [Err(Why::Only), Err(Why::Only)]);
+    assert_eq!([gift(small(edit())), gift(narrowed(&[&run, &docs], edit()))], [OK, OK]);
+    // To get more is a gain also for whoever has it narrowed already
+    let after = |p: Power| { let mut m = m.clone(); m.put(with(&m, 9, person(33), small(edit()))); m.change(ANN, vec![], with(&m, 8, person(33), p)) };
+    assert_eq!([after(edit()), after(small(edit()))], [Err(Why::Only), OK]);
+    // Who is put into a group gets what it has
+    let into = to(vec![(person(33), has(&[(TEAM, NEVER)], vec![]))]);
+    assert_eq!(m.change(ANN, vec![], into.clone()), Err(Why::Only));
+    let mut team = m.clone();
+    team.put(to(vec![(Who::Set(TEAM), has(&[], vec![small(edit())]))]));
+    assert_eq!(team.change(ANN, vec![], into.clone()), OK);
+    assert_eq!(team.change(ANN, vec![], to(vec![(Who::Set(TEAM), has(&[], vec![edit()]))])), Err(Why::Only));
+    team.put(with(&team, 7, Who::Set(TEAM), lends(person(OWNER), None, edit())));
+    assert_eq!(team.change(ANN, vec![], into), Err(Why::Only));
+    // A loan keeps it by itself
+    m.put(to(vec![(person(BEN), has(&[], vec![]))]));
+    let loan = with(&m, 9, person(BEN), lends(person(ANN), None, edit()));
+    assert_eq!(m.change(ANN, vec![], loan.clone()), OK);
+    m.put(loan);
+    assert_eq!((m.until(key(BEN), WRITE, "/"), m.only(key(BEN), WRITE, "/", &["path"])), (NOT_HELD, vec![vec![docs.clone()]]));
+}
+/// Who gets something for other things than before, since a rule goes that kept it back, gets something new, however long the two last.
+#[test]
+fn what_a_lifted_rule_kept_back_is_looked_at_line_by_line() {
+    let mut m = page();
+    let (docs, apps) = (narrowing("path", "docs"), narrowing("path", "apps"));
+    m.put(rule("/", vec![Rule { to: TEAM, ..plain(7, 1 << ADMIT, vec![holders(ADMIT, 2)]) }]));
+    m.put(rule("shop", vec![only(3, 1 << WRITE, vec![Way::Here, Way::Above])]));
+    let lifted = |above: &Rc<Narrowing>| {
+        let mut m = m.clone();
+        m.put(to(vec![(Who::Set(TEAM), has(&[], vec![narrowed(&[above], gives(EDIT, "/", NEVER)), narrowed(&[&docs], gives(EDIT, "shop", NEVER))]))]));
+        m.change(OWNER, vec![], rule("shop", vec![]))
+    };
+    assert_eq!([lifted(&apps), lifted(&docs)], [Ok(vec![7]), OK]);
+}
+/// Nor of a law, by putting somebody into a group that a loan is for.
+#[test]
+fn who_passes_a_loan_on_by_a_group_keeps_their_laws() {
+    let mut m = page();
+    let held = |mut p: Power| {
+        p.laws = vec![[200; 32]];
+        p
+    };
+    let edit = || gives(EDIT, "/", NEVER);
+    m.put(to(vec![(person(ANN), has(&[], vec![held(edit()), gives(1 << ADMIT, "/", NEVER)]))]));
+    // (the group has the loan and nothing else)
+    m.put(to(vec![(Who::Set(TEAM), has(&[], vec![]))]));
+    m.put(with(&m, 7, Who::Set(TEAM), lends(person(OWNER), None, edit())));
+    let into = to(vec![(person(33), has(&[(TEAM, NEVER)], vec![]))]);
+    assert_eq!(m.change(ANN, vec![], into.clone()), Err(Why::Laws));
+    m.put(with(&m, 7, Who::Set(TEAM), lends(person(OWNER), None, held(edit()))));
+    assert_eq!(m.change(ANN, vec![], into.clone()), OK);
+
+    // Taking somebody out passes nothing on, so the laws that the loan leaves out don't stand in the way
+    m.put(with(&m, 7, Who::Set(TEAM), lends(person(OWNER), None, edit())));
+    m.put(into.clone());
+    assert_eq!(m.change(ANN, vec![], to(vec![(person(33), has(&[], vec![]))])), OK);
+
+    // Nor does anybody repeat their own laws to pass on what they lent themselves: they are on its line
+    let mut m = page();
+    m.put(to(vec![(person(ANN), has(&[], vec![held(edit()), gives(1 << ADMIT, "/", NEVER)])), (Who::Set(TEAM), has(&[], vec![]))]));
+    m.put(with(&m, 7, Who::Set(TEAM), lends(person(ANN), None, edit())));
+    assert_eq!(m.change(ANN, vec![], into), OK);
+}
+/// Lines that have lapsed don't crowd out one that hasn't, however many there are.
+#[test]
+fn lapsed_lines_hide_no_live_one() {
+    let mut m = Map::default();
+    // (each narrowed by another value, so that none says what another says; the live one by two)
+    for n in 0..MAX_LINES as u8 + 6 {
+        m.put(with(&m, n + 1, person(ANN), narrowed(&[&narrowing("path", &format!("p{n}"))], gives(EDIT, "/", 1000))));
+    }
+    m.put(with(&m, 200, person(ANN), narrowed(&[&narrowing("path", "live"), &narrowing("table", "t")], gives(EDIT, "/", NEVER))));
+    m.put(with(&m, 201, person(BEN), lends(person(ANN), None, gives(EDIT, "/", NEVER))));
+    let side = Side::new(&m, None);
+    let lines = side.via(&side.reach(&person(BEN)), WRITE, b"/", 5000, Narrowed::Any);
+    assert_eq!(lines.len(), 1);
+}
+/// What the log judges itself reads no kind.
+#[test]
+fn nothing_is_said_by_a_narrowed_power() {
+    let mut m = page();
+    let p = narrowed(&[&narrowing("path", "docs")], gives(ALL, "/", NEVER));
+    m.put(to(vec![(person(ANN), has(&[], vec![p.clone()]))]));
+    let mine = || narrowed(&[&p.only[0]], gives(EDIT, "/", NEVER));
+    assert_eq!(m.change(ANN, vec![], to(vec![(person(33), has(&[], vec![mine()]))])), Err(Why::Only));
+    assert!(m.change(ANN, vec![], to(vec![(person(33), has(&[], vec![lends(person(ANN), None, gives(EDIT, "/", NEVER))]))])).is_err());
+    assert!(m.change(ANN, vec![], topic("shop", Some(Topic { own: true, ..Topic::default() }))).is_err());
+    assert!(m.change(ANN, vec![], rule("g", vec![cut(1)])).is_err());
+    assert!(m.change(ANN, vec![], to(vec![(person(BEN), has(&[], vec![]))])).is_err());
+}
+
 /// All lines of somebody by a search that leaves nothing out, each with the last power. `once`: none that names a power twice.
 fn searched(all: &[(Id, Power)], who: &Who, w: Word, at: &[u8], loans: u8, once: Option<&[Id]>) -> Vec<(Id, Line)> {
     let mut out = Vec::new();
@@ -2461,16 +2599,19 @@ fn rows_have_one_form() {
     assert_eq!(Row::read(&bytes[..bytes.len() - 1]), None);
 
     let given = Power {
-        who: Who::Set(18), all: true, role: true, apps: vec![40, 41], but: 1 << WRITE, but_apps: vec![50], lends: 0, laws: vec![[7; 32], [8; 32]], ..gives(1 << READ, "/", 9)
+        who: Who::Set(18), all: true, role: true, apps: vec![40, 41], but: 1 << WRITE, but_apps: vec![50], lends: 0, laws: vec![[7; 32], [8; 32]], only: vec![narrowing("path", "\u{1}\0a")], ..gives(1 << READ, "/", 9)
     };
-    let bytes = [&[1u8, 18, 0, 0, 0, 33, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 40, 0, 0, 0, 41, 0, 0, 0, 2, 0, 0, 0, 1, 0, 50, 0, 0, 0, 1, 0, 47][..], &ids(&[7, 8])].concat();
+    let bytes = [&[1u8, 18, 0, 0, 0, 33, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 40, 0, 0, 0, 41, 0, 0, 0, 2, 0, 0, 0, 1, 0, 50, 0, 0, 0, 1, 0, 47][..], &ids(&[7, 8]), &[1, 0, 4, 0], b"path", &[3, 0, 1, 0, 97]].concat();
     assert_eq!((given.write(), Power::read(&bytes)), (bytes, Some(given)));
+    // Narrowings have a bound: every line that is told carries them
+    let wide = |n: usize| Power::read(&narrowed(&[&narrowing("path", &"a".repeat(n))], gives(1, "/", 9)).write()).is_some();
+    assert_eq!([wide(MAX_ONLY_BYTES - 8), wide(MAX_ONLY_BYTES - 7)], [true, false]);
     let words = [2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 97];
     let lent = Power { who: key(1), lends: 3, ..tied(lends(key(2), Some(4), gives(1 << WRITE, "a", 9))) };
-    let bytes = [&[3u8][..], &[1; 32], &[12, 3, 9, 0, 0, 0, 0, 0, 0, 0], &words, &[3], &[2; 32], &[4; 32], &[0, 0]].concat();
+    let bytes = [&[3u8][..], &[1; 32], &[12, 3, 9, 0, 0, 0, 0, 0, 0, 0], &words, &[3], &[2; 32], &[4; 32], &[0, 0, 0, 0]].concat();
     assert_eq!((lent.write(), Power::read(&bytes)), (bytes, Some(lent.clone())));
     let mine = Power { loan: lent.loan.clone().map(|l| Loan { from: LentFrom::Me, ..l }), ..lent };
-    let bytes = [&[3u8][..], &[1; 32], &[10, 3, 9, 0, 0, 0, 0, 0, 0, 0], &words, &[3], &[2; 32], &[0, 0]].concat();
+    let bytes = [&[3u8][..], &[1; 32], &[10, 3, 9, 0, 0, 0, 0, 0, 0, 0], &words, &[3], &[2; 32], &[0, 0, 0, 0]].concat();
     assert_eq!((mine.write(), Power::read(&bytes)), (bytes, Some(mine)));
 
     let owned = Topic { own: true, owner: Some(key(1)), words: vec![(40, Lend::Any), (41, Lend::Never)], ..Topic::default() };

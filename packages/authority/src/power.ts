@@ -3,13 +3,15 @@
  * and what somebody has by it, says the rights module (`rights.ts`).
  */
 import { isWord } from '@chronolog/protocol'
-import type { PrincipalId } from '@chronolog/canonical'
+import { utf8, type PrincipalId } from '@chronolog/canonical'
 import { fromOf, GUEST, isFullName, isSomebody, PAGE_WORDS, ROLE_NAME, subjectKind } from './model.js'
 import { isAtOrBelow, isPlace, wayTo, type Place } from './place.js'
 import type { RowId, Who } from './rule.js'
 
 /** Loans that a line can have after the power that was given, and how much one row names. `MAX_MADE`: the powers that something was made by. */
 export const MAX_LOANS = 8, MAX_POWER_WORDS = 64, MAX_POWER_LAWS = 8, MAX_MADE = 64
+/** Narrowings of one power, the values of one, the signs of one value, and the bytes of them all as a row has them (`packPower`): every line that is told carries them. */
+export const MAX_POWER_ONLY = 8, MAX_ONLY_VALUES = 64, MAX_ONLY_LENGTH = 256, MAX_ONLY_BYTES = 4096
 
 /**
  * A word of the log, `<ns>.<name>`, `do:<command>`, a role (`role:<name>`, `role:<name>@<place>`), or `*`: every word but `enter`, `vouch`, `host` (`PAGE_WORDS`) and
@@ -22,6 +24,28 @@ const ROLE = 'role:'
 /** The role that a `may` names, by its full name where a row has it, or null: it is a word. */
 export const roleOf = (may: May): string | null => (may.startsWith(ROLE) ? may.slice(ROLE.length) : null)
 export const roleMay = (name: string): May => `${ROLE}${name}`
+
+/**
+ * What is done has to be one of these things of a kind: `{ of: 'path', any: ['docs'] }`. The log compares narrowings and knows nothing of what they mean: that is for the program or
+ * the application that reads the kind, and who reads it not has nothing by such a power.
+ */
+export interface Narrowing {
+  /** The name of the kind: small letters, digits and `-`. */
+  readonly of: string
+  /** The values, ascending, each once. */
+  readonly any: readonly string[]
+}
+/** Of each line by which somebody has a word all its narrowings. One that is empty is a line without any, and no line at all is no right. */
+export type OnlyLines = readonly (readonly Narrowing[])[]
+/** Whether one of these lines lets somebody mean this, which names a value of each kind that is meant: `isMeant(lines, { command: 'deploy', path: 'docs' })`. A kind that it doesn't name is not meant. */
+export const isMeant = (lines: OnlyLines, what: Readonly<Record<string, string>>): boolean =>
+  lines.some(line => line.every(({ of, any }) => Object.hasOwn(what, of) && any.includes(what[of]!)))
+/** The order of narrowings on a power: by their kind, and then by their values. */
+export function narrowingOrder(a: Narrowing, b: Narrowing): number {
+  if (a.of !== b.of) return a.of < b.of ? -1 : 1
+  const i = a.any.findIndex((value, n) => value !== b.any[n])
+  return i < 0 ? a.any.length - b.any.length : b.any[i] === undefined || a.any[i]! > b.any[i] ? 1 : -1
+}
 
 /** What somebody gives or lends. Without `from` it is given and lives by itself, with it it is lent. Lists are ascending and name each once. */
 export interface Power {
@@ -41,6 +65,11 @@ export interface Power {
   readonly lends?: number
   /** Hashes of the laws that whatever is bound or begun by it must keep. */
   readonly laws?: readonly string[]
+  /**
+   * All of these hold, and those of the powers that it hangs on. It counts only for whoever reads each kind: never for what the log judges itself, so nobody says anything by it. What is
+   * given by it has to have them too. The same kind may stand here more than once: then both hold.
+   */
+  readonly only?: readonly Narrowing[]
   /** It ends when who answers for the agent is removed, instead of resting until somebody else does. Only for an agent's account; that it is one is judged as it is written. */
   readonly endsWithPerson?: true
   /** The power that it is lent from, or `me`: whatever the lender has there, now and later, as far as `may` names it. */
@@ -77,13 +106,24 @@ export interface PowerRow extends Power {
  */
 export type PowerIn = 'row' | 'gives' | 'lends'
 
-const FIELDS: readonly string[] = ['who', 'may', 'at', 'until', 'except', 'lends', 'laws', 'endsWithPerson', 'from', 'tied']
+const FIELDS: readonly string[] = ['who', 'may', 'at', 'until', 'except', 'lends', 'laws', 'only', 'endsWithPerson', 'from', 'tied']
 const HASH = /^[0-9a-f]{64}$/u
 const isHash = (v: unknown): v is string => typeof v === 'string' && HASH.test(v)
 const isMay = (v: unknown): v is May => typeof v === 'string' && (v === '*' || isWord(v) || (v.startsWith(ROLE) && isFullName(v.slice(ROLE.length), ROLE_NAME)))
 /** In ascending order, each once. */
 const isSet = (v: unknown, is: (v: unknown) => boolean, least: number, most: number): v is readonly string[] =>
   Array.isArray(v) && v.length >= least && v.length <= most && (v as unknown[]).every((x, i, all) => is(x) && (i === 0 || (all[i - 1] as string) < (x as string)))
+const KIND = /^[a-z0-9-]{1,32}$/u
+/** Whether this can name a kind of narrowings. */
+export const isKind = (v: unknown): v is string => typeof v === 'string' && KIND.test(v)
+const isNarrowing = (v: unknown): v is Narrowing => {
+  if (v === null || typeof v !== 'object' || Object.keys(v).sort().join() !== 'any,of') return false
+  const { of, any } = v as { readonly [K in keyof Narrowing]: unknown }
+  return isKind(of) && isSet(any, value => typeof value === 'string' && value.length >= 1 && value.length <= MAX_ONLY_LENGTH && value.isWellFormed(), 1, MAX_ONLY_VALUES)
+}
+const onlyBytes = (only: readonly Narrowing[]): number => only.reduce((all, { of, any }) => all + 4 + of.length + any.reduce((n, value) => n + 2 + utf8(value).length, 0), 0)
+const isOnly = (v: unknown): v is readonly Narrowing[] =>
+  Array.isArray(v) && v.length >= 1 && v.length <= MAX_POWER_ONLY && (v as unknown[]).every(isNarrowing) && (v as Narrowing[]).every((n, i, all) => i === 0 || narrowingOrder(all[i - 1]!, n) < 0) && onlyBytes(v as Narrowing[]) <= MAX_ONLY_BYTES
 /** The word of these that is given at `/` alone, if `at` is another place. */
 const pageWord = (may: readonly May[], at: Place): May | undefined => (at === '/' ? undefined : may.find(w => PAGE_WORDS.has(w)))
 
@@ -92,7 +132,7 @@ export function powerProblem(v: unknown, as: PowerIn = 'row'): string | null {
   if (v === null || typeof v !== 'object' || Array.isArray(v) || v instanceof Uint8Array) return 'a power has `who`, `may` and `at`'
   const p = v as { readonly [K in keyof Power]?: unknown }, unknown = Object.entries(v).find(([name, value]) => !FIELDS.includes(name) || value === undefined)
   if (unknown !== undefined) return `a power has \`who\`, \`may\`, \`at\` and nothing but ${FIELDS.slice(3).join(', ')}, and not \`${unknown[0]}\``
-  const { who, may, at, until, except, lends, laws, endsWithPerson, from, tied } = p
+  const { who, may, at, until, except, lends, laws, only, endsWithPerson, from, tied } = p
   if (!isPlace(at)) return '`at` is `/`, a topic, `<topic>/*`, `keys <group>` or `branch <name>`'
   const kind = subjectKind(who)
   if (as === 'row' ? kind === null : who !== GUEST) return as === 'row' ? `\`who\` is somebody or a set. \`${GUEST}\` is for invitations, answers and sign-ins` : `\`who\` is \`${GUEST}\` here`
@@ -101,6 +141,7 @@ export function powerProblem(v: unknown, as: PowerIn = 'row'): string | null {
   if (except !== undefined && !(may.includes('*') && isSet(except, x => typeof x === 'string' && isWord(x), 1, MAX_POWER_WORDS))) return '`except` names words, in ascending order, and goes with `*`'
   if (lends !== undefined && !(Number.isSafeInteger(lends) && (lends as number) >= 0 && (lends as number) <= MAX_LOANS)) return `\`lends\` is 0 to ${MAX_LOANS}`
   if (laws !== undefined && !isSet(laws, isHash, 1, MAX_POWER_LAWS)) return `\`laws\` are 1 to ${MAX_POWER_LAWS} hashes, in ascending order`
+  if (only !== undefined && !isOnly(only)) return `\`only\` has 1 to ${MAX_POWER_ONLY} narrowings \`{ of, any }\`, in ascending order: a kind in small letters, and 1 to ${MAX_ONLY_VALUES} values of it, in ascending order, of ${MAX_ONLY_LENGTH} signs at most, and all of it ${MAX_ONLY_BYTES} bytes`
   if (endsWithPerson !== undefined && !(endsWithPerson === true && kind === 'account')) return '`endsWithPerson` is true or left out, and for the account of an agent'
   if (from !== undefined && from !== 'me' && !isHash(from)) return '`from` is the id of a power or `me`'
   if (tied !== undefined && !(tied === true && from !== undefined)) return '`tied` is true or left out, and goes with `from`'

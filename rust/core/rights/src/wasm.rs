@@ -1,6 +1,6 @@
 //! The module as the runner calls it: `alloc` for a message, `call`, and the runner's words for the state (docs/BATCH_PROGRAMS.md, "The words").
 //! Every call begins with the memory that the module was compiled with.
-use crate::{gained::*, index, may::*, rows::*, state::*, voters::Poll};
+use crate::{gained::*, index, lines::{Narrowed, Sought}, may::*, rows::*, state::*, voters::Poll};
 use alloc::{vec, vec::Vec};
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
@@ -180,6 +180,10 @@ fn asker(r: &mut Reader, side: &Side) -> Reach {
     let who = subject(r);
     side.reach_of(&who).limited(&r.ids())
 }
+/// The kinds of narrowings that whoever asks reads: how many (u16, none: a narrowed line doesn't count), and the name of each (size u16, name).
+fn kinds(r: &mut Reader) -> Vec<Vec<u8>> {
+    (0..r.u16()).map_while(|_| r.1.then(|| r.bytes().to_vec())).collect()
+}
 /// Whose people are asked first: 0, or 1 and the place, as every place its size (u16) and its name.
 fn from(r: &mut Reader) -> Option<Vec<u8>> {
     (r.u8() == 1).then(|| r.bytes().to_vec())
@@ -241,17 +245,19 @@ fn poll(r: &mut Reader) -> (Vec<u8>, i64, Rule, usize) {
 /// there (`poll`, the key, and 1 if what is said only lets a device of its person back in; somebody, or nothing).
 /// 13: which rules are asked there, whoever acts.
 ///
-/// Whoever is asked about (1, 5 to 10) is followed by the powers that they go by (`asker`).
+/// Whoever is asked about (1, 5 to 10) is followed by the powers that they go by (`asker`). 1, 5, 6 and 8 end with the kinds of narrowings that are
+/// read (`kinds`). Everywhere else a narrowed line doesn't count.
 ///
 /// ```text
 /// 3, 4   asks      the change (`change`)
 ///        answers   0, n u16, n ids (32 each)     allowed once these rules are met too: none of them, and it is allowed (4: and made)
 ///                  n u16, n ids (32 each)        the powers by which it is its author's to make, of each the whole line, ascending
 ///                  why u8 (`Why`), size u8, who (as in a change, or nothing), word u32, the place to the end     refused, whoever agrees
-/// 6      asks      who (as in 1), word u32, place (size u16, name), at i64
+/// 6      asks      who (as in 1), word u32, place (size u16, name), at i64, kinds
 ///        answers   n u16, then n lines in the order in which they are used: id 32 (what hangs on it: the last power, or the tied loan by which they are in
 ///                  where everybody has that one), until i64, the place of the first power (size u16, name),
-///                  loans u8, tied u8, 0 or 1 and who lent first, n u16 and n ids (all powers, from the first), n u16 and n laws (32 each, ascending)
+///                  loans u8, tied u8, 0 or 1 and who lent first, n u16 and n ids (all powers, from the first), n u16 and n laws (32 each, ascending),
+///                  n u16 and n narrowings (as in the row of a power, ascending)
 /// 10     asks      who (as in 1), word u32, n u8, n acts (u32 each), place (size u16, name), at i64,
 ///                  met (n u16, n ids), from (0, or 1 and a place), proposed u8 (as in a change),
 ///                  and nothing more, or n u16 and the n ids of one line (`links` of 6): by that one alone
@@ -272,8 +278,9 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
     match kind {
         1 => {
             let side = Side::new(&state, None);
-            let (who, word, place) = (asker(&mut r, &side), r.u32(), r.bytes());
-            out.extend(side.until(&who, word, place, &Counting::Aside).to_le_bytes())
+            let (who, word, place, kinds) = (asker(&mut r, &side), r.u32(), r.bytes(), kinds(&mut r));
+            let sought = Sought { only: Narrowed::Read(&kinds), ..Sought::of(word, place) };
+            out.extend(side.until_by(&who, &sought, &Counting::Aside).to_le_bytes())
         }
         2 => {
             let (word, at, place) = (r.u32(), r.i64(), r.bytes());
@@ -284,16 +291,16 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
         }
         5 => {
             let side = Side::new(&state, None);
-            let (who, place) = (asker(&mut r, &side), r.bytes());
-            for (word, until) in words(&side, &who, place) {
+            let (who, place, kinds) = (asker(&mut r, &side), r.bytes(), kinds(&mut r));
+            for (word, until) in words(&side, &who, place, Narrowed::Read(&kinds)) {
                 out.extend(word.to_le_bytes());
                 out.extend(until.to_le_bytes())
             }
         }
         6 => {
             let side = Side::new(&state, None);
-            let (who, word, place, at) = (asker(&mut r, &side), r.u32(), r.bytes(), r.i64());
-            let lines = side.via(&who, word, place, at);
+            let (who, word, place, at, kinds) = (asker(&mut r, &side), r.u32(), r.bytes(), r.i64(), kinds(&mut r));
+            let lines = side.via(&who, word, place, at, Narrowed::Read(&kinds));
             out.extend((lines.len() as u16).to_le_bytes());
             for c in &lines {
                 out.extend(c.tie());
@@ -306,7 +313,8 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
                     out.extend(&head.key()[1..])
                 }
                 put_ids(&mut out, &c.links);
-                put_ids(&mut out, &c.laws)
+                put_ids(&mut out, &c.laws);
+                put_narrowings(&mut out, &c.only)
             }
         }
         7 => {
@@ -317,8 +325,8 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
         }
         8 => {
             let side = Side::new(&state, None);
-            let (who, word) = (asker(&mut r, &side), r.u32());
-            for (place, until, first) in given(&side, &who, word) {
+            let (who, word, kinds) = (asker(&mut r, &side), r.u32(), kinds(&mut r));
+            for (place, until, first) in given(&side, &who, word, Narrowed::Read(&kinds)) {
                 out.extend(until.to_le_bytes());
                 for name in [place, first] {
                     out.extend((name.len() as u16).to_le_bytes());

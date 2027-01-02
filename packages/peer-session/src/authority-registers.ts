@@ -458,8 +458,12 @@ function genesisWords(genesis: Pick<AuthorityGenesis, 'words'>): typeof STANDARD
   if (genesis.words !== STANDARD_WORDS_REF) throw new Error(`AUTHORITY_WORDS_UNKNOWN: a log starts with the standard roles, not ${genesis.words}`)
   return STANDARD_WORDS
 }
-/** Whether a power has a word of the log or of a program, by itself, by `*` or by a role. `words`: the roles, by full name. What its program says of it (`lend`) is no part of this. */
-export function givesWord(words: Pick<ReadonlyMap<string, Pick<WordsRegister, 'may'>>, 'get'>, { may, except = [] }: Pick<Power, 'may' | 'except'>, word: string): boolean {
+/**
+ * Whether a power has a word of the log or of a program, by itself, by `*` or by a role. `words`: the roles, by full name. What its program says of it (`lend`) is no part of this. A
+ * narrowed one (`Power.only`) has none for the log.
+ */
+export function givesWord(words: Pick<ReadonlyMap<string, Pick<WordsRegister, 'may'>>, 'get'>, { may, except = [], only }: Pick<Power, 'may' | 'except' | 'only'>, word: string): boolean {
+  if (only !== undefined) return false
   const every = !PAGE_WORDS.has(word)
   return may.includes(word) || (every && may.includes('*') && !except.includes(word)) ||
     may.some(m => { const role = roleOf(m), has = role === null ? undefined : words.get(role)?.may; return has !== undefined && (has.includes(word) || (every && has.includes('*'))) })
@@ -1452,6 +1456,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_TIED'
   /** A power without the laws of the one that it is given by. */
   | 'AUTHORITY_LAWS_DROPPED'
+  /** Something is done by what its author has only narrowed (`Power.only`), and doesn't keep to that. */
+  | 'AUTHORITY_ONLY_DROPPED'
   /** A power in the place of another one that it would hang on itself. */
   | 'AUTHORITY_LOOP'
   /** The first power of the log is its founder's to end, and nobody else's. */

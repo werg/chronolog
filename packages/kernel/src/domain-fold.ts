@@ -235,24 +235,28 @@ function mayOf({ rules }: FoldRow, { of, proof }: ShownRows): ShownMay | undefin
 
 /** The log's rights. Of an author whose key hasn't joined, or whose entry names the powers that it goes by, those that `Standing.may` says. */
 const rightsFor = (rules: LogRules, author: string, may: Standing['may']): WhoMay => may === undefined ? rules : {
-  can: (who, word, at) => (who === author ? may : rules).can(who, word, at),
+  can: (who, word, at, reads) => (who === author ? may : rules).can(who, word, at, reads),
   words: (who, at) => (who === author ? may : rules).words(who, at),
   holders: (word, at) => [...rules.holders(word, at).filter(who => who !== author), ...(may.can(author, word, at) === true ? [author] : [])].sort(),
   inCircle: (who, circle) => rules.inCircle(who, circle),
-  via: (who, word, at) => (who === author ? may : rules).via(who, word, at),
+  via: (who, word, at, reads) => (who === author ? may : rules).via(who, word, at, reads),
+  only: (who, word, at, reads) => (who === author ? may : rules).only(who, word, at, reads),
+  ...(rules.narrowed === undefined ? {} : { narrowed: rules.narrowed }),
 }
 /** `rights`, which remembers by which power somebody has a word: what is asked before a command runs costs no second question when its program wants to know. */
 function rememberingVia(rights: WhoMay): WhoMay {
   const known = new Map<string, ByPower | null>()
   return {
-    can: (who, word, at) => rights.can(who, word, at),
+    can: (who, word, at, reads) => rights.can(who, word, at, reads),
     words: (who, at) => rights.words(who, at),
     holders: (word, at) => rights.holders(word, at),
     inCircle: (who, circle) => rights.inCircle(who, circle),
-    via: (who, word, at) => {
-      const key = `${who}\0${word}\0${at}`
+    only: (who, word, at, reads) => rights.only(who, word, at, reads),
+    ...(rights.narrowed === undefined ? {} : { narrowed: rights.narrowed }),
+    via: (who, word, at, reads = []) => {
+      const key = [who, word, at, ...reads].join('\0')
       let found = known.get(key)
-      if (found === undefined) known.set(key, found = rights.via(who, word, at))
+      if (found === undefined) known.set(key, found = rights.via(who, word, at, reads))
       return found
     },
   }
@@ -504,6 +508,8 @@ export interface DomainProgram {
    * cost to the entry. A program that doesn't declare them readably refuses (`ProgramRejectedError`).
    */
   needsOf?(command: string, input: unknown, label: string): MaybePromise<readonly string[]>
+  /** The kinds of narrowings that the program reads as it runs this command, as it declares them (`WhoMay`): its needs are asked with these. Without it, none. */
+  readsOf?(command: string, input: unknown, label: string): MaybePromise<readonly string[]>
   /** The words that the program declares (`describe().words`), read and refused as its needs are. Where the log is told others, it answers nothing (`COMMAND_WORDS_NOT_AS_BOUND`). */
   wordsOf?(label: string): MaybePromise<ProgramWords>
   /** `state`, and what `ctx` reads of other topics, are the fold's own objects and never change: a new state shares with the old one whatever stayed as it was. */
@@ -2417,13 +2423,19 @@ export class DomainFoldEngine {
           if (program.wordsOf === undefined || rules.declares === undefined) return null
           return declaredAlike(await program.wordsOf(this.label), program.hash, rules.declares(topic)) ? null : `COMMAND_WORDS_NOT_AS_BOUND:${topic}`
         }
-        /** What of `needs` the author lacks at `topic`, as a refusal, or null. */
-        const unmet = (needs: readonly string[], topic: string, { may }: Standing): ProgramRejectedError | null => {
-          const rights = rightsOf(may), at = `topic:${topic}`
+        /**
+         * What the author lacks at `topic` of the needs that `program` declares for this command, as a refusal, or null. `runs`: the command that it is handed to, which has to
+         * read a kind too, or nobody would look at what is narrowed by it.
+         */
+        const unmet = async (program: DomainProgram, command: string, input: unknown, topic: string, { may }: Standing, runs?: string): Promise<ProgramRejectedError | null> => {
+          const needs = await program.needsOf?.(command, input, this.label) ?? [], rights = rightsOf(may), at = `topic:${topic}`
+          if (needs.length === 0) return null
+          const own = await program.readsOf?.(command, input, this.label) ?? [], theirs = runs === undefined ? own : await program.readsOf?.(runs, null, this.label) ?? []
+          const reads = own.filter(kind => theirs.includes(kind))
           for (const word of needs) {
             // By which power says that they have it, too. Only where there is none does it matter whether the log knows the word
-            if (rights.via(authorHex, word, at) !== null) continue
-            const held = rights.can(authorHex, word, at)
+            if (rights.via(authorHex, word, at, reads) !== null) continue
+            const held = rights.can(authorHex, word, at, reads)
             if (held === null) return new ProgramRejectedError(`COMMAND_NEED_UNKNOWN:${word}`, topic)
             if (!held) return lacking({ word, at })
           }
@@ -2628,7 +2640,7 @@ export class DomainFoldEngine {
             if (command !== ACK_OUTBOX) {
               const unlike = await misdeclared(prog, topic)
               if (unlike !== null) throw new ProgramRejectedError(unlike)
-              const unmetHere = unmet(await prog.needsOf?.(command, input, this.label) ?? [], topic, standing)
+              const unmetHere = await unmet(prog, command, input, topic, standing)
               if (unmetHere !== null) throw unmetHere
             }
             if (command === ACK_OUTBOX || command === APPLY_OUTBOX) {
@@ -2695,7 +2707,7 @@ export class DomainFoldEngine {
               if (unlikeThere !== null) throw new ProgramRejectedError(unlikeThere)
               // Taking them in is a command of its own, and each of them is one
               for (const c of [{ command: APPLY, arguments: null }, ...commands]) {
-                const unmetThere = unmet(await targetProg.needsOf?.(c.command, c.arguments, this.label) ?? [], target, targetStanding)
+                const unmetThere = await unmet(targetProg, c.command, c.arguments, target, targetStanding, APPLY)
                 if (unmetThere !== null) throw unmetThere
               }
               // Whoever stands above it was asked about this entry before anything ran, or it doesn't get there

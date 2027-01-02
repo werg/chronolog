@@ -13,7 +13,7 @@ import { COMMAND_WORD, isLogWord, isWord, PROGRAM_WORD } from '@chronolog/protoc
 import { isInWith } from './asked-right.js'
 import { shownId } from './laws.js'
 import { agreesOf, isSomebody, NOT_HELD, PAGE, placeOfName, targetKind, topicTarget, wayTo, type Place, type RowId } from '@chronolog/authority'
-import { can as canOn, capsOf, goingBy, holdsWithin, isBindSealed, rulesAsked, viaOf, withinUntil, wordsKnown, type AuthorityState, authorityStateOf } from './authority-rights.js'
+import { can as canOn, capsOf, goingBy, holdsWithin, isBindSealed, narrowedIn, onlyOf, rulesAsked, viaOf, withinUntil, wordsKnown, type AuthorityState, authorityStateOf } from './authority-rights.js'
 import { goesBy } from './authority-relations.js'
 import { nameOf } from './authority-rows.js'
 import {
@@ -54,21 +54,22 @@ export function resourceTarget(logId: string, resource: string): string {
 const isAsked = (regs: AuthorityRegisters, word: string): boolean => isWord(word) && (!PROGRAM_WORD.test(word) || wordsKnown(regs).has(word))
 
 /** What a question about somebody gives (`WhoMay`). */
-type Asked = Pick<WhoMay, 'can' | 'words' | 'via'>
+type Asked = Pick<WhoMay, 'can' | 'words' | 'via' | 'only'>
 /**
  * What those whom `knows` takes in may do by `state` at `timeMs`, by their ids. A command's word goes with `write`; a program's word is one only where the log has
  * heard of it (`wordsKnown`). What is asked and what is listed rest on the same rights, so whoever goes by a list comes to the same answer.
  */
 const rightsIn = (regs: AuthorityRegisters, state: AuthorityState, timeMs: number, knows: (who: string) => boolean): Asked => ({
-  can: (who, word, at) => {
+  can: (who, word, at, reads) => {
     if (!isAsked(regs, word)) return null
-    return knows(who) && canOn(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs)
+    return knows(who) && canOn(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs, reads)
   },
   words: (who, at) => knows(who) ? capsOf(state, deviceSubjectOf(who), at, timeMs).filter(word => isLogWord(word) || PROGRAM_WORD.test(word)) : [],
-  via: (who, word, at) => {
-    const line = isAsked(regs, word) && knows(who) ? viaOf(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs)[0] : undefined
+  via: (who, word, at, reads) => {
+    const line = isAsked(regs, word) && knows(who) ? viaOf(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs, reads)[0] : undefined
     return line === undefined ? null : { power: line.id, head: line.head === null ? null : nameOf(line.head) }
   },
+  only: (who, word, at, reads) => isAsked(regs, word) && knows(who) ? onlyOf(state, deviceSubjectOf(who), COMMAND_WORD.test(word) ? 'write' : word, at, timeMs, reads) : [],
 })
 
 /** What an account says of whoever acts as it: whether it is an agent's, and who answers for that. */
@@ -680,7 +681,7 @@ export class LogAuthorityView {
       const visitor = powers === null ? undefined : visitorOf(genesis, regs, entry, dateMs)
       return made = rightsIn(regs, goingBy(visitor?.state ?? authorityStateOf(genesis, regs), deviceSubjectOf(entry.by), powers ?? []), dateMs, who => visitor !== undefined && who === entry.by)
     }
-    return { can: (who, word, at) => rights().can(who, word, at), words: (who, at) => rights().words(who, at), via: (who, word, at) => rights().via(who, word, at) }
+    return { can: (...of) => rights().can(...of), words: (...of) => rights().words(...of), via: (...of) => rights().via(...of), only: (...of) => rights().only(...of) }
   }
 
   /** Who the author of `entry` is by the authority at a place, whether or not they may write anything (`LogRules.standsAs`). */
@@ -789,6 +790,7 @@ export class LogAuthorityView {
     const joined = (who: string): boolean => regs.devices.has(who as PrincipalId) && !regs.revoked.has(who as PrincipalId), rights = rightsIn(regs, state, timeMs, joined)
     return {
       ...rights,
+      narrowed: narrowedIn(regs).length > 0,
       holders: (word, at) => [...authorityPrincipals(regs)].filter(who => rights.can(who, word, at) === true).sort(),
       // Asked of the registers each time: who is in a circle can change while they stay the same object
       inCircle: (who, circle) => regs.circles.get(circle)?.has(who as PrincipalId) === true && rights.can(who, 'read', PAGE) === true,

@@ -10,7 +10,7 @@
 //! | `HELD` | a place, 0, a word (4) | how many powers have this word there |
 //!
 //! What a place is says `chronolog_places`.
-use alloc::vec::Vec;
+use alloc::{rc::Rc, vec::Vec};
 use chronolog_grants as grants;
 pub use chronolog_grants::{Depth, Id};
 pub use chronolog_places::{above, depth, way, ROOT, TOPICS};
@@ -140,6 +140,16 @@ pub struct Loan {
     /// Nothing stays that is made by it.
     pub tied: bool,
 }
+/// So many bytes the narrowings of one power have at most, as its row has them (`MAX_ONLY_BYTES` of `power.ts`).
+pub const MAX_ONLY_BYTES: usize = 4096;
+/// What is done has to be one of some things of a kind (`Power.only`, docs/POWERS.md §2.1). What they mean is for whoever reads that kind: here they are only compared.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Narrowing {
+    /// The name of the kind.
+    pub of: Vec<u8>,
+    /// The things, as they stand in the row.
+    pub any: Vec<u8>,
+}
 /// Somebody may do something at a place and below it. Without `loan` it was given.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Power {
@@ -160,6 +170,8 @@ pub struct Power {
     pub role: bool,
     pub place: Vec<u8>,
     pub laws: Vec<Id>,
+    /// All of them hold, and it counts only for whoever reads all their kinds (`lines::Narrowed`).
+    pub only: Vec<Rc<Narrowing>>,
     pub loan: Option<Loan>,
 }
 impl Power {
@@ -177,6 +189,10 @@ impl Power {
     pub fn gives(&self, w: Word) -> bool {
         self.names(w) || (self.all && starred(w) && self.can(w))
     }
+    /// It passes by its `govern` what stands below it. Nobody reads a kind there, so a narrowed one doesn't.
+    pub fn governs(&self) -> bool {
+        self.only.is_empty() && self.gives(GOVERN)
+    }
     /// The words that it has, each once. All those of apps by `*` are one, `EVERY`.
     pub fn each(&self) -> impl Iterator<Item = Word> + '_ {
         (0..32).filter(move |w| self.gives(*w)).chain(self.apps.iter().copied().filter(move |w| !self.leaves_out(*w)))
@@ -184,12 +200,13 @@ impl Power {
     pub fn given(&self) -> bool {
         self.loan.is_none()
     }
-    /// Whether this is no more than `o` is, but for its end: nothing that `o` hasn't, nowhere else, not passed on further, and under all laws of `o`.
+    /// Whether this is no more than `o` is, but for its end: nothing that `o` hasn't, nowhere else, not passed on further, and under all laws and narrowings of `o`.
     pub fn within(&self, o: &Power) -> bool {
         self.loan == o.loan
             && above(&o.place, &self.place)
             && self.lends <= o.lends
             && o.laws.iter().all(|l| self.laws.contains(l))
+            && o.only.iter().all(|n| self.only.contains(n))
             && self.each().all(|w| o.gives(w))
             && (!self.all || o.but_apps.iter().all(|w| self.but_apps.contains(w)))
     }
@@ -487,6 +504,9 @@ impl<'a> Reader<'a> {
     pub fn ids(&mut self) -> Vec<Id> {
         (0..self.u16()).map_while(|_| self.1.then(|| self.id())).collect()
     }
+    fn narrowings(&mut self) -> Vec<Rc<Narrowing>> {
+        (0..self.u16()).map_while(|_| self.1.then(|| Rc::new(Narrowing { of: self.bytes().to_vec(), any: self.bytes().to_vec() }))).collect()
+    }
     fn words(&mut self) -> Vec<Word> {
         (0..self.u16()).map_while(|_| self.1.then(|| self.u32())).collect()
     }
@@ -505,6 +525,13 @@ fn put(out: &mut Vec<u8>, b: &[u8]) {
 pub fn put_ids(out: &mut Vec<u8>, ids: &[Id]) {
     out.extend((ids.len() as u16).to_le_bytes());
     out.extend(ids.iter().flatten())
+}
+pub fn put_narrowings(out: &mut Vec<u8>, only: &[Rc<Narrowing>]) {
+    out.extend((only.len() as u16).to_le_bytes());
+    for n in only {
+        put(out, &n.of);
+        put(out, &n.any)
+    }
 }
 fn put_words(out: &mut Vec<u8>, words: &[Word]) {
     out.extend((words.len() as u16).to_le_bytes());
@@ -528,6 +555,7 @@ fn put_words(out: &mut Vec<u8>, words: &[Word]) {
 ///         lender party                    with flag 2 or 4
 ///         from 32                         with flag 4
 ///         n u16, n laws (32 each)
+///         n u16, n of (of, any)           what it is narrowed to: the name of a kind and its values, each with its size before it (u16), and so has `any` as a whole
 /// topic = has u8 (1: a history of its own, 2: says itself who orders it, 4: program, 8: owner), program 32?, owner party?,
 ///         n u16, n of (word u32, lend u8: 0 any, 1 once, 2 never)
 /// place = size u16, name
@@ -589,12 +617,14 @@ impl Power {
             }
         };
         let laws = r.ids();
+        let only = r.narrowings();
         let known = flags < 64
+            && only.iter().map(|n| 4 + n.of.len() + n.any.len()).sum::<usize>() <= MAX_ONLY_BYTES
             && (loan.is_some() || flags & 8 == 0)
             && (all || (but == 0 && but_apps.is_empty()))
             && (words | but) >> EVERY == 0
             && apps.iter().chain(&but_apps).all(|w| *w >= FIRST_APP);
-        (r.done() && known).then_some(Power { who, all, words, apps, but, but_apps, until, lends, ends: flags & 16 != 0, role: flags & 32 != 0, place, laws, loan })
+        (r.done() && known).then_some(Power { who, all, words, apps, but, but_apps, until, lends, ends: flags & 16 != 0, role: flags & 32 != 0, place, laws, only, loan })
     }
     pub fn write(&self) -> Vec<u8> {
         let mut o = Vec::from(&self.who.key()[1..]);
@@ -617,6 +647,7 @@ impl Power {
             }
         }
         put_ids(&mut o, &self.laws);
+        put_narrowings(&mut o, &self.only);
         o
     }
 }

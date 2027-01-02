@@ -18,7 +18,7 @@ import { workerOf } from './authority-members.js'
 import { SETTING_NAMES } from './authority-values.js'
 
 /** Why somebody can't do what somebody else may: because of what they have, or what they have it by. */
-const NOT_THEIRS: ReadonlySet<AuthorityRejection> = new Set(['AUTHORITY_UNAUTHORIZED', 'AUTHORITY_LENT', 'AUTHORITY_TIED', 'AUTHORITY_LAWS_DROPPED'])
+const NOT_THEIRS: ReadonlySet<AuthorityRejection> = new Set(['AUTHORITY_UNAUTHORIZED', 'AUTHORITY_LENT', 'AUTHORITY_TIED', 'AUTHORITY_LAWS_DROPPED', 'AUTHORITY_ONLY_DROPPED'])
 
 const MAX_GUEST_PROPOSALS = 16, MAX_PROPOSALS_PER_GUEST = 2
 

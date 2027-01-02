@@ -22,6 +22,47 @@ async function page(source: string, more: Partial<Parameters<typeof rightsFold>[
 }
 const needsOf = async ({ program }: FoldingDevice, command: string, input: unknown = {}): Promise<readonly string[]> => program.needsOf!(command, input, 'public')
 
+describe('what a command reads', () => {
+  const WIKI = `import { defineReducer, isMeant } from 'chronolog/reducer'
+  const edit = (state, args, tx, ctx) => {
+    if (!isMeant(ctx.only('wiki.edit'), { path: args.path })) ctx.reject('not_yours')
+    return { state: { ...state, [args.path]: (state[args.path] ?? 0) + 1 } }
+  }
+  const input = { type: 'object', properties: { path: { type: 'string' } } }
+  export default defineReducer({
+    commands: { edit: { needs: 'wiki.edit', reads: ['path'], input, run: edit }, blind: { needs: 'wiki.edit', input, run: edit }, other: { needs: 'wiki.edit', reads: ['host'], input, run: edit },
+      asks: { needs: 'wiki.edit', reads: ['path'], input, run: (state, args, tx, ctx) => { ctx.need('wiki.edit'); return { state } } } },
+    queries: {
+      lines: { reads: ['path'], input: { type: 'object', properties: { who: { type: 'string' } } }, run: (_state, { who }, ctx) => ctx.only('wiki.edit', { who }) },
+      blind: { input: { type: 'object', properties: { who: { type: 'string' } } }, run: (_state, { who }, ctx) => ctx.only('wiki.edit', { who }) },
+    },
+  })`
+
+  it('counts for its own run: whoever has the word narrowed by that kind does what they may mean, and by no other command', async () => {
+    const { owner, writer, head, say, write, device } = await page(WIKI, { imports: cas => seedStandardModules(cas, ['chronolog/reducer']) })
+    say(owner, [{ relation: 'power', who: `pid:${writer.id}`, may: ['wiki.edit'], at: 'crm', only: [{ of: 'path', any: ['docs'] }] }, { relation: 'power', who: `pid:${head.id}`, may: ['wiki.edit'], at: 'crm' }])
+    const d = device(), edit = (who: typeof writer, path: string, name = 'edit', inside = name) => d.fold(write(who, 'crm', name, { command: inside, arguments: { path } }))
+    expect(await edit(writer, 'docs')).toMatchObject({ status: 'accepted' })
+    expect(await edit(writer, 'blog')).toMatchObject({ status: 'rejected', reason: expect.stringContaining('not_yours') as string })
+    const lacks = { status: 'rejected', reason: 'AUTHORITY_ASK:wiki.edit@topic:crm' }
+    for (const [name, inside] of [['blind', 'blind'], ['other', 'other'], ['edit', 'blind'], ['blind', 'edit']] as const) expect(await edit(writer, 'docs', name, inside), name).toMatchObject(lacks)
+    // What is asked without looking at the narrowings is the word in full
+    expect(await edit(writer, 'docs', 'asks')).toMatchObject({ ...lacks, lacks: { word: 'wiki.edit', by: 'crm' } })
+    // In full it is had by every command, whatever that reads
+    for (const name of ['edit', 'blind', 'other', 'asks']) expect(await edit(head, 'blog', name)).toMatchObject({ status: 'accepted' })
+    expect(d.engine.getTopicState('crm')).toEqual({ docs: 1, blog: 3 })
+    const ask = (query: string) => d.ask('crm', { query, arguments: { who: writer.id } })
+    expect([await ask('lines'), await ask('blind')]).toEqual([[[{ of: 'path', any: ['docs'] }]], []])
+  }, 60_000)
+
+  it('what it says of it has to be readable', async () => {
+    for (const reads of ['path', ['Path'], [1]]) {
+      const { writer, write, device } = await page(needing({ name: 'add', reads })), d = device()
+      expect(await d.fold(write(writer, 'crm', 'add', {}))).toMatchObject({ status: 'rejected', reason: expect.stringContaining('COMMAND_READS_INVALID') as string })
+    }
+  }, 60_000)
+})
+
 describe('what a command needs', () => {
   const SHOP = `import { defineReducer } from 'chronolog/reducer'
   const mark = name => state => ({ state: { ...state, [name]: (state[name] ?? 0) + 1 } })

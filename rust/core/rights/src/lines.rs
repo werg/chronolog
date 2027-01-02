@@ -13,7 +13,7 @@ use alloc::{collections::{BTreeMap, BTreeSet}, rc::Rc, vec::Vec};
 use chronolog_grants::{self as grants, Line, Link, MAX_LOANS};
 use core::cmp::Reverse;
 
-/// So many lines are kept of one power and number of loans, and of one lender for a loan of all that they have, where lines differ by their laws (`Sought::laws`).
+/// So many lines are kept of one power and number of loans, and of one lender for a loan of all that they have, where lines differ by their laws (`Sought::laws`) or narrowings.
 pub const MAX_LINES: usize = 64;
 #[cfg(test)]
 std::thread_local! {
@@ -22,6 +22,28 @@ std::thread_local! {
 }
 /// In place of a power's id: what everybody has for themselves.
 const NO_POWER: Id = [0; 32];
+
+/// Which narrowings a line may have to count (`Power::only`).
+#[derive(Clone, Copy)]
+pub enum Narrowed<'a> {
+    /// Those of the kinds that whoever asks reads.
+    Read(&'a [Vec<u8>]),
+    /// Those that what is given has too.
+    Kept(&'a [Rc<Narrowing>]),
+    /// Whatever they are: it goes on along the line, or is compared by whoever asks.
+    Any,
+}
+impl Narrowed<'_> {
+    /// Nobody reads any kind: a narrowed line doesn't count.
+    pub const NONE: Self = Narrowed::Read(&[]);
+    fn takes(&self, p: &Power) -> bool {
+        p.only.iter().all(|n| match self {
+            Narrowed::Read(kinds) => kinds.contains(&n.of),
+            Narrowed::Kept(these) => these.contains(n),
+            Narrowed::Any => true,
+        })
+    }
+}
 
 /// What a line is looked for.
 #[derive(Clone, Copy)]
@@ -36,14 +58,16 @@ pub struct Sought<'a> {
     pub laws: bool,
     /// Lines on which this one lent something are kept apart too.
     pub through: Option<&'a Who>,
+    pub only: Narrowed<'a>,
 }
 impl<'a> Sought<'a> {
     pub fn of(word: Word, at: &'a [u8]) -> Self {
-        Sought { word, at, but: &[], named: false, laws: false, through: None }
+        Sought { word, at, but: &[], named: false, laws: false, through: None, only: Narrowed::NONE }
     }
     fn is_had_by(&self, p: &Power) -> bool {
         (if self.named { p.names(self.word) } else { p.gives(self.word) })
             && above(&p.place, self.at)
+            && self.only.takes(p)
             && (self.word != EVERY || p.but_apps.iter().all(|w| self.but.contains(w)))
     }
 }
@@ -59,6 +83,8 @@ pub struct Chain {
     /// Who lent, the first of them in front.
     pub lenders: Vec<Who>,
     pub laws: Vec<Id>,
+    /// The narrowings of all its powers, each once: it lets do what all of them let.
+    pub only: Vec<Rc<Narrowing>>,
     /// Its last power says the word itself, and not only by `*`.
     named: bool,
     /// The set by which they have the last power, or 0: it names them.
@@ -82,7 +108,7 @@ impl Chain {
     }
     fn link(h: &Has) -> Link {
         let p = &h.power;
-        Link { until: h.until, lends: p.lends, governs: p.gives(GOVERN), tied: h.tie != NO_TIE || p.loan.as_ref().is_some_and(|l| l.tied) }
+        Link { until: h.until, lends: p.lends, governs: p.governs(), tied: h.tie != NO_TIE || p.loan.as_ref().is_some_and(|l| l.tied) }
     }
     fn given(h: &Has, s: &Sought) -> Chain {
         let p = &h.power;
@@ -92,6 +118,7 @@ impl Chain {
             links: Vec::from([h.id]),
             lenders: Vec::new(),
             laws: if s.laws { p.laws.clone() } else { Vec::new() },
+            only: p.only.clone(),
             named: p.names(s.word),
             via: h.via,
             tie: h.tie,
@@ -100,7 +127,7 @@ impl Chain {
     /// A device of one's own person is made by nobody's leave (`DEVICE`), with a keyring of theirs too.
     fn own() -> Chain {
         let line = grants::given(depth(ROOT), Link { until: NEVER, lends: grants::ANY, governs: false, tied: false });
-        Chain { line, first: ROOT.to_vec(), links: Vec::new(), lenders: Vec::new(), laws: Vec::new(), named: true, via: 0, tie: NO_TIE }
+        Chain { line, first: ROOT.to_vec(), links: Vec::new(), lenders: Vec::new(), laws: Vec::new(), only: Vec::new(), named: true, via: 0, tie: NO_TIE }
     }
     fn lent(&self, h: &Has, lender: &Who, s: &Sought) -> Option<Chain> {
         #[cfg(test)]
@@ -112,33 +139,51 @@ impl Chain {
             laws.sort_unstable();
             laws.dedup()
         }
+        let mut only = self.only.clone();
+        if !h.power.only.is_empty() {
+            only.extend(h.power.only.iter().cloned());
+            only.sort_unstable();
+            only.dedup()
+        }
         let mut links = self.links.clone();
         links.push(h.id);
         let mut lenders = self.lenders.clone();
         lenders.push(lender.clone());
-        Some(Chain { line, first: self.first.clone(), links, lenders, laws, named: h.power.names(s.word), via: h.via, tie: h.tie })
+        Some(Chain { line, first: self.first.clone(), links, lenders, laws, only, named: h.power.names(s.word), via: h.via, tie: h.tie })
     }
     fn is_through(&self, s: &Sought) -> bool {
         s.through.is_some_and(|who| self.lenders.contains(who))
     }
+    /// By which those come first that are left out last, where there are too many.
+    #[allow(clippy::type_complexity)] // an order, field by field
+    fn order(&self) -> (Reverse<i64>, usize, usize, (bool, bool, u8, Reverse<i64>, Reverse<u8>, bool, Depth, &[Id])) {
+        // Those that last longest first, or lines that have lapsed would crowd out one that hasn't
+        (Reverse(self.line.until), self.only.len(), self.laws.len(), self.rank())
+    }
+    /// Whether there may be no end of such lines: laws or narrowings keep them apart.
+    fn is_apart(&self, s: &Sought) -> bool {
+        s.laws || !self.only.is_empty()
+    }
     /// Whether `o` says nothing beside this one, where both end in the same power or are followed by the same loan.
     fn beats(&self, o: &Chain, s: &Sought) -> bool {
-        self.laws == o.laws && self.is_through(s) == o.is_through(s) && grants::at_least(self.line, o.line)
+        self.laws == o.laws && self.only.iter().all(|n| o.only.contains(n)) && self.is_through(s) == o.is_through(s) && grants::at_least(self.line, o.line)
     }
+}
+
+/// Whether of some last power there are as many lines as are kept apart, so that some may be missing.
+pub fn is_full(lines: &[Chain]) -> bool {
+    lines.iter().any(|c| lines.iter().filter(|o| o.last() == c.last()).count() >= MAX_LINES)
 }
 
 /// Of somebody's lines those that say something where all of them are followed by one loan, in whatever powers they end: then that loan is the last of each, and what a line
 /// can't do that another can it can't do after it either (`grants::at_least`). So somebody with a thousand powers who lent a thousand times by all that they have makes no
-/// million lines: what is left differs by where it was given, its end, and how far it goes. At most `MAX_LINES` where laws keep them apart. By the same order as in `best`.
+/// million lines: what is left differs by where it was given, its end, and how far it goes. At most `MAX_LINES` where laws or narrowings keep them apart. By the same order as in `best`.
 fn of_all<'c>(lines: &'c [Chain], s: &Sought) -> Vec<&'c Chain> {
     let mut all: Vec<&Chain> = lines.iter().collect();
-    all.sort_by(|a, b| (a.laws.len(), a.rank()).cmp(&(b.laws.len(), b.rank())));
+    all.sort_by(|a, b| a.order().cmp(&b.order()));
     let mut out: Vec<&Chain> = Vec::new();
     for c in all {
-        if s.laws && out.len() == MAX_LINES {
-            break;
-        }
-        if !out.iter().any(|o| o.beats(c, s)) {
+        if (!c.is_apart(s) || out.len() < MAX_LINES) && !out.iter().any(|o| o.beats(c, s)) {
             out.push(c)
         }
     }
@@ -176,7 +221,7 @@ fn lacks(r: &Reach, w: Word) -> bool {
 
 /// Those of them that say something beside the others and beside `kept`, which are added there, by the id of their last power. They are the same whatever order they come in.
 fn best(mut new: Vec<Chain>, kept: &mut BTreeMap<Id, Vec<Chain>>, s: &Sought) -> Vec<Chain> {
-    new.sort_by(|a, b| (a.last(), a.laws.len(), a.rank()).cmp(&(b.last(), b.laws.len(), b.rank())));
+    new.sort_by(|a, b| (a.last(), a.order()).cmp(&(b.last(), b.order())));
     let mut out: Vec<Chain> = Vec::new();
     let (mut last, mut some) = (NO_POWER, 0);
     for c in new {
@@ -184,7 +229,7 @@ fn best(mut new: Vec<Chain>, kept: &mut BTreeMap<Id, Vec<Chain>>, s: &Sought) ->
             (last, some) = (c.last(), 0)
         }
         let others = kept.entry(last).or_default();
-        if (s.laws && some == MAX_LINES) || others.iter().any(|o| o.beats(&c, s)) {
+        if (c.is_apart(s) && some >= MAX_LINES) || others.iter().any(|o| o.beats(&c, s)) {
             continue;
         }
         others.push(c.clone());

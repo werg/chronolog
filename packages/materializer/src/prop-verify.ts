@@ -82,6 +82,7 @@ function makeFakeCtx(logId, config, tx) {
     need(word, asking) { hold(word, asking); },
     inCircle() { return false; },
     via(word, asking) { hold(word, asking); return null; },
+    only(word, asking) { hold(word, asking); return [[]]; },
     reject: __reject,
     effectId(slot) {
       if (typeof slot !== 'string' || slot.length === 0 || slot.length > 128) __reject('effect:slot_invalid');

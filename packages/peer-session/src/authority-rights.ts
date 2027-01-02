@@ -3,8 +3,8 @@
  * follows from them the module alone says. Here people, words and places get the names that a log has for them.
  */
 import {
-  accountSubject, ALL_JOINED, ANYONE, isAtOrBelow, isSomebody, keyringSubject, nameAt, NEVER, orgSubject, PAGE, placeOfNamed, sealed, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, UNNAMED,
-  type Held, type Place, type PowerRow, type RowId, type RuleRow,
+  accountSubject, ALL_JOINED, ANYONE, isAtOrBelow, isSomebody, keyringSubject, nameAt, narrowingOrder, NEVER, orgSubject, PAGE, placeOfNamed, sealed, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, UNNAMED, wayTo,
+  type Held, type Narrowing, type OnlyLines, type Place, type PowerRow, type RowId, type RuleRow,
 } from '@chronolog/authority'
 import {
   EVERY, GONE, holdsAt, keyParty, NO_ROW, NOT_HELD, ORG, partyKey, personParty, placeKey, placeOf, powerKey, Rights, rulesKey, setParty, topicKey, type Fact, type Party, type PartyRow,
@@ -86,13 +86,13 @@ function domainsOf(regs: AuthorityRegisters, group: string): string[] {
   return [...regs.domainPrivacy.keys()].filter(domain => { const content = domainPrivacyAt(regs, domain, regs.timeMs)?.content; return content !== undefined && content !== 'public' && content.group === group })
 }
 
-/** Until when `principal` holds `cap` on `target` (`NEVER`: no end), or `NOT_HELD`. */
-export function rightUntil(state: AuthorityState, principal: string, cap: string, target: string): number {
+/** Until when `principal` holds `cap` on `target` (`NEVER`: no end), or `NOT_HELD`. `reads`: the kinds of narrowings that whoever asks reads (`Power.only`). Without them what is narrowed counts for nothing, as in all that the log judges. */
+export function rightUntil(state: AuthorityState, principal: string, cap: string, target: string, reads: readonly string[] = []): number {
   const word = wordOf(cap), circle = circleAt(target)
   // Nothing but its own list counts for a circle, and `read` on the page: whoever governs the page is not in it by that
   if (circle !== null) return CIRCLE_CAPS.includes(cap) && inCircleOf(state, circle, principal) ? rightUntil(state, principal, 'read', PAGE) : NOT_HELD
   if (targetKind(target) === null) return NOT_HELD
-  const place = placeOf(target), own = askedOf(state, principal, cap).reduce((until, [who, by]) => Math.max(until, state.rights.until(who, word, place, by)), NOT_HELD)
+  const place = placeOf(target), own = askedOf(state, principal, cap).reduce((until, [who, by]) => Math.max(until, state.rights.until(who, word, place, by, reads)), NOT_HELD)
   if (cap !== 'read' || targetKind(target) !== 'keys') return own
   // A key group opens all of its domains: who was lent these, and has no power over the group itself, has its key by all of them or not at all
   const person = personBehind(state, principal), domains = person == null ? [] : domainsOf(state.regs, targetName(target))
@@ -100,9 +100,17 @@ export function rightUntil(state: AuthorityState, principal: string, cap: string
     : Math.max(own, domains.reduce((until, d) => Math.min(until, rightUntil(state, principal, cap, topicTarget(d))), rightUntil(state, accountSubject(person), cap, target)))
 }
 /** By which lines of powers somebody may do this there at a time, in the order in which they are used (`Rights.via`). None where they only may by a rule, or not at all. */
-export function viaOf(state: AuthorityState, principal: string, cap: string, target: string, at: number): readonly Via[] {
+export function viaOf(state: AuthorityState, principal: string, cap: string, target: string, at: number, reads: readonly string[] = []): readonly Via[] {
   const word = wordOf(cap)
-  return circleAt(target) !== null || targetKind(target) === null ? [] : askedOf(state, principal, cap).flatMap(([who, by]) => state.rights.via(who, word, placeOf(target), at, by))
+  return circleAt(target) !== null || targetKind(target) === null ? [] : askedOf(state, principal, cap).flatMap(([who, by]) => state.rights.via(who, word, placeOf(target), at, by, reads))
+}
+/** Whether a line has no other narrowings than these. */
+export const keepsTo = (line: Via, only: readonly Narrowing[]): boolean => line.only.every(n => only.some(o => narrowingOrder(n, o) === 0))
+/** The narrowings of each line by which somebody may do this there: what they may mean by it is for whoever reads these kinds to say. No line: they may not. */
+export function onlyOf(state: AuthorityState, principal: string, cap: string, target: string, at: number, reads: readonly string[]): OnlyLines {
+  const lines = viaOf(state, principal, cap, target, at, reads).map(({ only }) => only)
+  // What is no line's, like being in a circle or a rule that gives it, narrows nothing
+  return lines.some(only => only.length === 0) || !can(state, principal, cap, target, at) ? lines : [[], ...lines]
 }
 /** Whether a key is in a circle: by itself, and an agent's only where its person is in it too. */
 function inCircleOf(state: AuthorityState, circle: string, principal: string): boolean {
@@ -138,7 +146,7 @@ export function rulesAsked(state: AuthorityState, held: Held, at: Place, given: 
 export const isBindSealed = (state: AuthorityState, name: string): boolean =>
   placesOfName(state.regs, name).some(at => rulesFor(state, { word: 'bind', target: topicTarget(at), acts: ['rebind'] }).some(sealed))
 
-export const can = (state: AuthorityState, principal: string, cap: string, target: string, at: number): boolean => { const until = rightUntil(state, principal, cap, target); return until !== NOT_HELD && at <= until }
+export const can = (state: AuthorityState, principal: string, cap: string, target: string, at: number, reads: readonly string[] = []): boolean => { const until = rightUntil(state, principal, cap, target, reads); return until !== NOT_HELD && at <= until }
 
 const KNOWN = new WeakMap<AuthorityRegisters, ReadonlySet<string>>()
 /** The words of programs that the log has heard of: a binding declares them, or a role or a power names them. */
@@ -255,18 +263,37 @@ export function waitingState(state: AuthorityState, device: string, account: str
 /** Whether the log names somebody: they were given `read` somewhere, themselves or in a set that doesn't take in everybody. */
 export const namesSubject = (state: AuthorityState, principal: string, at: number): boolean => state.rights.named(subjectOf(state, principal), at, byOf(state, principal))
 
-/** The first thing that somebody has at `at` and that `has` doesn't, or null: wherever they were given something, and where something is kept back below that. */
-export function lacksOf(state: AuthorityState, subject: string, at: number, has: (cap: string, target: string) => boolean): { readonly cap: string; readonly target: string } | null {
-  const who = isSomebody(subject) ? subjectOf(state, subject) : setParty(SETS.of(subject)), { rights, rows } = state, seen = new Set<string>()
+const NARROWED = new WeakMap<AuthorityRegisters, readonly string[]>()
+/** Every kind that a power here is narrowed by. */
+export function narrowedIn(regs: AuthorityRegisters): readonly string[] {
+  let known = NARROWED.get(regs)
+  if (known === undefined) NARROWED.set(regs, known = [...new Set([...regs.powers.values()].flatMap(({ only = [] }) => only.map(({ of }) => of)))])
+  return known
+}
+/** So many lines that end in one power are kept apart (`MAX_LINES` of the rights module). */
+const MAX_LINES = 64
+
+/**
+ * The first thing that somebody has at `at` and that `has` doesn't, or null: wherever they were given something, and where something is kept back below that. What they have only
+ * narrowed `has` is asked about with the narrowings of the line (`only`), which are none for what they have in full.
+ */
+export function lacksOf(state: AuthorityState, subject: string, at: number, has: (cap: string, target: string, only: readonly Narrowing[]) => boolean): { readonly cap: string; readonly target: string } | null {
+  const who = isSomebody(subject) ? subjectOf(state, subject) : setParty(SETS.of(subject)), { rights, rows } = state, seen = new Set<string>(), kinds = narrowedIn(state.regs)
   for (const [cap, word] of [...rows.words].map(word => [capOf(word), word] as const).sort(([a], [b]) => (a < b ? -1 : 1))) {
-    const given = rights.given(who, word)
-    if (given.length === 0) continue
-    for (const place of new Set([...given.map(s => s.place), ...rows.list('\x02')])) {
+    const given = new Set(rights.given(who, word, [], kinds).map(s => s.place))
+    if (given.size === 0) continue
+    for (const place of new Set([...given, ...rows.list('\x02')])) {
       const target = targetAt(place), key = `${cap} ${place}`
       // (of a key group of a topic nobody is asked: no target is it)
       if (targetKind(target) === null) continue
-      if (seen.has(key) || !holdsAt(rights.until(who, word, place), at) || has(cap, target)) { seen.add(key); continue }
-      return { cap, target }
+      if (seen.has(key)) continue
+      seen.add(key)
+      const inFull = holdsAt(rights.until(who, word, place), at)
+      const via = inFull || kinds.length === 0 || !wayTo(place).some(above => given.has(above)) ? [] : rights.via(who, word, place, at, [], kinds)
+      // (where there are as many lines of one power as are kept apart, some may be missing, and nobody is known to have all of it)
+      if (via.some(({ id }) => via.filter(line => line.id === id).length >= MAX_LINES)) return { cap, target }
+      const lines: OnlyLines = inFull ? [[]] : via.map(({ only }) => only)
+      if (!lines.every(only => has(cap, target, only))) return { cap, target }
     }
   }
   return null

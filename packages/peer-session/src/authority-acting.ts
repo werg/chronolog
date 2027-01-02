@@ -1,7 +1,7 @@
 /** One entry of the authority while it is judged: what the judges (`judge-*.ts`) and the fold (`authority-fold.ts`) share. */
 import {
   accountSubject, agreesOf, ALL_JOINED, ANYONE, fromOf, fromSubject, isUnboundedSubject, lowestAbove, MAX_MADE, MORE_ROWS, nameAt, nearestName, NEVER, orgSubject, OWNER, PAGE, placeOfNamed, roleMay,
-  roleOf, rowIdOf, sealed, SIGNED_IN, subjectKind, UNNAMED, type Made, type Place, type Power, type PowerRow, type RowId, type RuleRow, type Who,
+  roleOf, rowIdOf, sealed, SIGNED_IN, subjectKind, UNNAMED, type Made, type Narrowing, type Place, type Power, type PowerRow, type RowId, type RuleRow, type Who,
 } from '@chronolog/authority'
 import { NOT_HELD, type Via } from '@chronolog/authority/rights'
 import { bytesToHex, hexToBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
@@ -15,7 +15,7 @@ import {
   type JoinRequest, type ProposalBallot, type ProposalRegister,
 } from './authority-registers.js'
 import type { Said } from './authority-relations.js'
-import { actsAs, authorityStateOf, can, goingBy, lacksOf, mayTake, rightUntil, rulesFor, viaOf, type AuthorityState, type Evidence } from './authority-rights.js'
+import { actsAs, authorityStateOf, can, goingBy, keepsTo, lacksOf, mayTake, rightUntil, rulesFor, viaOf, type AuthorityState, type Evidence } from './authority-rights.js'
 import type { AudienceRegister, SeatDigests } from './authority-seats.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import type { AuthorityGenesis } from './authority-statements.js'
@@ -209,8 +209,8 @@ export class Acting {
   nextRow(): RowId { return rowIdOf(this.decided?.proposal ?? this.entry.id, this.#more++) }
   /** Note by which powers all of this was done, as the rights module says: the whole line of each. */
   madeBy(used: Iterable<RowId>): void { this.#by.splice(0, this.#by.length, ...[...new Set([...this.#by, ...used])].sort().slice(0, MAX_MADE)) }
-  /** By which lines of powers the author may do this there, best first. None: they have the word by a rule alone, or not at all. */
-  via(word: string, target: string): readonly Via[] { return viaOf(this.before, this.me, word, target, this.at) }
+  /** By which lines of powers the author may do this there, best first. None: they have the word by a rule alone, or not at all. `only`: lines with these narrowings count too, and with no others. */
+  via(word: string, target: string, only: readonly Narrowing[] = []): readonly Via[] { return viaOf(this.before, this.me, word, target, this.at, only.map(n => n.of)).filter(line => keepsTo(line, only)) }
 
   // Names
 
@@ -475,7 +475,8 @@ export class Acting {
   }
   /** Whether the author has all that somebody has, for good or for now. */
   equals(subject: string, forGood = false): boolean {
-    return lacksOf(this.before, subject, this.at, (cap, target) => (can(this.before, this.me, cap, target, this.at) || this.holds(cap, target)) && (!forGood || rightUntil(this.before, this.me, cap, target) === NEVER)) === null
+    return lacksOf(this.before, subject, this.at, (cap, target, only) => ((can(this.before, this.me, cap, target, this.at) || this.holds(cap, target)) && (!forGood || rightUntil(this.before, this.me, cap, target) === NEVER)) ||
+      (only.length > 0 && this.via(cap, target, only).some(({ until }) => !forGood || until === NEVER))) === null
   }
   /** Whether the author may let in `key`. Who puts a keyring of their own in the place of another lets nobody in: the rights law looks at that alone (act `renew`). */
   letting(key: PrincipalId, what: string): AuthorityRejected | null { return this.heirs.includes(key) ? null : this.need('admit', PAGE, what) }

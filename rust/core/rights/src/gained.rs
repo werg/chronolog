@@ -18,7 +18,7 @@
 //! What a change costs doesn't grow with the number of places that govern themselves: what is given high up is judged there (`covers`), and whose voice
 //! counts where is found by the index (`heard`). `walked` looks at all places instead, for the tests to compare.
 use crate::index::{self, empty, go_through, held_at, is_held, on_the_way, signs_in, untaken, IN};
-use crate::lines::{Chain, Sought};
+use crate::lines::{Chain, Narrowed, Sought};
 use crate::may::{in_at, latest, named, reads, Asking, Counting, Found, Given, Has, Question, Reach, Seat, Use};
 use crate::rows::*;
 use crate::state::{Edits, Side, State};
@@ -87,6 +87,8 @@ pub enum Why {
     Tied,
     /// The author has it under laws that the gift leaves out.
     Laws,
+    /// The author has it narrowed alone, and what they do by it isn't.
+    Only,
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Refusal {
@@ -179,7 +181,7 @@ fn alone(has: impl IntoIterator<Item = Has>) -> Reach {
 }
 /// Whether the first power counts as the same under another name, as far as its words and its end go: nothing else makes it less than the second.
 fn stands_for(o: &Has, p: &Has) -> bool {
-    o.power.loan == p.power.loan && o.power.lends >= p.power.lends && o.power.laws.iter().all(|l| p.power.laws.contains(l))
+    o.power.loan == p.power.loan && o.power.lends >= p.power.lends && o.power.laws.iter().all(|l| p.power.laws.contains(l)) && o.power.only.iter().all(|n| p.power.only.contains(n))
 }
 /// For what the same power would be given or lent once more.
 fn use_of(p: &Power) -> Use<'_> {
@@ -268,20 +270,22 @@ impl Judge<'_> {
     }
     /// What it takes to give a word at a place, or to lend it. An app's words, and what acts are called, are for whoever governs there to give, who need not have
     /// them: nobody has a new one yet. Who somebody is, who keeps the log and who comes in, is said for the whole log. `apps`: what is left out of `EVERY`.
-    fn to_give<'q>(&self, w: Word, at: &'q [u8], least: i64, by: Use<'q>, apps: &'q [Word]) -> Vec<Question<'q>> {
+    /// `only`: the narrowings that go along with the word. To have another one in its place, they don't.
+    fn to_give<'q>(&self, w: Word, at: &'q [u8], least: i64, by: Use<'q>, apps: &'q [Word], only: Narrowed<'q>) -> Vec<Question<'q>> {
         let of = |w: Word, at: &'q [u8]| Question { by, apps, ..Question::of(w, at, least) };
+        let itself = Question { only, ..of(w, at) };
         match w {
-            _ if matches!(by, Use::Lend(_)) => vec![of(w, at)],
-            VOUCH | HOST => vec![of(w, at), of(GOVERN, ROOT)],
+            _ if matches!(by, Use::Lend(_) | Use::PassOn(_)) => vec![itself],
+            VOUCH | HOST => vec![itself, of(GOVERN, ROOT)],
             ENTER => vec![of(ADMIT, at)],
             RENEW => vec![of(GOVERN, at)],
-            w if w >= EVERY => vec![of(w, at), of(GOVERN, at)],
-            w => vec![of(w, at)],
+            w if w >= EVERY => vec![itself, of(GOVERN, at)],
+            _ => vec![itself],
         }
     }
     /// Whether the author may say that a vote has this word from now on, or whoever a rule kept it from. No tied loan is enough.
     fn lets_have(&self, w: Word, at: &[u8], least: i64) -> bool {
-        self.has(&self.to_give(w, at, least, Use::Decide, &[]))
+        self.has(&self.to_give(w, at, least, Use::Decide, &[], Narrowed::NONE))
     }
     /// The same, also (`below`) at a place further down than where it is given: there it is enough to stand as those do who get it, under `rules`. What the
     /// author has to have is looked at where it is given, and what becomes of a rule down there where that is changed. `any`: what is else enough.
@@ -298,11 +302,12 @@ impl Judge<'_> {
     fn why_not(&self, otherwise: Why, r: &Reach, q: &Question) -> Why {
         let had = self.find(r, &Question { by: Use::Act, ..q.clone() });
         if had.until < q.least && had.asks.is_empty() {
-            return otherwise;
+            let narrowed = self.find(r, &Question { by: Use::Act, only: Narrowed::Any, ..q.clone() });
+            return if narrowed.until < q.least && narrowed.asks.is_empty() { otherwise } else { Why::Only };
         }
         match q.by {
             Use::Give(_) => {
-                let mut lines: Vec<Chain> = q.words.iter().flat_map(|w| self.before.lines(r, &Sought { but: q.apps, ..Sought::of(*w, q.at) })).collect();
+                let mut lines: Vec<Chain> = q.words.iter().flat_map(|w| self.before.lines(r, &Sought { but: q.apps, only: q.only, ..Sought::of(*w, q.at) })).collect();
                 lines.retain(|c| c.line.until >= q.least);
                 if lines.iter().any(|c| grants::may_give(c.line)) {
                     Why::Laws
@@ -314,6 +319,10 @@ impl Judge<'_> {
                 }
             }
             Use::Lend(_) => Why::Lent,
+            Use::PassOn(_) => {
+                let lines = q.words.iter().flat_map(|w| self.before.lines(r, &Sought { but: q.apps, only: q.only, ..Sought::of(*w, q.at) }));
+                if lines.filter(|c| c.line.until >= q.least).any(|c| grants::may_lend(c.line)) { Why::Laws } else { Why::Lent }
+            }
             Use::Decide => Why::Tied,
             _ => otherwise,
         }
@@ -331,14 +340,16 @@ impl Judge<'_> {
         if self.has(&any) { Ok(()) } else { self.refused(Why::Door, who, words[0], at, &any) }
     }
     /// To take a word from somebody at a place: whoever could give it may, and whoever governs there and passes what is asked for the word.
-    fn to_take<'q>(&self, w: Word, at: &'q [u8], least: i64, p: &'q Power, lent: bool) -> Vec<Question<'q>> {
-        let mut any = if lent { Vec::new() } else { self.to_give(w, at, least, use_of(p), &p.but_apps) };
+    fn to_take<'q>(&self, w: Word, at: &'q [u8], least: i64, p: &'q Power, lent: bool, only: Narrowed<'q>) -> Vec<Question<'q>> {
+        let mut any = if lent { Vec::new() } else { self.to_give(w, at, least, use_of(p), &p.but_apps, only) };
         any.push(Question { also: vec![w], ..Question::of(GOVERN, at, self.c.at) });
         any
     }
-    /// Whether an app's power `EVERY` or any other word is had, and until when, by somebody else or under other rules.
-    fn until(rules: &Side, r: &Reach, w: Word, at: &[u8], p: &Power, counting: &Counting) -> i64 {
-        latest(&rules.lines(r, &Sought { but: &p.but_apps, ..Sought::of(w, at) }), &rules.asked(w, at), counting)
+    /// Until when somebody has a word, or an app's power `EVERY`, as it is had by this power or more freely: by it, and by every line with no narrowing that it hasn't.
+    fn until(rules: &Side, r: &Reach, w: Word, at: &[u8], h: &Has, counting: &Counting) -> i64 {
+        let mut lines = rules.lines(r, &Sought { but: &h.power.but_apps, only: Narrowed::Any, ..Sought::of(w, at) });
+        lines.retain(|c| c.links.last() == Some(&h.id) || c.only.iter().all(|n| h.power.only.contains(n)));
+        latest(&lines, &rules.asked(w, at), counting)
     }
     /// Whether the author meets a rule, for a change of what it is about or of who counts in it: by its own agreement, which is enough whatever it is about,
     /// or with this word at `at` by another of its ways.
@@ -392,8 +403,7 @@ impl Judge<'_> {
     ) -> Result<(), Refusal> {
         let all = was.lacks & !is.lacks != 0 || was.agent != is.agent || was.gone != is.gone;
         let mut new = |h: &Has, w: Word, place: &[u8], below: bool| {
-            let (asked, s) = (rules.asked(w, place), Sought { but: &h.power.but_apps, ..Sought::of(w, place) });
-            let until = |r: &Reach| latest(&rules.lines(r, &s), &asked, &Counting::Below);
+            let until = |r: &Reach| Self::until(rules, r, w, place, h, &Counting::Below);
             let now = until(is);
             if now >= self.c.at && now > until(was) { each(h, w, place, now, below) } else { Ok(()) }
         };
@@ -411,7 +421,7 @@ impl Judge<'_> {
                     }
                 }
             }
-            if p.gives(GOVERN) { governing.push(h) } else { others.push(h) }
+            if p.governs() { governing.push(h) } else { others.push(h) }
         }
         // Without `govern` beside it nothing passes a rule that stands below it
         if !self.everywhere {
@@ -613,7 +623,7 @@ impl Judge<'_> {
         let p = &h.power;
         // (a set that takes in everybody makes nobody stand above anything, and neither does what is over, or what the author doesn't go by)
         let mine = |id: &Id| self.me.has.iter().any(|o| o.id == *id && o.until >= self.c.at && (self.me.only.is_empty() || self.me.only.contains(id)) && !index::is_open(o.via));
-        let on_its_line = |w: Word| self.before.lines_of(&h.id, &Sought::of(w, &p.place)).iter().any(|c: &Chain| c.links.iter().any(|id| *id != h.id && mine(id)));
+        let on_its_line = |w: Word| self.before.lines_of(&h.id, &Sought { only: Narrowed::Any, ..Sought::of(w, &p.place) }).iter().any(|c: &Chain| c.links.iter().any(|id| *id != h.id && mine(id)));
         let above = p.loan.as_ref().is_some_and(|l| self.is_under_me(&l.lender, grants::MAX_LOANS) || p.each().any(on_its_line));
         let boss = || self.before.row(&p.who).whose.map(Who::Person);
         let along = p.ends && boss().is_some_and(|b| in_at(&self.after.reach(&b).inside, &p.place).is_none());
@@ -621,7 +631,7 @@ impl Judge<'_> {
         along || (grants::may_end_power(itself, above, false, false) && !self.is_frozen(&p.place))
     }
 
-    /// A power that is lent (docs/POWERS.md §2.2): whoever lends it has each word that it names, and may pass it on. Its end, its laws and the rules are looked at
+    /// A power that is lent (docs/POWERS.md §2.2): whoever lends it has each word that it names, and may pass it on. Its end, its laws, its narrowings and the rules are looked at
     /// whenever it is used, since the line of its lender goes with it.
     fn lend(&self, who: &Who, h: &Has) -> Result<(), Refusal> {
         let (p, at) = (&h.power, self.c.at);
@@ -652,12 +662,12 @@ impl Judge<'_> {
             LentFrom::Me => None,
             LentFrom::Row(id) => Some(id),
         };
-        let q = |w: Word| Question { by: Use::Lend(from), apps: &p.but_apps, ..Question::of(w, &p.place, at) };
+        let q = |w: Word| Question { by: Use::Lend(from), apps: &p.but_apps, only: Narrowed::Any, ..Question::of(w, &p.place, at) };
         let may = |w: Word| {
             let first = |c: &Chain| c.line.loans == 0 && grants::may_lend(c.line);
             match self.before.lend(w, &p.place) {
                 grants::Lend::Any => true,
-                grants::Lend::Once => self.before.lines(&me, &Sought::of(w, &p.place)).iter().any(first),
+                grants::Lend::Once => self.before.lines(&me, &Sought { only: Narrowed::Any, ..Sought::of(w, &p.place) }).iter().any(first),
                 grants::Lend::Never => false,
             }
         };
@@ -717,7 +727,7 @@ impl Judge<'_> {
         self.before.go_up(&mut sets);
         let all = [who.clone()].into_iter().chain(sets.iter().map(|s| Who::Set(s.0))).flat_map(|w| self.before.powers_of(&w));
         all.filter(|(_, p)| p.given() && p.until >= self.c.at)
-            .all(|(_, p)| p.each().all(|w| self.has(&self.to_give(w, &p.place, p.until, use_of(&p), &p.but_apps))))
+            .all(|(_, p)| p.each().all(|w| self.has(&self.to_give(w, &p.place, p.until, use_of(&p), &p.but_apps, Narrowed::Kept(&p.only)))))
     }
     /// Where somebody is let in by this row, or isn't any more.
     fn places_of(old: &Row, new: &Row) -> (Places, Places) {
@@ -900,7 +910,7 @@ impl Judge<'_> {
                 if p.until < at && self.has(&[Question::of(ADMIT, ROOT, at)]) {
                     continue;
                 }
-                if !self.has(&self.to_take(ADMIT, &p.place, p.until.max(at), p, !p.given())) {
+                if !self.has(&self.to_take(ADMIT, &p.place, p.until.max(at), p, !p.given(), Narrowed::NONE)) {
                     return no(if p.given() { Why::Door } else { Why::Takes }, Some(who), ADMIT, &p.place);
                 }
             }
@@ -928,7 +938,7 @@ impl Judge<'_> {
                     continue;
                 }
                 // (whether somebody gets more by it to whom a rule holds giving back is looked at at the end)
-                let any = self.to_give(ADMIT, &p.place, at, Use::Give(&p.laws), &[]);
+                let any = self.to_give(ADMIT, &p.place, at, Use::Give(&p.laws), &[], Narrowed::NONE);
                 if !self.has(&any) {
                     return self.refused(Why::Door, Some(who), ADMIT, &p.place, &any);
                 }
@@ -948,7 +958,7 @@ impl Judge<'_> {
         let banned = changed == BANNED;
         if !vouched {
             let least = |until: i64| if asked { at } else { until };
-            let covered = |h: &Has, w: Word, place: &[u8], until: i64| shown.iter().any(|s| Self::until(&self.after, s, w, place, &h.power, &Counting::Aside) >= until);
+            let covered = |h: &Has, w: Word, place: &[u8], until: i64| shown.iter().any(|s| Self::until(&self.after, s, w, place, h, &Counting::Aside) >= until);
             let mut each = |h: &Has, w: Word, place: &[u8], until: i64, below: bool| -> Result<(), Refusal> {
                 let (p, is) = (&h.power, |some: &[Has]| some.iter().any(|o| o.id == h.id));
                 // (a loan to them is looked at by itself, and what is given has to be theirs as it is, and not only its words)
@@ -966,15 +976,22 @@ impl Judge<'_> {
                 let acts = key && will.person.as_ref().is_some_and(|p| p != who);
                 // (letting in is asked for where something is given, and not at each place below that it reaches)
                 if !owned && !banned && !acts && !below {
-                    let any = self.to_give(ADMIT, place, at, use_of(p), &[]);
+                    let any = self.to_give(ADMIT, place, at, use_of(p), &[], Narrowed::NONE);
                     if !self.has(&any) {
                         return self.refused(Why::Door, Some(who), ADMIT, place, &any);
                     }
                 }
-                let any = self.to_give(w, place, least(until), use_of(p), &p.but_apps);
+                // Who joins a set gets the loan that it has. Whoever passes on another's loan so keeps the laws that it names, and its narrowings: what their own loan
+                // carries is on its line anyway
+                let (by, only) = match &p.loan {
+                    Some(loan) if loan.lender != self.as_lender() => (Use::PassOn(&p.laws), Narrowed::Kept(&p.only)),
+                    Some(_) => (Use::Lend(None), Narrowed::Any),
+                    None => (use_of(p), Narrowed::Kept(&p.only)),
+                };
+                let any = self.to_give(w, place, least(until), by, &p.but_apps, only);
                 // That takes who has it too, and the vote it takes, unless the key is their own, or was that person's before and is only confirmed
                 let has = if acts && (own || my_new || old.whose == new.whose) {
-                    Self::until(&self.before, &self.me, w, place, p, &Counting::Aside) >= least(until)
+                    Self::until(&self.before, &self.me, w, place, h, &Counting::Aside) >= least(until)
                 } else {
                     self.hands(&self.after, w, place, least(until), below, &any)
                 };
@@ -1039,7 +1056,7 @@ impl Judge<'_> {
             // Whoever could give it takes it back, for as long as it was given. What was lent ends by who stands above it or governs there, and along with more by
             // whoever could take the same from them
             let least = if itself { p.until.max(at) } else { at };
-            let any = self.to_take(w, place, least, p, itself && !p.given());
+            let any = self.to_take(w, place, least, p, itself && !p.given(), Narrowed::Kept(&p.only));
             if self.hands(&self.before, w, place, at, below, &any) { Ok(()) } else { no(Why::Takes, Some(who), w, place) }
         };
         // Also what they keep by something else: once that is gone, they would have lost it by whom it was never to take
@@ -1290,7 +1307,7 @@ impl Judge<'_> {
                 for w in Self::named_by(r) {
                     // (who comes in, and whose keyring is renewed, is decided and nobody has it)
                     let by = if matches!(w, ENTER | RENEW) { Use::Decide } else { Use::Give(&[]) };
-                    let any = self.to_give(w, place, NEVER, by, &[]);
+                    let any = self.to_give(w, place, NEVER, by, &[], Narrowed::NONE);
                     if !self.has(&any) {
                         return self.refused(Why::Gives, None, w, place, &any);
                     }
@@ -1326,7 +1343,7 @@ impl Judge<'_> {
         }
         words.sort_unstable();
         words.dedup();
-        words.retain(|w| !self.surely(&self.to_give(*w, place, NEVER, Use::Decide, &[])));
+        words.retain(|w| !self.surely(&self.to_give(*w, place, NEVER, Use::Decide, &[], Narrowed::NONE)));
         if words.is_empty() {
             return Ok(());
         }
@@ -1471,8 +1488,8 @@ impl Judge<'_> {
                     };
                     let words: BTreeSet<Word> = h.power.each().filter(|w| rule.names(ADMIT) || rule.names(*w)).chain(apps.iter().copied().filter(|w| h.power.gives(*w))).collect();
                     for w in words {
-                        let had = all.iter().map(|n| self.before.reach(&Who::Set(*n))).chain([was.clone()]).map(|r| Self::until(&self.before, &r, w, place, &h.power, &Counting::Below)).max();
-                        if Some(Self::until(&self.after, &is, w, place, &h.power, &Counting::Below)) > had && !self.takes(ADMIT, place, &q, &rule) {
+                        let had = all.iter().map(|n| self.before.reach(&Who::Set(*n))).chain([was.clone()]).map(|r| Self::until(&self.before, &r, w, place, h, &Counting::Below)).max();
+                        if Some(Self::until(&self.after, &is, w, place, h, &Counting::Below)) > had && !self.takes(ADMIT, place, &q, &rule) {
                             return no(Why::Voice, Some(who), w, place);
                         }
                     }
@@ -1491,9 +1508,18 @@ impl Judge<'_> {
                 for set in self.such(rule.to, None) {
                     let who = Who::Set(set);
                     let [was, is] = [&self.before, &self.after].map(|s| everybody(rule.to).iter().map(|n| s.reach(&Who::Set(*n))).chain([s.reach(&who)]).collect::<Vec<_>>());
-                    let most = |s: &Side, all: &[Rc<Reach>], w: Word| all.iter().map(|r| s.until(r, w, place, &Counting::Below)).max();
+                    let lines = |s: &Side, all: &[Rc<Reach>], w: Word| -> Vec<Chain> {
+                        let (asked, sought) = (s.asked(w, place), Sought { only: Narrowed::Any, ..Sought::of(w, place) });
+                        all.iter().flat_map(|r| s.lines(r, &sought)).filter(|c| asked.passes(c.line.first, c.line.governs, &Counting::Below)).collect()
+                    };
                     let words: BTreeSet<Word> = is.iter().flat_map(|r| &r.has).filter(|h| above(&h.power.place, place)).flat_map(|h| h.power.each()).collect();
-                    let more = |w: &Word| (rule.names(ADMIT) || rule.names(*w)) && most(&self.after, &is, *w) > most(&self.before, &was, *w);
+                    // Each line by itself: one with other narrowings that lasts as long is another thing that they get
+                    let gets = |w: Word| {
+                        let (had, has) = (lines(&self.before, &was, w), lines(&self.after, &is, w));
+                        // (where some lines may be missing, what they get is taken to be more)
+                        crate::lines::is_full(&has) || has.iter().any(|c| !had.iter().any(|o| o.line.until >= c.line.until && o.only.iter().all(|n| c.only.contains(n))))
+                    };
+                    let more = |w: &Word| (rule.names(ADMIT) || rule.names(*w)) && gets(*w);
                     let some = is.last().is_some_and(|r| r.has.iter().any(|h| h.until >= at));
                     if ((open && some) || words.iter().any(more)) && !self.takes(ADMIT, place, &q, &rule) {
                         return no(Why::Voice, Some(&who), if open { ENTER } else { rule.first() }, place);

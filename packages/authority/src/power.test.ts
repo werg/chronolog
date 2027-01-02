@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { fromOf, fromSubject, GUEST, STANDARD_WORDS, subjectKind } from './model.js'
-import { nameAt, nearestName, placeOfNamed, powerProblem, readPower, wordsProblem, type Power } from './power.js'
+import { isMeant, nameAt, nearestName, placeOfNamed, powerProblem, readPower, wordsProblem, type Power } from './power.js'
 
 const id = 'a1'.repeat(32), law = 'b2'.repeat(32), to: Power = { who: 'acct:ann', may: ['write'], at: 'crm' }, lent: Power = { ...to, from: 'me' }
 
@@ -11,19 +11,35 @@ describe('a power', () => {
       { who: '@owner', may: ['*'], at: 'games/*' }, { who: 'link:a7', may: ['read'], at: 'branch beta' }, { who: 'from:home/admins', may: ['bind', 'do:post', 'os.sudo'], at: '*' },
       { who: `pid:${id}`, may: ['vouch'], at: '/' }, { who: 'acct:ann', may: ['*', 'host'], at: '/', except: ['govern', 'os.login'], until: 1, laws: [law], lends: 0 },
       { who: 'acct:agent:1', may: ['write'], at: 'crm', endsWithPerson: true }, lent, { ...lent, from: id, tied: true, lends: 8 }, { ...lent, who: 'grp:staff@crm', at: 'crm/eu' },
-      { ...to, may: ['role:seller@crm/*'], at: 'crm/eu' },
+      { ...to, may: ['role:seller@crm/*'], at: 'crm/eu' }, { ...to, only: [{ of: 'command', any: ['run'] }, { of: 'path', any: ['a'] }, { of: 'path', any: ['a', 'b'] }, { of: 'path', any: ['b'] }] }, { ...lent, only: [{ of: 'host', any: ['a.example', 'Ä'] }] },
     ]) expect(powerProblem(power), JSON.stringify(power)).toBeNull()
   })
 
+  /** Fifteen values of 254 bytes, and one of so many: with 246 they come to 4096 bytes in all. */
+  const wide = (last: number) => [{ of: 'path', any: [...Array.from({ length: 15 }, (_, i) => String(100 + i) + 'ä'.repeat(125) + 'a'), 'x'.repeat(last)] }]
+  it('has narrowings of 4096 bytes at most', () => { expect([powerProblem({ ...to, only: wide(246) }), powerProblem({ ...to, only: wide(247) })]).toEqual([null, expect.stringContaining('4096')]) })
+
   it('is refused in any other form, and says why', () => {
     for (const [odd, why] of [
-      [{ ...to, limits: [] }, '`limits`'], [{ ...to, only: {} }, '`only`'], [{ ...to, until: undefined }, '`until`'], [{ ...to, who: 'row:crm' }, '`who`'], [{ ...to, who: GUEST }, GUEST], [{ ...to, who: '@signers' }, '`who`'],
+      [{ ...to, limits: [] }, '`limits`'],
+      ...[
+        {}, [], [{}], [{ of: 'path', any: [] }], [{ of: 'Path', any: ['a'] }], [{ of: 'path', any: [''] }], [{ of: 'path', any: ['a'.repeat(257)] }], [{ of: 'path', any: ['b', 'a'] }], [{ of: 'path', any: ['a', 'a'] }], [{ of: 'path', any: [1] }], [{ of: 'path', any: ['\ud800'] }],
+        [{ of: 'path', any: ['a'], not: [] }], [{ of: 'path', any: ['a'] }, { of: 'path', any: ['a'] }], [{ of: 'path', any: ['a'] }, { of: 'command', any: ['a'] }], [{ of: 'path', any: ['a', 'b'] }, { of: 'path', any: ['a'] }],
+        Array.from({ length: 9 }, (_, i) => ({ of: `k${i}`, any: ['a'] })), wide(247), [{ of: 'path', any: Array.from({ length: 65 }, (_, i) => String(1000 + i)) }],
+      ].map(only => [{ ...to, only }, '`only`'] as const),
+      [{ ...to, until: undefined }, '`until`'], [{ ...to, who: 'row:crm' }, '`who`'], [{ ...to, who: GUEST }, GUEST], [{ ...to, who: '@signers' }, '`who`'],
       [{ ...to, may: [] }, '`may`'], [{ ...to, may: ['write', 'read'] }, 'ascending'], [{ ...to, may: ['administrator'] }, '`may`'], [{ ...to, may: ['role:Staff'] }, '`may`'], [{ ...to, at: 'crm/*/*' }, '`at`'],
       [{ ...to, except: ['read'] }, 'goes with `*`'], [{ ...to, may: ['*'], except: ['role:writer'] }, '`except`'], [{ ...to, lends: 9 }, '`lends`'], [{ ...to, laws: ['x'] }, '`laws`'], [{ ...to, tied: true }, 'goes with `from`'],
       [{ ...to, who: 'grp:staff', endsWithPerson: true }, '`endsWithPerson`'], [{ ...to, from: 'you' }, '`from`'], [{ ...lent, may: ['role:writer'] }, 'no role'], [{ ...lent, who: '@joined' }, 'is lent to'],
       ...['enter', 'host', 'vouch'].map(w => [{ ...to, may: [w] }, 'at `/` alone'] as const),
       [{ ...to, who: 'grp:staff@games' }, 'means nothing'], [{ ...to, who: 'from:home@games admins' }, 'means nothing'], [{ ...to, may: ['role:staff@crm'], at: '/' }, 'means nothing'],
     ] as const) { expect(powerProblem(odd), JSON.stringify(odd)).toContain(why); expect(readPower(odd)).toBeNull() }
+  })
+
+  it('means what one of its lines lets, and nothing of a kind that isn\'t said', () => {
+    const path = { of: 'path', any: ['docs', 'site'] }, run = { of: 'command', any: ['run'] }
+    expect([isMeant([], {}), isMeant([[]], {}), isMeant([[path]], { path: 'docs' }), isMeant([[path]], { path: 'apps' }), isMeant([[path]], { command: 'run' })]).toEqual([false, true, true, false, false])
+    expect([isMeant([[path, run]], { path: 'docs', command: 'run' }), isMeant([[path, run]], { path: 'docs' }), isMeant([[path], [run]], { command: 'run' }), isMeant([[path, { of: 'path', any: ['site'] }]], { path: 'docs' })]).toEqual([true, false, true, false])
   })
 
   it('names nobody where it isn\'t known yet who comes', () => {

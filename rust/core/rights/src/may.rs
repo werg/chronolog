@@ -1,6 +1,6 @@
 //! What somebody may do: by the lines of powers that they have (`lines.rs`), under the rules on the way to a place.
 use crate::index::theirs;
-use crate::lines::{Chain, Sought};
+use crate::lines::{Chain, Narrowed, Sought};
 use crate::rows::*;
 use crate::state::Side;
 use crate::voters::uses;
@@ -109,6 +109,8 @@ pub enum Use<'a> {
     Give(&'a [Id]),
     /// To lend it, by this power or by any.
     Lend(Option<&'a Id>),
+    /// To put somebody among those whom a loan with these laws is for: by what may be lent, and under no law that the loan leaves out.
+    PassOn(&'a [Id]),
     /// To say who decides, which would stay when a tied loan ends.
     Decide,
     /// To let somebody in for as long as this loan lasts.
@@ -135,10 +137,12 @@ pub struct Question<'a> {
     pub but: Vec<Id>,
     /// A rule that is asked too, whatever it is about.
     pub too: Option<(&'a [u8], &'a Rule)>,
+    /// Which narrowed lines count too: those that go on in what is done by them.
+    pub only: Narrowed<'a>,
 }
 impl<'a> Question<'a> {
     pub fn of(w: Word, at: &'a [u8], least: i64) -> Self {
-        Question { words: Vec::from([w]), at, least, by: Use::Act, apps: &[], also: Vec::new(), under: None, but: Vec::new(), too: None }
+        Question { words: Vec::from([w]), at, least, by: Use::Act, apps: &[], also: Vec::new(), under: None, but: Vec::new(), too: None, only: Narrowed::NONE }
     }
     fn takes(&self, c: &Chain) -> bool {
         self.reaches(c.line.first)
@@ -147,6 +151,7 @@ impl<'a> Question<'a> {
                 Use::Line(links) => c.links == links,
                 Use::Give(laws) => grants::may_give(c.line) && c.laws.iter().all(|l| laws.contains(l)),
                 Use::Lend(from) => grants::may_lend(c.line) && from.is_none_or(|id| c.links.last() == Some(id)),
+                Use::PassOn(laws) => grants::may_lend(c.line) && c.laws.iter().all(|l| laws.contains(l)),
                 Use::Decide => grants::may_decide(c.line),
                 Use::Tie(id) => c.tie() == *id,
                 Use::Device(head) => grants::may_make_device(c.line) && c.lenders.first() == head,
@@ -404,7 +409,11 @@ impl Side<'_> {
 
     /// Until when `r` has `w` at this place, or `NOT_HELD`.
     pub fn until(&self, r: &Reach, w: Word, at: &[u8], counting: &Counting) -> i64 {
-        self.under(r, w, at, &self.asked(w, at), counting)
+        self.until_by(r, &Sought::of(w, at), counting)
+    }
+    /// The same by the lines that are looked for.
+    pub fn until_by(&self, r: &Reach, s: &Sought, counting: &Counting) -> i64 {
+        latest(&self.lines(r, s), &self.asked(s.word, s.at), counting)
     }
     pub fn under(&self, r: &Reach, w: Word, at: &[u8], asked: &Asking, counting: &Counting) -> i64 {
         latest(&self.lines(r, &Sought::of(w, at)), asked, counting)
@@ -444,7 +453,7 @@ impl Side<'_> {
         // Each way to have it, in the order in which one is used: until when, the rules that have to agree to it yet, and by which powers
         let mut lines: Vec<Chain> = Vec::new();
         for (i, word) in q.words.iter().enumerate() {
-            let s = Sought { but: q.apps, named: i > 0, laws: matches!(q.by, Use::Give(_) | Use::Line(_)), ..Sought::of(*word, q.at) };
+            let s = Sought { but: q.apps, named: i > 0, laws: matches!(q.by, Use::Give(_) | Use::Line(_) | Use::PassOn(_)), only: q.only, ..Sought::of(*word, q.at) };
             lines.extend(self.lines(r, &s).into_iter().filter(|c| q.takes(c)))
         }
         lines.sort_by(|a, b| a.rank().cmp(&b.rank()));
@@ -476,10 +485,10 @@ impl Side<'_> {
         let best = ways.into_iter().min_by(|a, b| (a.asks.len(), Reverse(a.until), &a.asks).cmp(&(b.asks.len(), Reverse(b.until), &b.asks)));
         best.map_or_else(|| here(Vec::new()), |w| Found { until: NOT_HELD, ..w })
     }
-    /// By which lines somebody may do something there at a time, in the order in which they are used.
-    pub fn via(&self, r: &Reach, w: Word, at: &[u8], now: i64) -> Vec<Chain> {
+    /// By which lines somebody may do something there at a time, in the order in which they are used. `only`: for whom narrowed ones count.
+    pub fn via(&self, r: &Reach, w: Word, at: &[u8], now: i64, only: Narrowed) -> Vec<Chain> {
         let asked = self.asked(w, at);
-        let mut all = self.lines(r, &Sought { laws: true, ..Sought::of(w, at) });
+        let mut all = self.lines(r, &Sought { laws: true, only, ..Sought::of(w, at) });
         all.retain(|c| grants::lives(c.line, now) && asked.passes(c.line.first, c.line.governs, &Counting::Aside));
         all.sort_by(|a, b| a.rank().cmp(&b.rank()));
         all
@@ -495,18 +504,18 @@ impl Reach {
         Reach { only: by.to_vec(), ..self }
     }
 }
-/// Whether the log names somebody with this row: they were given `read` somewhere, themselves or in a set that doesn't take in everybody.
+/// Whether the log names somebody with this row: they were given `read` somewhere, and all of it, themselves or in a set that doesn't take in everybody.
 pub fn named(side: &Side, row: &Row, at: i64) -> bool {
-    row.may.iter().filter_map(|id| side.power(id)).any(|p| p.given() && p.gives(READ) && p.until >= at)
+    row.may.iter().filter_map(|id| side.power(id)).any(|p| p.given() && p.only.is_empty() && p.gives(READ) && p.until >= at)
         || row.sets.iter().any(|(s, u)| *u >= at && *s > INVITED && reads(side, *s, at))
 }
 /// Whether a set was given `read` somewhere, and not by a set that takes in everybody.
 pub fn reads(side: &Side, set: u32, at: i64) -> bool {
-    side.reach(&Who::Set(set)).has.iter().any(|h| h.power.given() && h.power.gives(READ) && h.until >= at && !is_everybodys(h.via))
+    side.reach(&Who::Set(set)).has.iter().any(|h| h.power.given() && h.power.only.is_empty() && h.power.gives(READ) && h.until >= at && !is_everybodys(h.via))
 }
 /// Every place from which on somebody has a word, until when they have it there, and where the first power of that line was given. What is lent is theirs from the lowest
-/// place on its line on, be that the loan's or one of whoever lent. What the owner of a topic has is found at the topic alone.
-pub fn given(side: &Side, r: &Reach, w: Word) -> Vec<(Vec<u8>, i64, Vec<u8>)> {
+/// place on its line on, be that the loan's or one of whoever lent. What the owner of a topic has is found at the topic alone. `only`: for whom narrowed lines count.
+pub fn given(side: &Side, r: &Reach, w: Word, only: Narrowed) -> Vec<(Vec<u8>, i64, Vec<u8>)> {
     let at = |r: &Reach| -> Vec<Vec<u8>> { r.has.iter().filter(|h| h.power.gives(w)).map(|h| h.power.place.clone()).collect() };
     let mut places: BTreeSet<Vec<u8>> = at(r).into_iter().collect();
     places.extend(side.lenders(r).iter().flat_map(|who| at(&side.reach(who))));
@@ -514,7 +523,7 @@ pub fn given(side: &Side, r: &Reach, w: Word) -> Vec<(Vec<u8>, i64, Vec<u8>)> {
     for place in places {
         let asked = side.asked(w, &place);
         let here = |c: &Chain| c.links.iter().filter_map(|id| side.power(id)).any(|p| p.place == place);
-        for c in side.lines(r, &Sought::of(w, &place)) {
+        for c in side.lines(r, &Sought { only, ..Sought::of(w, &place) }) {
             if here(&c) && asked.passes(c.line.first, c.line.governs, &Counting::Aside) {
                 all.push((place.clone(), c.line.until, c.first))
             }
@@ -522,8 +531,8 @@ pub fn given(side: &Side, r: &Reach, w: Word) -> Vec<(Vec<u8>, i64, Vec<u8>)> {
     }
     all
 }
-/// Each word that somebody has at a place, and until when.
-pub fn words(side: &Side, r: &Reach, at: &[u8]) -> Vec<(Word, i64)> {
+/// Each word that somebody has at a place, and until when. `only`: for whom narrowed lines count.
+pub fn words(side: &Side, r: &Reach, at: &[u8], only: Narrowed) -> Vec<(Word, i64)> {
     let mut all: BTreeSet<Word> = BTreeSet::from([DEVICE]);
     let mut declared = false;
     let mut add = |r: &Reach| {
@@ -540,11 +549,11 @@ pub fn words(side: &Side, r: &Reach, at: &[u8]) -> Vec<(Word, i64)> {
     for who in side.lenders(r) {
         add(&side.reach(&who))
     }
-    all.into_iter().map(|w| (w, side.until(r, w, at, &Counting::Aside))).filter(|(_, until)| *until != NOT_HELD).collect()
+    all.into_iter().map(|w| (w, side.until_by(r, &Sought { only, ..Sought::of(w, at) }, &Counting::Aside))).filter(|(_, until)| *until != NOT_HELD).collect()
 }
 /// A power by which whoever has it governs the page.
 pub fn governs_page(p: &Power) -> bool {
-    p.given() && p.place == ROOT && p.gives(GOVERN)
+    p.given() && p.place == ROOT && p.governs()
 }
 /// Until when somebody governs the page. What was lent doesn't count, and no agent does.
 pub fn governs(r: &Reach) -> i64 {

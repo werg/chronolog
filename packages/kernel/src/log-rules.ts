@@ -1,18 +1,27 @@
 import type { GuestLimits } from './allowance.js'
 import type { LogEntry } from './log-entry.js'
 
-/** Who may do what, and where, at one moment of the log. `at` is a target: `topic:<name>`, `branch:<name>`, `keys:<group>` or `page`. */
+/**
+ * Who may do what, and where, at one moment of the log. `at` is a target: `topic:<name>`, `branch:<name>`, `keys:<group>` or `page`. `reads`: the kinds of narrowings that whoever
+ * asks reads, and holds what is done to (`only` of a power, docs/POWERS.md §2). What is narrowed by any other counts for nothing, and without `reads` all that is narrowed.
+ */
 export interface WhoMay {
   /** Null: the log knows no such word. */
-  readonly can: (who: string, word: string, at: string) => boolean | null
+  readonly can: (who: string, word: string, at: string, reads?: readonly string[]) => boolean | null
   /** All words of somebody there, sorted. */
   readonly words: (who: string, at: string) => readonly string[]
   /** Everybody with the word there, by principal id, sorted. */
   readonly holders: (word: string, at: string) => readonly string[]
   readonly inCircle: (who: string, circle: string) => boolean
   /** By which power somebody has the word there, the first of several as rights are used (docs/POWERS.md §4.2), or null: they don't have it. */
-  readonly via: (who: string, word: string, at: string) => ByPower | null
+  readonly via: (who: string, word: string, at: string, reads?: readonly string[]) => ByPower | null
+  /** The narrowings of each line by which somebody has the word there: one that is empty is a line without any, and no line is no right. */
+  readonly only: (who: string, word: string, at: string, reads: readonly string[]) => NarrowedLines
+  /** Some power of the log is narrowed. Without it nobody has to find out what a program reads. */
+  readonly narrowed?: boolean
 }
+/** As `OnlyLines` of `@chronolog/authority`: what is done has to be one of `any`, of each narrowing of one line. */
+export type NarrowedLines = readonly (readonly { readonly of: string; readonly any: readonly string[] }[])[]
 /** The power that somebody has a word by. */
 export interface ByPower {
   /** Its id, in hex: the last one of its line. */
@@ -73,7 +82,7 @@ export interface Standing {
    * What the author may do, where that isn't what the log says of their key at large: one that hasn't joined has what the sign-in in its entry gives, and one
    * whose entry names the powers it goes by (the note `by`) has these and no others. So whoever folds the entry asks here about its author, and needs to know of neither.
    */
-  readonly may?: Pick<WhoMay, 'can' | 'words' | 'via'>
+  readonly may?: Pick<WhoMay, 'can' | 'words' | 'via' | 'only'>
   /** Its account is an agent's. */
   readonly agent?: true
   /** Who answers for an agent, by account. Absent for everybody else, and for an agent that nobody answers for. */

@@ -6,8 +6,8 @@
  * One table does both ways, so that whatever is written can be read.
  */
 import {
-  areSignerChanges, fromOf, GUEST, isFullName, isPlace, isSignersWord, isSomebody, MAX_LOANS, MAX_MADE, MAX_POWER_LAWS, MAX_POWER_WORDS, nameAt, powerProblem, readRule, ROLE_NAME, SOURCE_NAME,
-  subjectKind, wordsProblem, type EndRow, type May, type Place, type Power, type PowerIn, type RowId, type Rule, type Says,
+  areSignerChanges, fromOf, GUEST, isFullName, isPlace, isSignersWord, isSomebody, MAX_LOANS, MAX_MADE, MAX_ONLY_LENGTH, MAX_ONLY_VALUES, MAX_POWER_LAWS, MAX_POWER_ONLY, MAX_POWER_WORDS, nameAt, powerProblem, readRule, ROLE_NAME, SOURCE_NAME,
+  subjectKind, wordsProblem, type EndRow, type May, type Narrowing, type Place, type Power, type PowerIn, type RowId, type Rule, type Says,
 } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type KeyHex, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, type GuestLimits, readSealing, readShownRequest, sealingValues } from '@chronolog/kernel'
@@ -235,9 +235,11 @@ const step = record<StepName>({ number: must('number', count()), hash: must('has
 /** Words, or roles where they can stand: that is for `powerProblem` and `wordsProblem`. */
 const mays = set<May>(text(), MAX_POWER_WORDS)
 const from: Kind<RowId> = { write: v => (v === 'me' ? v : hexToBytes(v)), read: v => (v === 'me' ? v : hash.read(v)) }
+/** In the one order that `powerProblem` takes. */
+const only = list(record<Narrowing>({ of: must('of', text()), any: must('any', set(text(MAX_ONLY_LENGTH), MAX_ONLY_VALUES, 1)) }), 1, MAX_POWER_ONLY)
 const powerFields: Fields<Power> = {
   who: must('who', subject(who => who === GUEST || subjectKind(who) !== null)), may: must('may', mays), at: must('at', of(isPlace)), until: may('until', time), except: may('except', mays),
-  lends: may('lends', count(0, MAX_LOANS)), laws: may('laws', set(hash, MAX_POWER_LAWS)), endsWithPerson: may('endsWithPerson', isTrue), from: may('from', from), tied: may('tied', isTrue),
+  lends: may('lends', count(0, MAX_LOANS)), laws: may('laws', set(hash, MAX_POWER_LAWS)), only: may('only', only), endsWithPerson: may('endsWithPerson', isTrue), from: may('from', from), tied: may('tied', isTrue),
 }
 /** A power in the only form it has (`powerProblem`). */
 const power = (as: PowerIn): Kind<Power> => record<Power>(powerFields, p => powerProblem(p, as) === null)

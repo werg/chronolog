@@ -105,7 +105,7 @@ describe('by which power', () => {
   })
 
   it('goes by the powers that the entry names, and nobody else\'s rights do', async () => {
-    const may: Pick<WhoMay, 'can' | 'words' | 'via'> = { can: (_, word) => word === 'write', words: () => ['write'], via: (_, word) => (word === 'write' ? LENT : null) }
+    const may: Pick<WhoMay, 'can' | 'words' | 'via' | 'only'> = { only: () => [], can: (_, word) => word === 'write', words: () => ['write'], via: (_, word) => (word === 'write' ? LENT : null) }
     const standing: Standing = { may, agent: true, account: 'bot', answers: 'ann' }, other = 'e'.repeat(64)
     const rules = openRules({ admit: () => standing, standsAs: () => standing, via: () => ({ power: '0'.repeat(64), head: null }) })
     // The author may `bind`, and not by what this entry names
@@ -125,7 +125,7 @@ describe('by which power', () => {
         program: () => { throw new Error('unused') },
       },
     })
-    const may: Pick<WhoMay, 'can' | 'words' | 'via'> = { can: (_, word) => word === 'introduce', words: () => ['introduce'], via: () => null }
+    const may: Pick<WhoMay, 'can' | 'words' | 'via' | 'only'> = { only: () => [], can: (_, word) => word === 'introduce', words: () => ['introduce'], via: () => null }
     const introduces: NonNullable<LogRules['introduces']> = () => ({ holds: true, binds: true, owner: 'ann' }) as ReturnType<NonNullable<LogRules['introduces']>>
     const entry = (): LogEntry => entryBy(ann, ++clock, { log: LOG, commands: [{ topic: 'duel', command: SET_REDUCER, input: {} }] })
     await e.fold([{ entry: entry(), rules: openRules({ introduces }) }, { entry: entry(), rules: openRules({ introduces, admit: () => ({ may }), standsAs: () => ({ may }) }) }])

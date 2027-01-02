@@ -50,6 +50,17 @@ describe('ends of rights', () => {
     expect(ends(p)).toEqual([])
   })
 
+  it('are those of every narrowed line, also where another one lasts longer, and none below what somebody has in full', () => {
+    const p = open(), edits = (until: number | undefined, path?: string): AuthorityAssertion =>
+      ({ relation: 'power', who: 'acct:ann', may: ['wiki.edit'], at: 'team', ...(until === undefined ? {} : { until }), ...(path === undefined ? {} : { only: [{ of: 'path', any: [path] }] }) })
+    p.ok(p.owner, [edits(FRIDAY, 'docs'), edits(FRIDAY + DAY, 'blog'), edits(undefined, 'help')])
+    expect([ends(p), ends(p, 'team')]).toEqual([[], [FRIDAY, FRIDAY + DAY]])
+    p.ok(p.owner, [edits(FRIDAY + 5)])
+    expect(ends(p, 'team')).toEqual([FRIDAY + 5, FRIDAY + DAY])
+    p.ok(p.owner, [edits(undefined)])
+    expect(ends(p, 'team')).toEqual([])
+  })
+
   it('of any domain are ends of the authority too, also where a rule takes more than the word from above, and only those count who govern the page by the same power', () => {
     const p = open()
     p.ok(p.owner, [member('grp:a', 'acct:ann'), member('grp:b', 'acct:ann'), grant('grp:a', 'writer')])

@@ -365,7 +365,7 @@ export class SessionPrograms {
     const view = this.#parts.authority.view_, unread = this.#parts.domains.readRules ? {} : { unread: true as const }
     const fuel = this.#factFuel(domain, view?.atTime(place.position, place.placeMs).registers)
     if (view === null) return {
-      ...unread, fuel: () => fuel, admit: () => ({}), standsAs: () => ({}), can: (_who, word) => (isWord(word) ? true : null), words: () => [...LOG_WORDS].sort(), holders: () => [], via: () => null, inCircle: () => false, domainOf: name => this.#parts.domains.domainOf(name),
+      ...unread, fuel: () => fuel, admit: () => ({}), standsAs: () => ({}), can: (_who, word) => (isWord(word) ? true : null), words: () => [...LOG_WORDS].sort(), holders: () => [], via: () => null, only: () => [[]], inCircle: () => false, domainOf: name => this.#parts.domains.domainOf(name),
       introduces: (author, account) => ({ holds: true, free: true, binds: false, owner: account === null ? deviceSubjectOf(author) : `acct:${account}`, trusted: true, key: deviceSubjectOf(author) }),
       interpreter: name => (name === DEFAULT_INTERPRETER ? this.#parts.genesis.interpreter : null),
     }

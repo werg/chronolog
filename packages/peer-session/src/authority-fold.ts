@@ -82,7 +82,7 @@ const GIVES: ReadonlySet<string> = new Set<AuthorityAssertion['relation']>(['pow
  * (`regs` are later than the entry). Where the key is out again nobody can tell any more, so it counts.
  */
 function givesVote(said: EntryStatement, by: PrincipalId, voting: ReadonlySet<string>, regs: TurnRegisters): boolean {
-  const a = assertionOf(said), { words } = regs, gives = ({ may, except }: Pick<Power, 'may' | 'except'>): boolean => [...voting].some(word => givesWord(words, { may, ...(except === undefined ? {} : { except }) }, word))
+  const a = assertionOf(said), { words } = regs, gives = (power: Pick<Power, 'may' | 'except' | 'only'>): boolean => [...voting].some(word => givesWord(words, power, word))
   if (a?.relation === 'redeem' || (a?.relation === 'answer_join' && a.yes)) {
     const key = a.relation === 'redeem' ? by : a.key, account = regs.accounts.get(key)
     return (voting.size > 0 && regs.revoked.has(key)) || regs.powersOf(account === undefined ? deviceSubjectOf(key) : accountSubject(account)).some(gives)
@@ -353,6 +353,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     if (why === 'lent') return reject('AUTHORITY_LENT', `${cap}${place}${whom} is there by a loan, or is not to be passed on: what is lent is given to nobody, makes no device, and goes on only as far as its \`lends\` lets it`)
     if (why === 'tied') return reject('AUTHORITY_TIED', `by a tied loan nobody and nothing stays, and nobody is named who decides (${cap}${place}${whom}): let the person do it whose power it is`)
     if (why === 'laws') return reject('AUTHORITY_LAWS_DROPPED', `${cap}${place} is there under laws that this leaves out: name them in \`laws\``)
+    if (why === 'only') return reject('AUTHORITY_ONLY_DROPPED', `${cap}${place} is there only narrowed: what is given by it has the same narrowings in \`only\`, and nothing else is done by it`)
     if (why === 'above') return reject('AUTHORITY_RULE_ABOVE', `a rule${place} that leaves nothing to whoever governs above is theirs to write: name \`above\` among its ways`)
     if (ended.some(row => row.ways.length === 0 || row.fixed === true) && (why === 'rule' || why === 'door')) return reject('AUTHORITY_SEALED', `a rule${place} that holds fast ends by a decision above it`)
     if (rulesAsked(before, cap, placeAt(target)).some(sealed)) return reject('AUTHORITY_SEALED', `${cap}${place} is sealed`)

@@ -46,7 +46,7 @@ import {
   HOST_CALL_FUEL,
   hostBytesFuel,
 } from './fuel.js'
-import type { ByPower, ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, Lacks, UsageVector, WhoMay } from '@chronolog/kernel'
+import type { ByPower, NarrowedLines, ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, Lacks, UsageVector, WhoMay } from '@chronolog/kernel'
 import { AUTHORITY_ASK, askReason, TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { CommandDeadlines } from './command-deadlines.js'
 import { JsonBridge } from './vm-json-bridge.js'
@@ -315,10 +315,12 @@ export interface ReducerInvocationInput {
    */
   readonly topic?: string
   /**
-   * Who may do what, and where, at the command's place in the log: what `ctx.can`, `ctx.need`, `ctx.inCircle`, `ctx.via` and their SQL functions answer from. Without it
+   * Who may do what, and where, at the command's place in the log: what `ctx.can`, `ctx.need`, `ctx.inCircle`, `ctx.via`, `ctx.only` and their SQL functions answer from. Without it
    * nobody holds anything, and only the words that every log has are known.
    */
   readonly whoMay?: WhoMay | undefined
+  /** The kinds of narrowings that the program reads in this run, as it declares them (`WhoMay`): for `ctx.only` alone, which hands them to it to compare. Nested queries never inherit them: each program reads for itself. */
+  readonly reads?: readonly string[]
   /** Live lookup into `AuthorityRegisters.shown` (`ctx.lawShown(program, law)`). */
   readonly lawShown?: ((program: string, law: string) => { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null) | undefined
   /**
@@ -515,6 +517,12 @@ function programVia(input: ReducerInvocationInput, word: string, who: string, at
   return found === null ? { found, place: programCan(input, word, who, at).place } : { found, place: place! }
 }
 
+/** The narrowings of each line by which `who` has `word` at `at`, as far as this run reads them: what `ctx.only` answers. Asked as `programCan` is, with the same errors. */
+function programOnly(input: ReducerInvocationInput, word: string, who: string, at: string | undefined): { readonly lines: NarrowedLines; readonly place: string } {
+  const place = placeOf(at, input.topic), lines = place === null ? [] : input.whoMay?.only(who, word, place, input.reads ?? []) ?? []
+  return { lines, place: lines.length === 0 ? programCan(input, word, who, at).place : place! }
+}
+
 /** Whether `who` is in `circle`: `ctx.inCircle` and SQL `chronolog_in_circle()`. What is no circle's id is a program error. */
 function programInCircle(input: ReducerInvocationInput, circle: string, who: string): boolean {
   if (!isCircle(circle)) throw new AskedWrongError(`capability:circle: ${JSON.stringify(circle)} is no circle's id`)
@@ -573,7 +581,7 @@ function deriveView(input: ReducerInvocationInput): DeriveView {
 function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string, enclosingStackBytes: number): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   // The enclosing runtimes' stack decides the nested one's (`quickjsNestedStackBytes`).
-  // `whoMay` and `topic` aren't in it: only `ctx.can`, `ctx.need`, `ctx.inCircle` and `ctx.via` go by them, and a query that asked one is not remembered (`PurityProbe`).
+  // `whoMay` and `topic` aren't in it: only `ctx.can`, `ctx.need`, `ctx.inCircle`, `ctx.via` and `ctx.only` go by them, and a query that asked one is not remembered (`PurityProbe`).
   // Nor is what content the call may name: `namesOwnContent`.
   return JSON.stringify([
     depth, enclosingStackBytes, input.local === true, input.domains !== undefined, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
@@ -608,7 +616,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'need', 'inCircle', 'via', 'lawShown', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'need', 'inCircle', 'via', 'only', 'lawShown', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -2648,7 +2656,7 @@ export class QuickJsSandbox {
           return target
         }
 
-        /** What `ctx.need`, `ctx.can` and `ctx.via` were given beside the word: an object of `at` and `who`, or nothing. Anything else is a mistake, above all a principal by itself. */
+        /** What `ctx.need`, `ctx.can`, `ctx.via` and `ctx.only` were given beside the word: an object of `at` and `who`, or nothing. Anything else is a mistake, above all a principal by itself. */
         const askingOf = (askingH: QuickJSHandle | undefined): { readonly at?: string; readonly who?: string } => {
           if (askingH === undefined || ctx.typeof(askingH) === 'undefined') return {}
           const text = ctx.typeof(askingH) === 'object' ? vmStringifyInput(askingH) : 'undefined'
@@ -2709,7 +2717,7 @@ export class QuickJsSandbox {
               const domainName = vmString(args[0])
               const topicName = vmString(args[1])
               const target = resolveSiblingDomain(domainName)
-              const { topicBindings: _omitTopicBindings, foldHeads: _omitFoldHeads, ...baseInput } = input
+              const { topicBindings: _omitTopicBindings, foldHeads: _omitFoldHeads, reads: _omitReads, ...baseInput } = input
               const domainInput: ReducerInvocationInput = {
                 ...baseInput,
                 domainLabel: target.label,
@@ -2745,6 +2753,15 @@ export class QuickJsSandbox {
               const { found, place } = asked(() => programVia(input, word, whom, at))
               fuel.charge(hostBytesFuel(utf8(word).length + utf8(whom).length + utf8(place).length))
               return found === null ? ctx.null : vmView({ power: found.power, head: found.head })
+            }
+            case 'only': {
+              const word = vmString(args[0])
+              const { at, who } = askingOf(args[1]), whom = who ?? input.tx?.author ?? ''
+              const { lines, place } = asked(() => programOnly(input, word, whom, at))
+              // (as data of its own: what the rights hand out is theirs)
+              const said = lines.map(line => line.map(({ of, any }) => ({ of, any: [...any] })))
+              fuel.charge(hostBytesFuel(utf8(word).length + utf8(whom).length + utf8(place).length + utf8(JSON.stringify(said)).length))
+              return vmView(said)
             }
             case 'lawShown': {
               const program = vmString(args[0])

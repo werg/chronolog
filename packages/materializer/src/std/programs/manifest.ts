@@ -36,12 +36,12 @@ export interface StandardProgramEntry {
 }
 
 export const STANDARD_PROGRAMS: readonly StandardProgramEntry[] = [
-  { name: 'chronolog/reducer', release: 8, file: 'reducer.mjs', builtins: [] },
+  { name: 'chronolog/reducer', release: 9, file: 'reducer.mjs', builtins: [] },
   { name: 'chronolog/schema', release: 1, file: 'schema.mjs', builtins: [] },
   { name: 'chronolog/publications', release: 12, file: 'publications.mjs', builtins: ['chronolog:cas'] },
   { name: 'chronolog/rls', release: 2, file: 'rls.mjs', builtins: [] },
   { name: 'chronolog/sql', release: 8, file: 'sql.mjs', builtins: ['chronolog:sqlite', 'chronolog:prolly', 'chronolog:crypto'] },
-  { name: 'chronolog/sqlite-helpers', release: 4, file: 'sqlite-helpers.mjs', builtins: ['chronolog:sqlite', 'chronolog:prolly'] },
+  { name: 'chronolog/sqlite-helpers', release: 5, file: 'sqlite-helpers.mjs', builtins: ['chronolog:sqlite', 'chronolog:prolly'] },
   { name: 'chronolog/crdt', release: 3, file: 'crdt.mjs', builtins: [] },
   { name: 'chronolog/text', release: 3, file: 'text.mjs', builtins: [] },
   { name: 'chronolog/accounts', release: 7, file: 'accounts.mjs', builtins: [] },

@@ -8,6 +8,7 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { APPLY, DEADLINES_PER_COMMAND, PHASES, type Phase, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type OutboxEmission, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, wasmFuel, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind, type WhoMay } from '@chronolog/kernel'
 import type { DeriveHost, DomainReadSnapshot, ReducerInvocationInput, ReducerEngine, ReducerSandbox } from '@chronolog/materializer'
+import { isKind } from '@chronolog/authority'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { COMMAND_WORD, DEFAULT_RUNTIME_MANIFEST, isWord, PROGRAM_WORD, validateTopicExports, type DeclaredWord, type DeclaredWords, type JsonValue, type TopicExportSpec } from '@chronolog/protocol'
 import { contentResourceHashes, parseCasRef, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
@@ -246,6 +247,27 @@ function needsIn(said: JsonValue): ReadonlyMap<string, string> {
   return needs
 }
 
+/** The kinds that a command or a query reads at most. */
+const READS_MAX = 16
+/** The kinds of narrowings (`Power.only`) that each command and each query reads, as the program says (`describe().commands[].reads`, `.queries[].reads`). Read and refused as the needs are. */
+function readsIn(said: JsonValue, of: 'commands' | 'queries'): ReadonlyMap<string, readonly string[]> {
+  const invalid = (what: string): ProgramRejectedError => new ProgramRejectedError('COMMAND_READS_INVALID', what)
+  const entries = said !== null && typeof said === 'object' && !Array.isArray(said) ? (said as Record<string, JsonValue>)[of] ?? [] : []
+  const reads = new Map<string, readonly string[]>()
+  for (const entry of Array.isArray(entries) ? entries as readonly JsonValue[] : []) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const { name, reads: kinds } = entry as Record<string, JsonValue>
+    if (kinds === undefined) continue
+    if (typeof name !== 'string') throw invalid(of)
+    if (!Array.isArray(kinds) || kinds.length > READS_MAX || !kinds.every(isKind) || reads.has(name) || PHASES.includes(name as Phase)) throw invalid(name)
+    reads.set(name, [...kinds] as string[])
+  }
+  return reads
+}
+/** What is read under all of these names: whichever of them a program goes by, it reads that. */
+const readAs = (reads: ReadonlyMap<string, readonly string[]>, names: readonly unknown[]): readonly string[] =>
+  names.filter(name => typeof name === 'string').map(name => reads.get(name) ?? []).reduce<readonly string[] | undefined>((all, some) => all?.filter(kind => some.includes(kind)) ?? some, undefined) ?? []
+
 /** As many as a binding holds, and how long what people read of each may be. */
 const DECLARED_MAX = 64, DECLARED_LABEL_MAX = 64
 /**
@@ -365,8 +387,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     }
   }
 
-  /** What a program says of itself: the word that each command needs, and the words that it declares. */
-  interface Described { readonly needs: ReadonlyMap<string, string>; readonly words: DeclaredWords }
+  /** What a program says of itself: the word that each command needs, the kinds of narrowings that its commands and queries read, and the words that it declares. */
+  interface Described { readonly needs: ReadonlyMap<string, string>; readonly commandReads: ReadonlyMap<string, readonly string[]>; readonly queryReads: ReadonlyMap<string, readonly string[]>; readonly words: DeclaredWords }
   let says: Described | ProgramRejectedError | undefined, reading: Promise<Described | ProgramRejectedError> | null = null
   /**
    * What the program says of its commands and words, or why that can't be read. It rests on the program alone: it is told of no topic, log, entry or right, and
@@ -382,8 +404,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       method: 'describe', logId: null, state: null, payload: null, topics: {}, readOnly: true, contentReads: { declared: [] }, maxFuel: DESCRIBE_FUEL,
     })
     // It may refuse under any code it likes: what fails on this device alone is thrown
-    if (!res.ok) return res.code === 'vm:missing_method:describe' ? { needs: new Map<string, string>(), words: {} } : new ProgramRejectedError(res.code, res.detail)
-    try { return { needs: needsIn(res.value), words: wordsIn(res.value) } } catch (error) {
+    if (!res.ok) return res.code === 'vm:missing_method:describe' ? { needs: new Map<string, string>(), commandReads: new Map<string, readonly string[]>(), queryReads: new Map<string, readonly string[]>(), words: {} } : new ProgramRejectedError(res.code, res.detail)
+    try { return { needs: needsIn(res.value), commandReads: readsIn(res.value, 'commands'), queryReads: readsIn(res.value, 'queries'), words: wordsIn(res.value) } } catch (error) {
       if (error instanceof ProgramRejectedError) return error
       throw error
     }
@@ -398,6 +420,16 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     reading ??= readSays(label).then(all => says = all).finally(() => { reading = null })
     return reading.then(told)
   }
+
+  /** An entry names its command up to three times, and which of them a program goes by is its own affair. */
+  const namesOf = (command: string, input: unknown): readonly unknown[] => {
+    const named = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
+    return [command, named?.command, named?.action]
+  }
+
+  /** The kinds that a run under these names reads. It is looked up only where some power of the log is narrowed: another run has nothing to read, and pays for no `describe()`. */
+  const readsNow = async (whoMay: WhoMay | undefined, label: string, of: 'commandReads' | 'queryReads', names: readonly unknown[]): Promise<readonly string[]> =>
+    whoMay?.narrowed === true ? said(label, all => readAs(all[of], names)) : []
 
   const instances = (binding.config as { instanceCommands?: unknown } | null)?.instanceCommands
   // `config.results`: how many of its commands' results the topic keeps (kernel `DomainProgram.results`);
@@ -427,11 +459,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     wellFormed: true,
     ...(Number.isSafeInteger(results) && (results as number) >= 0 && (results as number) <= RESULTS_MAX ? { results: results as number } : {}),
     binding,
-    needsOf: (command, input, label) => said(label, ({ needs }) => {
-      // An entry names its command up to three times, and which of them a program goes by is its own affair
-      const named = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
-      return [...new Set([command, named?.command, named?.action].flatMap(name => (typeof name === 'string' ? needs.get(name) : undefined) ?? []))]
-    }),
+    needsOf: (command, input, label) => said(label, ({ needs }) => [...new Set(namesOf(command, input).flatMap(name => (typeof name === 'string' ? needs.get(name) : undefined) ?? []))]),
+    readsOf: (command, input, label) => said(label, ({ commandReads }) => readAs(commandReads, namesOf(command, input))),
     wordsOf: label => said(label, ({ words }) => words),
     async reduce(state, command, input, ctx) {
       // Programs find their command in the input too: there as well, only the fold hands on what another topic sent
@@ -442,6 +471,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       const host = derive
       const declared = ctx.label === 'public' || ctx.content.length === 0 || options.declared === undefined ? declaredContent({ commands: ctx.updates, says: [], content: ctx.content, takes: null }, ctx.label)
         : await options.declared(options.cas, binding.domain, ctx)
+      // What it reads counts for this run alone: what another topic's program asks of a right is its own run
+      const reads = PHASES.includes(command as Phase) ? [] : await readsNow(ctx.whoMay, ctx.label, 'commandReads', namesOf(command, input))
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), whoMay: ctx.whoMay, foldHeads: ctx.foldHeads() }),
         ...(ctx.lawShown === undefined ? {} : { lawShown: (program: string, law: string) => ctx.lawShown!(program, law) }),
@@ -454,6 +485,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           },
         } }),
         method: 'reduce',
+        ...(reads.length > 0 ? { reads } : {}),
         topic: ctx.topic,
         ...(ctx.updateIndex > 0 ? { earlierResults: ctx.updates.slice(0, ctx.updateIndex).map((_, i) => (ctx.resultOf(i) ?? null) as JsonValue) } : {}),
         state: (state ?? null) as JsonValue,
@@ -531,8 +563,15 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     },
     async query(state, input, queryOptions) {
       if (!ready) await opened()
+      const named = input as { readonly query?: unknown; readonly command?: unknown; readonly action?: unknown } | null | undefined
+      // A program of which that can't be read answers as one that reads none
+      const reads = await readsNow(queryOptions.whoMay, queryOptions.label, 'queryReads', [named?.query, named?.command, named?.action]).catch((error: unknown) => {
+        if (error instanceof ProgramRejectedError) return []
+        throw error
+      })
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
+        ...(reads.length > 0 ? { reads } : {}),
         domainLabel: queryOptions.label,
         ...(queryOptions.domains === undefined ? {} : { domains: queryOptions.domains }),
         method: 'query',

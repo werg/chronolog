@@ -117,6 +117,15 @@ describe('a need of what one topic sends another', () => {
     expect(asked.slice(1)).toEqual([['applyFrom', null], ['add', {}], ['x', { n: 1 }]])
   })
 
+  it('is met by a narrowed right only where the command and what takes it in both read its kind', async () => {
+    const narrow: LogRules['can'] = (_who, word, _at, reads = []) => word !== 'bind' || reads.includes('path'), ends: unknown[] = []
+    for (const [sent, taking] of [[['path'], []], [[], ['path']], [['path'], ['host']], [['host', 'path'], ['path']]] as const) {
+      const { fold } = engine({ takes: { readsOf: command => (command === 'applyFrom' ? taking : command === 'retire' ? sent : []) } })
+      ends.push((await fold(does(['a', 'send', 'retire']), openRules({ can: narrow })))[0]!.status)
+    }
+    expect(ends).toEqual(['rejected', 'rejected', 'rejected', 'accepted'])
+  })
+
   it('that its program asks for while it runs is told with the word and the place alone', async () => {
     const lacks = { word: 'govern', at: 'page', by: 'b' }, { fold } = engine({ takes: { reduce: () => { throw lacking(lacks) } } })
     expect(await fold(does(['a', 'send', 'x']), openRules())).toMatchObject([{ topic: 'a', reason: 'AUTHORITY_ASK:govern@page', lacks }])
@@ -136,7 +145,7 @@ it('a missing right to write is told the same for a command, for what a topic se
 
 describe('whom a program asks about', () => {
   /** What an entry's own sign-in gives: `write` and `read`, anywhere. The registers know nothing of its author, and `bob` holds everything. */
-  const bob = 'b0'.repeat(32), may: Pick<WhoMay, 'can' | 'via' | 'words'> = { can: (_, word) => word === 'write' || word === 'read', words: () => ['read', 'write'], via: () => null }
+  const bob = 'b0'.repeat(32), may: Pick<WhoMay, 'can' | 'via' | 'words' | 'only'> = { only: () => [], can: (_, word) => word === 'write' || word === 'read', words: () => ['read', 'write'], via: () => null }
   const strangers = (standing: Standing): LogRules => openRules({ admit: () => standing, can: who => who === bob, words: who => (who === bob ? ['bind'] : []), holders: () => [bob], inCircle: who => who === bob })
 
   it('gets the author\'s rights from the entry\'s sign-in where the key hasn\'t joined, for declared needs too', async () => {

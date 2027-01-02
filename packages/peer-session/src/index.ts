@@ -299,7 +299,7 @@ export {
 } from './authority-values.js'
 export type { RegistryKind, RegistrySegment } from './program-registry.js'
 export { AUTHORITY_DOMAIN } from '@chronolog/canonical'
-export { can, capsOf, holdersOf, holdsWithin, lacksOf, viaOf, withinUntil } from './authority-rights.js'
+export { can, capsOf, holdersOf, holdsWithin, lacksOf, onlyOf, viaOf, withinUntil } from './authority-rights.js'
 export { bindingProgramHash, programBytes, releaseBytes, releaseDigest } from './named-bytes.js'
 export * from './program-registry.js'
 export * from './negentropy-index.js'
