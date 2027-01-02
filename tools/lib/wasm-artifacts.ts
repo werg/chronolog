@@ -125,6 +125,8 @@ export const LEAN_CHECKER_MANIFESTS = ['program', 'second'].map(name => `specs/l
 
 /** What `he.wasm` in `@chronolog/he` is built of. */
 export const HE_CARGO_MANIFEST = 'rust/he/Cargo.toml'
+/** What `logic.wasm` beside it is built of. */
+export const HE_LOGIC_CARGO_MANIFEST = 'rust/he/logic/Cargo.toml'
 /** The program of the `he` domain, which no package carries yet. */
 export const HE_PROGRAM_CARGO_MANIFEST = 'rust/he/program/Cargo.toml'
 /** `runs.wasm`, `engine.wasm`, `groups.wasm` and `tasks.wasm` in `@chronolog/derivations`. */
@@ -186,7 +188,7 @@ const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === res
 if (isMain) {
   const root = resolve(import.meta.dirname, '../..')
   if (process.argv.includes('--fetch')) {
-    const manifests = [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST, PRIVATE_CARGO_MANIFEST, SECRET_CARGO_MANIFEST, ...HE_WASI_CARGO_MANIFESTS])]
+    const manifests = [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST, PRIVATE_CARGO_MANIFEST, SECRET_CARGO_MANIFEST, ...HE_WASI_CARGO_MANIFESTS])]
     for (const manifest of manifests) {
       process.stdout.write(`Fetching locked Cargo crates for ${manifest}...\n`)
       execFileSync(process.execPath, ['tools/protocol-cargo.ts', 'fetch', '--locked', '--manifest-path', manifest], {
@@ -195,7 +197,7 @@ if (isMain) {
       })
     }
   } else if (process.argv.includes('--list-manifests')) {
-    for (const manifest of [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST, PRIVATE_CARGO_MANIFEST, SECRET_CARGO_MANIFEST, ...HE_WASI_CARGO_MANIFESTS])]) {
+    for (const manifest of [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST, PRIVATE_CARGO_MANIFEST, SECRET_CARGO_MANIFEST, ...HE_WASI_CARGO_MANIFESTS])]) {
       process.stdout.write(`${manifest}\n`)
     }
   } else {

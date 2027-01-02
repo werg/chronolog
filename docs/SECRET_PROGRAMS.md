@@ -71,6 +71,7 @@ secret-compiler check   prog.wasm second_price
 secret-compiler compile prog.wasm second_price auction.circuit --secret u64*8 --output u32,u64
 secret-compiler cost    auction.circuit
 secret-compiler mixed   auction.circuit auction.mixed      # for the split engine (§4.3)
+secret-compiler keyed   auction.circuit auction.keyed      # for encrypted bits (§4.5)
 secret-compiler bristol auction.circuit auction.txt flat   # for others (§4.4)
 secret-compiler run     auction.circuit 5 9 7 ...
 ```
@@ -138,7 +139,22 @@ The file begins with `"clgmix01"` and is otherwise built like §4.2. An output i
 
 ### 4.4 In bits
 
-`bristol` writes XOR, AND and INV in "Bristol Fashion": each value lowest bit first, two helper wires (0 and 1) behind the inputs. `few` has the fewest ANDs, for `keyed`; `flat` the fewest rounds.
+`bristol` writes XOR, AND and INV in "Bristol Fashion": each value lowest bit first, two helper wires (0 and 1) behind the inputs. `few` has the fewest ANDs; `flat` the fewest rounds.
+
+### 4.5 For encrypted bits (`circuit-keyed-v1`)
+
+What [HOMOMORPHIC_LOGIC.md](HOMOMORPHIC_LOGIC.md) evaluates. There an XOR takes as long as an AND, a gate of three inputs as long as one of two, and turning a bit around nothing.
+
+| Byte | Gate | Gives | Bootstrappings |
+|---|---|---|---|
+| 1 | `Most` | 1 where at least two of the three are | 1 |
+| 2 | `Odd` | 1 where one or all three are | 1 |
+| 3 | `Pick` | the second where the first is 1, else the third | 2 |
+
+- **Wires:** the bits of all inputs, each input lowest first, then one for each gate.
+- **A bit that is taken** is a number: 0 and 1 are known bits; any other is twice how many wires back it is, and one more if it is turned around. For a gate that counts from the gate's own wire, for outputs from behind the last one.
+- **The file:** `"clgkey01"`; the count of inputs, and the width of each (a byte, 1 to 64); the count of gates, and for each its byte and three bits; the count of outputs, and for each its width and its bits, lowest first. Counts and bits are LEB128, no longer than needed and at most five bytes.
+- **Adding** takes two gates a bit, comparing one. Products reduce three rows to two until two are left. Gates that are the same, or that no output needs, are left out.
 
 ## 5. What is proved, and what is tested
 
@@ -149,7 +165,7 @@ The file begins with `"clgmix01"` and is otherwise built like §4.2. An output i
 | The Rust interpreter is that model | **not proved.** Charon and Aeneas translate every function of `wires`; eleven functions of the standard library come out as axioms, so `check.sh aeneas` still fails, and no law is proved over the translation |
 | Each simplified gate gives what the gate gives (the proof's premise) | **tested:** 3,000 random graphs, each on all 512 inputs |
 | The interpreter does what WebAssembly does | **tested** against wasmi: every instruction, and 400 random programs |
-| The mixed form and the bits give what the gates give | **tested** on all of the above, and each gate on all inputs up to 5 bits |
+| The mixed form, the bits and the keyed form give what the gates give | **tested** on all of the above, and each gate on all inputs up to 5 bits |
 | Chronolog's frontend reads modules rightly | its own tests |
 | MP-SPDZ and the split engine read the files as we do | **open:** packages 3B and 3G |
 | The early check finds every leak | **not claimed** |

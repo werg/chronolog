@@ -16,6 +16,7 @@ const { values } = he.decrypt(secretKey, he.mulPlain(query, Int32Array.of(2)))  
 | A person's own key, sealing to a window or label, opening, contributions | `He` |
 | Matching and scoring under one's own key (§10.4): query, one flooded number for each item, opening | `he.matchQuery`, `matchAnswer`, `matchOpen`, `matchBounds`; `src/matching.ts` shows the order of calls |
 | The same between two devices of a log (§10.5): offers, sealed asks, answers counted in the log before they go out | `MatchAnswerer`, `MatchAsker`, `MatchLog`, `matchConfig`, `MATCH_TOPIC`; the program `@chronolog/he/match.wasm` (`rust/he/match-program`) |
+| Any circuit of `secret-compiler keyed` on one's own encrypted numbers, slowly ([docs/HOMOMORPHIC_LOGIC.md](../../docs/HOMOMORPHIC_LOGIC.md)) | `Logic`, over `@chronolog/he/logic.wasm` |
 | What a keyholder posts, one function for each record | `he.keyholder(epoch, seat)`: `Keyholder` |
 | When it posts it | `Duties`: `take` every entry that the program of the `he` domain took, then `await due(situation)` |
 | What that program answers about its state | `HeState`; `finalState(session, topic)` gives it at a session's final cut |
@@ -33,4 +34,4 @@ const { values } = he.decrypt(secretKey, he.mulPlain(query, Int32Array.of(2)))  
 
 ## Building
 
-`node tools/build-he-wasm.ts` writes `wasm/he.wasm`, its manifest and `src/he-wasm.ts`; `--check` says whether they are those of the sources.
+`node tools/build-he-wasm.ts` writes `wasm/he.wasm`, its manifest and `src/he-wasm.ts`; `--check` says whether they are those of the sources. `node tools/build-he-logic.ts` does the same for `wasm/logic.wasm`.

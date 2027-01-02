@@ -3,10 +3,11 @@ mod common;
 use chronolog_secret_compiler::bits::{to_bits, Adder};
 use chronolog_secret_compiler::build::{Wires, V};
 use chronolog_secret_compiler::circuit::map;
+use chronolog_secret_compiler::keyed::{to_keyed, Cost};
 use chronolog_secret_compiler::mixed::to_mixed;
 use chronolog_secret_compiler::{Circuit, Line};
 use chronolog_wires::{apply, mask, Gate, Values};
-use common::Random;
+use common::{KeyedFile, Random};
 
 const INPUTS: [u8; 4] = [1, 2, 3, 3];
 const MOST: u8 = 6;
@@ -91,6 +92,7 @@ fn every_gate_gives_what_it_says() {
         assert_eq!(Circuit::decode(&circuit.encode()).as_ref(), Ok(&circuit));
         let (few, flat) = (to_bits(&circuit, Adder::Few).unwrap(), to_bits(&circuit, Adder::Flat).unwrap());
         let mixed = to_mixed(&circuit).unwrap();
+        let keyed = KeyedFile::of(&circuit);
         for code in 0..1u64 << bits {
             let mut rest = code;
             let inputs: Vec<u64> = INPUTS
@@ -113,6 +115,7 @@ fn every_gate_gives_what_it_says() {
             assert_eq!(few.eval(&inputs), wanted, "round {round}, {inputs:?}");
             assert_eq!(flat.eval(&inputs), wanted, "round {round}, {inputs:?}");
             assert_eq!(mixed.eval(&inputs).as_ref(), Ok(&wanted), "round {round}, {inputs:?}");
+            assert_eq!(keyed.eval(&inputs), wanted, "round {round}, {inputs:?}");
         }
     }
 }
@@ -133,6 +136,12 @@ fn single_gates_in_bits() {
         ];
         for g in gates {
             let circuit = Circuit { inputs: vec![width; 2], lines: vec![Line::Gate(g)], outputs: vec![2] };
+            let keyed = KeyedFile::of(&circuit);
+            for a in 0..=mask(width) {
+                for b in 0..=mask(width) {
+                    assert_eq!(keyed.eval(&[a, b]), circuit.eval(&[a, b]).unwrap(), "{g:?} keyed {a} {b}");
+                }
+            }
             for adder in [Adder::Few, Adder::Flat] {
                 let bits = to_bits(&circuit, adder).unwrap();
                 for a in 0..=mask(width) {
@@ -143,6 +152,20 @@ fn single_gates_in_bits() {
             }
         }
     }
+}
+
+/// What the document says that they take on encrypted bits (docs/HOMOMORPHIC_LOGIC.md §1).
+#[test]
+fn what_gates_cost_on_encrypted_bits() {
+    let (width, a, b) = (64u8, 0u32, 1u32);
+    let cost = |inputs: Vec<u8>, g| {
+        let outputs = vec![inputs.len() as u32];
+        to_keyed(&Circuit { inputs, lines: vec![Line::Gate(g)], outputs }).unwrap().cost()
+    };
+    assert_eq!(cost(vec![64; 2], Gate::Less { width, a, b }), Cost { gates: 64, turns: 64, layers: 64 });
+    assert_eq!(cost(vec![64; 2], Gate::Add { width, a, b }), Cost { gates: 127, turns: 127, layers: 64 });
+    assert_eq!(cost(vec![64; 2], Gate::Equal { width, a, b }), Cost { gates: 127, turns: 127, layers: 7 });
+    assert_eq!(cost(vec![1, 64, 64], Gate::Select { width, on: 0, then: 1, other: 2 }), Cost { gates: 64, turns: 128, layers: 1 });
 }
 
 #[test]

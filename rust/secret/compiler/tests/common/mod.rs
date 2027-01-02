@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use chronolog_secret_compiler::bits::{to_bits, Adder, Bits};
+use chronolog_secret_compiler::keyed::to_keyed;
 use chronolog_secret_compiler::mixed::{to_mixed, Mixed};
 use chronolog_secret_compiler::{compile, run_plain, Circuit, Limits, Shape};
 use wasmi::{Engine as Wasmi, Instance, Linker, Memory, Module, Store};
@@ -93,6 +94,50 @@ impl Engine {
     }
 }
 
+/// `circuit-keyed-v1`, read from its file by nothing but docs/SECRET_PROGRAMS.md §4.5, and worked out in plain bits.
+pub struct KeyedFile {
+    inputs: Vec<u8>,
+    gates: Vec<(u8, [u64; 3])>,
+    outputs: Vec<Vec<u64>>,
+}
+impl KeyedFile {
+    pub fn of(circuit: &Circuit) -> Self {
+        let file = to_keyed(circuit).expect("keyed").encode();
+        let mut rest = file.strip_prefix(b"clgkey01".as_slice()).expect("its first bytes").iter().copied();
+        let mut number = || {
+            let (mut n, mut shift) = (0u64, 0);
+            loop {
+                let byte = rest.next().expect("a byte");
+                n |= u64::from(byte & 0x7f) << shift;
+                shift += 7;
+                if byte < 0x80 {
+                    return n;
+                }
+            }
+        };
+        // A byte of 64 at most, or of 3, is the same number
+        let inputs = (0..number()).map(|_| number() as u8).collect();
+        let gates = (0..number()).map(|_| (number() as u8, [number(), number(), number()])).collect();
+        let outputs = (0..number()).map(|_| (0..number()).map(|_| number()).collect()).collect();
+        assert!(rest.next().is_none());
+        KeyedFile { inputs, gates, outputs }
+    }
+    pub fn eval(&self, inputs: &[u64]) -> Vec<u64> {
+        let mut wires: Vec<bool> = inputs.iter().zip(&self.inputs).flat_map(|(n, w)| (0..*w).map(move |i| n >> i & 1 == 1)).collect();
+        let at = |wires: &[bool], lit: u64| if lit < 2 { lit == 1 } else { wires[wires.len() - (lit >> 1) as usize] ^ (lit & 1 == 1) };
+        for (kind, of) in &self.gates {
+            let [a, b, c] = of.map(|l| at(&wires, l));
+            wires.push(match kind {
+                1 => a & b | a & c | b & c,
+                2 => a ^ b ^ c,
+                3 => if a { b } else { c },
+                other => panic!("no gate {other}"),
+            });
+        }
+        self.outputs.iter().map(|o| o.iter().enumerate().map(|(i, l)| u64::from(at(&wires, *l)) << i).sum()).collect()
+    }
+}
+
 /// A program in every form that there is.
 pub struct Forms {
     pub wasm: Vec<u8>,
@@ -102,6 +147,7 @@ pub struct Forms {
     pub few: Bits,
     pub flat: Bits,
     pub mixed: Mixed,
+    pub keyed: KeyedFile,
 }
 impl Forms {
     pub fn new(wasm: Vec<u8>, shape: Shape) -> Self {
@@ -111,7 +157,7 @@ impl Forms {
         let flat = to_bits(&circuit, Adder::Flat).expect("bits");
         let mixed = to_mixed(&circuit).expect("mixed");
         assert_eq!(Mixed::decode(&mixed.encode()).as_ref(), Ok(&mixed));
-        Forms { engine: Engine::new(&wasm), wasm, shape, circuit, few, flat, mixed }
+        Forms { engine: Engine::new(&wasm), wasm, shape, keyed: KeyedFile::of(&circuit), circuit, few, flat, mixed }
     }
     /// All forms give the same for these, which is returned.
     pub fn same(&mut self, secrets: &[u64]) -> Vec<u64> {
@@ -120,6 +166,7 @@ impl Forms {
         assert_eq!(self.few.eval(secrets), wanted, "bits of {secrets:x?}");
         assert_eq!(self.flat.eval(secrets), wanted, "flat bits of {secrets:x?}");
         assert_eq!(self.mixed.eval(secrets).as_ref(), Ok(&wanted), "mixed of {secrets:x?}");
+        assert_eq!(self.keyed.eval(secrets), wanted, "keyed of {secrets:x?}");
         wanted
     }
     pub fn plain(&self, secrets: &[u64]) -> Vec<u64> {

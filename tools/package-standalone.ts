@@ -4,7 +4,7 @@ import { buildStandalonePackage, REPO_ROOT, type BuildStandaloneResult, type Sta
 import { cargoNotices } from './lib/cargo-notices.ts'
 import { STANDALONE_PACKAGES } from './lib/packages.ts'
 import { UI_PACKAGE } from './lib/ui-package.ts'
-import { HE_CARGO_MANIFEST } from './lib/wasm-artifacts.ts'
+import { HE_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST } from './lib/wasm-artifacts.ts'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -380,14 +380,16 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
     assets: [
       { src: 'packages/he/wasm/he.wasm', dest: 'wasm/he.wasm' },
       { src: 'packages/he/wasm/he.manifest.json', dest: 'wasm/he.manifest.json' },
+      { src: 'packages/he/wasm/logic.wasm', dest: 'wasm/logic.wasm' },
+      { src: 'packages/he/wasm/logic.manifest.json', dest: 'wasm/logic.manifest.json' },
       { src: 'packages/he/wasm/match.wasm', dest: 'wasm/match.wasm' },
       { src: 'packages/he/wasm/match.manifest.json', dest: 'wasm/match.manifest.json' },
     ],
-    extraExports: { './he.wasm': './wasm/he.wasm', './match.wasm': './wasm/match.wasm' },
+    extraExports: { './he.wasm': './wasm/he.wasm', './logic.wasm': './wasm/logic.wasm', './match.wasm': './wasm/match.wasm' },
     extraInputs: [
-      HE_CARGO_MANIFEST, HE_CARGO_MANIFEST.replace(/toml$/u, 'lock'), 'rust/he/match-program/Cargo.toml', 'rust/he/match-program/Cargo.lock', 'rust/core/tree/Cargo.toml', 'tools/lib/cargo-notices.ts',
+      HE_CARGO_MANIFEST, HE_CARGO_MANIFEST.replace(/toml$/u, 'lock'), HE_LOGIC_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST.replace(/toml$/u, 'lock'), 'rust/he/match-program/Cargo.toml', 'rust/he/match-program/Cargo.lock', 'rust/core/tree/Cargo.toml', 'tools/lib/cargo-notices.ts',
     ],
-    extraNotices: async root => (await Promise.all([HE_CARGO_MANIFEST, 'rust/he/match-program/Cargo.toml'].map(manifest => cargoNotices(root, manifest, 'wasm32-unknown-unknown')))).join('\n'),
+    extraNotices: async root => (await Promise.all([HE_CARGO_MANIFEST, HE_LOGIC_CARGO_MANIFEST, 'rust/he/match-program/Cargo.toml'].map(manifest => cargoNotices(root, manifest, 'wasm32-unknown-unknown')))).join('\n'),
     keywords: ['chronolog', 'homomorphic-encryption', 'bgv', 'threshold', 'post-quantum', 'wasm'],
     async smokeTest(dir) {
       runNode(dir, `

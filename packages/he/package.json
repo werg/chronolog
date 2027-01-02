@@ -7,6 +7,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./he.wasm": "./wasm/he.wasm",
+    "./logic.wasm": "./wasm/logic.wasm",
     "./match.wasm": "./wasm/match.wasm"
   },
   "dependencies": {

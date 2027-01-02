@@ -2,6 +2,7 @@
 
 use chronolog_secret_compiler::bits::{to_bits, Adder};
 use chronolog_secret_compiler::check::{check, Label};
+use chronolog_secret_compiler::keyed::to_keyed;
 use chronolog_secret_compiler::mixed::to_mixed;
 use chronolog_secret_compiler::{compile, reason, Circuit, Limits, Module, Shape};
 use std::process::ExitCode;
@@ -10,6 +11,7 @@ const USAGE: &str = "secret-compiler check MODULE ENTRY
 secret-compiler compile MODULE ENTRY CIRCUIT --secret u64*16,u32 --output u64 [--public FILE]
 secret-compiler cost CIRCUIT
 secret-compiler mixed CIRCUIT FILE
+secret-compiler keyed CIRCUIT FILE
 secret-compiler bristol CIRCUIT FILE [few|flat]
 secret-compiler run CIRCUIT [NUMBER ...]";
 
@@ -79,10 +81,16 @@ fn run(args: &[String]) -> Result<bool, String> {
             }
             let cost = to_mixed(&circuit)?.cost();
             println!("mixed: {} bits of products, {} bits split, {} bits joined, {} layers", cost.product_bits, cost.split_bits, cost.join_bits, cost.layers);
+            let cost = to_keyed(&circuit)?.cost();
+            println!("keyed: {} gates, {} bootstrappings, {} layers", cost.gates, cost.turns, cost.layers);
             Ok(true)
         }
         ["mixed", from, to] => {
             write(to, &to_mixed(&circuit(from)?)?.encode())?;
+            Ok(true)
+        }
+        ["keyed", from, to] => {
+            write(to, &to_keyed(&circuit(from)?)?.encode())?;
             Ok(true)
         }
         ["bristol", from, to, ref how @ ..] => {

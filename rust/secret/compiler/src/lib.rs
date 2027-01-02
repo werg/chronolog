@@ -6,6 +6,7 @@ pub mod bits;
 pub mod build;
 pub mod check;
 pub mod circuit;
+pub mod keyed;
 pub mod lower;
 pub mod mixed;
 

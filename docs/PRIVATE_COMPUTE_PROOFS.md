@@ -240,8 +240,8 @@ PC §5.3 has a checker in the manner of CT-Wasm, a compiler and a test. That wou
 ### 5.11 Keyed logic, task keys, hiding the tolerance (phases 5, 7, 8)
 
 - **Task keys opened for named outputs:** the keyholder models have who may open what (`KeyholderLabels`, `KeyholderRounds`). One more kind of subject, with its mutants: another output, a run not accepted, twice.
-- **TFHE-style evaluation:** the chance of a wrong bit is the library's claim and comes from analysis. Results go by re-running, which needs bit-exact evaluation in three engines. No proof planned.
-- **A hidden tolerance:** the contract's check is `c ≥ minimum` over a commitment: a run of the public `runs` module under a hidden wasm-native proof, and no circuit of its own.
+- **TFHE-style evaluation:** the chance of a wrong bit comes from a calculation (HOMOMORPHIC_LOGIC.md §4), whose variances a test checks. Results go by re-running, which needs bit-exact evaluation in three engines. No proof planned.
+- **A tolerance that says nothing of its asker:** no commitment and no proof, since the seats know it and one of them is enough to tell (PC §12.8). Lean over `rust/private/runs/src/shape.rs`: whoever takes an offer gets at least what they wanted (`offer_is_enough`), two whose wishes no offer tells apart take the same (`wish_hidden`), and a domain with offers takes nothing else (`nothing_else`). `HiddenTolerance` in TLA: two people with different wishes leave the same behind, with five rules each left out once.
 
 ### 5.12 The numbers that people are shown (from phase 1)
 
@@ -364,7 +364,7 @@ A circuit without the secret is the stronger statement and comes for free. As a 
 | **4** drawn groups | **F3 first**; `drawn`; `risk`; `shares` with resharing; `GroupLife` whole | risk never too low; `t` shares say nothing, also over resharings; check of a dealing; limit on redos; outside review of §6.4 of PC. *On by default only then* | proof checks as derivations |
 | **5** keyed matching | `bounds` split out; counting of answers; B's row of counts | it decrypts; the limit by guessing; no more than `r` answers; outside review of the extraction | task keys |
 | **6** one source for every mode | ten instructions through Aeneas; then all whole-number operations; gadgets; comparison with MP-SPDZ | the theorem of §5.10 for every instruction that the compiler takes. One without a lemma is refused, not tried | repeated loops; static check in the editor |
-| **7, 8** | bit-exact evaluation in three engines; the hidden minimum | the library's failure chance, stated; wasm-native reviewed | |
+| **7, 8** | bit-exact evaluation in three engines; one tolerance for all (built) | the library's failure chance, stated; wasm-native reviewed | |
 
 **First pieces, which wait for nothing:** `runs::no_weaker`, `runs::risk` with its counting, and the question for content in `dispute`. Each is under 200 lines of Rust by the look of its neighbours, and each fixes a fault of §3 or a number that people will read.
 

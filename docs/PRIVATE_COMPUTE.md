@@ -14,7 +14,7 @@ The owner's words that set it: "we want a generalized compute system first and f
   | Mode | Who can read the data | Speed against native | Programs |
   |---|---|---|---|
   | `split` (private) | nobody, unless more than `t` of `n` drawn executors collude | 10 to 1,000 times slower, mostly waiting on the network | any program without secret-dependent branches or addresses (§5) |
-  | `keyed` (private) | nobody; executors hold only ciphertexts | 10^3 to 10^6 times slower | linear algebra now (BGV, B12); any logic later (TFHE-style) |
+  | `keyed` (private) | nobody; executors hold only ciphertexts | 10^3 to 10^6 times slower | linear algebra (BGV, B12); any logic, at about a tenth of a second for each gate on a bit ([HOMOMORPHIC_LOGIC.md](HOMOMORPHIC_LOGIC.md)) |
   | `trusted` | the one server that the user named, in plaintext | native, GPU | anything, AI model calls and outside services included |
 
   `strict` stays what HOMOMORPHIC.md builds: keyholder rounds for ballots, auctions and sums that money rests on.
@@ -23,7 +23,7 @@ The owner's words that set it: "we want a generalized compute system first and f
 - **Standing tasks** (run every hour, or when a row changes, with a budget and a bounded power to act) cost about 32 bytes on the log for a run that does nothing, and one ordinary entry for a run that acts (§9).
 - **Private matching:** the owner's two-party protocol (§10) works with no keyholders *when both follow it*. Against a cheating asker it works too, if the answer is one extracted coefficient flooded to the edge of the budget: then any query, however malformed, yields at most `log2 t` = 24 bits. Sent as a whole ciphertext, one crafted query reads nearly all of the other side's vector.
 - **Against being targeted, the user holds levers (§12):** the reconstruction threshold and group size, a seat of their own whose share is needed, host diversity, and how long a group is kept. A standing task keeps its group, because each redraw is a new lottery for the same secret. **Global collusion of a large part of the pool is not defended.**
-- **Collusion tolerance is a parameter of the run** (§12.7): how many colluders and dropouts it withstands, with domain defaults and minimums. It is signed and never lowered by a redo or a replacement, and can be hidden from everybody outside the group (§12.8).
+- **Collusion tolerance is a parameter of the run** (§12.7): how many colluders and dropouts it withstands, with domain defaults and minimums. It is signed and never lowered by a redo or a replacement. Everybody who looks can learn it. So a domain can offer one for all, and then it says nothing of who asks (§12.8).
 - **Every admitted person's devices execute by default** (§6.7), phones included. They take private modes only, never plaintext, are drawn per person, and work under a name used for nothing else.
 - **The commissioner can stay unrecognisable (§13):** paid from hidden coins, asked with a one-use key through the relay, refunded to a sealed name. What still identifies them is listed there.
 - **Build first (§15):** the run request with `runs`, sealed inputs to one executor, optimistic checks and bonds in Chronolog and the ledger, and `trusted`. Then `split` with three named executors on an engine of our own. Then `keyed` matching and scoring on B12, which exists. TFHE-style logic last.
@@ -64,7 +64,7 @@ The function, its inputs and its output do not change with the mode. A run id is
 Two forms of a program are one program:
 
 - `split` and `keyed` cannot run Wasm instruction by instruction on hidden data at any useful speed. They run a *compiled form*: a circuit. **The compilation is itself a derivation** (`fn_circuit = derive(compiler, fn)`, profile `wasi-cas-v1`, pinned compiler), so anybody can check that the circuit came from that Wasm and nothing else.
-- A compiled form has a `profile` of its own: `circuit-rep3-v1` (split, §5), `he-bgv-b12-v1` (keyed, linear), later `he-lwe-v1` (keyed, logic). Its output must equal the Wasm's output on the same inputs. A test that runs both on public inputs is part of the compiler's release.
+- A compiled form has a `profile` of its own: `circuit-rep3-v1` (split, §5), `he-bgv-b12-v1` (keyed, linear), `circuit-keyed-v1` (keyed, logic). Its output must equal the Wasm's output on the same inputs. A test that runs both on public inputs is part of the compiler's release.
 
 ### 3.2 The field `runs`
 
@@ -128,7 +128,7 @@ chronolog run check run.json                                    # as now; for sp
 |---|---|---|---|
 | Arithmetic and logic on private data, one person or several (rules, limits, matching, an auction beyond sums, a fund's risk check) | `split` | general; no proof by the user; cheap compute | ×3 compute, plus about one network round trip per layer of multiplications (§5.5) |
 | Scoring, search, similarity, sums on one person's data, with the person online | `keyed` BGV | no group at all; B12 exists | one `mul_plain` scores `N/d` items: 8 items of 512 dims for about 1 ms, and 53 KB for each item's answer (§10) |
-| Comparisons and branches on one person's data where no group may ever hold shares | `keyed` logic (later) | nobody but the key's holder, or `f + 1` keyholders for a task key, can read | a 64-bit comparison 22 ms on 8×H100, some 0.15 to 0.5 s on a CPU (§7.2) |
+| Comparisons and branches on one person's data where no group may ever hold shares | `keyed` logic ([HOMOMORPHIC_LOGIC.md](HOMOMORPHIC_LOGIC.md)) | nobody but the key's holder, or `f + 1` keyholders for a task key, can read | a 64-bit comparison some 3 to 10 s on one core with what is built **[est.]**; 22 ms on 8×H100 with TFHE-rs [lit.] |
 | Ballots, tallies, auctions with money | `strict` | the keyholders' rounds: checked inputs, guaranteed output | milliseconds and kilobytes (HOMOMORPHIC.md §8.6) |
 | AI model calls, outside services, large native or GPU work | `trusted`, if the user says so | private modes are too slow (§7.4) or impossible: an outside service sees its query anyway | native |
 
@@ -296,15 +296,15 @@ In the target L1 ledger **executing is on by default** for every admitted person
 |---|---|---|---|---|
 | **BGV, ours (B12)** | linear algebra: dot products, scoring, sums | one `mul_plain` of `N = 4096` in about 1 ms natively **[est.]**; a ciphertext 106 KB, an extracted answer 53 KB | ours | yes: NTT over primes, integers only |
 | **TFHE-rs** (Zama) | any logic, 8- to 64-bit integers | 64-bit add 21.7 ms, comparison 21.9 ms, select 8.5 ms, bootstrap 3.94 ms on 8×H100 (v1.7). CPU figures found are older: add 150 ms, mul 425 ms (v0.7) | BSD-3-Clause-Clear, **a Zama patent licence is needed for any commercial use** | no: 64-bit float FFT. Results decrypt alike, but ciphertexts are not bit-identical across machines |
-| **OpenFHE** | BGV, BFV, CKKS, FHEW/TFHE, switching between CKKS and FHEW | numbers not taken from the literature here; to measure | BSD-2-Clause | integer NTT paths yes; CKKS no |
+| **OpenFHE** | BGV, BFV, CKKS, FHEW/TFHE, switching between CKKS and FHEW | a gate in about 23 ms on a CPU [lit.] | BSD-2-Clause | integer NTT paths yes; CKKS no. C++, its WebAssembly port unfinished |
 | **Lattigo** | BGV, CKKS, multiparty | to measure | Apache-2.0 | integer paths yes |
-| **Poulpy** | bit-level TFHE-like and RLWE | to measure | Apache-2.0 | to check |
+| **Poulpy** | bit-level TFHE-like and RLWE | none found for a secure set | Apache-2.0 | yes, with its integer backend. Needs a nightly compiler, and has no vetted parameters for gates |
 
 All are lattice schemes, so post-quantum. None needs a trusted setup.
 
 **Determinism matters more here than anywhere.** A keyed run's inputs are ciphertexts, which are public. If evaluation is bit-exact, **anybody can re-run an executor's work and challenge it**, with no privacy lost (§8.2). So `keyed` results that money rests on must come from integer NTT evaluation. A float FFT path is for the asker's own use, checked by decryption alone.
 
-**Recommended:** BGV of our own for linear work (it exists), and **Poulpy or OpenFHE for logic** (licences without patent terms), with evaluation on integer NTT. TFHE-rs only if the owner accepts Zama's commercial licence.
+**Chosen:** BGV of our own for linear work, and **for logic a small evaluator of our own on the same ring, with OpenFHE's parameters**, since no library fits as released: [HOMOMORPHIC_LOGIC.md](HOMOMORPHIC_LOGIC.md) §2 says why, and what that means for a review. TFHE-rs only if the owner accepts Zama's commercial licence.
 
 ### 7.3 A hybrid: cheap linear algebra, then logic
 
@@ -322,8 +322,8 @@ What a developer writes does not change: one program with secrets marked (§5.3)
 
 | Standing task | Work per run | `keyed` | `split` (21) |
 |---|---|---|---|
-| "If my portfolio's value falls below X, sell Y" (20 positions, one comparison) | 20 products, 1 comparison | BGV + one comparison: well under a second on a CPU | milliseconds of compute, about 8 round trips |
-| "Score 10,000 new items against my profile, tell me the top 10" | 10,000 dot products of 512, a top-10 | 1,250 `mul_plain` ≈ 1.3 s; the top-10 in TFHE ≈ 10^4 comparisons ≈ minutes on a GPU node | among three named seats well under 1 MB for each; in a drawn group of 31 about 20 MB for each (calculated) |
+| "If my portfolio's value falls below X, sell Y" (20 positions, one comparison) | 20 products, 1 comparison | BGV + one comparison: 3 to 10 s on one core, once §7.3 joins the two | milliseconds of compute, about 8 round trips |
+| "Score 10,000 new items against my profile, tell me the top 10" | 10,000 dot products of 512, a top-10 | 1,250 `mul_plain` ≈ 1.3 s; the top-10 in TFHE ≈ 10^4 comparisons ≈ minutes on a GPU node, and with what is built most of a day on one core | among three named seats well under 1 MB for each; in a drawn group of 31 about 20 MB for each (calculated) |
 | "Match my needs against others' offers daily" (pairs of people) | one dot product per pair | §10: about 2 ms and 159 KB per pair | one multiplication per pair |
 | "Summarise my mail daily with a language model" | thousands of tokens | some 33 s per token on 8 RTX 4090 (Llama-2-7B, partly encrypted, Jan 2026); a single-GPU claim of 1 token/s (Nyx, Dec 2026, not reviewed): **not affordable daily** | minutes per token: **not affordable** |
 | "Ask an outside service" | — | impossible: the service sees the query | impossible |
@@ -601,28 +601,48 @@ levers.withstand = { colluders: c, dropouts: d }        domain default and minim
 | `c ≥ n/2` (a small group, or an own seat that must count) | `n = c + 1`, `d = 0`: all online | **dishonest majority** (SPDZ family, §12.1) | one to two orders of magnitude more traffic and time [lit.; to measure]; any seat can stall the run |
 
 - **Dropout tolerance raises the read risk** unless `c` rises with it. More seats are drawn at the same threshold: 11-of-21 reads with probability 9.7·10^-4 at `f = 0.2`, 11-of-25 with 5.6·10^-3 (calculated). So **the proposed default raises both: `c = 13`, `d = 4`**, 31 seats (§6.1). When more than `d` are away the run pauses, seats are replaced by resharing from any `k` holders (§6.6), and the run resumes.
-- **A domain may set minimums** (`c ≥ 5`, say) for runs on its data, enforced by the contract that takes asks.
+- **A domain may set minimums** (`c ≥ 5`, say) for runs on its data, enforced by the program or contract that takes asks. Or it offers one tolerance or a few and takes no other, so that nobody stands out by theirs (§12.8).
 - **Named in what is signed, never lowered:** `withstand` is part of `runs` (§3.2). A redo, a replacement or a resharing that would leave fewer than `c + 1` needed to read, or fewer than `d` spare, is refused. The run waits or fails, and never goes on weaker.
 - **Before signing, the app shows** the derived shape, its price class and expected latency, who must be online, and the chance that a drawn group can read at `f` = 1%, 5% and 20%.
 
-### 12.8 Keeping the tolerance hard to discover
+### 12.8 Who learns the tolerance, and how to say nothing by it
 
-A high tolerance marks a valuable target, so a user may want `c` and `d` hidden. It depends on the audience:
+**The tolerance of a run can't be hidden from somebody who is serious. What can be hidden is how much you wanted.** A domain offers one tolerance, everybody there takes it, and then it marks nobody. Built, for drawn groups.
 
-| Audience | Feasible? | How | Cost |
-|---|---|---|---|
-| **Ledger members and readers** | **yes** | the ask carries a salted commitment to `runs` and a price class, not `n`; the terms are sealed to each drawn executor; the group is not named on the log (executors fold runs into their hourly roots, §9.4); pay is in price classes sized for the class's largest `n`, with the surplus refunded later to a sealed name | padding of the price; slower refunds |
-| **Network observers** | **yes, with padding** | MPC traffic through the relay at a fixed rate per seat, so volume doesn't count seats | bandwidth, latency |
-| **The contract, for domain minimums** | yes | a proof over the commitment that `c ≥ minimum` (with the ledger's hash-based proofs, about the size of a name's proof, 0.34 MB, **[est.]**), or the commitment opened to checkers on dispute | a proof per ask, or less hiding on dispute |
-| **The draw's checkability** | partly | each executor checks its own selection under the sealed terms; anyone can check once the commitment is opened on dispute | the draw is checked late, not at once |
-| **Executors in the group** | **hard** | ordinary protocols need `n` and the degree of the sharing, and members talk to each other. What is possible: | |
-| | (a) standard shapes | a domain offers a few `(c, d)` presets; knowing the shape says only which preset | free |
-| | (b) one-time names | members get per-run names through the relay and can't identify each other. This stops outsiders and casual colluders, not a prepared ring that matches traffic times | relay latency |
-| | (c) virtual parties | each visible seat is itself a subgroup running an inner honest-majority computation (player virtualisation); a member sees its subgroup and the outer shape, not the total | 10 to 100 times **[est.]** |
-| | (d) a hidden second mask group | the input is masked by a second group that nobody in the first knows of; **works only for linear functions**, where masks pass through and are removed at the output. Any multiplication needs the second group's part and shows it | one more group; linear work only |
-| | (e) access-structure-hiding sharing | Sehrawat–Desmedt 2020 (classical assumption: excluded here), Sehrawat–Yeo–Desmedt 2021 (LWE, verifiable, any monotone structure) hide who can reconstruct, **for keeping a secret, not for computing on it**. We found no MPC that computes under a hidden access structure. A long-lived secret could rest so between runs, and is converted to a standard sharing to compute, which shows that shape to that group | conversion each run |
+**Who learns it, if each person asks for their own:**
 
-**In short:** the tolerance can be hidden from everybody outside the group at modest cost. Inside the group, standard shapes plus one-time names is the practical choice. Only virtual parties hide it from a prepared ring, at a high price.
+| Who | Learns it from | Can it be denied? |
+|---|---|---|
+| **Whoever reads the log** | the request; how many are drawn; the size of the dealing, which has full shares for `n − c` seats; who computes, once a try fails; how many give the same word before it is settled, and how many hashes stand in it | **Only on paper.** See below |
+| **Each seat that computes** | the degree of its own shares, and the `2c` others it exchanges messages with | **No.** It can't compute without knowing who else does. To let more send than are needed, so that none could tell, gives a liar two answers to compare, and that is how four protocols were broken ([phases 2 to 4, §2.4](PRIVATE_COMPUTE_PHASE2-4.md)) |
+| **Each seat that stands by** | its box in the dealing, whose size and place depend on `c`, and the log | as for whoever reads the log |
+| **The domain's signers** | they run the program, which has to know it: to refuse what is below the minimum, to keep a provider from too many seats, to reckon the risk, and to know how many voices settle something. And they see who sends what when | No |
+| **Who watches the traffic**, or carries it | `2c + 1` devices that all begin to talk to each other, for how many rounds, and when it ends | Only with a steady stream of dummy traffic from everybody who stands. Names and the relay hide *who* they are and not *how many* |
+
+**Why a commitment in place of the number was not built.** The request could carry a salted hash of its tolerance, and all groups could have 31 seats. It would look hidden and wouldn't be:
+
+- **One dishonest seat is enough to tell,** nobody would know who did, and nobody can be punished for it. In a group of 31 there is at least one with a chance of 27% if 1% of the pool are dishonest, 80% at 5%, and 99.9% at 20% **(calculated)**. Somebody who wants to target people would keep a few seats for that alone.
+- **It would weaken what protects the run.** The program could hold it only to the lowest tolerance that is allowed: the limit for a provider, the voices that settle something, and the risk that it lets through would all be those of the weakest group.
+- A proof that the hidden number is above the minimum gives the log nothing of this back, and the seats would still know.
+
+**What is built: everybody has the same.** The config of the program `groups` ends with `offers`, up to four of `[c, d, redos]`.
+
+- **The program takes no other drawn group there** (`offer`), and no named seats. The number of tries belongs to it, since it stands in the request too and makes the dealing larger.
+- **The device takes the first offer that is enough** (`askingFor` of `@chronolog/derivations/split`). Two people whose wishes no offer tells apart ask for the same, to the byte but for keys and ids. So the shape, the sizes, the number of those who compute and the number of messages for the same circuit say the same of both, **to the log's readers, the signers, the seats and whoever watches the line alike.** Nothing has to be believed of anybody for that.
+- **All that you insist on is settled before you ask.** A request that is refused stands in the log with your wish in it. And whoever asks, sees which group was drawn and then doesn't deal to it, shows that its risk was too much for them, since everybody can work that risk out. So the domain's own highest risk (`risk5`) is compared with yours first, and the domain draws no group above it, reckoned at 5% dishonest. Whoever wants to be sure at 20% has to settle that by the offer and the size of the pool, and before asking too. If the domain doesn't promise enough, `askingFor` gives null and nobody hears that you looked.
+
+**What you should know before you choose:**
+
+- **The attacker still knows how many seats they need:** `c + 1`, which is 14 for 31/13/4. They don't learn from it whom it is worth it for. What makes that number hard to reach is its size and that names aren't people ([§5.7 there](PRIVATE_COMPUTE_PHASE2-4.md)), not that it is secret.
+- **More than one offer is a mark again.** Whoever takes the higher one says that the lower wasn't enough. Offer a second only if many will take it. **One offer, 31/13/4, is the proposal.** A domain that few use marks its users as well, and so does going to another domain because it offers more.
+- **Somebody who wanted less pays for the rest.** 27 devices compute where 11 would do for `c = 5`. In a large circuit each of them sends about the same as in a small group, so the whole costs rather more than twice as much. In a small circuit the checks weigh more, and these grow for each device with the number of the others. The dealing has 18 full shares of each word in place of 6.
+- **More tolerance isn't always less risk.** Spare seats are seats too. Who wants `c = 12`, `d = 0` and gets 31/13/4 has a group that can read with a chance of 7.2·10^-11 in place of 3.6·10^-11 at 5% dishonest, and 1.3·10^-3 in place of 3.7·10^-4 at 20% **(calculated)**. So look at the risk of the offer and not at the two numbers.
+- **These still tell people apart:** the program, the sizes of inputs and outputs, `short` or `steady`, `now` or `next`, whether a group is kept, when you ask, and how often. Choose `steady` because a run is long, and not because you are careful.
+- **Where a domain has no offers,** or for three named seats, everybody reads what you chose. Three named seats say in the open that one liar is enough for you.
+
+**What could go further,** and isn't built: **virtual parties**, where each visible seat is a small group of its own and a seat sees only that and the outer shape, at 10 to 100 times the cost **[est.]**; and a second group that masks the input, of which the first doesn't know, which works for linear functions alone. Sharing that hides who can read (Sehrawat–Yeo–Desmedt 2021, from LWE) keeps a secret and doesn't compute on it. Each would hide the true number from seats, and none of it from a large ring. With one offer there is little left for them to hide.
+
+**Shown by:** Lean over the Rust (`offer_is_enough`, `wish_hidden`, `nothing_else` in `rust/private/runs/proof`); `specs/tla/HiddenTolerance.tla`, where two people with different wishes stay alike in all that is seen, with five rules each left out once; the program's tests; and `packages/verify/src/groups-program-offers.test.ts`, where three people ask and deal in a log and what it has of them is compared. That equal shapes give equal traffic rests on the engine, whose messages follow from the circuit and the group alone.
 
 ---
 
@@ -703,7 +723,7 @@ Anonymous commissioning needs the `hidden` contract. Its list before any ledger 
 - the cost model of §9.4;
 - executing by default with tiers, and names used only for work (§6.7);
 - the derivation of shapes from `withstand`, and the group-keeping policy (§12.4, §12.7);
-- hiding the tolerance by commitments and padding, and the linear-only hidden mask group (§12.8);
+- that equal shapes say nothing of what their askers wanted (§12.8);
 - the anonymous ask with a purse key, price classes and sealed-name refunds (§13).
 
 ---
@@ -718,8 +738,8 @@ Anonymous commissioning needs the `hidden` contract. Its list before any ledger 
 | **4** ([plan](PRIVATE_COMPUTE_PHASE2-4.md)) | drawn groups of 31 (Shamir over a Galois ring, with abort), one place per person, domains, resharing for long-lived secrets, dispute control; `withstand` with domain defaults and minimums (§12.7); **executing on by default** on every admitted person's devices, with tiers, caps and names used for nothing else (§6.7); group keeping and seat replacement (§12.4) | **private by default** (`split`) without naming anybody, with wide participation |
 | **5** | `keyed` on B12: matching and scoring with extraction, flooding and rate limits (§10); task keys opened by keyholders | private linear work with no group |
 | **6** | the `chronolog-secret` crate, the CT-Wasm-style checker, the Wasm-to-circuit compiler | one source for every mode |
-| **7** | `keyed` logic: Poulpy or OpenFHE on integer NTT, GPU executors, the BGV-to-LWE hybrid | private logic with no group |
-| **8** | hiding the tolerance (§12.8): committed terms, padded prices and traffic, a proof of domain minimums; own seats with dishonest-majority protocols (§12.2) | being a poor target |
+| **7** | `keyed` logic: the circuits of phase 6 on encrypted bits (**written**, HOMOMORPHIC_LOGIC.md); then a run request for it, several cores, the BGV-to-LWE hybrid, GPU executors | private logic with no group |
+| **8** | one tolerance for all in a domain, so that it marks nobody (§12.8, **built**; a commitment would have hidden nothing); own seats with dishonest-majority protocols (§12.2) | being a poor target |
 
 `strict` continues as HOMOMORPHIC.md §17 plans, in parallel. A review of §14's list comes before any phase carries value.
 
@@ -729,7 +749,7 @@ Anonymous commissioning needs the `hidden` contract. Its list before any ledger 
 
 1. **The size and threshold of drawn groups** (31 with `t = 13` proposed), and the assumed share `p` of dishonest executors. It is the same question as Spec 10's `L`, for executors.
 2. **Whether a trusted server may be the default for model calls** once the user has named one, or must be named for each task.
-3. **TFHE-rs's commercial patent licence**, against Poulpy or OpenFHE.
+3. **TFHE-rs's commercial patent licence**, against the small evaluator of our own that is there now (HOMOMORPHIC_LOGIC.md §2), which is several times slower and needs a review.
 4. **Trusted hardware**: excluded, or allowed as `hardware`, with ECDSA attestation and a vendor root.
 5. **Whether keyholders also act as a `split` group** (§6.6), or executors are a separate population.
 6. **The fallback for trusted inputs** while the owner is away: a standby, the keyholders' label, or both.
@@ -739,7 +759,7 @@ Anonymous commissioning needs the `hidden` contract. Its list before any ledger 
 10. **Executing on by default**: tier limits, default caps (charging, unmetered, 25% of a core), and whether phones may hold seats in `split` runs at all.
 11. **Who pays executors:** commissioners per run class, plus a rough reward for standing ready from the ledger or not.
 12. **Who runs the relay**, which anonymity of commissioners and of executor names rests on.
-13. **Whether hiding the tolerance from the group itself** is worth virtual parties' price, or standard shapes with one-time names suffice.
+13. **Which tolerance a domain offers to all** (31/13/4 alone is proposed, §12.8), and whether any domain gets a second. With one for all, virtual parties have little left to hide.
 
 ---
 
