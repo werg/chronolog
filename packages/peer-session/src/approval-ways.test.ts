@@ -34,7 +34,7 @@ async function log() {
   const passkey = await signer(testPasskey(1), laptop.id), second = await signer(testPasskey(2), laptop.id), third = await signer(testPasskey(3), laptop.id), code = await signer(await codeSecret((await newCode()).join(' ')), laptop.id)
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: laptop, creatorAccountId: ADA, createdAtMs: now, trustedIssuers: [service.publicKeyHex],
-    powers: [{ who: `acct:${ADA}`, may: ['role:owner'], at: '/' }], signers: { proofs: { [passkey.id]: 'passkey' } },
+    signers: { proofs: { [passkey.id]: 'passkey' } },
   })
   const session = async (identity = createLogIdentity()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now: clock })
