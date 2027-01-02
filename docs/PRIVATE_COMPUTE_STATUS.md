@@ -22,15 +22,15 @@ The system is to be opened for review as one whole (owner, 2027-01-01). This fil
 | Item | Where | State |
 |---|---|---|
 | Phase 1 A: run requests and sealing | Chronolog `derivations` | built, tests and ProVerif pass; not reviewed |
-| Phase 1 B: execution claims | `$builders` release 9 | built; tests, property test and two TLA-ts models pass; on main after 0.23.0, not in it; not reviewed |
+| Phase 1 B: execution claims | `$builders` release 9 | built; tests, property test and two TLA-ts models pass; released in 0.24.0; not reviewed |
 | Phase 1 C: executor and sandbox | chronolog-os `3a0dec16` (local) | built; 17 tests and its model with 8 controls pass; not reviewed |
-| Phase 1 D: commands, `--on` | chronolog-os (uncommitted) | written; its tests pass on local packages; waits for a release with B; `--peers` refused until F is wired in |
-| Phase 1 E, F: one compute contract, kit | ledger (uncommitted) | written; `check:all` passes on local packages; waits for `peer-session` 0.23.0, whose release failed; not reviewed |
+| Phase 1 D: commands, `--on` | chronolog-os `fb268046` (local) | built; tests pass on 0.24.0; `--peers` refused until F is wired in; not reviewed |
+| Phase 1 E, F: one compute contract, kit | ledger `a13bb54` | built; `check:all` passes on published packages; not released; not reviewed |
 | Phase 1 G, H: agent subtasks, one paid run end to end | ledger | after E, F |
-| Relay, with other relays and Tor as settings | `packages/relay`, tendriller | built in both, tests pass; a replay fault its model found is fixed. Open: full tendriller suite, push, gateway keys and `RELAY_READY`; laws of `rules.ts` unproved |
+| Relay, with other relays and Tor as settings | `packages/relay`, tendriller | built in both, tests pass; a replay fault its model found is fixed; pushed. Dormant until gateway keys and `RELAY_READY=true`; laws of `rules.ts` unproved |
 | Phases 2 to 4: the cores | `rust/private/{runs,standing,shares,draw}`, `@chronolog/derivations/{modes,standing}` | built and proved; lint and tests in CI, proofs not |
 | Phase 2B: program `tasks` | `rust/private/tasks-program` | built; tests, property test and `Firing` with five controls pass; its rules proved (7 theorems). Its manifest is read, its module is in no package |
-| Phase 2C: task runner | chronolog-os (uncommitted) | written, never run: waits for `derivations` 0.24.0 |
+| Phase 2C: task runner, `every` | chronolog-os `fb268046` (local) | built; tests and two TLA-ts models with controls pass, against a stand-in for the `tasks` topic: its program is in no package yet. Not built: rows triggers, reads, fetch, acting and paying |
 | Phase 3B: engine for split data | `rust/private/engine`, `bench/split` | built; 26 tests with a liar at every message, 12 controls and 45 theorems pass; the 2 KB gate holds (`bench/split/README.md`). Own cryptographic combination, not reviewed |
 | Phases 2 to 4: the rest | `PRIVATE_COMPUTE_PHASE2-4.md` | not built: rows triggers, reads, acting and paying in the runner, contracts for tasks, group sessions and programs, seat commands, comparison with MP-SPDZ, executor app |
 | Hidden payments and unlinkable names for commissioners | ledger Spec 13, 28 §6 and §7 | in the phase plan |
