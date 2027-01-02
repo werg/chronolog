@@ -179,7 +179,7 @@ export interface LogRow extends FoldItem { readonly entry: LogEntry }
 /** A row without its entry. */
 export const itemOf = ({ id, t, rank, at, ms, late }: FoldItem): FoldItem => ({ id, t, ...(late === true ? { late } : {}), ...(rank !== undefined ? { rank } : {}), ...(at !== undefined ? { at } : {}), ...(ms !== undefined ? { ms } : {}) })
 
-/** The live fold keeps a copy of its engine every this many entries, and the last LIVE_KEPT_COPIES copies (`log-session.ts`). */
+/** The live fold keeps a copy of its engine every this many entries, and the last LIVE_KEPT_COPIES copies (`log-session-live-folds.ts`). */
 export const LIVE_KEEP_EVERY = 8
 
 /** The position a fact's topic bindings are read at, and in a domain that batches order its author's rights: along a fold it never goes back. */

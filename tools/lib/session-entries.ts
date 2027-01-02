@@ -178,7 +178,7 @@ const later = [
   {
     // Who only reads a log's rules gets no session, and of the interpreter only its name
     entries: ['rules'],
-    inputs: /^packages\/(?:peer-session\/src\/log-(?:session|application(?:-[a-z-]+)?|service-runtime)\.ts|materializer\/src\/(?:quickjs(?!-interpreter-artifact\.ts$)|wasi))/u,
+    inputs: /^packages\/(?:peer-session\/src\/log-(?:session(?:-parts)?|application(?:-[a-z-]+)?|service-runtime)\.ts|materializer\/src\/(?:quickjs(?!-interpreter-artifact\.ts$)|wasi))/u,
   },
 ] as const
 

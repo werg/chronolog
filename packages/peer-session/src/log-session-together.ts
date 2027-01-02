@@ -10,11 +10,12 @@ import { contentOf } from './log-programs.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import { sealForNow, unpublishedDeclaredRoots, type LogSessionAuthoringAccess } from './log-session-authoring.js'
 import type { DomainLogGenesis, GivenEntry, JointEntry, PendingOutboxItem, PutContentRequest, StoredLogEntry } from './log-session-types.js'
-import type { LogSession } from './log-session.js'
 import { isRefusal, LOG_BATCH_BYTES, lockboxChunks, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 
 export interface LogSessionTogetherAccess {
-  readonly session: Pick<LogSession, 'closed' | 'noteSent'>
+  closed(): boolean
+  /** These go to the host now (`LogSession.noteSent`). */
+  noteSent(copies: readonly string[], atMs: number): void
   readonly authoring: LogSessionAuthoringAccess
   readonly host: LogServiceApi
   readonly genesis: DomainLogGenesis
@@ -114,7 +115,7 @@ async function waitingHere(session: LogSessionTogetherAccess): Promise<Waiting |
 export async function giveTogether(session: LogSessionTogetherAccess): Promise<void> {
   const { host, begins, genesis, authoring } = session
   const waiting = await waitingHere(session), sentMs = authoring.now()
-  if (waiting === null || waiting.entries.length === 0 || session.session.closed) return
+  if (waiting === null || waiting.entries.length === 0 || session.closed()) return
   const content = waiting.content === null ? {} : { content: waiting.content.request }
   const unsend = await session.sending(waiting.changes)
   if (unsend === null) return
@@ -127,7 +128,7 @@ export async function giveTogether(session: LogSessionTogetherAccess): Promise<v
     if (taken.ok !== true) return refused()
     accepted = true
     await took(session, waiting, sentMs)
-  } catch (err) { if (accepted || session.session.closed || !isRefusal(err)) throw err; refused() }
+  } catch (err) { if (accepted || session.closed() || !isRefusal(err)) throw err; refused() }
 }
 
 /** The host has all of it. */
@@ -137,7 +138,7 @@ async function took(session: LogSessionTogetherAccess, { changes, items, entries
   session.begun()
   const rows = [...changes, ...items.map(({ row }) => row)]
   for (const [i, row] of rows.entries()) session.there(entries[i]!, row)
-  session.session.noteSent(rows.map(({ copy }) => copy), sentMs)
+  session.noteSent(rows.map(({ copy }) => copy), sentMs)
   session.given(changes)
   for (const domain of new Set(items.map(item => item.domain))) await session.take(domain, items.filter(item => item.domain === domain))
   const gone = new Set(items.map(item => item.factId))

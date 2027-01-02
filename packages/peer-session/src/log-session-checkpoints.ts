@@ -27,7 +27,7 @@ import type { Since } from './sequence-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
-  /** Loads what the folds of these, and of others onto such registers, need (`LogSession.#readyFor`). */
+  /** Loads what the folds of these, and of others onto such registers, need (`SessionLaws.readyFor`). */
   readyFor(entries: readonly LogEntry[], registers?: FoldsOnto): Promise<void>
   readonly prunedBehind: Set<string>
   lacksContent(domain: string): boolean
@@ -90,7 +90,7 @@ export interface LogSessionCheckpointsAccess {
   votesBefore(domain: string, throughMs: number): EarlierVotes
   /** The latest time up to `ms` that somebody can start `domain` from: any, or a closing where each topic is settled by itself. */
   cutBy(domain: string, ms: number): number
-  /** `LogSession.#caughtUp`. */
+  /** `SessionPrograms.caughtUp`. */
   caughtUp(engine: DomainFoldEngine, domain: string, throughMs: number, atMs: number): Promise<DomainFoldEngine>
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
   askFirst(domain: string, ref: StateRef, at: { readonly positionMs: number; readonly throughMs: number }, queries: readonly PictureQuestion[]): Promise<FirstReads>

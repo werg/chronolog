@@ -57,6 +57,7 @@ import { createLog } from './log-session-authority-commands.js'
 import { haveKeys, openOwn, refusePrivate } from './log-session-authoring.js'
 import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
 import type { LogServiceApi } from './log-service-runtime.js'
+import type { SessionTables } from './log-session-tables.js'
 import type { LogSession } from './log-session.js'
 import type { DomainWithDrafts, DraftSays } from './log-drafts.js'
 import type { BlobAsked } from './process-prefetch.js'
@@ -84,7 +85,7 @@ export interface LogSessionBranchesAccess {
   readonly identity: LogSession['identity']
   mayWriteIn(domain?: string): boolean
   readonly authorityView: LogAuthorityView | null
-  readonly privateContentBridge: LogSession['privateContentBridge']
+  readonly privateContentBridge: SessionTables['privateContentBridge']
   readonly logId: LogSession['logId']
   readonly claimed: LogSessionDerivationsAccess['claimed']
   /** What a write of a private domain declares that stays on this device and runs with `cas` (`OwnContent.tried`). */
@@ -125,7 +126,7 @@ export interface LogSessionBranchesAccess {
   provisionalFacts(domain: string): readonly LogEntry[]
   /** Every entry of the domain this device holds and can read, by id. */
   entriesOf(domain: string): ReadonlyMap<string, LogEntry>
-  /** Loads what the folds of these need (`LogSession.#readyFor`). */
+  /** Loads what the folds of these need (`SessionLaws.readyFor`). */
   readyFor(entries: readonly LogEntry[]): Promise<void>
   readonly groupKeys: Map<string, Map<string, Uint8Array>>
   readonly host: LogSession['host']

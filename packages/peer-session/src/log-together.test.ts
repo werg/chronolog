@@ -6,6 +6,7 @@ import { GROUP, LIST, PATIENCE_MS, pageWithHosts } from './hosts.fixture.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { buildLogGenesis, createLogIdentity, groupEpoch, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import { connectLogService } from './log-service.js'
+import { SessionPublishing } from './log-session-publishing.js'
 
 const SOON = { timeout: 20_000, interval: 25 }, WRITES = new Set(['openLog', 'submitEntries', 'submitTogether', 'putContent', 'storeLockboxes'])
 
@@ -190,14 +191,22 @@ async function hosted(over: Parameters<typeof begun>[0] = () => ({})) {
   return { ...p, ben, bindNew, changes, writeLarge }
 }
 
+/** Run `before` ahead of every upload of content by any session, until the test is over. */
+function onPublish(before: (roots: readonly string[]) => void | Promise<void>) {
+  const publish = Reflect.get(SessionPublishing.prototype, 'publishContent')
+  const spy = vi.spyOn(SessionPublishing.prototype, 'publishContent').mockImplementation(async function (this: SessionPublishing, roots) { await before(roots); return publish.call(this, roots) })
+  onTestFinished(() => { spy.mockRestore() })
+  return spy
+}
+
 it('a write taken back while the content goes out is not sent with the rest', async () => {
   let onItsWay = async (): Promise<void> => undefined
   const p = await hosted(api => ({ submitTogether: async (...given) => { await onItsWay(); return api.submitTogether(...given) } }))
   await p.bindNew('c')
   await p.app.write('a', 'add', 'gone'); await p.writeLarge('kept')
   const gone = await written(p.app, 'a', 'gone'), kept = await written(p.app, 'a', 'kept'), { session } = p.app
-  const publish = session.publishContent.bind(session), back: boolean[] = []
-  vi.spyOn(session, 'publishContent').mockImplementation(async roots => { if (back.length === 0) back.push(await session.takeBack(gone)); return publish(roots) })
+  const back: boolean[] = []
+  onPublish(async () => { if (back.length === 0) back.push(await session.takeBack(gone)) })
   // Once the request is on its way somebody may have it
   onItsWay = async () => { back.push(await session.takeBack(kept)) }
   session.setOnline(true)
@@ -228,8 +237,7 @@ it.each([
   await p.app.admitMember({ principalHex: cat.id, role: 'writer' })
   await p.app.write('b', 'add', 'more')
   const content = await p.writeLarge('named')
-  const publish = session.publishContent.bind(session)
-  const upload = vi.spyOn(session, 'publishContent').mockImplementation(async roots => { if (roots.includes(content)) throw failure; return publish(roots) })
+  const upload = onPublish(roots => { if (roots.includes(content)) throw failure })
   session.setOnline(true)
   p.app.setOnline(true)
   if (how === 'refused') {
