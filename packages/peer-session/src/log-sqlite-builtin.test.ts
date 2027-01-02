@@ -139,7 +139,7 @@ describe('built-in modules carried in the log (chronolog:sqlite)', () => {
     context.onTestFinished(() => setup.close())
     await setup.bootFromHost()
 
-    const entry = { relation: 'registry_entry', registry: 'builtin', name: 'sqlite-v2', ref: bodyRef, profile: SQLITE_BUILTIN_PROFILE } as const
+    const entry = { relation: 'registry_entry', at: '/', registry: 'builtin', name: 'sqlite-v2', ref: bodyRef, profile: SQLITE_BUILTIN_PROFILE } as const
     const allows = { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'sqlite-v2'].sort() } as const
     // Refused until the builtin body is actually uploaded to the log's public CAS
     await expect(setup.submitAuthority([entry, allows])).rejects.toThrow(/CONTENT_UNAVAILABLE/u)

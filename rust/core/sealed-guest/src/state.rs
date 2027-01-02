@@ -99,7 +99,7 @@ pub fn spend<E: From<&'static str>>(input: &[u8], rule: impl FnOnce(&[&[u8]], &[
     for _ in 0..r.number().filter(|n| *n as usize <= MOST_NOTES).ok_or(bad)? {
         let mut read = || Some((r.hash()?, r.hash()?, r.value()?, r.number()?));
         let (secret, key, value, place) = read().ok_or(bad)?;
-        let mut at = hash(0, &[&key, &owner(&secret), value]);
+        let mut at = hash(NOTE, &[&key, &owner(&secret), value]);
         for level in 0..DEPTH {
             let beside = r.hash().ok_or(bad)?;
             at = if place >> level & 1 == 1 { node(&beside, &at) } else { node(&at, &beside) };
@@ -119,7 +119,7 @@ pub fn spend<E: From<&'static str>>(input: &[u8], rule: impl FnOnce(&[&[u8]], &[
     for _ in 0..r.number().filter(|n| *n as usize <= MOST_NOTES).ok_or(bad)? {
         let mut read = || Some((r.hash()?, r.hash()?, r.value()?));
         let (key, owner, value) = read().ok_or(bad)?;
-        notes.push(hash(0, &[&key, &owner, value]));
+        notes.push(hash(NOTE, &[&key, &owner, value]));
         made.push(Made { owner, value });
     }
     let asks = r.value().filter(|_| r.0.is_empty()).ok_or(bad)?;
@@ -131,3 +131,6 @@ pub fn spend<E: From<&'static str>>(input: &[u8], rule: impl FnOnce(&[&[u8]], &[
 pub fn amount(value: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(value.try_into().ok()?))
 }
+
+/// What a note is hashed with: its key, owner and value. No note is a state too (`commit`).
+const NOTE: u8 = 4;

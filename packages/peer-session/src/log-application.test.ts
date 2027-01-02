@@ -4,7 +4,8 @@ import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
+import { asksRules, CHECKPOINT_TAIL_BOUND, LogApplicationSession } from './log-application.js'
+import { agree, onlyHere, ruleStatement } from './log-session-rules.js'
 import { SIGNED_IN } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
 import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
@@ -1554,8 +1555,7 @@ describe('keyrings', () => {
     // As session/log-home.mjs enrolls it: an owner on an approval-required Home
     await a.enrollKeyring(k, { scope: 'recovery', role: 'owner', hostHeld: false })
     expect(a.keyrings({ scope: 'recovery' })).toMatchObject([{ principalHex: k.id, role: 'owner' }])
-    await a.setAdmissionMode('approval')
-    await a.setApprovalScope('every')
+    await a.approveNewcomers('every')
     await (await a.write('notes', 'add', { text: 'before' })).finalized()
     await a.close() // the owner lost every device
 
@@ -2039,7 +2039,7 @@ describe('joining a log', () => {
     const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const a = await open(owner)
     await a.sync()
-    await a.setAdmissionMode('approval')
+    await a.approveNewcomers('unnamed')
     const invite = await a.createInvite({ role: 'reader', maxUses: 2 })
     const [x, y] = [createLogIdentity(), createLogIdentity()]
     const bx = await open(x)
@@ -2056,7 +2056,7 @@ describe('joining a log', () => {
     const by = await open(y)
     await by.join({ inviteToken: invite.token })
     await by.join({ inviteToken: invite.token })
-    await a.setAdmissionMode('attested')
+    await a.approveNewcomers(null)
     await by.join({ inviteToken: invite.token })
     expect(by.can('read')).toBe(true)
     await a.sync()
@@ -2151,9 +2151,9 @@ describe('approval mode and the owner account', () => {
       ({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
     const a = await open(owner)
     await a.sync()
-    expect(a.admissionMode).toBe('attested')
-    await a.setAdmissionMode('approval')
-    expect(a.admissionMode).toBe('approval')
+    expect(a.approvesNewcomers).toBeNull()
+    await a.approveNewcomers('unnamed')
+    expect(a.approvesNewcomers).toBe('unnamed')
 
     // A signed-in guest is not admitted; it waits as a request
     const [g, h, phone] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
@@ -2190,8 +2190,8 @@ describe('approval mode and the owner account', () => {
 
     // A log whose admission trusts no host holds every account back: the owner's new device waits
     // too, and only a person's device widens the scope again
-    expect(a.approvalScope).toBe('unnamed')
-    await a.setApprovalScope('every')
+    await a.approveNewcomers('every')
+    expect(a.approvesNewcomers).toBe('every')
     const tablet = createLogIdentity()
     const bt = await open(tablet)
     await bt.join(attested(tablet, 'acct:owner'))
@@ -2201,14 +2201,14 @@ describe('approval mode and the owner account', () => {
     await a.approveJoin(tablet.publicKeyHex)
     await bt.sync()
     expect(bt.isMember()).toBe(true)
-    await a.setApprovalScope('unnamed')
-    expect(a.approvalScope).toBe('unnamed')
+    await a.approveNewcomers('unnamed')
+    expect(a.approvesNewcomers).toBe('unnamed')
     await bt.close()
 
     // Approval off: signed-in devices join on their attestation again, holding what their account
     // holds. What the creator's key is granted is the account's: no device keeps it back for itself,
     // so the account is lowered only once somebody else governs the page
-    await a.setAdmissionMode('attested')
+    await a.approveNewcomers(null)
     await a.grant({ subject: owner.publicKeyHex, role: 'owner' })
     await a.grant({ subject: 'acct:acct:owner', role: 'writer' })
     await expect(a.revokeGrant({ subject: 'acct:acct:owner', role: 'owner' })).rejects.toThrow('AUTHORITY_UNGOVERNABLE')
@@ -2233,8 +2233,9 @@ describe('approval mode and the owner account', () => {
     await a.confirmDevice(phone.id)
     await bp.sync()
     expect(bp.can('govern')).toBe(true)
-    // A writer can change neither
-    await expect(bg.setAdmissionMode('approval')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    // A writer can change neither. (One that hasn't seen the latest rule would be told that the one it means to replace is gone)
+    await bg.sync()
+    await expect(bg.approveNewcomers('unnamed')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
     await expect(bg.grant({ subject: 'acct:acct:owner', role: 'admin' })).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
     for (const s of [a, bg, bh, bp, bs]) await s.close()
   }, 120_000)
@@ -2257,17 +2258,17 @@ describe('approval mode and the owner account', () => {
     await a.confirmDevice(agent.id)
     await b.sync()
     expect(b.can('admit')).toBe(true)
-    await b.setAdmissionMode('approval')
-    await expect(b.setAdmissionMode('attested')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    await b.approveNewcomers('unnamed')
+    await expect(b.approveNewcomers(null)).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
     // An admin does not govern: the default role is the owner's to set
     await expect(b.setDefaultRole('writer')).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
     await a.sync()
-    await a.setAdmissionMode('attested')
-    expect(a.admissionMode).toBe('attested')
+    await a.approveNewcomers(null)
+    expect(a.approvesNewcomers).toBeNull()
     for (const s of [a, b]) await s.close()
   }, 120_000)
 
-  it('governs by quorum once its administrators turn it on: a direct change becomes a proposal', async () => {
+  it('lets two of its administrators decide once a rule says so: a direct change becomes a proposal', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
@@ -2279,38 +2280,40 @@ describe('approval mode and the owner account', () => {
     await a.sync()
     const second = createLogIdentity()
     await a.admitMember({ principalHex: second.id, role: 'admin', accountId: 'acct:b' })
-    expect(a.quorum).toBe(null)
-    // Governing needs a proposal two accounts that hold admit endorse
-    const quorum = { gated: ['govern'], need: 2, approvers: 'holders:admit' }
-    expect(await a.setQuorum(quorum)).toBe(null)
-    expect(a.quorum).toEqual(quorum)
-    expect(a.quorumApprovers()).toEqual(['acct:acct:b', 'acct:acct:owner'])
+    // Whatever takes `govern` takes two who hold `admit`
+    const { id, proposal } = await a.rule({ at: '/', may: ['govern'], ways: [agree({ of: ['has:admit'], need: 2 })] })
+    expect(proposal).toBeNull()
+    expect(a.rules()).toMatchObject([{ id, at: '/', may: ['govern'] }])
+    expect(await a.whoDecides('govern')).toMatchObject({ shortestWaitMs: 0, rules: [{ id, ways: [{ way: 'agree', people: ['acct:acct:b', 'acct:acct:owner'], need: 2, waitMs: 0 }] }] })
 
     const err = await a.setDefaultRole('reader').then(() => null, (e: unknown) => e)
-    expect(isQuorumRequired(err)).toBe(true)
-    const proposed = await a.propose((err as QuorumRequiredError).assertions)
+    expect(asksRules(err)).toBe(true)
+    expect(err).toMatchObject({ code: 'AUTHORITY_RULE_ASKS', rules: [id], assertions: [{ relation: 'default_role', role: 'reader' }] })
+    // `decided` does the same in one call, whatever the change is
+    const proposed = (await a.decided(() => a.setDefaultRole('reader')))!
     expect(proposed.applied).toBe(false)
     expect(a.defaultRole).toBe(null)
 
     const b = await open(second)
     await b.sync()
-    expect(b.proposals()).toMatchObject([{ proposalId: proposed.proposalId, endorsements: 1, proposer: owner.id }])
-    expect(await b.endorse(proposed.proposalId)).toEqual({ proposalId: proposed.proposalId, applied: true })
+    expect(b.proposals()).toMatchObject([{ proposalId: proposed.proposalId, at: '/', ballots: [{ rule: id, yes: 1 }], proposer: owner.id }])
+    expect(b.proposals({ at: 'elsewhere' })).toEqual([])
+    expect(await b.voice(proposed.proposalId, 'yes')).toEqual({ proposalId: proposed.proposalId, applied: true })
     await a.sync()
     expect(a.defaultRole).toBe('reader')
     expect(a.proposals()).toEqual([])
 
-    // Withdrawn proposals go; lifting the quorum is a proposal too
+    // Withdrawn proposals go; ending the rule is a proposal too
     const withdrawn = await b.propose([{ relation: 'default_role', role: 'writer' }])
     await b.withdrawProposal(withdrawn.proposalId)
     expect(b.proposals()).toEqual([])
-    const lift = await a.setQuorum(null)
+    const lift = await a.endRule(id)
     expect(lift?.applied).toBe(false)
     await b.sync()
-    expect((await b.endorse(lift!.proposalId)).applied).toBe(true)
+    expect((await b.voice(lift!.proposalId, 'yes')).applied).toBe(true)
     await a.sync()
-    expect(a.quorum).toBe(null)
-    await a.setDefaultRole(null)
+    expect(a.rules()).toEqual([])
+    expect(await a.decided(() => a.setDefaultRole(null))).toBeNull()
     for (const s of [a, b]) await s.close()
   }, 120_000)
 })
@@ -2810,7 +2813,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
       trustedIssuers: [host.identity.publicKeyHex],
       // The owner's own: the cut keeps page readers out of it, so only the page's governors (owners) hold it
       initialAuthority: [
-        { relation: 'target_policy', target: `keys:${personal}`, inherit: false },
+        ruleStatement(onlyHere(`keys ${personal}`)),
         // A creator making the page for someone else hands it over at genesis and stays an admin
         ...(opts.handOverTo === undefined ? [] : [
           { relation: 'grant' as const, subject: `acct:${opts.handOverTo}`, role: 'owner', target: 'page' },

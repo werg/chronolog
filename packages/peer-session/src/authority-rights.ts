@@ -1,9 +1,9 @@
 /**
- * Who may do what under a log's registers: their rows for the module of rights (`@chronolog/authority/rights`), and what the fold, the service and programs ask of it. The
- * rules are the module's alone. Here people, words and places get the names that a log has for them.
+ * Who may do what under a log's registers: their rows for the module of rights (`@chronolog/authority/rights`), and what the fold, the service and programs ask of it. What
+ * follows from them the module alone says. Here people, words and places get the names that a log has for them.
  */
 import {
-  accountSubject, ANYONE, directGrant, isSomebody, jobOf, keyringSubject, NEVER, orgSubject, OWN_CAPABILITIES, PAGE, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, UNNAMED,
+  accountSubject, ANYONE, directGrant, isSomebody, jobOf, keyringSubject, NEVER, orgSubject, OWN_CAPABILITIES, PAGE, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, UNNAMED, type Place, type RowId, type RuleRow,
 } from '@chronolog/authority'
 import {
   EVERYBODY, GONE, holdsAt, keyParty, NOT_HELD, ORG, packRow,
@@ -13,7 +13,7 @@ import {
 import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { isCircle } from '@chronolog/protocol'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
-import { capOf, inviteSet, knownWord, partyOf, powersOf, RegisterRows, rowsOf, SETS, targetAt } from './authority-rows.js'
+import { capOf, inviteSet, knownWord, partyOf, powersOf, RegisterRows, rowsOf, SETS, targetAt, wordOf } from './authority-rows.js'
 import { domainPrivacyAt, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
 import { keysChanged } from './layered-map.js'
 
@@ -85,6 +85,20 @@ function inCircleOf(state: AuthorityState, circle: string, principal: string): b
   const members = state.regs.circles.get(circle), boss = bossOf(state, principal)
   return principal.startsWith('pid:') && members?.has(principalOfSubject(principal)) === true && (boss === undefined || (boss !== null && [...members.keys()].some(m => actsAs(state, deviceSubjectOf(m)) === accountSubject(boss))))
 }
+/**
+ * Until when `principal` may do what a statement takes (`Taken` of `authority-acts.ts`), by the rules in `met`, and which others that takes: `Rights.may`. `acts` are the
+ * names that it is done under: who changes `registry:x` changes the registry, so a rule about either is asked. `from`: whose people are to be asked first.
+ */
+export function mayTake(
+  state: AuthorityState, principal: string, { word, target, acts }: { readonly word: string; readonly target: string; readonly acts: readonly string[] }, at: number, met: readonly RowId[], from?: Place,
+): { readonly until: number; readonly asks: readonly RowId[] } {
+  // Who waits to come in, and what works for somebody at a key group, have less than their rows say (`rightUntil`), and nobody's agreement gives them more
+  const less = (state.guest?.device === principal && state.guest.waits !== undefined) || (targetKind(target) === 'keys' && bossOf(state, principal) !== undefined)
+  if (less && rightUntil(state, principal, word, target) === NOT_HELD) return { until: NOT_HELD, asks: [] }
+  const names = new Set(acts.flatMap(act => (act.includes(':') ? [act.slice(0, act.indexOf(':')), act] : [act])))
+  return state.rights.may(subjectOf(state, principal), wordOf(word), placeOf(target), at, met, from, [...names].map(act => wordOf(`act:${act}`)))
+}
+
 export const can = (state: AuthorityState, principal: string, cap: string, target: string, at: number): boolean => { const until = rightUntil(state, principal, cap, target); return until !== NOT_HELD && at <= until }
 
 /** Every capability `principal` holds on `target` at `at`, sorted. */
@@ -170,6 +184,8 @@ export function lacksOf(state: AuthorityState, subject: string, at: number, has:
     if (given.length === 0) continue
     for (const place of new Set([...given.map(s => s.place), ...state.rows.list('\x02')])) {
       const target = targetAt(place), key = `${cap} ${place}`
+      // (of a key group of a topic nobody is asked: no grant names it)
+      if (targetKind(target) === null) continue
       if (seen.has(key) || !holdsAt(rights.until(who, word, place), at) || has(cap, target)) { seen.add(key); continue }
       return { cap, target }
     }
@@ -184,16 +200,29 @@ export type Evidence =
   | { readonly kind: 'vouched' | 'asked'; readonly device: PrincipalId; readonly account: string }
   | { readonly kind: 'in'; readonly subject: string; readonly set: string }
   | { readonly kind: 'invited'; readonly subject: string; readonly inviteId: string }
-  /** So many as decide have agreed to all of the entry. */
-  | { readonly kind: 'agreed' }
 
 export interface Refused { readonly why: RightsRefusal['why']; /** By the name that the log has for them; null where it is about nobody. */ readonly who: string | null; readonly cap: string; readonly target: string }
-/** Whether what an entry makes of the registers is its author's to do: who has what afterwards that they hadn't, or hasn't any more. `same`: nobody. */
-export function judgeChange(genesis: AuthorityGenesis, regs: AuthorityRegisters, next: AuthorityRegisters, by: { readonly author: PrincipalId; readonly along: readonly PrincipalId[]; readonly at: number; readonly evidence: readonly Evidence[] }): Refused | 'same' | null {
-  // By the clock of the entry on both sides: that an invitation ended, or that a topic is private from now on, is nobody's act
-  const was = rowsOf(genesis, regs), after = rowsOf(genesis, next), rows = by.at === was.atMs ? was : new RegisterRows(genesis, regs, by.at, was), before = { rows, rights: new Rights(rows) }
+/** `refused`: nobody's agreement would let its author make the change. Else `asks`, the rules that have to be met besides those that are (`Judged` of `@chronolog/authority/rights`). */
+export interface ChangeJudged { readonly refused: Refused | null; readonly asks: readonly RowId[] }
+/**
+ * Whether what an entry makes of the registers is its author's to do: who has what afterwards that they hadn't, or hasn't any more. `same`: nobody. `met`: the rules that
+ * enough have agreed by, to all of it. `from`: the place whose people are to be asked first.
+ */
+export function judgeChange(
+  genesis: AuthorityGenesis, regs: AuthorityRegisters, next: AuthorityRegisters,
+  by: { readonly author: PrincipalId; readonly along: readonly PrincipalId[]; readonly at: number; readonly evidence: readonly Evidence[]; readonly met: readonly RowId[]; readonly from?: Place },
+): ChangeJudged | 'same' {
+  const was = rowsOf(genesis, regs), is = rowsOf(genesis, next), written: RuleRow[] = [], ended: RuleRow[] = []
+  for (const id of keysChanged(regs.rules, next.rules)) {
+    const [old, now] = [regs.rules.get(id), next.rules.get(id)]
+    if (old === undefined && now !== undefined) written.push(now)
+    if (old !== undefined && now === undefined) ended.push(old)
+  }
+  // By the clock of the entry on both sides: that an invitation ended is nobody's act. And whom a rule names is part of it: who writes or ends one is judged for the
+  // rule, and not as if they had put each of its people into a set or taken them out. So these are in their sets on both sides
+  const rows = by.at === was.atMs && written.length === 0 ? was : new RegisterRows(genesis, regs, by.at, was, written), after = ended.length === 0 ? is : new RegisterRows(genesis, next, is.atMs, is, ended)
   const edits: [string, string | undefined][] = []
-  for (const table of ['who', 'rules', 'topics'] as const) for (const key of new Set<string>([...keysChanged<string>(was[table], after[table]), ...keysChanged<string>(was[table], rows[table])])) {
+  for (const table of ['who', 'rules', 'topics'] as const) for (const key of new Set<string>([...keysChanged<string>(was[table], is[table]), ...keysChanged<string>(was[table], rows[table]), ...keysChanged<string>(is[table], after[table])])) {
     const had = rows[table].get(key)?.text, has = after[table].get(key)?.text
     // An organization that nobody is in any more keeps its name
     if (had !== has && !(has === undefined && had === NOBODYS_ORG && table === 'who')) edits.push([{ who: partyKey, rules: rulesKey, topics: topicKey }[table](key), has])
@@ -201,12 +230,16 @@ export function judgeChange(genesis: AuthorityGenesis, regs: AuthorityRegisters,
   edits.sort(([a], [b]) => (a < b ? -1 : 1))
   if (edits.length === 0) return 'same'
   const facts = by.evidence.flatMap((e): Fact[] =>
-    e.kind === 'agreed' ? before.rows.list('\x03').map(place => ['agreed', place] as const)
-      : e.kind === 'in' ? [['shown', partyOf(e.subject), SETS.of(e.set)]]
-        : e.kind === 'invited' ? [['shown', partyOf(e.subject), SETS.of(inviteSet(e.inviteId))]]
-          : [[e.kind, keyParty(e.device).slice(1), personId(e.account)]])
-  const refused = before.rights.check({ author: keyParty(by.author).slice(1), along: by.along.map(id => keyParty(id).slice(1)), at: by.at, facts, edits })
-  return refused === null ? null : { why: refused.why, who: refused.party === null ? null : nameOf(regs, next, refused.party), cap: capOf(refused.word), target: refused.place === '' ? PAGE : targetAt(refused.place) }
+    e.kind === 'in' ? [['shown', partyOf(e.subject), SETS.of(e.set)]]
+      : e.kind === 'invited' ? [['shown', partyOf(e.subject), SETS.of(inviteSet(e.inviteId))]]
+        : [[e.kind, keyParty(e.device).slice(1), personId(e.account)]])
+  const { refused, asks } = new Rights(rows).gained({
+    author: keyParty(by.author).slice(1), along: by.along.map(id => keyParty(id).slice(1)), at: by.at, facts, edits, met: by.met, ...(by.from === undefined ? {} : { from: by.from }),
+  })
+  return {
+    refused: refused === null ? null : { why: refused.why, who: refused.party === null ? null : nameOf(regs, next, refused.party), cap: capOf(refused.word), target: refused.place === '' ? PAGE : targetAt(refused.place) },
+    asks,
+  }
 }
 const PERSON_NAMES = new WeakMap<AuthorityRegisters, ReadonlyMap<string, string>>()
 function personNamesOf(regs: AuthorityRegisters): ReadonlyMap<string, string> {

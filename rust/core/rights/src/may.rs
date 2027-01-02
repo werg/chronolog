@@ -1,7 +1,9 @@
 //! What somebody may do: their rows and those of all sets they are in, however deep, under the rules on the way to a place.
 use crate::rows::*;
 use crate::state::Side;
-use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
+use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, rc::Rc, vec::Vec};
+use chronolog_grants::{self as grants, is_above, Asked};
+use core::cmp::Reverse;
 
 /// A power that somebody has, and by which row: `via` (a set, or 0 for a row of their own) and its place there.
 #[derive(Clone, Debug)]
@@ -27,12 +29,124 @@ pub struct Reach {
     pub lent: Option<Box<Reach>>,
 }
 
-/// How a rule counts that takes the word of several people.
+/// What is taken for agreed where a rule takes the word of several people.
+#[derive(Clone, Copy)]
 pub enum Counting<'a> {
-    /// It holds for whoever has the power, before and after: left out when two of them are compared.
+    /// All of it: what somebody could do once enough agree.
     Aside,
-    /// Whether enough have agreed to this entry.
-    Agreed(&'a dyn Fn(&[u8], &Way) -> bool),
+    /// What stands at the place where a power was given or above it. A rule further down asks its own people, and by that they give nobody anything.
+    Below,
+    /// The rules with these ids.
+    Met(&'a [Id]),
+    /// Both: whether whoever gives something stands no worse further down than whom they give it to.
+    BelowOr(&'a [Id]),
+}
+impl Counting<'_> {
+    fn agreed(&self, id: &Id, place: Depth, given: Depth) -> bool {
+        match self {
+            Counting::Aside => true,
+            Counting::Below => !is_above(given, place),
+            Counting::Met(ids) => ids.contains(id),
+            Counting::BelowOr(ids) => !is_above(given, place) || ids.contains(id),
+        }
+    }
+    fn decided(&self, id: &Id) -> bool {
+        matches!(self, Counting::Met(ids) | Counting::BelowOr(ids) if ids.contains(id))
+    }
+}
+
+/// The rules on the way to a place that are about some words, each with its place, from `/` down.
+pub struct Asking {
+    /// The nearest place on the way that governs itself.
+    pub own: Depth,
+    pub rules: Vec<(Vec<u8>, Rule)>,
+    /// All on the way that are about `govern`. What they decide is decided by who governs there, so it meets `above` in all that stands below them.
+    pub heads: Vec<(Vec<u8>, Rule)>,
+}
+
+/// What was agreed, and who shall be asked first: those at this place.
+#[derive(Clone, Copy)]
+pub struct Given<'a> {
+    pub met: &'a [Id],
+    pub from: Option<&'a [u8]>,
+}
+
+/// A rule that somebody still has to meet, in the order of `asks`: by place from `/` down, and then by id. Of places that are as far down the name decides.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Seat {
+    pub depth: Depth,
+    pub place: Vec<u8>,
+    pub id: Id,
+}
+impl Seat {
+    pub fn of(place: &[u8], rule: &Rule) -> Seat {
+        Seat { depth: depth(place), place: place.to_vec(), id: rule.id }
+    }
+}
+
+/// What has to be had at a place.
+#[derive(Clone)]
+pub struct Question<'a> {
+    /// A word, and the acts that are done by it: a power gives one of them, and the rules about each are asked.
+    pub words: Vec<Word>,
+    pub at: &'a [u8],
+    /// For as long at least.
+    pub least: i64,
+    /// Only by what was given strictly above this.
+    pub under: Option<Depth>,
+    /// Rules that aren't asked, since they are the ones to be ended by who stands above them.
+    pub but: Vec<Id>,
+    /// A rule that is asked too, whatever it is about.
+    pub too: Option<(&'a [u8], &'a Rule)>,
+}
+impl<'a> Question<'a> {
+    pub fn of(w: Word, at: &'a [u8], least: i64) -> Self {
+        Question { words: alloc::vec![w], at, least, under: None, but: Vec::new(), too: None }
+    }
+}
+
+/// One way to have something: until when, and the rules that have to agree to it yet.
+type Found = (i64, BTreeSet<Seat>);
+/// The one that holds for long enough and takes the fewest others.
+fn best(ways: Vec<Found>, least: i64) -> Option<Found> {
+    ways.into_iter().min_by(|a, b| (a.0 < least, a.1.len(), Reverse(a.0), &a.1).cmp(&(b.0 < least, b.1.len(), Reverse(b.0), &b.1)))
+}
+
+impl Asking {
+    /// The rules that are asked for a power given there.
+    fn of(&self, given: Depth) -> impl Iterator<Item = &(Vec<u8>, Rule)> + '_ {
+        self.rules.iter().filter(move |(place, rule)| grants::is_asked(Asked { place: depth(place), own: self.own, given, sealed: rule.sealed() }))
+    }
+    fn meets(&self, place: &[u8], rule: &Rule, given: Depth, governs: bool, counting: &Counting) -> bool {
+        let at = depth(place);
+        rule.ways.iter().any(|way| {
+            // (`named` is only for who comes in, `gained.rs`. Of who changes such a rule, and so lets in or governs, the log knows the name)
+            grants::meets(way.kind(), at, given, governs, counting.agreed(&rule.id, at, given), true)
+                || (*way == Way::Above && self.heads.iter().any(|(head, h)| counting.decided(&h.id) && grants::meets(grants::Way::Above, at, depth(head), true, true, false)))
+        })
+    }
+    /// Whether a power given there passes all that are asked.
+    pub fn passes(&self, given: Depth, governs: bool, counting: &Counting) -> bool {
+        self.of(given).all(|(place, rule)| self.meets(place, rule, given, governs, counting))
+    }
+    /// What else has to agree before it does, or `None` where no agreement helps.
+    fn needs(&self, given: Depth, governs: bool, g: &Given) -> Option<BTreeSet<Seat>> {
+        let (mut met, mut all) = (g.met.to_vec(), BTreeSet::new());
+        for (place, rule) in self.of(given) {
+            if self.meets(place, rule, given, governs, &Counting::Met(&met)) {
+                continue;
+            }
+            // Who governs above may decide it too, where the rule says so
+            let heads: Vec<(&Vec<u8>, &Rule)> =
+                self.heads.iter().filter(|(head, h)| h.counts() && rule.ways.contains(&Way::Above) && is_above(depth(head), depth(place))).map(|(head, h)| (head, h)).collect();
+            let first = heads.iter().copied().find(|(head, _)| Some(&head[..]) == g.from);
+            let nearest = heads.iter().copied().min_by_key(|(head, h)| (Reverse(depth(head)), h.id));
+            let (at, r) = first.or(rule.counts().then_some((place, rule))).or(nearest)?;
+            met.push(r.id);
+            all.insert(Seat::of(at, r));
+        }
+        Some(all)
+    }
 }
 
 /// Whom a question is about: somebody of the log, or somebody as a row would make them that is not there. So whoever is about to come in is judged by the
@@ -128,57 +242,118 @@ impl Side<'_> {
         }
     }
 
-    /// The rules on the way to `at` that are about `w`, each with its place.
-    pub fn asked(&self, w: Word, at: &[u8]) -> Vec<(Vec<u8>, Rule)> {
-        way(at).into_iter().flat_map(|p| self.rules(&p).iter().filter(|r| r.about(w)).map(|r| (p.clone(), r.clone())).collect::<Vec<_>>()).collect()
+    /// The rules on the way to `at` that are about `w`: the same for every power there.
+    pub fn asked(&self, w: Word, at: &[u8]) -> Asking {
+        self.asked_for(&[w], at)
+    }
+    fn asked_for(&self, words: &[Word], at: &[u8]) -> Asking {
+        let mut all = Asking { own: 0, rules: Vec::new(), heads: Vec::new() };
+        for place in way(at) {
+            for rule in self.rules(&place).iter() {
+                if rule.about(GOVERN) {
+                    all.own = depth(&place);
+                    all.heads.push((place.clone(), rule.clone()))
+                }
+                if words.iter().any(|w| rule.about(*w)) {
+                    all.rules.push((place.clone(), rule.clone()))
+                }
+            }
+        }
+        all
     }
 
     /// Until when `r` has `w` at this place without a limit, or `NOT_HELD`.
     pub fn until(&self, r: &Reach, w: Word, at: &[u8], counting: &Counting) -> i64 {
         self.under(r, w, at, &self.asked(w, at), counting)
     }
-    pub fn under(&self, r: &Reach, w: Word, at: &[u8], asked: &[(Vec<u8>, Rule)], counting: &Counting) -> i64 {
+    pub fn under(&self, r: &Reach, w: Word, at: &[u8], asked: &Asking, counting: &Counting) -> i64 {
         r.has.iter().filter(|h| h.power.limit == Limit::None).map(|h| self.by(r, h, w, at, asked, counting)).max().unwrap_or(NOT_HELD)
     }
     /// The same by this one row, whatever its limit.
-    pub fn by(&self, r: &Reach, h: &Has, w: Word, at: &[u8], asked: &[(Vec<u8>, Rule)], counting: &Counting) -> i64 {
-        if r.gone || !h.power.gives(w) || !above(&h.power.place, at) || (w < 32 && r.lacks >> w & 1 == 1) {
+    pub fn by(&self, r: &Reach, h: &Has, w: Word, at: &[u8], asked: &Asking, counting: &Counting) -> i64 {
+        if r.gone || !h.power.gives(w) || r.misses(w) || !above(&h.power.place, at) || !asked.passes(depth(&h.power.place), h.power.gives(GOVERN), counting) {
             return NOT_HELD;
         }
-        let mut until = h.power.until;
-        if let Some(boss) = &r.lent {
-            if w < 32 && OWN >> w & 1 == 1 {
-                return NOT_HELD;
+        match &r.lent {
+            Some(boss) => h.power.until.min(self.under(boss, w, at, asked, counting)),
+            None => h.power.until,
+        }
+    }
+
+    /// Until when somebody may do this there, if the rules in `g.met` are met. If they may not at `now`, the rules that have to be met too, in their order
+    /// (`Seat`): none where no agreement helps.
+    pub fn may(&self, r: &Reach, w: Word, at: &[u8], g: &Given, now: i64) -> (i64, Vec<Id>) {
+        self.may_act(r, w, &[], at, g, now)
+    }
+    /// The same for acts that are done by a word: whoever has the word may, or whom a rule about one of these acts lets.
+    pub fn may_act(&self, r: &Reach, w: Word, acts: &[Word], at: &[u8], g: &Given, now: i64) -> (i64, Vec<Id>) {
+        let words = core::iter::once(w).chain(acts.iter().copied()).collect();
+        let (until, asks) = self.find(r, &Question { words, ..Question::of(w, at, now) }, g);
+        (until, asks.into_iter().map(|s| s.id).collect())
+    }
+    /// What a rule decides is a power of its own beside those that somebody has: its words, at its place, without end. It adds nothing to theirs, and has to
+    /// pass what is asked as any other. If nothing is enough, each rule that could agree is tried as if it had: those at `g.from` first, then the lowest,
+    /// then by id. So the answer is the same on all devices.
+    pub fn find(&self, r: &Reach, q: &Question, g: &Given) -> Found {
+        let mut asking = self.asked_for(&q.words, q.at);
+        asking.rules.retain(|(_, rule)| !q.but.contains(&rule.id));
+        if let Some((place, rule)) = q.too {
+            if !asking.rules.iter().any(|(_, o)| o.id == rule.id) {
+                asking.rules.push((place.to_vec(), rule.clone()))
             }
-            until = until.min(self.under(boss, w, at, asked, counting))
         }
-        for (place, rule) in asked {
-            let meets = |way: &Way| match way {
-                Way::Here if depth(&h.power.place) >= depth(place) => NEVER,
-                Way::Page if h.power.place == ROOT => NEVER,
-                Way::Beside if h.power.place == beside(place) => NEVER,
-                // (also of a key that is not confirmed yet: it doesn't govern, but is on the same side of a cut as its person)
-                Way::Governs => past_cuts(r, h),
-                Way::Agree { .. } | Way::Holders { .. } => match counting {
-                    Counting::Aside => NEVER,
-                    Counting::Agreed(f) if f(place, way) => NEVER,
-                    _ => NOT_HELD,
-                },
-                _ => NOT_HELD,
-            };
-            until = until.min(rule.ways.iter().map(meets).max().unwrap_or(NOT_HELD))
+        let mut ways = self.rows(r, q, &asking, g);
+        for (place, rule) in asking.rules.iter().filter(|(place, rule)| rule.counts() && q.words.iter().any(|w| rule.about(*w)) && q.reaches(depth(place))) {
+            let (mut met, new) = (g.met.to_vec(), !g.met.contains(&rule.id));
+            met.push(rule.id);
+            if let Some(mut needs) = asking.needs(depth(place), rule.about(GOVERN), &Given { met: &met, from: g.from }) {
+                if new {
+                    needs.insert(Seat::of(place, rule));
+                }
+                ways.push((NEVER, needs))
+            }
         }
-        until
+        let sure = ways.iter().filter(|w| w.1.is_empty()).map(|w| w.0).max().unwrap_or(NOT_HELD);
+        if sure >= q.least {
+            return (sure, BTreeSet::new());
+        }
+        ways.retain(|w| w.0 >= q.least);
+        let first = ways.iter().flat_map(|w| &w.1).min_by_key(|s| (Some(&s.place[..]) != g.from, Reverse(s.depth), s.id)).cloned();
+        match first {
+            Some(first) => {
+                ways.retain(|w| w.1.contains(&first));
+                (NOT_HELD, best(ways, q.least).map(|w| w.1).unwrap_or_default())
+            }
+            None => (sure, BTreeSet::new()),
+        }
+    }
+    /// What the rows of somebody give, with what each takes yet.
+    fn rows(&self, r: &Reach, q: &Question, asking: &Asking, g: &Given) -> Vec<Found> {
+        let gives = |p: &Power| p.limit == Limit::None && q.words.iter().any(|w| p.gives(*w) && !r.misses(*w));
+        let mut all = Vec::new();
+        for p in r.has.iter().map(|h| &h.power).filter(|p| !r.gone && gives(p) && above(&p.place, q.at) && q.reaches(depth(&p.place))) {
+            let Some(mut needs) = asking.needs(depth(&p.place), p.gives(GOVERN), g) else { continue };
+            let mut until = p.until;
+            if let Some(boss) = &r.lent {
+                let met: Vec<Id> = g.met.iter().copied().chain(needs.iter().map(|s| s.id)).collect();
+                let Some((theirs, more)) = best(self.rows(boss, q, asking, &Given { met: &met, from: g.from }), q.least) else { continue };
+                until = until.min(theirs);
+                needs.extend(more)
+            }
+            all.push((until, needs))
+        }
+        all
     }
 }
-/// Until when a row reaches below the cuts of topics: it gives `govern` on the page too, or the set that it is of does.
-pub fn past_cuts(r: &Reach, h: &Has) -> i64 {
-    if h.power.place == ROOT && h.power.gives(GOVERN) {
-        NEVER
-    } else if h.via != 0 {
-        r.has.iter().filter(|o| o.via == h.via && governs_page(&o.power)).map(|o| o.power.until).max().unwrap_or(NOT_HELD)
-    } else {
-        NOT_HELD
+impl Question<'_> {
+    fn reaches(&self, given: Depth) -> bool {
+        self.under.is_none_or(|place| is_above(given, place))
+    }
+}
+impl Reach {
+    /// Whether this key lacks a word whatever its person has, or nobody lends it.
+    fn misses(&self, w: Word) -> bool {
+        w < 32 && (self.lacks | if self.lent.is_some() { OWN } else { 0 }) >> w & 1 == 1
     }
 }
 /// Whether the log names somebody with this row: they were given `read` somewhere, themselves or in a set that doesn't take in everybody.

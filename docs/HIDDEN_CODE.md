@@ -25,7 +25,7 @@ exits with 1 and an empty output if any of it isn't so.
 | `under.logs`, `throughMs` | (`BOUND_CODE_SIGNATURES_REF`, `among`) The signers of one of these logs signed it. Which log stays hidden |
 | `topic` | The topic, or null if it isn't said |
 | `unchangedSinceMs` | The program has been the same since then or longer |
-| `sealed` | It is shown that nobody can change the binding any more |
+| `sealed` | It is shown that the binding is under a seal. Only who governs strictly above where the seal stands can lift it, and nobody if it stands at `/`. The answer doesn't say where that is |
 | `modules` | Leaves of the bound module. If one is the `program` leaf of another hidden run, the bound program made that run |
 | `claims` | What is so of the program |
 

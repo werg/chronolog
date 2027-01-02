@@ -23,7 +23,7 @@ describe('a rule', () => {
   it('is refused in any other form, and says why', () => {
     const rule = { at: 'crm', may: ['bind'], ways: ['above', { agree: two }] }, agree = (more: object) => ({ ...rule, ways: [{ agree: { ...two, ...more } }] })
     for (const [odd, why] of [
-      [{ ...rule, may: ['write', 'bind'] }, 'ascending'], [{ ...rule, may: ['administrator'] }, '`may`'], [{ ...rule, may: [] }, '`may`'], [{ ...rule, at: 'crm ' }, '`at`'],
+      [{ ...rule, may: ['write', 'bind'] }, 'ascending'], [{ ...rule, may: ['administrator'] }, '`may`'], [{ ...rule, may: [] }, '`may`'], [{ ...rule, at: 'crm ' }, '`at`'], [{ ...rule, to: 'has:govern' }, '`to`'], [{ ...rule, to: '@signers' }, '`to`'],
       [{ ...rule, at: '/' }, 'above `/`'], [{ ...rule, ways: ['above', 'above'] }, 'each word once'], [{ ...rule, ways: ['named'] }, 'come in'], [{ ...rule, fixed: false }, '`fixed`'],
       [{ ...rule, note: 1 }, 'a rule has'], [agree({ of: [ben, ann] }), 'ascending'], [agree({ need: 0 }), '`need`'], [agree({ need: 'signers' }), '`need`'],
       [agree({ need: { part: [2, 2], of: 'all' } }), '`need`'], [agree({ need: { part: [1, 2], of: 'voices' } }), 'first to speak'], [agree({ from: 'https://a.example' }), '`from`'],

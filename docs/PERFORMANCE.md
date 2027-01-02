@@ -243,8 +243,8 @@ when something meant for later is in the first two:
   no program that nothing reaches.
 - **What runs processes** (345 KB): the WASI runtime, its compiler and the derivation table load with the first
   process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
-- **How a log decides beyond a number of voices**: notices, votes in a domain of their own and those who stand by load with the first
-  quorum that has any of it (`authority-decides.ts`). A page with none, or with `need: 2`, never asks for it.
+- **How a log decides**: ballots, waits, votes in a domain of their own and those who stand by load with the first
+  rule by which people have to agree, the first seal and the first proposal (`authority-decides.ts`). A page where no rule asks for agreement never loads it.
 - **Compiling a pinned program**: a page's verifiers compile through `pinned-wasm-compile.ts`, which comes with the first of them.
 - **Ordering a domain.** What takes batches and says what they settle loads before the first entry that gives a domain an order is folded
   (`log-session-lane.ts`, and `ordered-rules.ts` where somebody orders the rules). What makes the next batch and votes on another's loads with

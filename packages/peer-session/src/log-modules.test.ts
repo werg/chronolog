@@ -89,7 +89,7 @@ describe('topics bound on-log to pinned modules', () => {
     // A writer cannot rebind; the owner seals the binding and then cannot either
     const byWriter = await b.session.bindTopic({ topic: 'tasks', module: imports['chronolog/sql']!, imports })
     expect(byWriter).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect((await a.session.submitAuthority([{ relation: 'seal', action: 'bind', resource: 'tasks' }])).ok).toBe(true)
+    expect((await a.session.submitAuthority([{ relation: 'rule', at: 'tasks', may: ['bind'], ways: [] }])).ok).toBe(true)
     const afterSeal = await a.session.bindTopic({ topic: 'tasks', module: imports['chronolog/sql']!, imports })
     expect(afterSeal).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
   }, 120_000)

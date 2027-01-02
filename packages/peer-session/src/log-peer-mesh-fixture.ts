@@ -15,6 +15,7 @@ import { wantedNeighbours } from './log-peer-mesh.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { LOG_SERVICE_METHODS, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { onlyHere, ruleStatement } from './log-session-rules.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
 import { serveWorkerWebRtcConnections, type WorkerWebRtcServer } from './worker-transport.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
@@ -202,8 +203,8 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     ...(options.finality !== undefined ? { finality: options.finality(service, identities) } : {}),
     ...(options.roots !== undefined ? { signers: { roots: { keys: options.roots.by.map(i => identities[i]!.id), quorum: options.roots.quorum } } } : {}),
     settings: { '/': { ...(options.closed === true ? { readers: { group: SECRET } } : {}) }, notes: { readers: { group: SECRET } } },
-    // Only the writers hold the secret group's keys: its inheritance cut limits read, and each writer is granted it
-    initialAuthority: [{ relation: 'target_policy', target: `keys:${SECRET}`, inherit: false }],
+    // Only the writers hold the secret group's keys: by a rule only what is given there counts, and each writer is granted it
+    initialAuthority: [ruleStatement(onlyHere(`keys ${SECRET}`))],
     initialGroups: [groupEpoch(SECRET, secretKey)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

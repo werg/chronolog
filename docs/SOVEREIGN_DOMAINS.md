@@ -37,7 +37,7 @@ interface TopicSettings {
   readonly order?: VerifierBinding                      // §3: also says how the domain is ordered (§2)
   readonly readers?: 'public' | { readonly group: string }   // §6
   readonly authorTime?: 'shown' | 'sealed'              // §6
-  readonly limits?: { readonly fuel?: number; readonly guests?: Partial<GuestLimits> }   // the most one command may use, and what guests may write
+  readonly limits?: { readonly fuel?: number; readonly guests?: Partial<GuestLimits>; readonly proposals?: number }   // the most one command may use, what guests may write, and how many proposals can be open at places below (1,024)
   readonly allows?: readonly string[]                   // §4: the registry names it may use (the root's default: every standard name)
   readonly rulesMs?: number                             // §2: how old the rules can be that a batch goes by (default: the order's windowMs)
 }
@@ -50,24 +50,25 @@ What a topic leaves out is that of the nearest name above it with settings, also
 with the log's readers only where every domain is private ([authority model](AUTHORITY_MODEL.md) §11). So something
 public and something private go in one log only if everybody may see who takes part in it.
 
-These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL.md §2.3) and each sealable
-(like `bind`) so a log can freeze a choice for good:
+These authority relations change it. Each needs `govern` at its place ([authority model](AUTHORITY_MODEL.md) §2.3), and a rule can name its act: then others have to
+agree, or a change waits, or nobody can make it any more ([rules](AUTHORITY_MODEL.md#27-rules)):
 
-| Relation | Sets | Seal action |
+| Relation | Sets | Act |
 | --- | --- | --- |
 | `settings` | `{ topic, order?, readers?, authorTime?, limits?, allows?, rulesMs? }` | `settings.order` (with `rulesMs`), `settings.readers` (with `authorTime`), `settings.limits`, `settings.allows` |
-| `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality', name, ref, profile, body? }` | `registry:<name>` |
+| `registry_entry` | `{ at, registry: 'interpreter' \| 'proof' \| 'finality' \| 'builtin', name, ref, profile, body? }` | `registry`, `registry:<name>` |
 
 `settings` names a topic that begins a domain, and what it leaves out stays as it is. For another name it begins one ([topics as a tree](TOPIC_TREE.md#domains-that-begin-later)), and then has to come to an order or readers. For a name like `game/*` it
 says what each domain that begins right below goes on from, and `{ topic: 'game/7' }` alone, from whoever may introduce that topic, then begins one. `null` for `rulesMs`, `limits.fuel` or `limits.guests` takes back what the topic said itself, so that what is above counts again. It is one statement, but no one
-right: what needs more voices, waits or is sealed is each part by its name ([authority model](AUTHORITY_MODEL.md) §2.9), and a statement that names two has to meet both. A seal on a part of a domain's settings keeps what holds there, also
+right: what needs more voices, waits or is sealed is each part by its name, and a statement that names two has to meet the rules about both. A seal on a part of a domain's settings keeps what holds there, also
 where it came from a topic above: that one can still change, and it no longer reaches the sealed domain. Only less fuel, tighter guest limits or fewer names than a sealed domain below has are refused above it. `authority` takes an `order` and nothing else.
 
-**Who orders a domain is changed by none of these**, only by a step of the log's signers
+**Who orders a domain is changed by a step of the log's signers**
 ([authority model](AUTHORITY_MODEL.md) §2.11): `{ orders: { <topic>: <its whole new finality> } }`, which reaches the domains below that say nothing themselves. `settings`
 changes everything else about it: times, the state's format, the verifier's version, and who closes a domain in
-authored order. If its `order` names other keys that order, or gives a domain an order or takes it away, it is refused (`SIGNERS_BY_STEP`).
-Where `settings.order` is sealed, no step changes the domain's either.
+authored order. If its `order` names other keys that order, or gives a domain an order or takes it away, it is refused (`SIGNERS_BY_STEP`),
+except where **a place that governs itself** has decided it, for a domain at that place or below ([authority model](AUTHORITY_MODEL.md) §2.11).
+Where `settings.order` is sealed, neither a step nor a place changes the domain's.
 
 The genesis keeps only what must exist before the first authority fact:
 - the creator;
@@ -663,7 +664,7 @@ come from the authority domain's final cut:
 - A change of lane is a step that names the domain's new finality. A log that did not bind the verifier at its
   genesis adds its `registry_entry` and lists it in the root's `allows` first. When a domain leaves its order, the last batch is still its
   orderer's: if that one is lost, a step names another first.
-- **Every segment of a finality names the log's last step** (`step`, by number and hash). Each step begins a new segment
+- **Every segment of a finality names what began it** (`by`): the log's last step, by number and hash, or the entry by which a place that governs itself decided (`decided`). Each step begins a new segment
   in every domain that has an order, also where the domain's finality stays the same.
 - The authority domain has voters and authored order, or somebody who orders it, from the start of the log
   ([ONE_TREE.md](ONE_TREE.md#who-orders-the-rules)). Either way each of its changes counts from one position that all devices know, and that is what lets

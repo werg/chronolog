@@ -2,7 +2,7 @@
  * Circles: a few members who share a key nobody else can read with, not even whoever governs the
  * page (docs/AUTHORITY_MODEL.md, "Circles"). A circle is a key group like a private domain's: epochs,
  * boxes and what makes a new key due are the same. Only who is in it is said differently: it is listed
- * here, by its own keepers. So on `keys:<circle>` no role, grant, group or quorum counts, only this list
+ * here, by its own keepers. So on `keys:<circle>` no role, grant, group or rule counts, only this list
  * and `read` on the page (`can` in `@chronolog/authority`).
  *
  * Its members are single keys: a member's new device is in no circle until a keeper adds it, or a

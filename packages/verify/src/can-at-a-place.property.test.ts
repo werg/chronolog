@@ -1,5 +1,5 @@
 /**
- * Layer 3: one answer to "who may do what, and where" (docs/RIGHTS_IN_PROGRAMS.md). For random grants and cuts on a page and its topics, and as they come and go,
+ * Layer 3: one answer to "who may do what, and where" (docs/RIGHTS_IN_PROGRAMS.md). For random grants on a page and its topics, and cuts there (rules by which only what is given at the place counts), and as they come and go,
  * these answer alike, about anybody and at every place:
  *
  * - a reference written out here: grants reach down, a cut stops them, and only a grant that gives `govern` on the page passes it;
@@ -11,6 +11,7 @@ import { createLogIdentity } from '@chronolog/peer-session'
 import * as fc from 'fast-check'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { admitAs, type AuthorityAssertion } from '../../peer-session/src/datalog-authority.js'
+import { onlyHere, ruleStatement } from '../../peer-session/src/log-session-rules.js'
 import { rightsFold } from '../../peer-session/src/rights-fold.fixture.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 
@@ -99,8 +100,10 @@ describe('a right at a place', () => {
           const change: AuthorityAssertion = (() => {
             if (step.kind === 'cut') {
               const target = `topic:${step.topic}`, lifted = cuts.delete(target)
-              if (!lifted) cuts.add(target)
-              return { relation: 'target_policy', target, inherit: lifted }
+              if (lifted) return { relation: 'end', id: view.latest().registers.ruleAt.get(step.topic)![0]! }
+              cuts.add(target)
+              // All but `read`: these topics are public
+              return ruleStatement(onlyHere(step.topic, ROLES['owner']!.filter(word => word !== 'read')))
             }
             const { who, role, target } = step.grant, key = JSON.stringify(step.grant), gone = grants.delete(key)
             if (!gone) grants.set(key, step.grant)

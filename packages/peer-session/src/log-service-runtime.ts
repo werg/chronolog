@@ -32,7 +32,7 @@ import {
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { contentNamedIn } from '@chronolog/materializer/named-content'
 import type { HeldRules } from './ordered-rules.js'
-import { createAuthorityEntry, needsMore, setsMore, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, AUTHORITY_DOMAIN, AuthorityRegisters, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, turnsPage } from './datalog-authority.js'
+import { createAuthorityEntry, entersNamed, needsMore, setsMore, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, AUTHORITY_DOMAIN, AuthorityRegisters, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, turnsPage } from './datalog-authority.js'
 import { workerOf, worksForPersonOf } from './authority-members.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
@@ -57,6 +57,7 @@ import { SparedEntries } from './spared-entries.js'
 import { decodeTagMail, isTagMail, packTagMail, placeOf, sortTagMail, type TagMail } from './tag-mail.js'
 import { keysChanged } from './layered-map.js'
 import { signVote, type OwnVote } from './own-votes.js'
+import { placeOfDomain } from './authority-acts.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
 import { checkpointBeside, rootNamed, rootsList, showEarly, showRoot, signersOf } from './signed-root.js'
@@ -931,7 +932,10 @@ export class LogService {
     if (last === undefined && later.length === 0) return null
     const fold = await this.#authorityFold(log), trees = this.#treesOf(logId)
     /** The registers these signed. Null: it says of the log what this service doesn't find in it: not all is here, or its signers lie. */
-    const signedOf = ({ through, root }: SignedRights): AuthorityRegisters | null => trees.signedAs(this.#registersBeforeInFold(log, fold, through + 1), root)
+    const signedOf = ({ through, root }: SignedRights): AuthorityRegisters | null => {
+      const registers = this.#registersBeforeInFold(log, fold, through + 1)
+      return trees.rootOf(registers) === root ? registers : null
+    }
     const registers = last === undefined ? null : signedOf(last[0]!)
     const open = async (domain: string, ids: Iterable<string>) => (await Promise.all([...ids].map(id => this.#storedCopy(logId, domain, id)))).flatMap(row => row?.entry === undefined ? [] : [{ entry: row.entry, sealing: null }])
     const votesOf = (copies: readonly string[]) => open(votesDomain(AUTHORITY_DOMAIN), copies)
@@ -1138,7 +1142,7 @@ export class LogService {
       genesis,
       store: meta.store,
       // The rows may be of an earlier form; the next change stores what differs
-      authority: authority.inThisForm(),
+      authority,
       fold: cachedFold,
       authorityVersion: auth.version,
       ingressEvents: ingress ?? [],
@@ -1794,8 +1798,11 @@ export class LogService {
    * The content they name stays: the state they made may show it.
    */
   async #pruneBehindCheckpoint(log: HostLogState, domain: string, previous: LogCheckpoint): Promise<void> {
-    const retention = historyRetentionOf(log.authority)
-    if (retention.keep === 'all' || domain === AUTHORITY_DOMAIN) return
+    if (domain === AUTHORITY_DOMAIN) return
+    // A domain is kept whole, so it goes by whichever of its places wants the most
+    const { historyRetention } = log.authority, wanted = [domain, ...[...historyRetention.keys()].filter(at => !at.includes(' ') && log.authority.domainOf(at) === domain)].map(at => historyRetentionOf(log.authority, at))
+    if (wanted.some(({ keep }) => keep === 'all')) return
+    const retention = { minAgeMs: Math.max(...wanted.map(r => r.minAgeMs)), minEntries: Math.max(...wanted.map(r => r.minEntries)) }
     const logId = log.genesis.logId
     // As long as a device goes back by itself when the log changes who orders a domain, it finds here what it needs for that
     const ordered = laneSegments(log.authority.domainFinality.get(domain) ?? []).some(l => l.lane === 'settled-sequence')
@@ -2298,7 +2305,7 @@ export class LogService {
       const [domainResults, lockboxes] = await readTogether(
         Promise.all(visibleSpecs.map(async spec => {
           const domain = spec.domain
-          const best = request.checkpoints === false || log.authority.approvalScope === 'every'
+          const best = request.checkpoints === false || !entersNamed(log.authority)
             ? null : this.#standing(log, await this.#getCommitted<LogCheckpoint>(EntryKeys.checkpoint(logId, domain)))
           // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
           // dated past its cut, then everything stored since this answer; any other replays from the start
@@ -3351,7 +3358,7 @@ export class LogService {
     if ((await this.#getBytes(key)) !== null) return null
     const lanes = new SessionLanes({ logId, onReady: () => undefined, loadBody: ref => this.#verifierBody(ref) })
     const rules = domain === AUTHORITY_DOMAIN ? await this.#rulesOf(log) : undefined
-    const bindings = rules?.bindings() ?? lanes.bindings(segments, (name, position) => registryAt(log.authority, name, Math.max(position, GENESIS_POSITION)))
+    const bindings = rules?.bindings() ?? lanes.bindings(segments, (name, position) => registryAt(log.authority, name, Math.max(position, GENESIS_POSITION), placeOfDomain(domain)))
     const skew = Math.max(0, ...bindings.map(b => b.policy.maxFutureSkewMs))
     if (c.batch.atMs > this.#now() + skew) return 'CERTIFICATE_FROM_FUTURE'
     // The verifier alone says whose certificate it is: the service holds no rule of its own
@@ -3456,7 +3463,7 @@ export class LogService {
     if (known !== undefined) return known
     const genesis = authorityGenesisOf(log.genesis)
     // Where members vote while they are there, whoever may do so says that they are
-    const holds = (r: AuthorityRegisters) => policy.oneLiarIn !== null ? capable(genesis, r, signer, 'anchor', PAGE) : signsAs(genesis, r, signer, policy.roles)
+    const holds = (r: AuthorityRegisters) => policy.oneLiarIn !== null ? capable(genesis, r, signer, 'anchor', PAGE) : signsAs(genesis, r, signer, policy.roles, PAGE)
     const result = holds(AuthorityRegisters.initial(genesis)) || fold.registers.some(holds)
     if (fold.signers.size < 4096) fold.signers.set(signer, result)
     return result

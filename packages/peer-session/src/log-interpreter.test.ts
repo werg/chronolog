@@ -59,7 +59,7 @@ async function page(context: TestContext, body: Uint8Array, inline = false) {
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })
   context.onTestFinished(() => setup.close())
   await setup.bootFromHost()
-  const entry = { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: ref(body), profile: REDUCER_SANDBOX_PROFILE } as const
+  const entry = { relation: 'registry_entry', at: '/', registry: 'interpreter', name: 'other-js', ref: ref(body), profile: REDUCER_SANDBOX_PROFILE } as const
   const allows = { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'other-js'].sort() } as const
   const module = `cas:sha256-${await cas.put(utf8(BOARD), [], 'public')}`
   /** Name the interpreter, once its body is there, and bind the topics. */

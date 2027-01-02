@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest'
 import { expectReplay, grant, HOUR, member, MIN, page, pid, revoke, type Page } from './authority-page.fixture.js'
 import { genesisSigners } from './authority-signers.js'
 import { letIn } from './signer-steps.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { admitKeyringAs, capable, inviteIdOf, signInviteRedeem, signsAs, type AuthorityAssertion } from './datalog-authority.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 
@@ -27,10 +28,10 @@ describe('a device that only signed in', () => {
     const p = page(), phone = key(), guest = key()
     expect(code(p.join(phone, 'owner'))).toBe('ok')
     expect(caps(p, phone)).toEqual(['decide', 'introduce', 'read', 'write'])
-    for (const what of [admit(guest), grant(pid(guest), 'reader'), { relation: 'revoke_device', principalHex: p.owner.id }, { relation: 'approval_scope', scope: 'every' }, { relation: 'seal', action: 'govern', resource: 'page' }, grant('acct:owner', 'reader')] as AuthorityAssertion[]) {
+    for (const what of [admit(guest), grant(pid(guest), 'reader'), { relation: 'revoke_device', principalHex: p.owner.id }, ruleStatement(approvedFirst('every')), ruleStatement({ at: '/', may: ['govern'], ways: [] }), grant('acct:owner', 'reader')] as AuthorityAssertion[]) {
       expect([what.relation, code(p.submit(phone, [what]))]).toEqual([what.relation, 'AUTHORITY_UNCONFIRMED'])
     }
-    expect(signsAs(p.genesis, p.regs(), phone.id, ['owner', 'admin'])).toBe(false)
+    expect(signsAs(p.genesis, p.regs(), phone.id, ['owner', 'admin'], PAGE)).toBe(false)
     // Its word on itself is nobody's
     expect(code(p.submit(phone, [admit(phone, 'owner')]))).toBe('AUTHORITY_UNCONFIRMED')
     p.ok(p.owner, [admit(phone, 'owner')])
@@ -133,7 +134,7 @@ describe('a service that lies', () => {
         () => admit(who, pick([undefined, ...accounts])), () => admitKeyringAs(who.publicKeyHex, null, pick(['home', 'recovery', 'passkey']), pick([false, undefined] as const))[0]!,
         () => grant(subject, pick(roles)), () => revoke(subject, pick(roles)), () => member('grp:team', pick([pid(who), 'acct:owner', 'acct:ann'])),
         () => ({ relation: 'approve_join', principalHex: who.id, ...(next(2) === 0 ? { role: pick(roles) } : {}) }), () => ({ relation: 'revoke_device', principalHex: who.id }),
-        () => ({ relation: 'admission_mode', mode: pick(['approval', 'attested'] as const) }), () => ({ relation: 'approval_scope', scope: pick(['every', 'unnamed'] as const) }), () => ({ relation: 'open_join' }),
+        () => ruleStatement(approvedFirst(pick(['unnamed', 'every'] as const))), () => ({ relation: 'end', id: pick([...p.regs().rules.keys(), '0'.repeat(64)]) }), () => ({ relation: 'open_join' }),
         () => ({ relation: 'role', name: pick(roles), label: 'x', caps: ['admit', 'govern', 'read', 'write'] }), () => ({ relation: 'accept', job: 'job-1', keyHex: who.publicKeyHex, signatureHex: bytesToHex(new Uint8Array(3309)) }),
       ])()
     }
@@ -288,9 +289,9 @@ describe('an owner whose last device is gone, with neither passkey nor code', ()
     p.ok(friend, [admit(thief, 'thief')])
     const link1 = link(p, thief, 'admin')
     expect(code(p.join(fake, 'fake', [link1.redeem(fake)], undefined, undefined, link1.inviteId))).toBe('ok')
-    p.ok(thief, [{ relation: 'approval_scope', scope: 'every' }])
+    p.ok(thief, [ruleStatement(approvedFirst('every'))])
     // (nobody governs what is sealed, and so it would take that from the older ones)
-    expect(code(p.submit(thief, [{ relation: 'seal', action: 'govern', resource: 'page' }]))).toBe('AUTHORITY_OLDER_KEY')
+    expect(code(p.submit(thief, [ruleStatement({ at: '/', may: ['govern'], ways: [] })]))).toBe('AUTHORITY_OLDER_KEY')
     const before = caps(p, ben)
     expect(code(back(p, ben))).toBe('ok')
     for (const who of [next, friend, thief, fake]) expect([who.id, caps(p, who)]).toEqual([who.id, []])

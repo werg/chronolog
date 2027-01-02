@@ -21,7 +21,7 @@ export {
   sha1Bytes,
   type GitIdentity,
 } from '@chronolog/records'
-export { admitKeyringAs, assertionOf, authorityStateOf, cameInThrough, inviteIdOf, pageRoleOf, type ApprovalRule } from './datalog-authority.js'
+export { admitKeyringAs, assertionOf, authorityStateOf, cameInThrough, inviteIdOf, pageRoleOf } from './datalog-authority.js'
 export type { Approver } from './log-approver.js'
 export {
   createTopicGroup,
@@ -77,7 +77,9 @@ export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterm
 export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason, decodeAnyEntry, decodeEntry, readEntry } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
-export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogTrial, type LogAnswer, type LogAsking, type AskingRight, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
+export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogTrial, type LogAnswer, type LogAsking, type AskingRight, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions, asksRules, type RuleAsksError, type LogRuled, type DecidedOptions, type ProposeOptions, type LogProposal, type LogProposalResult } from './log-application.js'
+export { agree, approvedFirst, onlyHere, ruleStatement, ruleWarnings, type DecidingWay, type RuleParams, type WhoDecides } from './log-session-rules.js'
+export type { AskedFirst } from './session-approvals.js'
 export {
   capable,
   membersOf,

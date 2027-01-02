@@ -30,7 +30,7 @@ export interface BatchCallsAccess {
   logRows(domain: string, count: number): LogRows
   /** All bindings in force. */
   bindings(): readonly BindRegister[]
-  interpreterRef(name: string): string
+  interpreterRef(name: string, topic: string): string
   programFor(binding: BindRegister): Promise<LogProgram>
 }
 
@@ -152,7 +152,7 @@ export class BatchCalls {
 
   /** The register that `a` makes, or makes of `bound`, as the authority fold does. */
   #next(a: Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>, domain: string, bound?: BindRegister): BindRegister {
-    const { module, exportName, imports, builtins, topics, config, interpreter = DEFAULT_INTERPRETER } = a, interpreterRef = this.access.interpreterRef(interpreter)
+    const { module, exportName, imports, builtins, topics, config, interpreter = DEFAULT_INTERPRETER } = a, interpreterRef = this.access.interpreterRef(interpreter, topics[0]!)
     const program = { module, exportName, imports, builtins, ...(config === undefined || config === null ? {} : { config }), interpreterRef }
     return {
       ...program, topics, domain, interpreter, programHash: bindingProgramHash(program), initialState: a.initialState === undefined ? bound?.initialState : a.initialState,

@@ -8,3 +8,6 @@ license.workspace = true
 
 [lib]
 crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+chronolog-grants = { path = "../grants" }

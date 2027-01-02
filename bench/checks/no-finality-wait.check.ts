@@ -15,6 +15,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { utf8 } from '../../packages/canonical/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
+import { onlyHere, ruleStatement } from '../../packages/peer-session/src/log-session-rules.js'
 import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
 import { committeePolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
@@ -61,9 +62,9 @@ describe('no normal flow waits for finality', () => {
       creator: identities[0]!,
       finality: committeePolicy([absentSigner.publicKeyHex], 1),
       settings: { notes: { readers: { group: SECRET } } },
-      // The secret group is the writers' (1 and 2): a cut keeps page readers out of its keys
+      // The secret group is the writers' (1 and 2): a rule keeps page readers out of its keys
       initialAuthority: [
-        { relation: 'target_policy', target: `keys:${SECRET}`, inherit: false },
+        ruleStatement(onlyHere(`keys ${SECRET}`)),
         ...[1, 2].map(i => ({ relation: 'grant' as const, subject: deviceSubjectOf(identities[i]!.publicKeyHex), role: 'writer', target: `keys:${SECRET}` })),
       ],
       initialGroups: [groupEpoch(SECRET, secretKey)],

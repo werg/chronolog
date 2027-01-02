@@ -1,14 +1,15 @@
-/** How a log is governed, changed by whoever governs it, step by step, on one log and one genesis (docs/AUTHORITY_MODEL.md §2.9). */
+/** How a log is governed, changed by whoever governs it, step by step, on one log and one genesis (docs/POWERS.md §5). */
+import { decidingOf, type Enough } from '@chronolog/authority'
 import { principalOf, utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer/std-modules'
 import { MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect, it } from 'vitest'
-import type { QuorumConfig } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
-import { isQuorumRequired, LogApplicationSession } from './log-application.js'
+import { LogApplicationSession } from './log-application.js'
+import { agree, type RuleParams } from './log-session-rules.js'
 import { createLog, createLogIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
-import { VOTES_TOPICS, votesBinding } from './votes-binding.js'
+import { decisionTopic, votesBinding, votesTopics } from './votes-binding.js'
 
 const MIN = 60_000, HOUR = 60 * MIN, SLACK = 200
 const open: LogApplicationSession[] = []
@@ -18,7 +19,7 @@ afterEach(async () => { for (const app of open.splice(0)) await app.close() })
 const AYES = `export default {
   reduce(state, tx) {
     const { ballot } = tx, ayes = state?.ayes ?? []
-    if (!ballot || ballot.voter === null || tx.updates[tx.updateIndex].topic !== 'decision/' + ballot.vote) return { ok: false, code: 'ayes:no_voice' }
+    if (!ballot || ballot.voter === null || tx.updates[tx.updateIndex].topic !== 'council/' + ballot.vote) return { ok: false, code: 'ayes:no_voice' }
     if (state?.outcome !== undefined || ayes.includes(ballot.voter)) return { ok: false, code: 'ayes:said' }
     const all = [...ayes, ballot.voter]
     return { ok: true, state: all.length === 2 ? { ayes: all, outcome: 'passed' } : { ayes: all } }
@@ -33,7 +34,7 @@ async function world(...names: string[]) {
   const identities = names.map(() => createLogIdentity()), [creator] = identities
   const genesis = await createLog(host, {
     creator: creator!, creatorAccountId: names[0]!, createdAtMs: time, finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex],
-    settings: { decision: { readers: 'public' } },
+    settings: { council: { readers: 'public' } },
   })
   const device = async (i: number, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity: identities[i]!, host, store, syncIntervalMs: 0, now })
@@ -55,7 +56,7 @@ async function world(...names: string[]) {
   }
   return { genesis, host, all, pass, device, now }
 }
-const outcomeOf = (app: LogApplicationSession, vote: string) => app.query<{ readonly outcome?: string } | null>(`decision/${vote}`, null)
+const outcomeOf = (app: LogApplicationSession, vote: string) => app.query<{ readonly outcome?: string } | null>(decisionTopic('council', vote), null)
 
 it('goes from named governors to the votes of all members, and from there to a rule of their own, by its own decisions alone', async () => {
   const { genesis, all, pass, device } = await world('ann', 'ben', 'cem', 'dan', 'eve')
@@ -63,48 +64,45 @@ it('goes from named governors to the votes of all members, and from there to a r
   const ledger = await ann.cas.put(utf8('export default { reduce: s => ({ ok: true, state: s }), query: s => s }'), [], 'public')
   await ann.bindTopic({ topic: 'ledger', module: `cas:sha256-${ledger}`, initialState: null, config: { fee: 0 } })
   const standard = { module: (await seedStandardModules(ann.cas))['chronolog/votes']! }
-  await ann.bindTopic({ ...standard, ...votesBinding({ need: [1, 2], of: 'voices', least: 3, voteMs: 2 * HOUR }) })
+  // How the members will decide, with voices that stand in a domain of their own, and who stands by
+  const members: Enough = { of: ['@signed-in'], need: { part: [1, 2], of: 'voices' }, least: 3, voteMs: 2 * HOUR, waitMs: HOUR, votes: 'council', fallback: ['acct:ann', 'acct:ben', 'acct:cem'] }
+  await ann.bindTopic({ ...standard, ...votesBinding('council', decidingOf(members, 1)) })
   await pass()
   const fees = async () => { await Promise.all(all.map(a => a.sync())); return all.map(a => (a.session.authority!.latest().registers.bindingOf('ledger')!.config as { fee: number }).fee) }
-  /** What somebody who would change it at once is told to propose. */
-  const asks = async (app: LogApplicationSession, change: () => Promise<unknown>) => {
-    const refused = await change().then(() => null, (e: unknown) => e)
-    if (!isQuorumRequired(refused)) throw new Error('nothing to propose', { cause: refused })
-    return refused.assertions
-  }
-  const setFee = (app: LogApplicationSession, fee: number) => () => app.rebindTopic({ topic: 'ledger', module: `cas:sha256-${ledger}`, config: { fee } })
+  const setFee = (app: LogApplicationSession, fee: number) => app.decided(() => app.rebindTopic({ topic: 'ledger', module: `cas:sha256-${ledger}`, config: { fee } }))
+  /** Whoever changes the rules, or what the ledger and the votes run, takes their agreement. */
+  const governs = (enough: Enough): RuleParams => ({ at: '/', may: ['govern', 'bind'], ways: [agree(enough)] })
 
   // Named governors, more than two thirds, with a notice
-  const governors: QuorumConfig = { gated: ['govern'], approvers: ['acct:ann', 'acct:ben', 'acct:cem'], need: [2, 3], noticeMs: HOUR }
-  expect(await ann.setQuorum(governors)).toBe(null)
+  const named = await ann.rule(governs({ of: ['acct:ann', 'acct:ben', 'acct:cem'], need: { part: [2, 3], of: 'all' }, waitMs: HOUR }))
+  expect(named.proposal).toBeNull()
   await pass()
 
   // They decide that the members decide. It holds after the notice, and anybody carries it out
-  const members: QuorumConfig = { gated: ['govern'], approvers: '@signed-in', votes: 'decision', noticeMs: HOUR, fallback: ['acct:ann', 'acct:ben', 'acct:cem'] }
-  const first = (await ann.setQuorum(members))!
+  const { id: byMembers, proposal: first } = await ann.rule({ ...governs(members), instead: named.id })
   await pass()
-  await expect(dan.endorse(first.proposalId)).rejects.toMatchObject({ code: 'AUTHORITY_UNAUTHORIZED' })
-  expect(await ben.endorse(first.proposalId)).toMatchObject({ applied: false })
+  await expect(dan.voice(first!.proposalId, 'yes')).rejects.toMatchObject({ code: 'AUTHORITY_UNAUTHORIZED' })
+  expect(await ben.voice(first!.proposalId, 'yes')).toMatchObject({ applied: false })
   await pass()
-  const { dueMs } = await cem.endorse(first.proposalId)
+  const { dueMs } = await cem.voice(first!.proposalId, 'yes')
   expect(dueMs).toBeGreaterThan(cem.session.nowMs())
   await pass()
-  await expect(dan.carryOut(first.proposalId)).rejects.toMatchObject({ code: 'AUTHORITY_PROPOSAL_WAITS' })
-  expect(dan.quorum).toMatchObject(governors)
+  await expect(dan.carryOut(first!.proposalId)).rejects.toMatchObject({ code: 'AUTHORITY_PROPOSAL_WAITS' })
+  expect(dan.rules().map(({ id }) => id)).toEqual([named.id])
   await pass(HOUR)
-  expect(await dan.carryOut(first.proposalId)).toMatchObject({ applied: true })
+  expect(await dan.carryOut(first!.proposalId)).toMatchObject({ applied: true })
   await pass()
-  expect(eve.quorum).toMatchObject({ approvers: '@signed-in', votes: 'decision' })
+  expect(eve.rules()).toMatchObject([{ id: byMembers, ways: [{ agree: { of: ['@signed-in'], votes: 'council' } }] }])
 
   // The members decide by the standard program, with voices that stand outside the authority: a fee, and one that is refused
   const size = () => ann.session.authority!.latest().registers.proposals.size, before = eve.session.authority!.latest().timeMs
-  const [fee, no] = [await ann.propose(await asks(ann, setFee(ann, 5))), await eve.propose([{ relation: 'default_role', role: 'reader' }])]
+  const [fee, no] = [(await setFee(ann, 5))!, await eve.propose([{ relation: 'default_role', role: 'reader' }])]
   await pass()
-  const voteOf = (id: string) => ann.session.authority!.latest().registers.proposals.get(id)!.vote!
+  const voteOf = (id: string) => ann.session.authority!.latest().registers.proposals.get(id)!.ballots[0]!.vote!
   const [v1, v2] = [voteOf(fee.proposalId), voteOf(no.proposalId)], asked = ann.session.authority!.latest().timeMs
   expect([size(), asked > before]).toEqual([2, true])
   for (const [app, one, two] of [[ann, 'yes', 'no'], [dan, 'yes', 'no'], [eve, 'no', 'yes']] as const) { await app.voice(fee.proposalId, one); await app.voice(no.proposalId, two) }
-  await cem.voice(fee.proposalId, { for: cem.voterOf('acct:dan') })
+  await cem.voice(fee.proposalId, { for: cem.voterOf('/', 'acct:dan') })
   await pass()
   // None of that is in the authority, and it is counted once the time is over
   expect(ann.session.authority!.latest().timeMs).toBe(asked)
@@ -122,12 +120,12 @@ it('goes from named governors to the votes of all members, and from there to a r
   expect(await fees()).toEqual([5, 5, 5, 5, 5])
 
   // The members put a program of their own in its place
-  const ayes = { topic: VOTES_TOPICS, module: `cas:sha256-${await dan.cas.put(utf8(AYES), [], 'public')}`, config: { instanceCommands: ['aye'] } }
-  const other = await dan.propose(await asks(dan, () => dan.rebindTopic(ayes)))
+  const ayes = { topic: votesTopics('council'), module: `cas:sha256-${await dan.cas.put(utf8(AYES), [], 'public')}`, config: { instanceCommands: ['aye'] } }
+  const other = (await dan.decided(() => dan.rebindTopic(ayes)))!
   await pass()
   for (const app of [ann, ben, dan, eve]) await app.voice(other.proposalId, 'yes')
   // Not by its own rule: two ayes say nothing yet
-  await expect(ann.write(`decision/${voteOf(other.proposalId)}`, 'aye', null).then(w => w.materialized())).resolves.toMatchObject({ outcome: 'rejected' })
+  await expect(ann.write(decisionTopic('council', voteOf(other.proposalId)), 'aye', null).then(w => w.materialized())).resolves.toMatchObject({ outcome: 'rejected' })
   await pass(2 * HOUR)
   await ann.carryOut(other.proposalId)
   await pass()
@@ -137,10 +135,10 @@ it('goes from named governors to the votes of all members, and from there to a r
   await pass()
 
   // … and that one decides the next change
-  const next = await ben.propose(await asks(ben, setFee(ben, 7)))
+  const next = (await setFee(ben, 7))!
   await pass()
   const vote = voteOf(next.proposalId)
-  for (const app of [dan, eve]) { expect((await (await app.write(`decision/${vote}`, 'aye', null)).materialized()).outcome).toBe('accepted'); await pass() }
+  for (const app of [dan, eve]) { expect((await (await app.write(decisionTopic('council', vote), 'aye', null)).materialized()).outcome).toBe('accepted'); await pass() }
   expect((await ann.carryOut(next.proposalId)).dueMs).toBeGreaterThan(ann.session.nowMs())
   await pass(HOUR)
   expect(await cem.carryOut(next.proposalId)).toMatchObject({ applied: true })
@@ -149,7 +147,7 @@ it('goes from named governors to the votes of all members, and from there to a r
 
   // Whoever comes now finds the same, from the same genesis
   const fresh = await device(3)
-  expect([fresh.genesis.logId, fresh.quorum, (fresh.session.authority!.latest().registers.bindingOf('ledger')!.config)]).toEqual([genesis.logId, eve.quorum, { fee: 7 }])
+  expect([fresh.genesis.logId, fresh.rules(), (fresh.session.authority!.latest().registers.bindingOf('ledger')!.config)]).toEqual([genesis.logId, eve.rules(), { fee: 7 }])
 }, 120_000)
 
 it('says who confirms accounts, and its signers take off one whose key was stolen', async () => {

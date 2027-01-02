@@ -124,12 +124,13 @@ export const approverPort = () => import(/*! @chronolog-lazy */ './approver-port
 /** What a client calls of the session as it is, and what it needs for that. Whoever gives the session a method for clients too writes it here, and nowhere else. */
 export const PLAIN = {
   queryFinal: 'read', queryOptional: 'read', hasTopic: 'read', caughtUp: 'read', results: 'read', keepPastCheckpoints: 'read', refusals: 'read', givenUp: 'read', leftOut: 'read', ordererToFollow: 'read',
-  members: 'read', rights: 'read', needOf: 'read', circles: 'read', openSealed: 'read', invites: 'read', releases: 'read', history: 'read', routes: 'read', approval: 'read',
+  members: 'read', rights: 'read', needOf: 'read', circles: 'read', openSealed: 'read', invites: 'read', releases: 'read', history: 'read', routes: 'read', rules: 'read', whoDecides: 'read', proposals: 'read', voterOf: 'read',
   approvalObject: 'read', signersWaiting: 'read', takenOver: 'read', branchPolicies: 'read', sync: 'read', listPersistedBranches: 'read', warmCompute: 'read', setFirstQueries: 'read',
   acknowledgeRefusal: 'write', acknowledgeGivenUp: 'write', followOrderer: 'write', sealFor: 'write', join: 'write', setDisplayName: 'write', setOnline: 'write',
   startCircle: 'admin', changeCircle: 'admin', shareCircleHistory: 'admin', createInvite: 'admin', revokeInvite: 'admin', admitMember: 'admin', removeDevice: 'admin', removePerson: 'admin',
-  bindTopic: 'admin', rebindTopic: 'admin', publishRelease: 'admin', unpublishRelease: 'admin', setRoute: 'admin', setApproval: 'admin', compareDevice: 'admin', deviceDiffers: 'admin',
-  takeBack: 'admin', setBranchPolicy: 'admin',
+  bindTopic: 'admin', rebindTopic: 'admin', publishRelease: 'admin', unpublishRelease: 'admin', setRoute: 'admin', askFirst: 'admin', compareDevice: 'admin', deviceDiffers: 'admin',
+  takeBack: 'admin', setBranchPolicy: 'admin', begin: 'admin', rule: 'admin', endRule: 'admin', approveNewcomers: 'admin',
+  propose: 'admin', voice: 'admin', stop: 'admin', carryOut: 'admin', withdrawProposal: 'admin',
 } as const satisfies { readonly [K in keyof LogApplicationSession]?: LogOwnerAccess }
 
 /** The same calls, answered through the port. */

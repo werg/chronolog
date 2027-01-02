@@ -30,7 +30,8 @@ const node = (sha256: Sha256Hex, left: string, right: string): string => hashOf(
 export const commitState = (sha256: Sha256Hex, key: string, value: Uint8Array): string => hashOf(sha256, 0, [key, value])
 /** By what others name the owner of a secret when they make a note for them. */
 export const noteOwner = (sha256: Sha256Hex, secret: string): string => hashOf(sha256, 3, [secret])
-export const commitNote = (sha256: Sha256Hex, key: string, owner: string, value: Uint8Array): string => hashOf(sha256, 0, [key, owner, value])
+/** What the log knows of a note. It has a number of its own: a note is never also a state whose value begins with an owner. */
+export const commitNote = (sha256: Sha256Hex, key: string, owner: string, value: Uint8Array): string => hashOf(sha256, 4, [key, owner, value])
 /** That the note at `place` was spent. */
 export const noteMark = (sha256: Sha256Hex, secret: string, place: number): string => hashOf(sha256, 2, [secret, place4(place)])
 

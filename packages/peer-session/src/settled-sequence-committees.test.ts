@@ -211,7 +211,7 @@ describe('a crash-quorum domain in a log session', () => {
     const next = bftPolicy([0, 2, 3].map(i => orderingKeyOf(ids[i]!).publicKeyHex), TIMING)
     // The log was founded with the Raft verifier alone: it names the other as the domain turns to it
     await nameOrderers(sessions[0]!, { '/': finalityBinding(next) }, clock.t, [
-      { relation: 'registry_entry', name: 'bft-qc', ...SEQUENCE_REGISTRY.get('bft-qc')! },
+      { relation: 'registry_entry', at: '/', name: 'bft-qc', ...SEQUENCE_REGISTRY.get('bft-qc')! },
       { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'bft-qc', 'crash-quorum'].sort() },
     ])
     for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }

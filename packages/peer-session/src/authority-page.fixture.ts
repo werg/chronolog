@@ -1,19 +1,21 @@
 /** A log's authority without a log: facts one after the other, a minute apart, and what became of them. */
 import { expect } from 'vitest'
-import { PAGE, STANDARD_ROLES_REF, signMLDSA65Sync } from '@chronolog/authority'
+import { agreesOf, PAGE, STANDARD_ROLES_REF, signMLDSA65Sync, type Enough, type Held, type Who } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, principalOf } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import * as Decides from './authority-decides.js'
 import { RegisterRows, rowsOf } from './authority-rows.js'
 import type { AuthorityCheck } from './authority-sources.js'
+import { speaksFor } from './authority-voters.js'
 import {
   AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, replayAuthority, signJoinAttestation,
   type AuthorityAssertion, type AuthorityGenesis, type KeyLimit,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { agree, type RuleParams } from './log-session-rules.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import { shownCheck } from './shown-check.js'
 import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
@@ -38,6 +40,12 @@ export const accept = (key: LogPrincipalIdentity, job: string, person: string): 
   ({ relation: 'accept', job, keyHex: key.publicKeyHex, signatureHex: bytesToHex(signMLDSA65Sync(key.signingSeed, acceptMessage(LOG, job, person, key.publicKeyHex))) })
 export const responsible = (job: string, person?: string): AuthorityAssertion => ({ relation: 'responsible', job, ...(person !== undefined ? { person } : {}) })
 export const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
+/** So many of these people have to agree before anybody uses `may` on the log: a rule at `/`. */
+export const quorumRule = (need: number, { of = ['has:govern'], may = ['govern'], ...more }: { readonly of?: readonly Who[]; readonly may?: readonly Held[] } & Partial<Omit<Enough, 'of' | 'need'>> = {}): RuleParams =>
+  ({ at: '/', may, ways: [agree({ of, need, ...more })] })
+/** For whom a key speaks where several decide together who governs the log: its person, or itself. Null: for nobody, or nobody has to agree. */
+export const speaksAs = (regs: AuthorityRegisters, keyOrId: string): string | null =>
+  [...regs.rules.values()].filter(rule => rule.at === '/' && rule.may.includes('govern')).flatMap(rule => agreesOf(rule).flatMap(enough => speaksFor(regs, rule, enough, principalOf(keyOrId), [], regs.timeMs) ?? []))[0] ?? null
 
 /** All the code that a fold of the rules can ask for, as a service has it. */
 export const wholeCheck: AuthorityCheck = { ...shownCheck(() => null), decides: Decides }
@@ -86,9 +94,9 @@ export function page(overrides?: Partial<AuthorityGenesis>, check: AuthorityChec
     let [mine, time] = [other, now]
     const facts = [...history]
     return {
-      genesis, history: facts, regs: () => mine, now: () => time,
+      genesis, check, history: facts, regs: () => mine, now: () => time,
       submit: (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
-        const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: time += MIN, assertions }).said, res = applyAuthorityEntry(genesis, mine, entry, time)
+        const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: time += MIN, assertions }).said, res = applyAuthorityEntry(genesis, mine, entry, time, check)
         if (res.ok) { mine = res.registers; facts.push({ entry, timeMs: time }) }
         return res
       },

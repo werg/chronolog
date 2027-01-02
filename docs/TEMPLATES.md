@@ -127,11 +127,12 @@ kept its number, also when a merge joins two changes to one program.
 
 ## Freeze a binding
 
-A `seal` fact freezes one action on one resource for good. Sealing `bind` on a topic
-(`{ relation: 'seal', action: 'bind', resource: 'session' }`, through `LogSession.submitAuthority`)
+A rule without ways holds something back from everybody. One about `bind` on a topic
+(`app.rule({ at: 'session', may: ['bind'], ways: [] })`)
 makes its current binding permanent: later `bind` and `rebind` facts for that topic are refused
-(`AUTHORITY_SEALED`), and a sealed topic no longer follows template upgrades. Sealing needs `seal`
-on the target plus dominance; see [the CRDT contract](CRDT_CONTRACT.md#7-authority-domains-registries-and-seals).
+(`AUTHORITY_SEALED`), and a sealed topic no longer follows template upgrades. Writing it needs `seal` or `govern`
+there. Whoever governs above the topic can lift it again. At `/` it is for all topics, and nobody ever lifts it; see
+[rules](AUTHORITY_MODEL.md#27-rules).
 
 ## Agents
 

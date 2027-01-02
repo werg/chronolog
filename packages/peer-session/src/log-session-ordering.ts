@@ -525,7 +525,7 @@ export class SessionOrdering {
     const registers = this.#s.authorityView!.registersAt(batch.authorityMs), state = batch.stateBefore
     if (batch.programs !== programsRoot(registers.bindings, domain)) return 'invalid'
     if (state === undefined) return 'valid'
-    return this.#s.authorityRoots.signedAs(registers, state.authority) === null ? 'invalid' : this.#judgeStateKey(domain, state.key, chain, batch.authorityMs)
+    return this.#s.authorityRoots.rootOf(registers) !== state.authority ? 'invalid' : this.#judgeStateKey(domain, state.key, chain, batch.authorityMs)
   }
 
   sequenceHost(domain: string): SequenceHost {

@@ -2,10 +2,12 @@
  * What a domain with an order of its own is told by: its segments, and what was decided there. Every session goes by
  * it; the code that decides (log-session-lane.ts) comes with the first order.
  */
-import type { StepName } from '@chronolog/canonical'
+import { bytesToHex, NO_STEP, sha256Sync, type StepName } from '@chronolog/canonical'
+import { encodeKernelCbor } from '@chronolog/kernel'
+import type { FinalitySegment } from './datalog-authority.js'
 import { laneOfPolicy } from './domain-records.js'
 import type { DomainDecisions } from './log-anchors.js'
-import type { OrderingLane, VerifierBinding } from './log-session-types.js'
+import type { OrderingLane } from './log-session-types.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { SequenceBatch, SequenceChain, SequencePolicy } from './settled-sequence.js'
 
@@ -15,7 +17,20 @@ export const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.k
 export const batchPlace = (domain: string, { step, height }: Pick<SequenceBatch, 'step' | 'height'>): string => `${stepPlace(domain, step)}${height}`
 export const stepPlace = (domain: string, step: StepName): string => `${domain}\0${step.hash}\0`
 
-export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName; readonly rulesMs?: number; readonly after?: string }
+/** A segment of a domain's finality, by the name that its batches bear. */
+export interface BindingAt extends FinalitySegment { readonly step: StepName; readonly after?: string }
+
+/**
+ * The segments by what their batches name. A step has its own name. Where the place itself decided who orders it, that entry gives one: with it the first batch of whoever
+ * orders now says where it goes on, and no batch under either counts as one of the other, as after a step. Its number is that of the step before it, as the signers took none, and 1 before their first: 0 is the genesis's own name and nothing else's.
+ */
+export function namedBindings(segments: readonly FinalitySegment[]): readonly BindingAt[] {
+  let before = NO_STEP
+  return segments.map(s => {
+    before = 'step' in s.by ? s.by.step : { number: Math.max(1, before.number), hash: bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/decided-order/v1', s.by.decided]))) }
+    return { ...s, step: before }
+  })
+}
 
 /** One stretch of a domain's history on one lane, in the authority domain's positions. */
 export interface LaneSegment {
@@ -28,7 +43,8 @@ export interface LaneSegment {
 }
 
 /** A domain's segments, from its finality register; neighbours on one lane are one segment. */
-export function laneSegments(bindings: readonly BindingAt[]): readonly LaneSegment[] {
+export function laneSegments(segments: readonly FinalitySegment[]): readonly LaneSegment[] {
+  const bindings = namedBindings(segments)
   const lanes = bindings.map(b => ({ from: b.from, lane: laneOfPolicy(b.verifier.policy) }))
   const starts = lanes.filter((l, i) => i === 0 || lanes[i - 1]!.lane !== l.lane)
   return starts.map(({ lane, from }, i) => {

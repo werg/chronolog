@@ -5,8 +5,9 @@
  */
 import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ANYONE, isSomebody, NEVER, NOT_HELD, PAGE, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget } from '@chronolog/authority'
+import { targetOf } from './authority-acts.js'
 import { cohortsOf, cohortUntil, rightUntil } from './authority-rights.js'
-import { authorityStateOf, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
+import { authorityStateOf, entersNamed, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
 
 /** How long an end may wait for others, so that one vote closes past them all: as long can somebody still date back. */
 export const END_WAIT_MS = 3_600_000
@@ -28,7 +29,8 @@ export function endsIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, doma
   const state = authorityStateOf(genesis, regs), whole = domain === AUTHORITY_DOMAIN
   // Of the authority all that any domain has: none is final past it
   const targets = new Set(whole ? [PAGE, ...regs.domainPrivacy.keys()].map(at => (at === PAGE ? PAGE : topicTarget(at))) : [topicTarget(domain)])
-  for (const target of [...[...regs.grants.values()].map(g => g.target), ...regs.cuts]) if (whole || (targetKind(target) === 'topic' && regs.domainOf(targetName(target)) === domain)) targets.add(target)
+  // Where something is given, and where a rule may hold back what was given above it
+  for (const target of [...[...regs.grants.values()].map(g => g.target), ...[...regs.ruleAt.keys()].flatMap(place => targetOf(place) ?? [])]) if (whole || (targetKind(target) === 'topic' && regs.domainOf(targetName(target)) === domain)) targets.add(target)
   // Whoever only reads writes nothing
   const caps = [...new Set([...regs.roleDefs.values()].flatMap(r => r.caps))].filter(cap => cap !== 'read')
   const asked = [...targets].flatMap(target => caps.map(cap => [cap, target] as const))
@@ -66,9 +68,9 @@ export function endsIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, doma
 
 /**
  * The ends that `domain`, closed through `afterMs`, has yet to be closed past, each with when that is due. They wait for each other, so that one vote closes
- * past all that have passed since the first; a page that approves every device doesn't wait.
+ * past all that have passed since the first; a page where nobody comes in on a sign-in's word alone (not `entersNamed`) doesn't wait.
  */
 export function openEnds(genesis: AuthorityGenesis, regs: AuthorityRegisters, domain: string, afterMs: number): readonly { readonly t: number; readonly knownMs: number }[] {
-  const ends = endsIn(genesis, regs, domain).filter(end => end > afterMs), due = ends.length === 0 ? 0 : ends[0]! + (regs.approvalScope === 'every' ? 0 : END_WAIT_MS)
+  const ends = endsIn(genesis, regs, domain).filter(end => end > afterMs), due = ends.length === 0 ? 0 : ends[0]! + (entersNamed(regs) ? END_WAIT_MS : 0)
   return ends.map(t => ({ t, knownMs: Math.max(t, due) }))
 }

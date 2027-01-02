@@ -1032,7 +1032,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     for (let i = 0; i < 12; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     expect(await host.getLatestCheckpoint(genesis.logId, '/')).not.toBeNull()
-    await app.setApprovalScope('every')
+    await app.approveNewcomers('every')
     for (let i = 0; i < 12; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })

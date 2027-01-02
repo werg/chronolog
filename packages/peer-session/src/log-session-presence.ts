@@ -1,3 +1,4 @@
+import { PAGE } from '@chronolog/authority'
 /**
  * Members who validate while they are there, in a session (member-draw.ts): this device says that it would, shows its number at the call, passes on those of others, and
  * writes who was there when it is its turn.
@@ -163,7 +164,7 @@ export class SessionPresence {
   /** Whether this device would validate and hasn't said so, or its chain has come to its end. */
   #stands({ genesis, registers, from }: NonNullable<ReturnType<SessionPresence['call']>>): boolean {
     const { id } = this.#host.identity, known = registers.validators.standing.get(id)
-    return this.#host.validates() && (known === undefined || from > known.first + CHAIN * VOTING_PERIODS.periodMs) && validatesFor(genesis, registers, id, this.#host.now()) !== null
+    return this.#host.validates() && (known === undefined || from > known.first + CHAIN * VOTING_PERIODS.periodMs) && validatesFor(genesis, registers, id, PAGE, this.#host.now()) !== null
   }
 
   /** When this device next has to write who was there, or null: another one does, or it is written. */
@@ -180,7 +181,7 @@ export class SessionPresence {
     if (dueMs === null || call === null || nowMs < dueMs || nowMs > call.fixedMs) return
     this.#presentAgainMs = nowMs + TURN_MS
     const { registers, voters, genesis, from, policy } = call, numbers = this.#heard.from === from ? this.#heard.numbers : new Map<string, string>()
-    const said = presenceDue(registers.validators, voters, from, numbers, (key, person) => validatesFor(genesis, registers, key, nowMs) === person, rulesOf(policy))
+    const said = presenceDue(registers.validators, voters, from, numbers, (key, person) => validatesFor(genesis, registers, key, PAGE, nowMs) === person, rulesOf(policy))
     if (said !== null) await this.#host.submit([{ relation: 'present', ...said }])
   }
 }

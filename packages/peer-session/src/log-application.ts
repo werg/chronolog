@@ -59,14 +59,19 @@ import type { Approver } from './log-approver.js'
 import type { ApprovalObject } from './approval.js'
 import { releaseDigest } from './named-bytes.js'
 import { personOf, workerOf, worksForPersonOf } from './authority-members.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, approverKey, MAX_PROPOSAL_TTL_MS, trusting, voterName, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS, type RemovedKey } from './datalog-authority.js'
+import { entersNamed, factsNamedIn, AUTHORITY_DOMAIN, approverKey, MAX_PROPOSAL_TTL_MS, trusting, voterName, PROPOSAL_TTL_MS, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, oldestFirst, proposalIdOf, type GrantRegister, type GroupMemberRegister, type ProposalRegister, type BranchPolicy, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, cameInThrough, capable, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS, type RemovedKey } from './datalog-authority.js'
+import { approvalByProposal, type ApprovalByProposal } from './approval-by-proposal.js'
 import { authorityGenesisOf, domainRecordOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import type { ShownBinding } from './shown-binding.js'
 import { openCell, sealCell } from './sealed-cell.js'
 import { readClaimAsk } from './claims-needed.js'
 import { commandsOf, commandTopics } from './log-session-derivations.js'
-import { ANYONE, closesMs, PAGE, voiceShard, type Says, type RoleDefinition, type SignerChange, accountSubject, fromOf, standsAlone } from '@chronolog/authority'
+import { agreesOf, ANYONE, decidingOf, ENTERS, fewest, PAGE, rowIdOf, tally, voiceShard, type Held, type Place, type RowId, type Rule, type RuleRow, type Says, type RoleDefinition, type SignerChange, accountSubject, fromOf, standsAlone } from '@chronolog/authority'
+import { fallbackOf, rulesOnTheWay } from './authority-acts.js'
+import { approvedFirst, onlyHere, rulesAsked, ruleStatement, ruleWarnings, shortestWaitMs, type RuleParams, type WhoDecides } from './log-session-rules.js'
+import { decisionTopic, outcomePath } from './votes-binding.js'
+import type { AskedFirst } from './session-approvals.js'
 import type { LogSqlBranch } from './log-sql-branch.js'
 import {
   commandOfUpdate,
@@ -115,6 +120,7 @@ import {
   decodeCheckpointBundle,
   encodeCheckpointBundle,
   checkpointPartsOf,
+  type RuleAsks,
   withApproval,
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
@@ -218,16 +224,16 @@ export interface KeyringEnrollment {
   readonly sent: boolean
   /**
    * The account whose recovery it is (`KeyringOwner`), or null: nobody's, since the page never approved
-   * this device for an account. Then it holds keys, and gives nobody back their vote in a quorum.
+   * this device for an account. Then it holds keys, and gives nobody back their vote.
    */
   readonly accountId: string | null
 }
 
-/** A pending governance proposal, with how many approver accounts say yes to it here. */
-export interface LogProposal extends ProposalRegister {
+/** An open proposal, with how many say yes to it in each of its ballots. */
+export interface LogProposal extends Omit<ProposalRegister, 'ballots'> {
   readonly proposalId: string
-  /** Accounts that say yes and count now. Where the voices stand in a domain of their own (`vote`) it is 0: `votes` has them. */
-  readonly endorsements: number
+  /** One for each rule that asks. `yes`: how many of its people say so, 0 where the voices stand in a domain of their own (`vote`). */
+  readonly ballots: readonly (ProposalRegister['ballots'][number] & { readonly yes: number })[]
 }
 
 /** What came of a proposal, or of a word on one. */
@@ -239,18 +245,47 @@ export interface LogProposalResult {
   readonly dueMs?: number
 }
 
+/** What came of a rule that an app wrote (`LogApplicationSession.rule`). */
+export interface LogRuled {
+  /** What `endRule` and `instead` take. */
+  readonly id: RowId
+  /** Null: it is in force. Else whoever decides there is asked, and then it is. */
+  readonly proposal: LogProposalResult | null
+  /** What can't be taken back any more (`ruleWarnings`, which tells it beforehand). */
+  readonly warnings: readonly string[]
+}
+
+/** How something is done that may take the agreement of others (`LogApplicationSession.decided`). */
+export interface DecidedOptions {
+  /** Who signs along with it where a rule is met `together`: an approval window. A function is asked for one only then. */
+  readonly approved?: Approver | (() => Approver)
+  /** Of a proposal: when it lapses. */
+  readonly expiresAtMs?: number
+  /** Of a proposal: whose rules shall decide, if several could. */
+  readonly at?: Place
+}
+
+/** What goes with a proposal (`LogApplicationSession.propose`). */
+export interface ProposeOptions extends Omit<DecidedOptions, 'approved'> {
+  readonly fallback?: true
+  readonly approved?: Approver
+}
+
 /**
- * The error a governance change made directly raises while the log has a quorum
- * (`code: 'AUTHORITY_QUORUM_REQUIRED'`): `propose(error.assertions)` makes the same change a proposal.
+ * The error of a change that takes the agreement of others where it is made (docs/POWERS.md §5). `propose(error.assertions)` asks them for the same change, and with
+ * `together` it is enough that they sign it with its author, as in an approval window. `decided` does either.
  */
-export interface QuorumRequiredError extends Error {
-  readonly code: 'AUTHORITY_QUORUM_REQUIRED'
+export interface RuleAsksError extends Error {
+  readonly code: 'AUTHORITY_RULE_ASKS'
+  /** The rules that it doesn't meet. */
+  readonly rules: readonly RowId[]
+  readonly together?: true
   readonly assertions: readonly AuthorityAssertion[]
 }
 
-/** Whether `err` is a governance change the log's quorum must approve (`QuorumRequiredError`). */
-export function isQuorumRequired(err: unknown): err is QuorumRequiredError {
-  return err instanceof Error && (err as { code?: unknown }).code === 'AUTHORITY_QUORUM_REQUIRED'
+/** Whether `err` is a change that rules ask the agreement of others for (`RuleAsksError`). */
+export function asksRules(err: unknown): err is RuleAsksError {
+  return err instanceof Error && (err as { code?: unknown }).code === 'AUTHORITY_RULE_ASKS'
 }
 
 /** The log's recovery guardians as `LogApplicationSession.guardians` shows them (no sealed shares). */
@@ -275,7 +310,7 @@ export interface LogGuardiansSetup {
   readonly threshold: number
   /** How long guardians wait after a request before answering (default `DEFAULT_RECOVERY_DELAY_MS`). */
   readonly delayMs?: number
-  /** For a proposal under a quorum: when it lapses. */
+  /** Where others have to agree: when the proposal lapses. */
   readonly expiresAtMs?: number
 }
 
@@ -293,8 +328,6 @@ export interface LogRecoveryRequest {
 
 /** The default wait between a recovery request and the guardians' answers: a day for the account's devices to cancel it. */
 export const DEFAULT_RECOVERY_DELAY_MS = 24 * 60 * 60 * 1000
-
-/** How long a proposal stays open by default, by the service's clock. */
 
 /** An invitation as an admitter made it: share `token` (its secret) with whoever should join. */
 export interface LogInvitation {
@@ -1558,6 +1591,17 @@ const notOnSigners = (error: unknown): void => { if (!String((error as { code?: 
 class ChangeRefused extends Error {
   constructor(readonly code: string, readonly reason: string) { super(`${code}: ${reason}`) }
 }
+/** The same of an answer, with whose agreement it takes (`RuleAsksError`). */
+function refusalOf(res: { readonly code: string; readonly reason?: unknown } & RuleAsks): ChangeRefused {
+  const { rules, together, assertions } = res, err = new ChangeRefused(res.code, typeof res.reason === 'string' ? res.reason : '')
+  return res.code !== 'AUTHORITY_RULE_ASKS' ? err : Object.assign(err, { rules: rules ?? [], assertions: assertions ?? [], ...(together === undefined ? {} : { together }) })
+}
+
+/** What begins a domain at a name: what it says, and where it has readers of its own, that whoever was given something above has it there only if they govern there (docs/POWERS.md §2). */
+const beginning = (topic: string, settings: TopicOptions): readonly AuthorityAssertion[] => [
+  { relation: 'settings', topic, ...topicSettingsOf(topic, settings) },
+  ...(settings.readers === undefined || settings.readers === 'public' ? [] : [ruleStatement(onlyHere(topic))]),
+]
 
 /** What a page does now and then about who somebody is. */
 const devices = () => import(/*! @chronolog-lazy */ './device-acts.js')
@@ -2533,8 +2577,8 @@ export class LogApplicationSession {
     return this.session.proveBranch(...args)
   }
 
-  /** Enrolled proof checkers and liar bound `L` (`LogSession.lawPolicy`). */
-  lawPolicy(): ReturnType<LogSession['lawPolicy']> { return this.session.lawPolicy() }
+  /** Who checks the laws that are asked at a place, and how many of them may lie (`LogSession.lawPolicy`). */
+  lawPolicy(at?: Place): ReturnType<LogSession['lawPolicy']> { return this.session.lawPolicy(at) }
   /** The `ShownRecord` for `(program, law)`, or null if never shown (`LogSession.shownLaw`). */
   shownLaw(program: string, law: string): ReturnType<LogSession['shownLaw']> { return this.session.shownLaw(program, law) }
   /** Whether `program` is currently shown to keep `law` (`LogSession.isLawShown`). */
@@ -3648,13 +3692,6 @@ export class LogApplicationSession {
     await this.#handOnKeys()
   }
 
-  /** Cut inheritance below `target` (`inherit: false`: only `read` flows down to non-governors) or restore it (needs `govern`). */
-  async setTargetPolicy(target: string, policy: { readonly inherit: boolean }): Promise<void> {
-    await this.#authority([{ relation: 'target_policy', target, inherit: policy.inherit }])
-    await this.#rotateStale()
-    await this.#handOnKeys()
-  }
-
   // --- circles ---
 
   /** The page's circles and who is in each. Everybody on the page sees that much, and nobody outside a circle what it is for. */
@@ -3979,14 +4016,25 @@ export class LogApplicationSession {
     return { sent }
   }
 
-  /** How signed-in devices join: on their host attestation, or as requests an admitter approves. */
-  get admissionMode(): AdmissionMode {
-    return this.session.authority?.latest().registers.admissionMode ?? 'attested'
+  /** Who waits for somebody to let them in, though a sign-in service of the log speaks for them: whoever wasn't given `read` by name, everybody, or nobody (null). */
+  get approvesNewcomers(): 'unnamed' | 'every' | null {
+    const regs = this.session.authority?.latest().registers
+    return regs === undefined || rulesAsked(regs, ENTERS, '/').length === 0 ? null : entersNamed(regs) ? 'unnamed' : 'every'
   }
 
-  /** Require approval for every signed-in device (needs `admit`), or admit them on their attestation again (an owner's device). */
-  async setAdmissionMode(mode: AdmissionMode): Promise<void> {
-    await this.#authority([{ relation: 'admission_mode', mode }])
+  /**
+   * Let everybody wait who comes in by themselves, until somebody with `admit` lets them in (`approveJoin`): those whom nobody gave `read` by name, or `every` one; null: nobody waits any more.
+   * It is the rule `approvedFirst`, and another `rule` about `enter` asks somebody else. With `every` the log takes no service's word, for a checkpoint neither, and the word of the
+   * logs that this one goes by ages, unless their rule says already how fast (`setSource`).
+   */
+  async approveNewcomers(which: 'unnamed' | 'every' | null, options: DecidedOptions = {}): Promise<LogProposalResult | null> {
+    const [last, ...more] = this.rules('/').filter(rule => rule.at === '/' && rule.to === undefined && rule.may.join() === ENTERS), ageless = which === 'every' ? this.sources().filter(s => s.age === null) : []
+    const says: readonly AuthorityAssertion[] = [
+      ...(which === null ? [] : [ruleStatement({ ...approvedFirst(which), ...(last === undefined ? {} : { instead: last.id }) })]),
+      ...[...(which === null && last !== undefined ? [last] : []), ...more].map(({ id }) => ({ relation: 'end', id }) as const),
+      ...await Promise.all(ageless.map(async ({ name }) => this.#sourceWith(name, { age: STRICT_AGE_MS }))),
+    ]
+    return says.length === 0 ? null : this.#say(says, options)
   }
 
   /**
@@ -4013,19 +4061,19 @@ export class LogApplicationSession {
     await this.#handOnKeys()
   }
 
-  /** How much settled history the log's service keeps (`history_retention`), defaults filled in. */
-  historyRetention(): Required<HistoryRetention> {
+  /** How much settled history the log's service keeps of what is at a place (`history_retention`), defaults filled in. */
+  historyRetention(at: Place = '/'): Required<HistoryRetention> {
     const regs = this.session.authority?.latest().registers
-    return regs === undefined ? { ...DEFAULT_HISTORY_RETENTION } : historyRetentionOf(regs)
+    return regs === undefined ? { ...DEFAULT_HISTORY_RETENTION } : historyRetentionOf(regs, at)
   }
 
   /**
-   * Set how much history the service keeps (needs `admin`): `{ keep: 'all' }` keeps every fact's
-   * body; `{ keep: 'auto', minAgeMs?, minEntries? }` (the default, also `null`) lets it drop old
-   * bodies a checkpoint covers. A Paranoid log keeps everything whatever this says.
+   * Set how much history the service keeps of what is at `at` and below (needs `govern` there): `{ keep: 'all' }` keeps every fact's
+   * body; `{ keep: 'auto', minAgeMs?, minEntries? }` (the default) lets it drop old bodies a checkpoint covers; `null`: as the place above says.
+   * A log that lets nobody in on a service's word keeps everything whatever this says.
    */
-  async setHistoryRetention(retention: HistoryRetention | null): Promise<void> {
-    await this.#authority([{ relation: 'history_retention', retention }])
+  async setHistoryRetention(retention: HistoryRetention | null, { at = '/' }: { readonly at?: Place } = {}): Promise<void> {
+    await this.#authority([{ relation: 'history_retention', at, retention }])
   }
 
   /**
@@ -4051,19 +4099,17 @@ export class LogApplicationSession {
     return this.session.guestAllowance(name)
   }
 
-  /** What changes here only with an approval, and what for (docs/APPROVALS.md); null: nothing. */
-  approval(): ApprovalRule | null {
-    return this.session.authority?.latest().registers.approval ?? null
-  }
-
   /**
-   * Let `on` (topics and branches) change only with an approval that `origin` asks for; null ends it. It takes a device of the owner, and a passkey
-   * of theirs that signs for the log (`whoSigns`): that one is let in here, so it can do what it approves. The same rule once more lets in a passkey that
-   * came since. Where a rule stands, `approved` is asked about the change.
+   * Let what is at the places `on` (`source`, `branch main`) change only with an approval that `ask.origin` asks for: another program or release there, another log behind a name,
+   * and taking back what was written in its domain (docs/APPROVALS.md). Null ends it. It takes a passkey of the owner that signs for the log (`whoSigns`): that one is let in here, so it can do what it
+   * approves. The same again takes in a passkey that came since. They are ordinary rules, met `together` and `from` one page: what another page gets signed counts for none of them. Where such a
+   * rule stands, changing it takes an approval too (`approved`).
    */
-  async setApproval(rule: ApprovalRule | null, options: { readonly approved?: Approver } = {}): Promise<void> {
-    const { ruleChanges } = await import(/*! @chronolog-lazy */ './session-approvals.js')
-    for (const { says, approved } of ruleChanges(this.session.authority?.latest().registers, rule)) await this.#authority(says, approved ? withApproval(options) : undefined)
+  async askFirst(on: Place | readonly Place[], ask: AskedFirst | null, options: DecidedOptions = {}): Promise<LogProposalResult | null> {
+    const { approvalChanges } = await import(/*! @chronolog-lazy */ './session-approvals.js'), { registers } = this.session.authority!.latest()
+    const { lets, changes } = approvalChanges(registers, typeof on === 'string' ? [on] : on, ask)
+    if (lets.length > 0) await this.#authority(lets)
+    return changes.length === 0 ? null : this.#say(changes, options)
   }
 
   /**
@@ -4180,7 +4226,7 @@ export class LogApplicationSession {
       batches.set(key, batch)
     }
     for (const domain of new Set([...batches.values()].map(b => b.domain))) {
-      if (this.#signsStates() && this.approvalScope !== 'every') await this.#tryCheckpoint(domain)
+      if (this.#signsStates() && !this.#allReplay()) await this.#tryCheckpoint(domain)
     }
     for (const { domain, height, ids } of batches.values()) await this.#forget(domain, [...ids], height)
   }
@@ -4239,18 +4285,10 @@ export class LogApplicationSession {
     return (await import('./log-history.js')).withdrawBy(this, subjectOf(subject), asked)
   }
 
-  /** Whom approval mode holds back: accounts the log does not name (default), or every account. */
-  get approvalScope(): ApprovalScope {
-    return this.session.authority?.latest().registers.approvalScope ?? 'unnamed'
-  }
-
-  /**
-   * Hold every account back while approval is required (`every`), or only unnamed ones (`unnamed`). With `every` the word of the logs this one goes
-   * by ages, unless their rule says already how fast (`setSource`).
-   */
-  async setApprovalScope(scope: ApprovalScope): Promise<void> {
-    const ageless = scope === 'every' ? this.sources().filter(s => s.age === null) : []
-    await this.#authority([{ relation: 'approval_scope', scope }, ...await Promise.all(ageless.map(async ({ name }) => this.#sourceWith(name, { age: STRICT_AGE_MS })))])
+  /** Whether everybody who comes in reads the log from its start: nobody is let in on a service's word (`approveNewcomers`), so nobody takes one for a checkpoint. */
+  #allReplay(): boolean {
+    const regs = this.session.authority?.latest().registers
+    return regs !== undefined && !entersNamed(regs)
   }
 
   /** The logs this one goes by for people's rights (docs/SHOWN.md §1), by name. */
@@ -4276,7 +4314,7 @@ export class LogApplicationSession {
       const { goesOnFrom, sourceValue } = await import('@chronolog/state-tree/shown'), from = ours ? null : goesOnFrom(this.session.getEngine(reader).getTopicState(SOURCE_TOPICS + name), [logId, domain])
       said = sourceValue(name, {
         of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : [...topics?.flatMap(topic => [['topic', topic], ['export', topic]]) ?? [['topic'], ['export']], ...outcomes ? [['history']] : []],
-        need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from, ...rule,
+        need: null, who: null, sample: null, old: null, age: people && this.#allReplay() ? STRICT_AGE_MS : null, stronger: 'follow', from, ...rule,
       })
     }
     const { name: _, ...rule } = said ?? { name }
@@ -4407,7 +4445,7 @@ export class LogApplicationSession {
     return this.session.authority?.latest().registers.defaultRole ?? null
   }
 
-  /** Set the default role (needs `govern`; a proposal under a quorum). */
+  /** Set the default role (needs `govern`). */
   async setDefaultRole(role: string | null): Promise<void> {
     await this.#authority([{ relation: 'default_role', role }])
   }
@@ -4594,8 +4632,8 @@ export class LogApplicationSession {
 
   /**
    * Let this waiting device in with a keyring its person enrolled (a recovery code, `enrollKeyring`), which
-   * signs the approval. Under a quorum it signs a proposal, or endorses the one there is, as its
-   * person's vote: not `applied` while other approvers have to confirm (`approvalByProposal`).
+   * signs the approval. Where a rule asks others too it signs a proposal, or says yes to the one there is, as its
+   * person's vote: not `applied` while they have to confirm (`approvalByProposal`).
    */
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> {
     const { applied, standing } = await this.#atSomeHost(async () => (await this.session.entrance()).approveJoinWith(keyring))
@@ -4604,15 +4642,13 @@ export class LogApplicationSession {
   }
 
   /**
-   * Why a waiting device is not in yet, where only the page's quorum lets it in: the account it signed
-   * in as, and how many approvers have to confirm still. It tells this device about itself, and an
-   * approver about any device; null otherwise, and where an admitter alone may approve. A device outside a
+   * Why a waiting device is not in yet, where a rule asks several to let it in: the account it signed
+   * in as, and how many have to confirm still. Null where an admitter alone may approve. A device outside a
    * private log knows it from `status.standing`.
    */
   approvalByProposal(principalHex: string = this.id): ApprovalByProposal | null {
     const at = this.session.authority?.latest()
-    if (at === undefined || (principalOf(principalHex) !== this.id && !quorumApproves(this.#authorityGenesis, at.registers, this.id))) return null
-    return approvalByProposal(this.#authorityGenesis, at.registers, principalHex)
+    return at === undefined ? null : approvalByProposal(at.registers, principalHex, this.id)
   }
 
   /** Decline a waiting device's request (needs `admit`). */
@@ -4623,12 +4659,7 @@ export class LogApplicationSession {
   /** Say something of the authority. `insteadOf`: a change made here that came too late, which it says again. */
   async #authority(assertions: readonly AuthorityAssertion[], options: Omit<SubmitAuthorityOptions, 'authorTimeMs'> = {}): Promise<{ readonly factId: string; readonly sent: boolean }> {
     const res = await this.session.submitAuthority(assertions, options)
-    if (!res.ok) {
-      const err = new ChangeRefused(res.code, 'reason' in res ? String(res.reason) : '')
-      // Under a quorum the same change goes on as a proposal (key epochs follow once it applies)
-      if (res.code === 'AUTHORITY_QUORUM_REQUIRED') Object.assign(err, { assertions: assertions.filter(isProposable) })
-      throw err
-    }
+    if (!res.ok) throw refusalOf(res)
     // Linked members take their keys over the link, after the fact that commits them
     if (options.lockboxes !== undefined) this.#mesh?.pushLockboxes(options.lockboxes)
     // The service gave no answer: a sync hands it in like a write, and says it again to the links if it took too long meanwhile
@@ -4654,18 +4685,18 @@ export class LogApplicationSession {
    */
   async bindTopic(params: Parameters<LogSession['bindTopic']>[0]): Promise<void> {
     const res = await this.session.bindTopic(params)
-    if (!res.ok) throw Object.assign(new ChangeRefused(res.code, 'reason' in res ? String(res.reason) : ''), 'assertions' in res ? { assertions: res.assertions } : {})
+    if (!res.ok) throw refusalOf(res)
     this.#emitStatus()
   }
 
   /**
    * Give a topic a reducer of its own, or change, seal or hand on one that this member introduced (`LogSession.setReducer`, docs/TOPIC_TREE.md). `then`: commands
    * that go into the same write, such as the topic's first. The write is taken whole or not at all. With `settings` a new topic begins a domain of its own
-   * first, with what it says for all below it: `{}` where `game/*` says all of it, and otherwise at least an order or readers (needs `govern`). Refused
+   * first, as `begin` does, with what it says for all below it: `{}` where `game/*` says all of it, and otherwise at least an order or readers (needs `govern`). Refused
    * (`DOMAIN_NAME_TAKEN`) where there is a topic at or below its name already. A name that is a domain stays as it is.
    */
   async setReducer({ then = [], operationId, settings, ...params }: SetReducerParams & { readonly settings?: TopicOptions; readonly then?: readonly LogTopicUpdate[]; readonly operationId?: string }): Promise<LogOperation> {
-    if (settings !== undefined && this.session.domainOf(params.topic) !== params.topic) await this.#authority([{ relation: 'settings', topic: params.topic, ...topicSettingsOf(params.topic, settings) }])
+    if (settings !== undefined && this.session.domainOf(params.topic) !== params.topic) await this.#authority(beginning(params.topic, settings))
     const { topic, command, input, content } = await this.session.reducerCommand(params)
     return this.submit({ updates: [{ topic, command, input }, ...then], content, ...(operationId === undefined ? {} : { operationId }) })
   }
@@ -4675,128 +4706,211 @@ export class LogApplicationSession {
    * topic keeps its state and runs the new program from the fact's position on. Resolves
    * `{ submitted: false }` when the topic already runs it, so calling it on every open is safe;
    * throws with the refusal's `code` (`AUTHORITY_REBIND_STALE`, `AUTHORITY_REBIND_UNBOUND`,
-   * `AUTHORITY_SEALED`, `AUTHORITY_UNAUTHORIZED`; `QuorumRequiredError`, whose `assertions` go into `propose`).
+   * `AUTHORITY_SEALED`, `AUTHORITY_UNAUTHORIZED`; `RuleAsksError` where others have to agree: `decided` asks them).
    */
   async rebindTopic(params: Parameters<LogSession['rebindTopic']>[0]): Promise<{ readonly submitted: boolean; readonly programHash: string }> {
     const res = await this.session.rebindTopic(params)
-    if (!res.ok) throw Object.assign(new ChangeRefused(res.code, 'reason' in res ? String(res.reason) : ''), 'assertions' in res ? { assertions: res.assertions } : {})
+    if (!res.ok) throw refusalOf(res)
     if (res.submitted) this.#emitStatus()
     return { submitted: res.submitted, programHash: res.programHash }
   }
 
-  // --- quorum governance ---
+  // --- rules and decisions (docs/POWERS.md §2.3, §5) ---
 
-  /** The log's governance quorum (null: administrators act alone, the default). See `QuorumConfig`. */
-  get quorum(): QuorumConfig | null {
-    return this.session.authority?.latest().registers.quorum ?? null
+  /**
+   * Say how something is done at a place and below it: `may` names words and acts, and one of `ways` has to be met by whoever does them. `instead` puts it in the place of another.
+   * Needs `govern` there. Where the rules in force ask others, it is proposed.
+   *
+   *     await app.rule({ at: 'games/7', may: ['govern'], ways: [agree({ of: ['acct:ann', 'acct:ben', 'acct:eve'], need: 2, waitMs: 86_400_000 }), 'above'] })
+   *
+   * Something that nobody can lift (no `ways`, or `fixed`) is written like any other: `ruleWarnings` tells it beforehand.
+   */
+  async rule(rule: RuleParams, options: DecidedOptions = {}): Promise<LogRuled> {
+    const says = ruleStatement(rule), { done, proposal } = await this.#sayAs([says], options)
+    return { id: rowIdOf(proposal?.proposalId ?? done!, 0), proposal, warnings: ruleWarnings(says) }
   }
 
-  /** How many approvers have to say yes to a proposal now, at least (null without a quorum, and where the voices stand in a domain of their own). */
-  get quorumThreshold(): number | null {
+  /** End a rule: it takes what the rule itself asks for, too. */
+  endRule(id: RowId, options: DecidedOptions = {}): Promise<LogProposalResult | null> { return this.#say([{ relation: 'end', id }], options) }
+
+  /** The rules in force on the way to a place, the nearest first. Without one all there are. */
+  rules(at?: Place): readonly RuleRow[] {
     const regs = this.session.authority?.latest().registers
-    return regs?.quorum ? quorumThreshold(this.#authorityGenesis, regs, regs.quorum) : null
-  }
-
-  /** The accounts that approve under the log's quorum now (`acct:<id>`, or `pid:<key id>` of a key without one). */
-  quorumApprovers(): readonly string[] {
-    const at = this.session.authority?.latest()
-    return at === undefined ? [] : [...quorumApproverAccounts(this.#authorityGenesis, at.registers)].sort()
+    return regs === undefined ? [] : at === undefined ? [...regs.rules.values()] : [...rulesOnTheWay(regs, at)].reverse()
   }
 
   /**
-   * Put governance under a quorum, change it, or lift it (`null`). Without a quorum an owner's
-   * device sets it directly (resolves `null`); with one, the change is proposed (resolves the
-   * proposal). Refused when the log's approvers could not come to any decision.
-   *
-   *     await app.setQuorum({ gated: ['govern'], approvers: ['acct:ann', 'acct:ben', 'acct:eve'], need: 2 })
+   * Whom somebody has to ask who does `held` (a word or an act) at a place by a power given there: each rule with its ways, who counts in them and how many it takes, and how long it waits.
+   * `shortestWaitMs` is how soon anybody at all, from `/` down, can change who governs there or what runs there: what whoever joins is promised.
    */
-  async setQuorum(quorum: QuorumConfig | null, options: { readonly expiresAtMs?: number } = {}): Promise<LogProposalResult | null> {
-    const assertion: AuthorityAssertion = { relation: 'quorum', quorum }
-    if (this.quorum !== null) return this.propose([assertion], options)
-    await this.#authority([assertion])
+  async whoDecides(held: Held, at: Place = '/'): Promise<WhoDecides> {
+    const { registers, timeMs } = this.session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
+    return {
+      shortestWaitMs: shortestWaitMs(registers, at),
+      rules: rulesAsked(registers, held, at).map(({ id, at, may, ways, fixed }) => ({
+        id, at, may, ...(fixed === undefined ? {} : { fixed }),
+        ways: ways.map(way => {
+          if (typeof way !== 'object') return { way }
+          const people = votersOf(registers, { at }, way.agree, timeMs, this.id)
+          return { way: 'agree' as const, agree: way.agree, people, need: fewest(decidingOf(way.agree, registers.signers.need ?? 1), people.length), waitMs: way.agree.waitMs ?? 0 }
+        }),
+      })),
+    }
+  }
+
+  /**
+   * Begin a domain at a name that has no topic yet, with what it says for all below it (needs `govern`, or `introduce` where `game/*` says all of it). One with `readers` of its own is private to
+   * its own people: whoever was given something above has it there only if they govern there (`onlyHere`, in the same entry, so there is no moment without it). Leave that out with
+   * `settings` by hand. `rules` go in the same entry, such as one about `govern`, by which the place governs itself from its first moment.
+   */
+  async begin(topic: string, { rules = [], ...settings }: TopicOptions & { readonly rules?: readonly Omit<Rule, 'at'>[] } = {}, options: DecidedOptions = {}): Promise<LogProposalResult | null> {
+    if (this.session.domainOf(topic) === topic) throw Object.assign(new Error(`DOMAIN_NAME_TAKEN: ${topic} is a domain already`), { code: 'DOMAIN_NAME_TAKEN' })
+    return this.#say([...beginning(topic, settings), ...rules.map(rule => ruleStatement({ ...rule, at: topic }))], options)
+  }
+
+  /**
+   * Do `act`, or what the rules there ask for (`RuleAsksError`): where they are met `together` it is done again with the approval window, and otherwise it is proposed to whoever decides.
+   * Resolves the proposal, or null once it is done. `act` is any call that changes the log's authority, and passes on what it gets:
+   *
+   *     await app.decided(how => app.bindTopic({ topic: 'games/7', module, ...how }), { approved: () => openApproval({ url, object }) })
+   */
+  async decided(act: (how: { readonly approved?: Approver }) => Promise<unknown>, { approved, ...options }: DecidedOptions = {}): Promise<LogProposalResult | null> {
+    try { await act({}) } catch (err) {
+      if (!asksRules(err)) throw err
+      if (err.together === true && approved !== undefined) await act({ approved: typeof approved === 'function' ? approved() : approved })
+      else {
+        // What only signatures of one entry can meet is nothing to vote on: whoever called has to ask for them
+        const regs = this.session.authority!.latest().registers, asked = err.rules.flatMap(id => regs.rules.get(id) ?? [])
+        if (err.assertions.length === 0 || (err.together === true && !asked.every(rule => agreesOf(rule).some(({ together }) => together !== true)))) throw err
+        return this.#propose(err.assertions, options, asked)
+      }
+    }
     return null
+  }
+
+  /** Say something of the authority, or ask for it (`decided`). */
+  async #say(says: readonly AuthorityAssertion[], options: DecidedOptions = {}): Promise<LogProposalResult | null> { return (await this.#sayAs(says, options)).proposal }
+  /** The same. `done`: the entry that says it, where nobody else had to agree. */
+  async #sayAs(says: readonly AuthorityAssertion[], options: DecidedOptions): Promise<{ readonly done?: string; readonly proposal: LogProposalResult | null }> {
+    let done: string | undefined
+    const proposal = await this.decided(async how => { done = (await this.#authority(says, withApproval(how))).factId }, options)
+    if (done === undefined) return { proposal }
+    // It may leave key groups to rotate (who governs, a removed keyring), and new readers without keys
+    await this.#rotateStale()
+    await this.#handOnKeys()
+    return { done, proposal }
   }
 
   /** Who confirms which person a device belongs to: whole keys. At first those its genesis names. */
   get issuers(): readonly string[] { return trusting(this.#authorityGenesis, this.session.authority!.latest().registers).trustedIssuers }
 
   /**
-   * Say who confirms accounts from now on, in place of all there are. Without a quorum an owner's device sets it directly (resolves `null`); with one, it
-   * is proposed. Whom one confirmed that is taken off stays, unless `outFromMs`: then those are out who came since that time on its word alone.
+   * Say who confirms accounts from now on, in place of all there are (needs `govern`; where a rule asks others it is proposed). Whom one confirmed that is taken off
+   * stays, unless `outFromMs`: then those are out who came since that time on its word alone.
    * Where an issuer's key was stolen, the log's signers take it off at once: `changeSigners([{ distrust: [principalOf(key)] }])`.
    */
-  async setIssuers(issuers: readonly string[], { outFromMs, ...options }: { readonly outFromMs?: number; readonly expiresAtMs?: number } = {}): Promise<LogProposalResult | null> {
-    const assertion: AuthorityAssertion = { relation: 'issuers', issuers: [...new Set(issuers)].sort(), ...(outFromMs === undefined ? {} : { outFromMs }) }
-    if (this.quorum !== null) return this.propose([assertion], options)
-    await this.#authority([assertion])
-    return null
+  async setIssuers(issuers: readonly string[], { outFromMs, ...options }: { readonly outFromMs?: number } & DecidedOptions = {}): Promise<LogProposalResult | null> {
+    return this.#say([{ relation: 'issuers', issuers: [...new Set(issuers)].sort(), ...(outFromMs === undefined ? {} : { outFromMs }) }], options)
   }
 
-  /** Pending governance proposals, oldest first. */
-  proposals(): readonly LogProposal[] {
-    const at = this.session.authority?.latest()
-    if (at === undefined) return []
-    return oldestFirst(at.registers.proposals, p => p.proposedAtMs).map(([proposalId, p]) => ({ proposalId, ...p, endorsements: proposalEndorsements(this.#authorityGenesis, at.registers, p) }))
+  /** Open proposals, oldest first: all, or those whose deciding place is `at`. */
+  proposals({ at }: { readonly at?: Place } = {}): readonly LogProposal[] {
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined) return []
+    return oldestFirst(regs.proposals, p => p.proposedAtMs).filter(([, p]) => at === undefined || p.at === at).map(([proposalId, p]) => ({ proposalId, ...p, ballots: p.ballots.map(ballot => ({
+      ...ballot, yes: Math.max(0, ...ballot.rolls.map(roll => (typeof roll === 'number' ? 0 : tally(new Map(roll.flatMap(who => {
+        const says = Object.hasOwn(p.voices, who) ? p.voices[who]!.says : undefined
+        return says === undefined ? [] : [[voterName(this.logId, ballot.at, who), says] as const]
+      }))).yes))),
+    })) }))
   }
 
   /**
-   * Propose governance assertions (an approver; as `QuorumRequiredError.assertions` carries them).
-   * This device says yes to it, where voices stand in the authority; it applies once enough do, or its time is over,
-   * and waits first where the log says so (`QuorumConfig`). Lapses after `expiresAtMs` (by default some days after the
-   * vote on it). `fallback`: those who stand by put themselves in the place of approvers who can't decide any more; `assertions` is then empty.
+   * Ask for the agreement that statements take where they are made (as `RuleAsksError.assertions` has them; `decided` does it by itself). Whoever is in the log can ask. This device says yes
+   * to it in each ballot where its person counts and voices stand in the authority. It is done once all ballots pass, and waits first as long as their rules say. `at`: whose rules shall
+   * decide, if several could. Lapses at `expiresAtMs` (by default some days after the votes on it). `fallback`: those who stand by put themselves in the place of people who can't decide
+   * any more, in the rule about `govern` at `/`; `assertions` is then empty.
    */
-  async propose(assertions: readonly AuthorityAssertion[], { expiresAtMs, fallback, ...options }: { readonly expiresAtMs?: number; readonly fallback?: true; readonly approved?: Approver } = {}): Promise<LogProposalResult> {
-    const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16))), { quorum } = this
-    const says = fallback === true && quorum?.fallback !== undefined ? [{ relation: 'quorum' as const, quorum: (await import('./authority-decides.js')).fallbackQuorum(quorum) }] : assertions
-    const until = expiresAtMs ?? this.session.nowMs() + (fallback === true || quorum?.votes !== undefined ? MAX_PROPOSAL_TTL_MS - 3_600_000 : PROPOSAL_TTL_MS + (quorum === null ? 0 : closesMs({ need: 1, ...quorum }, says.map(a => a.relation), 0) ?? 0))
-    await this.#authority([{ relation: 'propose', nonce, expiresAtMs: until, assertions: says, ...(fallback === true ? { fallback } : {}) }], withApproval(options))
+  async propose(assertions: readonly AuthorityAssertion[], options: ProposeOptions = {}): Promise<LogProposalResult> {
+    return this.#propose(assertions, options, this.rules(options.at))
+  }
+
+  /** `rules`: those that may be asked, as far as anybody knows. */
+  async #propose(assertions: readonly AuthorityAssertion[], { at, expiresAtMs, fallback, ...options }: ProposeOptions, rules: readonly RuleRow[]): Promise<LogProposalResult> {
+    const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16))), stands = fallback === true ? this.rules('/').map(fallbackOf).find(says => says !== null) ?? null : null
+    const says = stands === null ? assertions : [stands], asked = rules.flatMap(agreesOf)
+    const until = expiresAtMs ?? this.session.nowMs() + (fallback === true || asked.some(a => a.votes !== undefined) ? MAX_PROPOSAL_TTL_MS - 3_600_000
+      : Math.min(MAX_PROPOSAL_TTL_MS - 3_600_000, PROPOSAL_TTL_MS + Math.max(0, ...asked.map(a => a.voteMs ?? 0))))
+    await this.#authority([{ relation: 'propose', nonce, expiresAtMs: until, assertions: says, ...(at === undefined ? {} : { at }), ...(fallback === true ? { fallback } : {}) }], withApproval(options))
     return this.#proposalOutcome(proposalIdOf(this.logId, nonce, says))
   }
 
-  /** Say yes to a pending proposal (an approver); resolves whether it applied. */
-  endorse(proposalId: string, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> { return this.voice(proposalId, 'yes', options) }
+  /**
+   * One's word on an open proposal: yes, no, abstain, or `{ for }` another voter's name (`voterOf`), whose word then counts for one's own too. A
+   * person has one voice, which counts in each ballot where they do, and what they said last holds. It goes where the voices stand: into the log's authority, and into the domain that a
+   * rule names for them (`Enough.votes`). `stop`: it isn't to be done though enough agreed, by whom a rule names for that.
+   */
+  async voice(proposalId: string, says: Says | 'stop', options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> {
+    const ballots = this.#proposal(proposalId)?.ballots ?? [], words: (() => Promise<unknown>)[] = []
+    const elsewhere = says === 'stop' ? [] : ballots.flatMap(ballot => (ballot.passed === undefined ? this.#votesOf(ballot) : []))
+    if (elsewhere.length === 0 || ballots.some(({ rolls }) => rolls.some(roll => typeof roll !== 'number'))) words.push(() => this.#authority([{ relation: 'voice', proposalId, says }], withApproval(options)))
+    if (elsewhere.length > 0) {
+      for (const { votes, vote, at, people } of elsewhere) {
+        const topic = `${decisionTopic(votes, vote)}/${voiceShard(this.voterOf(at), people)}`
+        words.push(() => this.#lands(this.submit({ updates: [{ topic, command: 'voice', input: { says: says as JsonValue } }], ...options })))
+      }
+    }
+    // They may count in one of them and not in the others
+    let refused: unknown, counted = false
+    for (const word of words) {
+      try { await word(); counted = true } catch (error) {
+        if (!['AUTHORITY_UNAUTHORIZED', 'votes:no_voice'].includes(String((error as { readonly code?: unknown }).code))) throw error
+        refused ??= error
+      }
+    }
+    if (!counted) throw refused
+    return this.#proposalOutcome(proposalId)
+  }
+
+  /** Stop what enough agreed to while it waits, if a rule names this device's person for that (`Enough.stop`). Decided again, the same people can't stop it again. */
+  stop(proposalId: string, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> { return this.voice(proposalId, 'stop', options) }
+
+  /** What somebody is called where voices of a place are counted: whom `voice(id, { for })` names. By default this device's person. Another place has another name for them. */
+  voterOf(at: Place = '/', person: string = approverKey(this.session.authority!.latest().registers, this.id)): string { return voterName(this.logId, at, person) }
 
   /**
-   * One's word on a pending proposal: yes, no, abstain, or `{ for }` another voter's name (`voterOf`), whose word then counts for one's own too. A
-   * person has one voice, and what they said last counts. It goes where the log's voices stand: into its authority, or the domain `quorum.votes`.
+   * Go on with a proposal (any member): count the voices once the vote is over, show the authority what came of those in a domain of their own, and carry it out once
+   * its wait is over. It does what can be done now; call it again for the rest. Voices of a domain of their own are shown once that domain's
+   * state is final and signed: until then it resolves with nothing changed. `shown`: that row, as somebody else has it (`LogApplicationSession.show`). With another state than the one
+   * by which a ballot passed, that has a different outcome or none, it stops the change: neither counts then.
    */
-  async voice(proposalId: string, says: Says, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> {
+  async carryOut(proposalId: string, shown?: ShownWithKeys): Promise<LogProposalResult> {
     const p = this.#proposal(proposalId)
-    if (p?.vote === undefined) await this.#authority([{ relation: 'voice', proposalId, says }], withApproval(options))
+    const open = shown !== undefined ? [] : p?.ballots.flatMap(ballot => (ballot.passed === undefined ? this.#votesOf(ballot) : [])) ?? []
+    // Counted elsewhere and waiting out its time: there is nothing to say yet, and whoever asks is told when
+    const waits = shown === undefined && open.length === 0 && (p?.passed?.dueMs ?? 0) > this.session.nowMs() && p!.ballots.some(ballot => this.#votesOf(ballot).length > 0)
+    if (waits) return this.#proposalOutcome(proposalId)
+    if (open.length === 0) await this.#authority([{ relation: 'carry_out', proposalId }], shown === undefined ? {} : { shown })
     else {
-      const name = voterName(this.logId, approverKey(this.session.authority!.latest().registers, this.id))
-      await this.#lands(this.submit({ updates: [{ topic: `decision/${p.vote}/${voiceShard(name, p.people!)}`, command: 'voice', input: { says: says as JsonValue } }], ...options }))
+      for (const { votes, vote } of open) {
+        const topic = decisionTopic(votes, vote), counted = await this.query(topic, null).catch(() => null) as { readonly outcome?: string } | null
+        if (counted?.outcome === undefined) await this.#lands(this.submit({ updates: [{ topic, command: 'count', input: null }] }))
+        const row = await this.show(topic, [{ path: outcomePath(votes, vote), taker: null }])
+        // The state that is signed may be from before the count
+        if (row !== null) await this.#authority([{ relation: 'carry_out', proposalId }], { shown: row }).catch((error: unknown) => { if ((error as { code?: unknown }).code !== 'AUTHORITY_PROPOSAL_WAITS') throw error })
+      }
     }
     return this.#proposalOutcome(proposalId)
   }
 
-  /** What an approver is called where voices are counted: whom `voice(id, { for })` names. By default this device's person. */
-  voterOf(account: string = approverKey(this.session.authority!.latest().registers, this.id)): string { return voterName(this.logId, account) }
-
-  /**
-   * Go on with a proposal (any member): count the voices once the vote is over, say in the authority what came of them, and carry the change out once
-   * its notice is over. It does what can be done now; call it again for the rest. Voices of a domain of their own are said once that domain's
-   * state is final and signed: until then it resolves with nothing changed.
-   */
-  async carryOut(proposalId: string): Promise<LogProposalResult> {
-    const p = this.#proposal(proposalId)
-    if (p?.vote === undefined || (p.passed !== undefined && p.passed.dueMs <= this.session.nowMs())) await this.#authority([{ relation: 'carry_out', proposalId }])
-    else if (p.passed === undefined) {
-      const { decisionTopic, outcomePath } = await import('./authority-decides.js'), topic = decisionTopic(p.vote), votes = this.quorum!.votes!
-      const counted = await this.query(topic, null).catch(() => null) as { readonly outcome?: string } | null
-      if (counted?.outcome === undefined) await this.#lands(this.submit({ updates: [{ topic, command: 'count', input: null }] }))
-      const shown = await this.show(votes, [{ path: outcomePath(p.vote), taker: null }])
-      // The state that is signed may be from before the count
-      if (shown !== null) await this.sayOutcome(proposalId, shown).catch((error: unknown) => { if ((error as { code?: unknown }).code !== 'AUTHORITY_PROPOSAL_WAITS') throw error })
-    }
-    return this.#proposalOutcome(proposalId)
+  /** Where the voices of a ballot stand that aren't in the authority. */
+  #votesOf({ rule, rolls, vote, at }: ProposalRegister['ballots'][number]): readonly { readonly votes: string; readonly vote: string; readonly at: Place; readonly people: number }[] {
+    const row = this.session.authority?.latest().registers.rules.get(rule)
+    return row === undefined || vote === undefined ? [] : agreesOf(row).flatMap(({ votes }, way) => {
+      const people = rolls[way]
+      return votes === undefined || typeof people !== 'number' ? [] : [{ votes, vote, at, people }]
+    })
   }
-
-  /**
-   * Say in the authority what a signed state of the votes' domain has as the outcome of a proposal (any member). With another state than the one by
-   * which it passed, that has a different outcome or none, it stops the change: neither counts then.
-   */
-  async sayOutcome(proposalId: string, shown: ShownWithKeys): Promise<void> { await this.#authority([{ relation: 'outcome', proposalId }], { shown }) }
 
   async #lands(write: ReturnType<LogApplicationSession['submit']>): Promise<void> {
     const { outcome, rejectionCode, lacks } = await (await write).materialized()
@@ -4812,11 +4926,12 @@ export class LogApplicationSession {
   async #proposalOutcome(proposalId: string): Promise<LogProposalResult> {
     const p = this.#proposal(proposalId), applied = p === undefined
     if (applied) {
-      // What the proposal changed may leave key groups to rotate (a member removed, a policy narrowed)
+      // What the proposal changed may leave key groups to rotate (a member removed, a rule written)
       await this.#rotateStale()
       await this.#handOnKeys()
     }
-    return { proposalId, applied, ...(p?.passed === undefined ? {} : { dueMs: p.passed.dueMs }) }
+    const due = applied || p.ballots.some(({ passed }) => passed === undefined) ? null : (await import('./authority-decides.js')).dueMs(this.session.authority!.latest().registers, p)
+    return { proposalId, applied, ...(due === null ? {} : { dueMs: due }) }
   }
 
   // --- guardian recovery ("trusted contacts"; see LogGuardiansConfig) ---
@@ -4837,7 +4952,7 @@ export class LogApplicationSession {
    * Name the guardians who can together recover this device's identity onto a new device (its
    * account, which then holds what the account holds; a key without one hands its grants on),
    * replacing any earlier set (whose keyring is removed and whose key groups rotate), or clear them
-   * (`null`). Needs `govern`; under a quorum it is proposed (resolves the proposal).
+   * (`null`). Needs `govern`; where a rule asks others it is proposed (resolves the proposal).
    * A fresh recovery secret derives a keyring member that is sealed every epoch's keys from now on;
    * each guardian gets one Shamir share of the secret, sealed to its wrap key.
    */
@@ -4849,16 +4964,8 @@ export class LogApplicationSession {
       const { createGuardians } = await import('./recovery-shares.js')
       assertion = { relation: 'guardians', guardians: await createGuardians({ logId: this.logId, guardians: setup.guardians, threshold: setup.threshold, delayMs: setup.delayMs ?? DEFAULT_RECOVERY_DELAY_MS }) }
     }
-    try {
-      await this.#authority([assertion])
-    } catch (err) {
-      if (isQuorumRequired(err)) return this.propose([assertion], setup?.expiresAtMs !== undefined ? { expiresAtMs: setup.expiresAtMs } : {})
-      throw err
-    }
-    // The replaced keyring held the current keys: rotate them; the new one gets every epoch's keys
-    await this.#rotateStale()
-    await this.#handOnKeys()
-    return null
+    // The replaced keyring held the current keys: `#say` rotates them, and the new one gets every epoch's keys
+    return this.#say([assertion], setup?.expiresAtMs !== undefined ? { expiresAtMs: setup.expiresAtMs } : {})
   }
 
   /** Pending recovery requests, oldest first: a live device of the account sees them and can cancel one. */
@@ -5402,8 +5509,8 @@ export class LogApplicationSession {
    * The keyring signs the entry that lets it in (`keyringOwner.agreed`). `insteadOf` names one that goes in the same entry, with
    * everybody it let in, also those this device knows of: the page gets new keys, and no moment has both or neither. `keep` leaves in
    * whom this device knows it let in, as `revokeKeyring` does. A keyring may name itself in `insteadOf`, to put another in its own
-   * place: the page's keys that it holds go to the new one with the entry. Under a quorum with `renewOwnKeyrings`, a person does this
-   * alone where the new keyring is theirs and no more than the old one (docs/AUTHORITY_MODEL.md §2.8).
+   * place: the page's keys that it holds go to the new one with the entry. A person does this alone where the new keyring is theirs
+   * and no more than the old one, unless a rule at `/` about `renew` asks somebody.
    */
   async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string; readonly keep?: boolean; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
     return (await devices()).enrollKeyring(this.#devicesDesk, keyring, options)
@@ -6234,7 +6341,7 @@ export class LogApplicationSession {
    */
   #scheduleCheckpointDue(): void {
     let delay = Number.POSITIVE_INFINITY
-    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.session.online && this.#signsStates() && this.approvalScope !== 'every') {
+    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.session.online && this.#signsStates() && !this.#allReplay()) {
       const nowMs = (this.#openOptions.now ?? Date.now)()
       for (const domain of [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]) {
         const owed = this.#checkpointOwed(domain), spaced = this.#lastCheckpoint(domain).atMs + this.#checkpointSpacing(owed) - nowMs
@@ -6337,7 +6444,7 @@ export class LogApplicationSession {
   get hosts(): readonly LogHost[] | null { return this.session.authority?.latest().registers.hosts ?? null }
 
   /**
-   * Keep another copy of all of the log at the host with this address (needs `govern`; under a quorum it is proposed, and this is called again once
+   * Keep another copy of all of the log at the host with this address (needs `govern`; where a rule asks others it is proposed, and this is called again once
    * that applied). The host fetches it from the others by itself. Called again, it tells a host that wasn't there the last time.
    * Without an address it is the host in use: one that lost the log (`status.hostMissing`) gets it back from this device, which seals the keys again
    * for members whose lockboxes went with it. That takes a device with the log's history that may give it (`status.canRestoreHost`).
@@ -6352,7 +6459,7 @@ export class LogApplicationSession {
       return null
     }
     const first = this.#firstHost(), list = await import('./log-host-list.js'), change = await list.hostAdded(this.session, first, address, keeps)
-    const proposed = change === null ? null : await this.#sayOrPropose(change)
+    const proposed = change === null ? null : await this.#say([change])
     if (proposed === null && keeps === 'all') await list.begin(this.session, this.genesis, first.at!(address))
     await this.#chooseHosts()
     return proposed
@@ -6361,7 +6468,7 @@ export class LogApplicationSession {
   /** Keep no copy at that host any more: it leaves the list, and deletes what it has. Throws where it is listed no longer and didn't answer: called again, it is asked again. */
   async removeHost(address: string): Promise<LogProposalResult | null> {
     const first = this.#firstHost(), list = await import('./log-host-list.js'), had = this.hosts?.find(h => h.address === address), change = list.hostRemoved(this.session, first, address)
-    const proposed = change === null ? null : await this.#sayOrPropose(change)
+    const proposed = change === null ? null : await this.#say([change])
     if (proposed === null && had?.keeps !== 'content') await list.deleteCopy(this.session, first.at!(address))
     return proposed
   }
@@ -6388,14 +6495,6 @@ export class LogApplicationSession {
     const { host } = this.#openOptions
     if (host == null) throw new Error('SESSION_NO_HOST')
     return host
-  }
-
-  async #sayOrPropose(change: AuthorityAssertion): Promise<LogProposalResult | null> {
-    try { await this.#authority([change]) } catch (err) {
-      if (isQuorumRequired(err)) return this.propose([change])
-      throw err
-    }
-    return null
   }
 
   /** Once the log has another host than the one it was opened at, this device goes there where that one fails it. A log with one host costs nothing. */
@@ -7251,7 +7350,7 @@ export class LogApplicationSession {
   /** Publish the checkpoints owed (`#checkpointOwed`; owner and admin devices). */
   async #checkpointIfDue(): Promise<void> {
     // A Paranoid log's readers replay: nothing to publish for them
-    if (this.#checkpointEvery === 0 || !this.#signsStates() || this.approvalScope === 'every') return
+    if (this.#checkpointEvery === 0 || !this.#signsStates() || this.#allReplay()) return
     let renewed = false
     for (const { domain } of this.session.domains) if (this.#checkpointDueNow(domain) !== null) {
       const before = this.#checkpointCut(domain)
@@ -7578,7 +7677,7 @@ export class LogApplicationSession {
 
   /** Whether this device owes the log a checkpoint, which nobody waits for. */
   #owesLater(): boolean {
-    return this.#checkpointEvery > 0 && this.#signsStates() && this.approvalScope !== 'every' &&
+    return this.#checkpointEvery > 0 && this.#signsStates() && !this.#allReplay() &&
       [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)].some(d => this.#checkpointDueNow(d) !== null)
   }
 

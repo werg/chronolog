@@ -6,6 +6,7 @@ import { isAgentAccount,
 } from './datalog-authority.js'
 import { HOUR, LOG, START, accept, expectReplay, grant, lend, member, only, page, pid, responsible, revoke, secretOf } from './authority-page.fixture.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 
 const keys = (n: number): LogPrincipalIdentity[] => Array.from({ length: n }, createLogIdentity)
 const TEAM = 'a'.repeat(64), order = { verifier: 'none', policy: 'none' } as const
@@ -55,7 +56,7 @@ describe('a key that works for a person', () => {
     p.ok(p.owner, lend(key, 'owner', ['owner']))
     expect(caps(p.state(), pid(key), PAGE, p.now())).toBe('read,write,moderate')
     const [next] = keys(1) as [LogPrincipalIdentity]
-    for (const say of [admitAs(next.publicKeyHex, 'reader'), only(grant('acct:ben', 'reader')), lend(next, 'owner', ['reader']), only({ relation: 'admission_mode', mode: 'approval' })]) {
+    for (const say of [admitAs(next.publicKeyHex, 'reader'), only(grant('acct:ben', 'reader')), lend(next, 'owner', ['reader']), only(ruleStatement(approvedFirst('unnamed')))]) {
       expect(p.submit(key, say)).toMatchObject({ ok: false })
     }
   })
@@ -119,7 +120,7 @@ describe('a key that works for a person', () => {
         'takes an invitation': p => p.submit(key, only(redeem)),
         'signs in and takes an invitation': p => p.join(key, 'ann', [redeem]),
         'asks, and is let in': p => {
-          p.ok(p.owner, only({ relation: 'admission_mode', mode: 'approval' }))
+          p.ok(p.owner, only(ruleStatement(approvedFirst('unnamed'))))
           p.join(key, 'ann')
           return p.submit(p.owner, only({ relation: 'approve_join', principalHex: key.id, role: 'writer' }))
         },
@@ -178,18 +179,18 @@ describe('a key that its person\'s sign-in limits', () => {
   })
 
   it('waits where a device is approved, and stays limited then', () => {
-    for (const scope of ['every', 'known'] as const) {
+    for (const which of ['every', 'unnamed'] as const) {
       const p = page(SIGNED_IN_WRITES), [phone, key, own] = keys(3) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
-      p.ok(p.owner, [...admitAs(phone.publicKeyHex, 'writer', 'ann'), { relation: 'admission_mode', mode: 'approval' }, ...(scope === 'every' ? only({ relation: 'approval_scope', scope }) : [])])
+      p.ok(p.owner, [...admitAs(phone.publicKeyHex, 'writer', 'ann'), ruleStatement(approvedFirst(which))])
       expect(p.join(key, 'ann', [], undefined, limit)).toMatchObject({ ok: true })
-      if (scope === 'every') {
+      if (which === 'every') {
         expect([caps(p.state(), pid(key), PAGE, p.now()), p.regs().joinRequests.get(key.id)?.limit]).toEqual(['', limit])
-        // Her other device may not let it in either, here she only asks
-        expect(p.submit(phone, lend(own, 'ann', ['reader']))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+        // Her other device may not let it in either, here she only asks: it takes whoever may admit
+        expect(p.submit(phone, lend(own, 'ann', ['reader']))).toMatchObject({ ok: false, code: 'AUTHORITY_RULE_ASKS' })
         expect(p.submit(p.owner, only({ relation: 'approve_join', principalHex: key.id, role: 'admin' }))).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
         p.ok(p.owner, only({ relation: 'approve_join', principalHex: key.id }))
       }
-      expect([scope, caps(p.state(), pid(key), PAGE, p.now()), p.regs().worksFor.get(pid(key))?.person, p.regs().joinRequests.size]).toEqual([scope, 'read', 'ann', 0])
+      expect([which, caps(p.state(), pid(key), PAGE, p.now()), p.regs().worksFor.get(pid(key))?.person, p.regs().joinRequests.size]).toEqual([which, 'read', 'ann', 0])
       expectReplay(p)
     }
   })
@@ -242,7 +243,7 @@ describe('a job', () => {
 
   it('takes the word of a device where the page does, and of whoever approves devices otherwise', () => {
     const p = page(SIGNED_IN_WRITES), [ann, one, two] = keys(3) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
-    p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'writer', 'ann'), { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }, responsible('job-1', 'ann'), grant('acct:job-1', 'writer')])
+    p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'writer', 'ann'), ruleStatement(approvedFirst('every')), responsible('job-1', 'ann'), grant('acct:job-1', 'writer')])
     p.ok(ann, only(accept(one, 'job-1', 'ann')))
     expect([can(p.state(), pid(one), 'write', PAGE, p.now()), p.regs().acceptedKeys.size]).toEqual([false, 1])
     p.ok(p.owner, only(responsible('job-1', 'ann')))

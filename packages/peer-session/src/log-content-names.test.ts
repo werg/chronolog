@@ -408,7 +408,7 @@ it('a withdrawal takes no content of entries whose bodies the history let go', a
     await t.host.putContent(t.put([bundle, ...parts, top], [bundle, top]))
     await offer(t, logId, bundle.hash, top.hash, { refs: [bundle.hash], roots: [bundle.hash] })
   }
-  await authority({ relation: 'history_retention', retention: { keep: 'auto', minEntries: MIN_ENTRIES, minAgeMs: DAY_MS } })
+  await authority({ relation: 'history_retention', at: '/', retention: { keep: 'auto', minEntries: MIN_ENTRIES, minAgeMs: DAY_MS } })
   const [mine, theirs] = [node(), node()] as const
   await t.host.putContent(t.put([mine, theirs], [mine, theirs]))
   const entry = await t.write([mine])

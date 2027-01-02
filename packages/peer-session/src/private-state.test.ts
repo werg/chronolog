@@ -2,7 +2,7 @@
  * A state that the log knows only as commitments (docs/PRIVATE_STATE.md): the programs that are proved, in sealed runs, and the program that keeps the state.
  * The one thing that is stood in for is the check of the receipt: `checker` checks all else that `zk verify` does.
  */
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import { advanceInput, privateHead, privateNote, privateNoteMark, privateNoteOwner, spendInput } from './private-state.js'
 import { amount, ANN, BEN, CHECKER, h, topicOf } from './private-state-fixture.js'
@@ -94,6 +94,11 @@ describe('a private state with one head', () => {
 })
 
 describe('private notes', () => {
+  it('are never states too, whatever is in them', () => {
+    const owner = privateNoteOwner(h(7)), value = amount(5n)
+    expect(privateNote({ key: h(1), owner, value })).not.toBe(privateHead(h(1), concatBytes(hexToBytes(owner), value)))
+  })
+
   const ann = h(0xa1), ben = h(0xb1), first = { key: h(1), owner: privateNoteOwner(ann), value: amount(100n) }, notes = [h(0xf1), privateNote(first), h(0xf2)]
   const mine = { secret: ann, key: first.key, value: first.value, place: 1 }
 

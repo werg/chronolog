@@ -5,17 +5,17 @@
  *
  * One table does both ways, so that whatever is written can be read.
  */
-import { areSignerChanges, capabilityProblem, fromOf, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind, type Says } from '@chronolog/authority'
+import { areSignerChanges, capabilityProblem, fromOf, isPlace, isRuntimeCapability, isSignersWord, isSomebody, readRule, ROLE_NAME, roleProblem, subjectKind, targetKind, type Place, type Rule, type Says } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type KeyHex, type PrincipalId, type StepName } from '@chronolog/canonical'
-import { encodeKernelCbor, isOrigin, type GuestLimits, readSealing, readShownRequest, sealingValues } from '@chronolog/kernel'
+import { encodeKernelCbor, type GuestLimits, readSealing, readShownRequest, sealingValues } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
 import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import type { SeatShown } from './authority-sources.js'
 import {
-  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
+  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, MAX_BIND_TOPICS, readSignersRule, validDisplayName, validOrgGroups,
 } from './authority-values.js'
-import type { ApprovalRule, AuthorityAssertion, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
+import type { AuthorityAssertion, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, ReleaseFile, SealedRecoveryShare, SignersRule, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
 import { isLaw, lawId, MAX_BIND_LAWS, MAX_LAW_ASK_BYTES, MAX_LAW_CHECKERS, MAX_LAW_REASON_BYTES, type Law, type LawClaim, type LawPolicy } from './laws.js'
 import { readHosts, writeHosts } from './log-hosts.js'
 import { MAX_FACT_FUEL, settingsProblem } from './domain-records.js'
@@ -45,9 +45,6 @@ export const MAX_REFRESH = 256
 /** What one `present` says of those asked, a bit for each device, and the numbers of some. */
 const MAX_THERE = 4_096, MAX_NUMBERS = 262_144
 const MAX_AUDIENCE_CAPS = 8
-/** Topics and branches one `approval` names at most. */
-const MAX_GUARDED = 64
-const MAX_APPROVERS = 64
 /** People one entry shows the seats of: as many as rows go into it. */
 export const MAX_SEATED = 1024
 /** Two slots of a seat, opened: a salt, a place and at most 11 digests each. */
@@ -251,11 +248,11 @@ const files: Kind<Readonly<Record<string, ReleaseFile>>> = {
     return out
   },
 }
-/** A word on a proposal, or whose word counts for one's own: their name as a voter (`voterName`). */
-const says: Kind<Says> = {
+/** A word on a proposal, or whose word counts for one's own: their name as a voter (`voterName`). `stop`: on one that is decided and waits. */
+const says: Kind<Says | 'stop'> = {
   write: v => (typeof v === 'string' ? v : { for: hexToBytes(v.for) }),
   read: v => {
-    if (v === 'yes' || v === 'no' || v === 'abstain') return v
+    if (v === 'yes' || v === 'no' || v === 'abstain' || v === 'stop') return v
     const name = v !== null && typeof v === 'object' && Object.keys(v).join() === 'for' ? hash.read((v as { readonly for: unknown }).for) : undefined
     return name === undefined ? undefined : { for: name }
   },
@@ -280,17 +277,17 @@ const release = record<SaidRelease>({
 const caps = (most: number, least = 0) => set(matching(v => capabilityProblem(v) === null), most, least)
 const domainOf = name
 
-/** Keys, in ascending order. */
-const keys: Kind<readonly string[]> = {
-  write: v => v.map(key.write),
-  read(v) {
-    const ids = Array.isArray(v) && v.length > 0 && v.length <= MAX_APPROVERS ? v.map(key.read) : [undefined]
-    return ids.every((id, i): id is string => id !== undefined && (i === 0 || ids[i - 1]! < id)) ? ids : undefined
+/** Where something holds that settings have a place for: `/`, a topic, or a name like `games/*`. */
+const place = of((v): v is Place => isPlace(v) && !v.includes(' '))
+/** A rule in the only form it has (`ruleProblem`), and the id of the one that it takes the place of. */
+const rule: Kind<Rule & { readonly instead?: string }> = {
+  write: v => { const { relation: _, instead, ...of } = v as Partial<Of<'rule'>>; return { ...of, ...(instead === undefined ? {} : { instead: hexToBytes(instead) }) } },
+  read: v => {
+    if (v === null || typeof v !== 'object' || Array.isArray(v) || v instanceof Uint8Array) return undefined
+    const { instead, ...rest } = v as Readonly<Record<string, unknown>>, of = readRule(rest), id = hash.read(instead)
+    return of === null || (Object.hasOwn(v, 'instead') && id === undefined) ? undefined : { ...of, ...(id === undefined ? {} : { instead: id }) }
   },
 }
-/** Topics and branches that an approval guards, in ascending order. */
-const guarded: Kind<readonly string[]> = of((v): v is readonly string[] => Array.isArray(v) && v.length > 0 && v.length <= MAX_GUARDED &&
-  v.every((t, i) => ['topic', 'branch'].includes(targetKind(t) ?? '') && (i === 0 || v[i - 1] < t)))
 
 const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   admit: record({
@@ -310,13 +307,14 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   group_member: record({
     group: must('group', matching(v => subjectKind(v) === 'group' && fromOf(v) === null)), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))), untilMs: may('until', time), remove: may('remove', yes),
   }, m => m.member !== m.group && m.remove !== false && (m.remove === undefined || m.untilMs === undefined)),
-  target_policy: record({ target: must('target', matching(v => isTarget(v) && targetKind(v) !== 'page')), inherit: must('inherit', yes) }),
   join: record({ accountId: must('account', account), ...attestation }, a => a.limit === undefined || a.inviteId === undefined),
   open_join: record({}),
   issuers: record({ issuers: must('issuers', set(wholeKey, MAX_ISSUERS)), outFromMs: may('outFrom', count()) }),
   hosts: record({ hosts: orNull('hosts', { write: writeHosts, read: v => readHosts(v, key.read) ?? undefined }) }),
-  approval: record({ approval: orNull('approval', record<ApprovalRule>({ origin: must('origin', matching(isOrigin)), on: must('on', guarded), by: may('by', keys), need: may('need', count(2, 2)) })) }),
-  history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
+  rule,
+  end: record({ id: must('rule', hash) }),
+  signers_rule: record({ rule: orNull('rule', own<SignersRule>(v => v, readSignersRule)) }),
+  history_retention: record({ at: must('at', place), retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
   ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),
   remove_person: record({ accountId: may('account', account), seat: may('seat', of((v): v is readonly [string, number] => Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && SOURCE_NAME.test(v[0]) && Number.isSafeInteger(v[1]) && v[1] >= 0)) }, a => (a.accountId === undefined) !== (a.seat === undefined)),
   audience: record({ name: must('name', role), question: orNull('question', record<AudienceQuestion>({ caps: must('caps', caps(MAX_AUDIENCE_CAPS, 1)), target: must('target', target) })) }),
@@ -349,26 +347,21 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     from: must('from', record<{ readonly programHash: string; readonly revision: number }>({ programHash: must('program', hash), revision: must('revision', count()) })),
     follows, release: may('release', release), laws: may('laws', set(hash, MAX_BIND_LAWS, 1)),
   }, a => a.release === undefined || (a.follows === undefined && a.initialState === undefined)),
-  seal: record({ action: must('action', text() as Kind<SealableAction>), resource: must('resource', name) }, s => validSeal(s.action, s.resource)),
   wrap_key: record({ wrapKeyHex: must('wrapKey', wrapKey) }),
   member_wrap_key: record({ principalHex: must('key', key), wrapKeyHex: must('wrapKey', wrapKey) }),
   release: record({ branch: must('branch', branch), treeRoot: must('tree', module), entry: must('entry', matching(isReleasePath)), files: must('files', files), replaces: may('replaces', hash) }, r => Object.hasOwn(r.files, r.entry)),
   unrelease: record({ branch: must('branch', branch) }),
   route: record({ key: must('who', matching(v => ROUTE_KEY.test(v))), branch: orNull('branch', branch) }),
-  admission_mode: record({ mode: must('mode', one('attested', 'approval')) }),
-  approval_scope: record({ scope: must('scope', one('unnamed', 'every')) }),
   decline_join: record({ principalHex: must('key', key) }),
   approve_join: record({ principalHex: must('key', key), role: may('role', role) }),
   default_role: record({ role: orNull('role', role) }),
   branch_policy: record({ branch: must('branch', branch), policy: orNull('policy', own<BranchPolicy>(p => parseBranchPolicy(policyByIds(p)), parseBranchPolicy)) }),
-  quorum: record({ quorum: orNull('quorum', own<QuorumConfig>(parseQuorum, parseQuorum)) }),
   propose: record({ nonce: must('nonce', bytes(16)), expiresAtMs: must('until', time), assertions: must('statements', list<AuthorityAssertion>({
     write: writeStatement,
     read: v => { const a = Array.isArray(v) && v.length === 2 ? readStatement(v[0], v[1]) : null; return a !== null && isProposable(a) ? a : undefined },
-  }, 1, MAX_PROPOSAL_ASSERTIONS)), fallback: may('fallback', of((v): v is true => v === true)) }),
+  }, 1, MAX_PROPOSAL_ASSERTIONS)), at: may('at', of(isPlace)), fallback: may('fallback', of((v): v is true => v === true)) }),
   voice: record({ proposalId: must('proposal', hash), says: must('says', says) }),
   carry_out: record({ proposalId: must('proposal', hash) }),
-  outcome: record({ proposalId: must('proposal', hash) }),
   withdraw_proposal: record({ proposalId: must('proposal', hash) }),
   guardians: record({ guardians: orNull('guardians', guardians) }),
   recovery_request: record({ wrapKeyHex: must('wrapKey', wrapKey), commitments: must('commitments', list(hash, MAX_GUARDIANS, MAX_GUARDIANS)), label: may('label', label), attestation: may('attestation', record<JoinAttestation>(attestation, a => a.inviteId === undefined && a.limit === undefined)) }),
@@ -385,15 +378,18 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     limits: may('limits', record<NonNullable<Of<'settings'>['limits']>>({
       fuel: may('fuel', orBack(count(1, MAX_FACT_FUEL))),
       guests: may('guests', orBack(own<Partial<GuestLimits>>(parseGuestLimits, parseGuestLimits))),
+      proposals: may('proposals', orBack(count(1))),
     }, v => Object.keys(v).length > 0)),
     allows: may('allows', setting<readonly string[]>('allows')),
     rulesMs: may('rulesMs', orBack(setting<number>('rulesMs'))),
   }),
   registry_entry: record({
+    at: must('at', place),
     registry: must('registry', one('interpreter', 'proof', 'finality', 'builtin')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),
     body: may('body', of((v): v is Uint8Array => v instanceof Uint8Array)),
   }),
   law_policy: record({
+    at: must('at', place),
     policy: orNull('policy', record<LawPolicy>({
       liars: must('liars', count(0, MAX_LAW_CHECKERS - 1)),
       checkers: must('checkers', set<KeyHex>({ write: wholeKey.write, read: v => wholeKey.read(v) as KeyHex | undefined }, MAX_LAW_CHECKERS, 1)),

@@ -136,7 +136,7 @@ async function run(name: keyof typeof engines): Promise<void> {
     await popup.waitForSelector(yes)
     assert.match((await popup.locator('main').textContent())!, /other/u)
     await popup.click(yes)
-    assert.deepEqual(await answerOf('log'), { answer: { alone: 'APPROVAL_REQUIRED', before: null, after: 'other', later: 'other' } })
+    assert.deepEqual(await answerOf('log'), { answer: { alone: 'AUTHORITY_RULE_ASKS', before: null, after: 'other', later: 'other' } })
 
     // No, a page that lies, something this window doesn't know, and closed
     popup = await ask('merge')
@@ -209,7 +209,7 @@ async function runLog(name: keyof typeof engines): Promise<void> {
       assert.equal(await answerOf(what), n + 1)
     }
     await tab.click('#begin')
-    assert.deepEqual(await answerOf('begin'), Array(4).fill('APPROVAL_REQUIRED'))
+    assert.deepEqual(await answerOf('begin'), Array(4).fill('AUTHORITY_RULE_ASKS'))
 
     const shows = async (what: string, title: RegExp, changes: readonly string[]): Promise<void> => {
       const popup = await ask(what)
@@ -227,7 +227,7 @@ async function runLog(name: keyof typeof engines): Promise<void> {
     await shows('program', /^Change the program of notes\?$/u, ['Program'])
     await shows('signers', /^Change who signs for this log\?$/u, [])
     assert.equal(await answerOf('signers'), true)
-    await shows('need', /^Change what needs your approval\?$/u, [])
+    await shows('need', /^Change who has to agree to changes\?$/u, [])
 
     const other = await ask('open2', 1)
     await answerOf('open2')

@@ -10,6 +10,8 @@ import { LogApplicationSession } from './log-application.js'
 import { alsoApproved, approvedId, signsAlso, type AlsoSigns, type Approver } from './log-approver.js'
 import { receiveApprover, sendApprover } from './approver-port.js'
 import { approvedBy, checkedObjects, testApprovalWindow, testPasskey } from './approved-by.js'
+import { agreesOf } from '@chronolog/authority'
+import { agree } from './log-session-rules.js'
 import { createApprovedAuthorityEntry } from './session-approvals.js'
 import { writeStatement } from './authority-relations.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
@@ -121,10 +123,10 @@ it('a page on a log gets a release, a program, a route and a change of who signs
     const { shown, approver } = windowOf(object), last = () => shown.at(-1)!.writes[0]!
     const first = await release({ 'index.html': 'one', 'a.js': 'a' })
     await app.publishRelease(first)
-    await app.setApproval({ origin: ORIGIN, on: ['branch:main', 'topic:notes'] })
+    await app.askFirst(['branch main', 'notes'], { origin: ORIGIN })
 
     const next = await release({ 'index.html': 'two', 'b.js': 'b' })
-    await expect(app.publishRelease(next)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(app.publishRelease(next)).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
     await app.publishRelease({ ...next, approved: approver })
     expect(last().title).toBe('Publish on main?')
     expect(await opened(last().changes)).toEqual({ 'index.html': ['changed', 'one', 'two'], 'a.js': ['removed', 'a', null], 'b.js': ['added', null, 'b'] })
@@ -139,16 +141,16 @@ it('a page on a log gets a release, a program, a route and a change of who signs
     const stale: Approver = { ask: async ask => { const signer = await approver.ask(ask); await app.publishRelease({ ...first, approved: windowOf(object).approver }); return signer } }
     await expect(app.publishRelease({ ...third, approved: stale })).rejects.toMatchObject({ code: 'AUTHORITY_RELEASE_STALE' })
     // Another page's window, and another passkey
-    await expect(app.publishRelease({ ...third, approved: windowOf(object, 'https://other.example').approver })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(app.publishRelease({ ...third, approved: windowOf(object, 'https://other.example').approver })).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
     await expect(app.publishRelease({ ...third, approved: windowOf(object, ORIGIN, 2).approver })).rejects.toMatchObject({ code: expect.any(String) as string })
     expect(app.releases()['main']).toMatchObject({ treeRoot: first.treeRoot })
 
-    await expect(app.setRoute('default', 'other')).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(app.setRoute('default', 'other')).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
     await app.setRoute('default', 'other', { approved: approver })
     expect(last()).toMatchObject({ facts: [['Who', 'everybody without a rule of their own'], ['Gets', 'other'], ['Log', genesis.logId]] })
 
     const program = { topic: 'notes', module: modules[1]!, exportName: 'default' }
-    await expect(app.rebindTopic(program)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(app.rebindTopic(program)).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS' })
     await expect(app.rebindTopic({ ...program, approved: windowOf(async what => ('module' in what ? utf8(programs[0]!) : object(what))).approver })).rejects.toThrow(NotShown)
     await app.rebindTopic({ ...program, approved: approver })
     expect(await opened(last().changes)).toEqual({ Program: ['changed', ...programs] })
@@ -162,18 +164,30 @@ it('a page on a log gets a release, a program, a route and a change of who signs
     expect(last().facts).toContainEqual(['New device that signs', laptop.id])
     expect(ask).toMatch(/^[0-9a-f]{64}$/u)
 
-    // Where two have to agree, a window shows what was proposed, by its hash. Without one the last yes carries nothing out
-    await app.setQuorum({ gated: ['govern'], need: 2, approvers: 'holders:govern' })
-    const { proposalId } = await app.propose([{ relation: 'approval', approval: null }])
+    // Where a rule asks two and one of them by their passkey, a window shows what was proposed, by its hash
     const second = await LogApplicationSession.open({ genesis, identity: laptop, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await second.sync()
-    await expect(second.endorse(proposalId)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    const { id } = await app.rule({ at: 'other', may: ['bind'], ways: [agree({ of: [`pid:${passkey.id}`], need: 1, keys: ['passkey'] })] }), asked = await app.endRule(id)
+    expect(asked).toMatchObject({ applied: false })
+    await second.sync()
+    await expect(second.voice(asked!.proposalId, 'yes')).rejects.toMatchObject({ code: 'AUTHORITY_UNAUTHORIZED' })
     await second.close()
-    await expect(app.endorse(proposalId, { approved: windowOf(async what => ('sha256' in what ? utf8('something else') : object(what))).approver })).rejects.toThrow(NotShown)
-    expect(await app.endorse(proposalId, { approved: approver })).toMatchObject({ applied: true })
-    expect(last().title).toBe('End all approvals there?')
+    await expect(app.voice(asked!.proposalId, 'yes', { approved: windowOf(async what => ('sha256' in what ? utf8('something else') : object(what))).approver })).rejects.toThrow(NotShown)
+    expect(await app.voice(asked!.proposalId, 'yes', { approved: approver })).toMatchObject({ applied: true })
+    expect(last()).toMatchObject({ title: 'End these rules?', facts: expect.arrayContaining([['Ends this rule', id]]) as unknown })
     expect(last().warnings).toHaveLength(2)
-    expect(app.approval()).toBeNull()
+    expect(app.rules('other')).not.toContainEqual(expect.objectContaining({ id }))
+
+    // `decided` opens the window where the rule is met by it, and only then
+    let windows = 0
+    const how = { approved: () => { windows++; return approver } }
+    expect(await app.decided(() => app.grant({ subject: `pid:${laptop.id}`, role: 'reader', target: 'topic:notes' }), how)).toBeNull()
+    expect(windows).toBe(0)
+    expect(await app.askFirst(['branch main', 'notes'], null, how)).toBeNull()
+    expect(windows).toBe(1)
+    expect(last().title).toBe('End these rules?')
+    expect(last().facts.filter(([name]) => name === 'Ends this rule').length).toBeGreaterThan(2)
+    expect(app.rules('notes').every(rule => agreesOf(rule).every(({ from }) => from === undefined))).toBe(true)
   } finally { await app.close(); await setup.close() }
 }, 120_000)
 
@@ -215,7 +229,7 @@ it('where two keys are asked for, a window that has one of them gets nothing int
   const genesis = await createLog(host, { creator: owner, signers: { proofs: { [passkey.id]: 'passkey', [second.id]: 'passkey' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }) })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   try {
-    await app.setApproval({ origin: ORIGIN, on: ['branch:main'], need: 2 })
+    await app.askFirst('branch main', { origin: ORIGIN, need: 2 })
     const object = async () => null, window = windowOf(object)
 
     // What the page asks for, this device signs by itself beside the window: nobody does more than before
@@ -234,7 +248,7 @@ it('where two keys are asked for, a window that has one of them gets nothing int
     await expect(app.setRoute('default', 'two', { approved: lying })).rejects.toThrow('APPROVAL_INVALID')
     const params = { logId: genesis.logId, creator: owner.id, now: () => Date.now(), assertions: [evil] }
     const alone = await createApprovedAuthorityEntry({ ...params, approver: approvedBy(passkey, ORIGIN) })
-    expect(await handIn(host, genesis.logId, { domain: 'authority', ...alone })).toMatchObject({ ok: false, code: 'APPROVAL_REQUIRED' })
+    expect(await handIn(host, genesis.logId, { domain: 'authority', ...alone })).toMatchObject({ ok: false, code: 'AUTHORITY_RULE_ASKS' })
     const device = signsAlso(owner)
     await app.setRoute('default', 'three', { approved: alsoApproved(approvedBy(passkey, ORIGIN), { ...device, sign: async entry => { taken.push(await device.sign(entry)); return taken.at(-1)! } }) })
     await expect(createApprovedAuthorityEntry({ ...params, approver: alsoApproved(approvedBy(passkey, ORIGIN), { publicKey: owner.publicKey, sign: async () => taken[0]! }) })).rejects.toThrow('APPROVAL_INVALID')

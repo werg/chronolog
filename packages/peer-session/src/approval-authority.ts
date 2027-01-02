@@ -1,4 +1,4 @@
-/** What an entry of the log's authority changes, as the approval window shows it (docs/APPROVALS.md). One statement each: two would hide one behind the other. */
+/** What an entry of the log's authority changes, as the approval window shows it (docs/APPROVALS.md). One statement each, as two would hide one behind the other; of rules any number, all shown in full. */
 import type { SignerChange } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeEntry, encodeKernelCbor, readEntry, type EntryStatement, type RootVote } from '@chronolog/kernel'
@@ -10,6 +10,7 @@ import { readStatement } from './authority-relations.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
 import { deviceNumber, deviceNumberTopic } from './device-number.js'
 import { readProgram, readProposal, readRelease, type BoundProgram } from './named-bytes.js'
+import { ruleWarnings } from './log-session-rules.js'
 import { NO_NUMBERS, NumberAttempts, NumberError, type NumberHistory } from './short-number.js'
 
 type Said<Relation extends AuthorityAssertion['relation']> = Extract<AuthorityAssertion, { readonly relation: Relation }>
@@ -75,14 +76,40 @@ async function program(a: Said<'bind'> | Said<'rebind'>, object: ObjectReader): 
   }
 }
 
-function approval({ approval: rule }: Said<'approval'>): Write {
-  if (rule === null) return { title: 'End all approvals there?', yes: 'End them', facts: [], warnings: ['After this, whoever may change things there does it without asking you here.'] }
-  const names = (kind: string) => rule.on.filter(t => t.startsWith(`${kind}:`)).map(t => t.slice(kind.length + 1)).join(', ') || 'none'
+const placeName = (at: string): string => (at === '/' ? 'the whole log' : at)
+const days = (ms: number): string => (ms % 86_400_000 === 0 ? `${ms / 86_400_000} days` : `${ms / 60_000} minutes`)
+/** Who has to agree, by one way of a rule. Every part of it stands here, and one that this window doesn't know can't pass unseen. */
+function wayFacts(way: Said<'rule'>['ways'][number]): string {
+  if (way === 'here') return 'whoever was given this right there or below'
+  if (way === 'above') return 'whoever governs above that place'
+  if (way === 'named') return 'whoever was given the right to read by name'
+  const { of, need, least, each, acts, keys, notAuthor, together, from, voteMs, waitMs, stop, votes, fallback, ...rest } = way.agree
+  if (Object.keys(rest).length > 0) throw new NotShown('This rule says something that this window doesn\'t know.')
+  const part = typeof need === 'object' ? `more than ${need.part[0]}/${need.part[1]} ${need.of === 'all' ? 'of all of them' : 'of those who say yes or no'}` : need === 'signers' ? 'as many as it takes to change who signs' : `at least ${need}`
+  return [`${part}, of:\n${list(of)}`,
+    ...(together === true ? [`with their keys on the change itself${from === undefined ? '' : `, asked for by ${from}`}`] : []), ...(from !== undefined && together !== true ? [`asked for by ${from}`] : []),
+    ...(keys === undefined ? [] : [`only with: ${keys.join(', ')}`]), ...(acts === undefined ? [] : [`only for: ${acts.join(', ')}`]),
+    ...(least === undefined ? [] : [`if at least ${typeof least === 'number' ? least : least.join('/')} of them say something`]), ...(each === undefined ? [] : ['each agent counts for itself']), ...(notAuthor === undefined ? [] : ['whoever asks for it doesn\'t count']),
+    ...(voteMs === undefined ? [] : [`they have ${days(voteMs)} to vote`]), ...(waitMs === undefined ? [] : [`it happens ${days(waitMs)} later`]), ...(stop === undefined ? [] : [`these can stop it until then: ${stop.join(', ')}`]),
+    ...(votes === undefined ? [] : [`the votes are in ${votes}`]), ...(fallback === undefined ? [] : [`if too few are left: ${fallback.join(', ')}`]),
+  ].join('\n')
+}
+
+/** Rules that begin, change or end, each with what it says, as one change. */
+function rules(of: readonly (Said<'rule'> | Said<'end'>)[]): Write {
+  const facts = of.flatMap((a): (readonly [string, string])[] => {
+    if (a.relation === 'end') return [['Ends this rule', a.id]]
+    const { at, may, to, ways, fixed, instead } = a
+    return [['At', placeName(at)], ['Holds back', may.join(', ')], ...(to === undefined ? [] : [['Only giving it to', to] as const]), ...(ways.length === 0 ? [['Who can do it', 'nobody'] as const] : ways.map(way => ['Who can do it', wayFacts(way)] as const)),
+      ...(fixed === true ? [['Can be changed', 'only from above'] as const] : []), ...(instead === undefined ? [] : [['In the place of the rule', instead] as const])]
+  })
+  const ends = of.every(a => a.relation === 'end')
   return {
-    title: 'Change what needs your approval?', yes: 'Change it',
-    facts: [['Page that may ask', rule.origin], ['Programs guarded', names('topic')], ['Published branches guarded', names('branch')], ...(rule.by === undefined ? [] : [['Who may approve', rule.by.join('\n')] as const]),
-      ['It takes', rule.need === undefined ? 'one key: your passkey here' : 'two keys: your passkey, and a device or a second passkey of yours']],
-    warnings: ['What isn\'t named here is changed without asking you.'],
+    title: ends ? 'End these rules?' : 'Change who has to agree to changes?', yes: ends ? 'End them' : 'Change it', facts,
+    warnings: [
+      ...(of.some(a => a.relation === 'end' || a.instead !== undefined) ? ['What a rule asked for that ends here, nobody is asked for any more.'] : []),
+      ...new Set(of.flatMap(a => (a.relation === 'rule' ? ruleWarnings(a) : []))),
+    ],
   }
 }
 
@@ -182,9 +209,10 @@ const statementOf = ({ relation, value }: EntryStatement) => readStatement(relat
 export const readAuthority: EntryReader = async asked => {
   const { log, domain, entry, object } = asked
   if (entry.vote !== null) return domain === `votes/${AUTHORITY_DOMAIN}` ? lockout(entry.vote, asked) : null
-  if (entry.says.length !== 1 || entry.commands.length + entry.expects.length + entry.content.length > 0) return null
+  if (entry.says.length === 0 || entry.commands.length + entry.expects.length + entry.content.length > 0) return null
   if (domain !== AUTHORITY_DOMAIN) return null
-  const a = statementOf(entry.says[0]!)
+  const [a, ...more] = entry.says.map(statementOf)
+  if (a === undefined || more.length > 0) return together([a ?? null, ...more], object, log)
   if (a?.relation === 'propose' || a?.relation === 'voice') {
     let of = a.relation === 'propose' ? a.assertions : null
     if (a.relation === 'voice') {
@@ -192,13 +220,20 @@ export const readAuthority: EntryReader = async asked => {
       if (read?.log === log) of = read.says.flatMap(([relation, value]) => readStatement(relation, value) ?? [])
       if (of === null || of.length !== read!.says.length) throw new NotShown('What was proposed can\'t be read.')
     }
-    const shown = of?.length === 1 ? await change(of[0]!, object, log) : null
+    const shown = of === null ? null : await together(of, object, log)
     // Whose word counts for one's own is nothing this window could name
     if (a.relation === 'voice' && typeof a.says === 'object') return null
-    if (shown !== null && a.relation === 'voice' && a.says !== 'yes') return { ...shown, title: a.says === 'no' ? 'Say no to this change?' : 'Abstain on this change?', yes: a.says === 'no' ? 'Say no' : 'Abstain', warnings: ['What is shown here is what somebody proposed.'] }
+    const other = a.relation !== 'voice' || a.says === 'yes' ? undefined : a.says === 'no' ? ['Say no to this change?', 'Say no'] as const : a.says === 'stop' ? ['Stop this change?', 'Stop it'] as const : ['Abstain on this change?', 'Abstain'] as const
+    if (shown !== null && other !== undefined) return { ...shown, title: other[0], yes: other[1], warnings: ['What is shown here is what somebody proposed.'] }
     return shown && { ...shown, warnings: [...shown.warnings ?? [], 'More than one has to agree to this. It happens with the last yes that it takes, which may be yours.'] }
   }
   return a === null ? null : change(a, object, log)
+}
+
+/** What one entry or proposal says. Null: nothing this window knows to show. */
+async function together(all: readonly (AuthorityAssertion | null)[], object: ObjectReader, log: string): Promise<Write | null> {
+  const ofRules = all.flatMap(a => (a?.relation === 'rule' || a?.relation === 'end' ? [a] : []))
+  return ofRules.length === all.length && all.length > 1 ? rules(ofRules) : all.length === 1 && all[0] !== null ? change(all[0]!, object, log) : null
 }
 
 /** One statement. Null: nothing this window knows to show. */
@@ -212,7 +247,7 @@ async function change(a: AuthorityAssertion, object: ObjectReader, log: string):
       ...(a.branch === null ? {} : { warnings: [`What is on ${a.branch} isn't shown here. Unless that branch is guarded too, what they get can change later without asking you.`] }),
     }
     case 'bind': case 'rebind': return program(a, object)
-    case 'approval': return approval(a)
+    case 'rule': case 'end': return rules([a])
     case 'source': return source(a)
     case 'admit': return a.accountId === undefined || a.keyringScope !== undefined ? null : confirms(a, object, log)
     case 'signers_ask': case 'signers_say': return signers(a, object, log)

@@ -21,6 +21,7 @@ import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
 import type { GenesisSigners } from './authority-signers.js'
+import type { RowId } from '@chronolog/authority'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant, JoinAttestation, SignedHostRequest } from './datalog-authority.js'
 import type { StateRef } from './domain-tree.js'
@@ -106,6 +107,8 @@ export interface TopicLimits {
   readonly fuel?: number
   /** How much guests may write in each domain (`spendGuest`); for the root by default `DEFAULT_GUEST_LIMITS`. */
   readonly guests?: Partial<GuestLimits>
+  /** Most open proposals at all places below this one together, 1,024 unless it says otherwise. It takes nothing from the places' own shares. */
+  readonly proposals?: number
 }
 
 /** A log's settings by topic: `/` is the root, which says at least `order` and `allows`, and `authority` stands for the rules, which have an `order` and nothing else. */
@@ -415,9 +418,18 @@ export interface SubmitEntriesParams {
 
 /** Why a service did not take an entry. */
 export type SubmitRefusal = Extract<SubmitEntryResult, { readonly ok: false }>
+/** What comes with `AUTHORITY_RULE_ASKS`: whose agreement a change takes (docs/POWERS.md §5). */
+export interface RuleAsks {
+  /** The rules that it doesn't meet. */
+  readonly rules?: readonly RowId[]
+  /** Each of them can be met by signatures in the entry itself: an approval, say. */
+  readonly together?: true
+  /** What to propose for the same change. */
+  readonly assertions?: readonly AuthorityAssertion[]
+}
 /** Why the authority has none of a change. */
 export type AuthorityRefusal =
-  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'PRINCIPAL_SUSPENDED' | 'LOCKBOX_REJECTED' | 'BEFORE_GENESIS'; readonly reason: string }
+  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'PRINCIPAL_SUSPENDED' | 'LOCKBOX_REJECTED' | 'BEFORE_GENESIS'; readonly reason: string } & RuleAsks
   | ContentUnavailable
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
   /** By a key that is not on the page, whose clock is behind (`LogService.selfAdmit`): it dates the entry by `nowMs` and sends it again. */
@@ -690,8 +702,8 @@ export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
   | BatchBindRefused
-  /** `assertions`: where the log decides together, what to propose for the same change. The program is at the service already. */
-  | Extract<AuthorityFactResult, { readonly ok: false }> & { readonly assertions?: readonly AuthorityAssertion[] }
+  /** Where a rule asks (`RuleAsks`), the program is at the service already. */
+  | Extract<AuthorityFactResult, { readonly ok: false }>
 
 /** The state of one domain at a moment, of the log or of a branch: all that a read of it goes by. */
 export interface DomainCut {

@@ -1,16 +1,16 @@
 # Powers: one primitive for who may do what
 
-Status: **design, 2027-01-01; §4 is built, the rest not.** Asked for by the owner: self-governing subtrees, and one permission primitive that everything downstream rests on. It replaces §2.2 to §2.9 of [AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) as it is built, section by section, in the commit that builds it. Nothing is public, so there is no compatibility; every ability that goes says here where it went.
+Status: **design, 2027-01-01. Built: §4, rules by place (§2.3), subtrees that govern themselves (§3, but for §3.1 and §3.3), and enough of them (§5, where rules use it). The rest is not: §13 says what comes when.** What is built stands in [AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.7 to §2.9, and where this text differs, that one holds. Asked for by the owner: self-governing subtrees, and one permission primitive that everything downstream rests on. It replaces §2.2 to §2.9 there as it is built, section by section, in the commit that builds it. Nothing is public, so there is no compatibility; every ability that goes says here where it went.
 
-## 1. What is wrong today
+## 1. What was wrong
 
 | Gap | In the code |
 |---|---|
-| One government for a log | `governs()` asks at the page (`datalog-authority.ts` ~3883); one `quorum`, `approval`, `guardians`, `law_policy` |
-| Programs can't ask about a place | `log-authority-view.ts` ~732 asks `capsOf(…, PAGE, …)` |
+| One government for a log | **Closed:** rules, settings, registries, retention and laws stand at places. `guardians`, sources, roles and who lets in are still at `/` alone |
+| Programs can't ask about a place | **Closed** ([RIGHTS_IN_PROGRAMS.md](RIGHTS_IN_PROGRAMS.md)) |
 | A limit isn't part of a right | `Power.limit` is in `rust/core/rights/src/rows.rs`, nothing feeds it, and a limited power answers no question |
 | Nobody can be named by state | sets are lists, sign-ins and other logs' audiences |
-| "Enough agree" is written many times | §5 |
+| "Enough agree" is written many times | In the log once now (`agree`). Downstream still, §5 |
 | Identity, rights and configuration are one switch of 70 relations | `authority-relations.ts` |
 
 ## 1.1 Able first, lockable second
@@ -18,7 +18,7 @@ Status: **design, 2027-01-01; §4 is built, the rest not.** Asked for by the own
 The owner, 2027-01-01: "we want a capable system first and second the documented, accessible ability to lock down anything sensitive appropriately for the use-case". Those who build on this are mostly agents, and they judge and configure it well if they can see what there is.
 
 - **The plain call does the whole job.** Giving, lending, delegating and `sudo` need no further flag to be of use. A default never refuses something because it might be unwise.
-- **Every lock is one field or one rule,** works the same everywhere, and is in the table below, in the types and in `app.locks(at)`, which says what is locked at a place, by which row, and what else could be.
+- **Every lock is one field or one rule,** works the same everywhere, and is in the table below, in the types and in `app.locks(at)`, which says what is locked at a place, by which row, and what else could be. That call isn't built: until then `app.rules(at)` lists the rules on the way, `app.whoDecides(word, at)` says whom they ask, and `app.rule` returns what can't be taken back (`warnings`).
 - **What is refused by nature is few things,** and each says why: nobody passes on what they don't have; the root governs; what can't be counted or judged alike on all devices isn't offered.
 
 | To lock | Write |
@@ -28,7 +28,7 @@ The owner, 2027-01-01: "we want a capable system first and second the documented
 | passing on | `lends: 0` |
 | renewing one's own recovery keys | `rule { at: '/', may: ['renew'], ways: [agree(E)] }` (§6.1) |
 | ask me first | `rule { may, ways: [agree({ of: me, need: 1 })] }`, for anybody or `to` somebody |
-| several must agree, or wait, or may stop it | `agree(E)`, `wait`, `stop` |
+| several must agree, or wait, or may stop it | `agree(E)`, `waitMs`, `stop` |
 | for good | a rule without ways, or `fixed` |
 | what programs may do | `laws` |
 | what a process can name | its table (§12) |
@@ -53,6 +53,8 @@ invite { secret, people, until, gives }
 - Names (groups, words, sources, audiences) stand at a place. A name means the nearest one at or above the row that uses it, fixed when that row is written. Changing one takes the right to give whatever that adds, in every row that uses it.
 
 **What somebody has is the least set that follows from given powers:** each right rests on a finite line that ends in a given one and names no power twice. Two people who lend each other everything have nothing by it.
+
+*Built of this:* `rule`, and `end` and `instead` for rules. Powers are still grants of roles, without ids, and can't be lent.
 
 ### 2.1 Given or lent
 
@@ -96,14 +98,16 @@ A rule holds back the words or acts it names, at its place and below. Its `ways`
 | `here` | a power given at this place or below |
 | `above` | a power with `govern` given at a place **strictly above** this one |
 | `agree(E)` | enough of a set agree, §5 |
-| `named` | whoever comes in was given `read` by name |
+| `named` | whoever comes in was given `read` by name. Only for `enter` |
 | none | nobody: sealed |
 
 - **Which rules are asked:** those from the place up to the nearest one that governs itself (§3), by the rows before the entry. For a power given above that, those from there up to `/` too. A rule without ways is always asked below its place. All that are asked must pass.
 - A rule below `/` that has ways but not `above` can be written only by who governs above.
-- `may` takes words and the names of acts: `settings.order`, `registry`, `words`, `release`. So whatever has a seal today still can have one.
+- `may` takes words and the names of acts: `settings.order`, `registry`, `words`, `rebind` (another program where one runs), `release`, `withdraw` (taking back or hiding what was written). So whatever has a seal today still can have one. Giving somebody a word asks the rules about the word, and none that is only about an act done by it.
 - What a place has decided by `agree` is done with the words that rule holds back, there and below, and nowhere else. So whoever makes such a rule must have those words, or the decision of the rule in force.
 - A rule without ways is written by whoever has `seal` or `govern` at its place, and is `fixed` by that. So a place can seal itself, somebody strictly above can lift it, and at `/` nobody can.
+- **Coming in by oneself** is the word `enter`, held back at `/`. A rule about it that only makes more people wait takes `admit`, any other `govern`.
+- `*` is every word, and neither an act nor `enter`.
 - **`fixed`**: nobody at the place or below changes or ends it; those above can. All rules there have to pass, so a stricter one may be added and none gets around it. A fixed rule about `govern`, with its voters and its wait, is a **constitution**. Laws aren't enough for that: they speak of what programs answer, and a quorum could hand itself to one person.
 
 ## 3. A subtree that governs itself
@@ -135,10 +139,12 @@ Each has a test that fails without its guard, and a state in the models (§13).
 4. **Lockout as a veto.** If somebody's removal leaves a subtree too few voters, it is done all the same: those above can name new ones. Only the rule about `govern` at `/` refuses a change that leaves fewer than it needs, unless the same entry lowers the number or names others.
 5. **Noise.** Proposals and their clearing are for each place, within a share that the place above gives. Ending or replacing a rule clears the proposals that have a ballot for it or were to replace it, and nothing else does: no newcomer, and no other rule.
 6. **A veto for ever.** Whoever a change removes can't stop it, and what was stopped and is decided again can't be stopped by the same people for 150 days after.
-7. **Beginning.** Whoever introduces a topic owns it by a power: `{ who: '@owner', may, at: 'games/*' }` says what children begin with.
+7. **Beginning.** Whoever introduces a topic owns it by a power: `{ who: '@owner', may, at: 'games/*' }` says what children begin with. (Not built: `@owner` comes with the powers.)
 8. **Counting people in two places.** The name under which somebody votes is hashed with the place.
 
 ### 3.3 Coming in
+
+*Not built.* Only `/` lets people in and keeps their groups, roles and sources. So whoever is to have something in a tenant, or a voice there, is let in by whoever has `admit` on the page. Signers that are named by a role, and members that say they are there, are asked for `anchor` on the page too, and not at the tenant's topic.
 
 `admit` at a place lets a **key** into the log, with powers at that place and below. Each place keeps whom it let in, and giving somebody a power at a place lets them in there. So no other place's decision takes it from them. `@joined` is whoever was let in at or above the place of the row, so a newcomer of a tenant gets nothing of the page's. Taking somebody out of a place ends that; they are out of the log when no place has them. Only `/` bars a key.
 
@@ -178,16 +184,17 @@ An entry may name the powers it goes by (`by: [id]`); then no others count. With
 ## 5. Enough of them
 
 ```ts
-E = { of: who, need: number | { part, of }, least?, each?, acts?, keys?, notAuthor?, together?, from?, vote?, wait?, stop?, votes? }
+E = { of: who, need: number | { part, of } | 'signers', least?, each?, acts?, keys?, notAuthor?, together?, from?, voteMs?, waitMs?, stop?, votes?, fallback? }
 ```
 
-`need` as a number is *at least*; as a part it is *strictly more than*, of all or of those who voted. It may be any number of them, `f + 1` included, and nobody assumes a majority. `together`: met by the signatures in one entry. `vote`: decided when the vote closes. `wait`: how long after; if voices fall away and others make up for them, it begins again. `stop`: who may stop it meanwhile. `acts`, `keys`: for which acts, and which kinds of keys (a passkey). `votes`: the topic where voices stand, if not here; more than 64 voters need one. `from`: the page that may ask, with `together`, so that no other site opens the window.
+`need` as a number is *at least*; as a part it is *strictly more than*, of all or of those who voted. It may be any number of them, `f + 1` included, and nobody assumes a majority. `together`: met by the signatures in one entry. `voteMs`: decided when the vote closes, which a part of the voices and `least` need. `waitMs`: how long after; if voices fall away and others make up for them, it begins again. `stop`: who may stop it meanwhile. `acts`, `keys`: for which acts, and which kinds of keys (a passkey). `votes`: the topic where voices stand, if not here; more than 64 voters need one. It goes with a `waitMs`, and agents can't count by the head there. `'signers'`: as many as a step of the log's signers takes. `from`: the page that may ask, with `together`, so that no other site opens the window.
 
 - A proposal has one **ballot** for each rule that it needs: a fixed rule beside a place's own, or what the root relies on, asks two sets of people. A voice is given once and counts in each.
 - Nobody is added to a ballot after it opens. If a rule comes in that holds back what is still open, the proposal gets a ballot for it, in which voices already given count if they are theirs. Two proposals about the same thing are decided each by its own voices. Whoever is gone when it is carried counts no more, and the number needed stays.
-- **Where a rule counts people, each counts once,** together with their agents, and an agent can give its person's voice if it was lent. An agent that a rule names, itself or by a group, counts by itself. `each: 'agent'` counts all by the head. `notAuthor` leaves out the author and their agents.
+- **Where a rule counts people, each counts once,** together with their agents, and an agent can give its person's voice if it was lent. (Until voices can be lent: if it was given `govern`, or all words of the rule.) An agent that a rule names, itself or by a group, counts by itself. `each: 'agent'` counts all by the head. `notAuthor` leaves out the author and their agents.
 - **A voice is a power of the rule that counts it.** Letting somebody in among those who count takes that rule's own decision, unless a sign-in service vouches for them. Otherwise one person with `admit` lets in a hundred keys and decides.
-- A voice can be handed on. If too few are left at `/`, `fallback` puts new voters in their place, after a wait, and does nothing else.
+- A voice can be handed on. If too few are left at `/`, `fallback` puts new voters in their place, after the rule's wait and 30 days more, and does nothing else. A rule about `govern` there with `votes` has to have one.
+- Whoever proposed a change withdraws it until it has passed. From then on only changed voices, `stop` or the end of its rule undo it, and no second proposal does.
 
 | Uses `E` | Stays apart, and why |
 |---|---|
@@ -206,6 +213,8 @@ No app brings machinery of its own for agreeing. Members may be numbered and in 
 | **Listed** | a key, a person, `group:`, `keyring:`, `org:`, `pn:` (a pseudonym), `from:<log>/<audience>`, `agentOf:<person>` |
 | **Everybody such** | `@joined`, `@signed-in`, `@anyone`, `@unnamed` (signed in, and given nothing by name here or above), `@owner` (whoever introduced the topic, or has it from them), `@signers`, `has:<word>` (whoever has it at the place of the row; in a rule only who was given it within the same self-governing place, or the root's governors would vote in every tenant) |
 | **By state** | `row:{ topic, set, age? }` |
+
+A key that a rule names, itself or as a signer (`@signers`), is that key: no other key of its person speaks for it. A person's keyring is for coming back: by itself it lets their own new device in. A passkey kept in one says more; a recovery code only where the `agree` asks for it (`keys` has `code`, or names that key). A keyring whose secret the host has does neither.
 
 **By state**: a topic's program writes rows `sets/<set>/<who>`, each with an end. "Holds this asset" and "reputation of at least n" are rows it writes when that becomes true. No program runs to answer.
 
@@ -262,6 +271,8 @@ A program in a `who` counts as "anybody", and a law as "maybe no barrier", unles
 Money: nothing leaves an account but by its own word, and **entries of a batch program are never judged by powers of the log**, or governors could freeze a payment and its finality would wait for the authority. Who signs for the log. Reading, which encryption enforces and which can't be undone. Identity: devices, keyrings, recovery, seats, presence.
 
 ## 10. Every relation
+
+*Built:* `rule` in place of its six, `end` for rules, `carry_out` in place of two, `settings`, `history_retention`, `registry_entry` and `law_policy` at their places, and `signers_rule`, by which a place's decision says how the signers' steps are made. The rest is as under "Today". The switch is still one.
 
 | Today | Becomes |
 |---|---|
@@ -339,8 +350,8 @@ If Charon can't follow a crate's dependency, the tool or the build is changed an
 Models before code. Each step lands whole and deletes what it replaces.
 
 1. `ctx.can` at a place, one vocabulary, declared needs of commands. **Built** ([RIGHTS_IN_PROGRAMS.md](RIGHTS_IN_PROGRAMS.md)).
-2. and 3., in one landing, since no second quorum may exist without its guards: rules by place with proposals, notice, reliance and seals, and `govern` at a place. The rights module isn't told that "enough agreed" but which rules were met, by their ids, and answers with those that weren't. Model: `PowersRules`.
-4. Powers with ids, given and lent; names, `admit` and who came in, by place; `end`; the four judges. Crate `grants`, with its proofs. Model: `PowersModel`. Nothing downstream moves before this one: until then only `/` lets people in.
+2. and 3., in one landing, since no second quorum may exist without its guards: rules by place with proposals, notice, reliance and seals, and `govern` at a place. The rights module isn't told that "enough agreed" but which rules were met, by their ids, and answers with those that weren't. Models: `PowersRules`, `PowersProposals`. **Built** ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.7 to §2.9).
+4. Powers with ids, given and lent; names, `admit`, `anchor` and who came in, by place; `end` for powers; the four judges. Crate `grants`, with its proofs. Model: `PowersModel`. Nothing downstream moves before this one: until then only `/` lets people in.
 5. Limits, guests' included.
 6. Who by state: asked, then shown.
 7. `mount`.

@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogEntrance } from './log-entrance.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLogIdentity, LogSession } from './log-session.js'
 import { both, closeAll, grant, log, says, service, SLACK, until } from './seats-between-logs.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
@@ -72,7 +73,7 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
     clock.t += ms
     for (let i = 0; i < 4; i++) { clock.t += 1_500; await host.vote(); for (const app of there) await app.sync() }
   }
-  await says(page.owner, { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' })
+  await says(page.owner, ruleStatement(approvedFirst('every')))
   await page.owner.setSource('home', { logId: home.genesis.logId })
   expect(page.owner.sources()).toMatchObject([{ name: 'home', age: 14 * DAY, heardMs: null }])
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: page.genesis.logId, identity: owner, host, genesis: page.genesis, modules: { cas, sandbox: createInProcessSandbox() }, now })

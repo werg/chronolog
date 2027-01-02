@@ -10,6 +10,7 @@ import { decodeRecord, encodeRecord } from './log-session-storage.js'
 import { changeCircle, circleId, circlesLeftWithoutKeeper, settleCircles, CIRCLE_MAX_MEMBERS, CIRCLE_MAX_STARTED, type CircleAssertion, type Circles } from './circles.js'
 import { admitAs, admitKeyringAs, applyAuthorityEntry, authorityStateOf, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, groupAdmits, signJoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
+import { agree, ruleStatement } from './log-session-rules.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 
 const RANDOM = '01'.repeat(16)
@@ -132,7 +133,7 @@ describe('circles in the log', () => {
       expect(p.try(governs, { relation: 'group_pseudonyms', group: id, epoch: 'a1'.padStart(64, 'a'), pseudonyms: ['b'.repeat(64)] })).toMatch(/UNAUTHORIZED/)
       // Nothing is granted on a circle's key, nor cut off or asked there
       expect(p.try(governs, { relation: 'grant', subject: deviceSubjectOf(governs.publicKeyHex), role: 'reader', target })).toMatch(/MALFORMED/)
-      expect(p.try(governs, { relation: 'target_policy', target, inherit: true })).toMatch(/MALFORMED/)
+      expect(p.try(governs, { relation: 'rule', at: `keys ${id}`, may: ['*'], ways: ['here', 'above'] })).toMatch(/MALFORMED/)
     }
     expect(holdersOf(p.state, 'read', target, p.time)).toEqual([deviceSubjectOf(ben.publicKeyHex)])
     expect(p.regs.staleGroups.has(id)).toBe(false)
@@ -228,8 +229,8 @@ describe('circles in the log', () => {
     expect(p.regs.circles.size).toBe(0)
   })
 
-  it('no quorum changes one, and no proposal names one', () => {
-    const p = new Page().act(owner, { relation: 'grant', subject: 'acct:ada', role: 'owner', target: PAGE }).act(owner, { relation: 'quorum', quorum: { gated: ['govern', 'admit'], need: 2, approvers: 'holders:govern' } })
+  it('no rule that counts people changes one, and no proposal names one', () => {
+    const p = new Page().act(owner, { relation: 'grant', subject: 'acct:ada', role: 'owner', target: PAGE }).act(owner, ruleStatement({ at: '/', may: ['admit', 'govern'], ways: [agree({ of: ['has:govern'], need: 2 })] }))
     p.act(ben, circle({ members: ids(cem) }), epoch(2))
     expect(p.try(owner, { relation: 'propose', nonce: 'a'.repeat(32), expiresAtMs: p.time + 100_000, assertions: [circle({ members: ids(owner) }) as never] })).not.toBe('ok')
   })

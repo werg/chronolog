@@ -28,9 +28,9 @@ export const placeOfTarget = (target: string): Place => {
 }
 export function isPlace(v: unknown): v is Place {
   if (typeof v !== 'string') return false
-  if (v === '/') return true
+  if (v === '/' || v === '*') return true
   const parts = v.split(' ')
-  if (parts.length === 1) return isTopicName(v) ? isBindName(v) : v === '*'
+  if (parts.length === 1) return isTopicName(v) && isBindName(v)
   const [name, kind] = [parts.pop()!, parts.pop()!]
   return parts.length <= 1 && (kind === 'keys' || kind === 'branch') && targetKind(`${kind}:${name}`) === kind && (parts.length === 0 || (isTopicName(parts[0]!) && !parts[0]!.includes('*')))
 }
@@ -38,7 +38,7 @@ export function isPlace(v: unknown): v is Place {
 /** What changes how a log or a place is set up, and isn't a word. Of `registry` and `words` one name can be meant alone: `registry:<name>`. */
 export const ACTS = Object.freeze([
   'settings.order', 'settings.readers', 'settings.limits', 'settings.allows',
-  'registry', 'words', 'release', 'route', 'retention', 'laws', 'sources', 'guardians', 'issuers', 'hosts', 'signers', 'renew',
+  'registry', 'words', 'rebind', 'release', 'withdraw', 'route', 'retention', 'laws', 'sources', 'guardians', 'issuers', 'hosts', 'signers', 'renew',
 ] as const)
 export type Act = (typeof ACTS)[number]
 /** Coming in by oneself: what `named` and an approval of newcomers hold back. */
@@ -170,7 +170,7 @@ export function ruleProblem(v: unknown): string | null {
   const { at, may, to, ways, fixed } = v
   if (!isPlace(at)) return '`at` is `/`, a topic, `<topic>/*`, `keys <group>` or `branch <name>`'
   if (!isSet(may, isHeld, MAX_HELD)) return `\`may\` names 1 to ${MAX_HELD} words and acts, in ascending order`
-  if (to !== undefined && to !== 'org:*' && to !== '@invite' && !isWho(to)) return '`to` is somebody, a group, `org:*` or `@invite`'
+  if (to !== undefined && to !== 'org:*' && to !== '@invite' && !(isWho(to) && !to.startsWith('has:') && to !== SIGNERS)) return '`to` is somebody, a group, `org:*` or `@invite`'
   if (fixed !== undefined && fixed !== true) return '`fixed` is true or left out'
   if (!Array.isArray(ways) || ways.length > MAX_WAYS) return `\`ways\` are ${MAX_WAYS} at most`
   const plain = new Set<string>()

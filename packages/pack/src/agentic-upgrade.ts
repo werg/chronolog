@@ -162,7 +162,7 @@ export interface BuildAgenticUpgradePlanInput {
   readonly importedEntries?: Readonly<Record<string, ReleaseChannelEntry | ReleaseAdvisory>>
   readonly channelLogId?: string
   readonly stream?: string
-  /** Live target application session whose bound topics, seals, and follows are inspected. */
+  /** Live target application session whose bound topics, rules, and follows are inspected. */
   readonly session?: LogApplicationSession
   /** Explicit mapping from release key (e.g. `pkg/notes`) to log topic name (e.g. `notes`). */
   readonly topicMap?: Readonly<Record<string, string>>
@@ -170,7 +170,8 @@ export interface BuildAgenticUpgradePlanInput {
   readonly installedHashes?: Readonly<Record<string, string>>
   readonly activeSeqs?: Readonly<Record<string, number>>
   readonly schemaVersions?: Readonly<Record<string, string>>
-  readonly seals?: readonly string[]
+  /** Keys of releases that a seal holds back, besides those whose topics the rules of `session` seal at their place or above. */
+  readonly sealed?: readonly string[]
   readonly detachedTargets?: readonly string[]
   readonly interpreterRef?: string | null
   readonly shellProduct?: string
@@ -263,10 +264,7 @@ export function buildAgenticUpgradePlan(input: BuildAgenticUpgradePlanInput): Ag
   }
 
   const registers = input.session?.session.authority?.latest().registers
-  const seals = new Set<string>(input.seals ?? [])
-  if (registers !== undefined) {
-    for (const s of registers.seals.keys()) seals.add(s)
-  }
+  const sealed = new Set<string>(input.sealed ?? [])
   const detached = new Set<string>(input.detachedTargets ?? [])
 
   const installedVersions: Record<string, string> = { ...(input.installedVersions ?? {}) }
@@ -435,11 +433,8 @@ export function buildAgenticUpgradePlan(input: BuildAgenticUpgradePlanInput): Ag
     if (curSeq === 0 && curHash !== null && entry.pkgRef !== undefined && curHash === entry.pkgRef && !runningYankedVersion) continue
 
     const targetName = key.startsWith('std/') ? `topic:${key.slice(4)}` : key.startsWith('template/') ? `branch:${key.slice(9)}` : key
-    const isSealed = (topic !== null && seals.has(`bind:${topic}`))
-      || (key.startsWith('std/') && seals.has(`bind:${key.slice(4)}`))
-      || seals.has('track:page')
-      || seals.has(`bind:${key}`)
-      || seals.has(key)
+    // A rebind changes all topics of a binding, so a seal on any of them holds it back
+    const isSealed = sealed.has(key) || (registers !== undefined && (binding?.topics ?? (topic === null ? [] : [topic])).some(name => registers.isBindSealed(name)))
 
     const isDetached = detached.has(key) || detached.has(targetName) || (topic !== null && detached.has(`topic:${topic}`))
     const interpreterRef = input.interpreterRef ?? binding?.interpreterRef ?? null

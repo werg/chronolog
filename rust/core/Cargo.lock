@@ -65,7 +65,9 @@ dependencies = [
  "chronolog-run-statement",
  "chronolog-sealed-guest",
  "chronolog-shown",
+ "chronolog-tree",
  "ml-dsa",
+ "serde_json",
  "sha2",
 ]
 
@@ -78,6 +80,10 @@ dependencies = [
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "chronolog-grants"
+version = "0.1.0"
 
 [[package]]
 name = "chronolog-kept-code"
@@ -102,6 +108,9 @@ dependencies = [
 [[package]]
 name = "chronolog-rights"
 version = "0.1.0"
+dependencies = [
+ "chronolog-grants",
+]
 
 [[package]]
 name = "chronolog-root-follows"

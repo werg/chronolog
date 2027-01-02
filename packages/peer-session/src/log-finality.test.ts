@@ -584,10 +584,10 @@ describe('finality verifiers named through the registry', () => {
     const absent = programRef(withCustomSection(wasm, 'build', 'never published'))
     clock.t += 10
     // An inline body that does not hash to its ref is refused with the fact
-    expect(await a.submitAuthority([{ relation: 'registry_entry', registry: 'finality', name: 'aq-bad', ref: absent, profile: ANCHOR_QUORUM_PROFILE, body: variant }])).toMatchObject({ ok: false, code: 'PROGRAM_BODY_MISMATCH' })
+    expect(await a.submitAuthority([{ relation: 'registry_entry', at: '/', registry: 'finality', name: 'aq-bad', ref: absent, profile: ANCHOR_QUORUM_PROFILE, body: variant }])).toMatchObject({ ok: false, code: 'PROGRAM_BODY_MISMATCH' })
     expect(await a.submitAuthority([
-      { relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref, profile: ANCHOR_QUORUM_PROFILE, body: variant },
-      { relation: 'registry_entry', registry: 'finality', name: 'aq-absent', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
+      { relation: 'registry_entry', at: '/', registry: 'finality', name: 'aq-2', ref, profile: ANCHOR_QUORUM_PROFILE, body: variant },
+      { relation: 'registry_entry', at: '/', registry: 'finality', name: 'aq-absent', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
       // A domain binds only a verifier it lists, and lists none that the root doesn't
       { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'aq-2', 'aq-absent'].sort() },
     ])).toMatchObject({ ok: true })
@@ -598,7 +598,7 @@ describe('finality verifiers named through the registry', () => {
     ])).toMatchObject({ ok: true })
     clock.t += 10
     // Rotating aq-2 later leaves the binding on the build it resolved to where it started
-    expect(await a.submitAuthority([{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: absent, profile: ANCHOR_QUORUM_PROFILE }])).toMatchObject({ ok: true })
+    expect(await a.submitAuthority([{ relation: 'registry_entry', at: '/', registry: 'finality', name: 'aq-2', ref: absent, profile: ANCHOR_QUORUM_PROFILE }])).toMatchObject({ ok: true })
     clock.t += 10
     const w = await write(a, 'x')
     const o = await write(a, 'y', undefined, 'secret')
@@ -633,8 +633,8 @@ describe('finality program bodies from peers', () => {
     clock.t += 10
     // Registry entries without inline bodies
     expect(await o.submitAuthority([
-      { relation: 'registry_entry', registry: 'finality', name: 'aq-peer', ref, profile: ANCHOR_QUORUM_PROFILE },
-      { relation: 'registry_entry', registry: 'finality', name: 'aq-none', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
+      { relation: 'registry_entry', at: '/', registry: 'finality', name: 'aq-peer', ref, profile: ANCHOR_QUORUM_PROFILE },
+      { relation: 'registry_entry', at: '/', registry: 'finality', name: 'aq-none', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
       { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'aq-peer', 'aq-none'].sort() },
     ])).toMatchObject({ ok: true })
     // The peer holds the body in its own store and knows the registry, but not the bindings (it never runs the build itself)

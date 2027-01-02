@@ -58,7 +58,7 @@ export interface SequenceBinding {
   /** How far behind its own time a batch's rules can be; absent: the policy's window (`TopicSettings.rulesMs`). */
   readonly rulesMs?: number
   readonly program: SequenceProgram
-  /** The log's last step at that position. Every header under it names it, so nobody can hide a step. */
+  /** The log's last step at that position, or the decision of the place itself about who orders it (`namedBindings`). Every header under it names it, so nobody can hide one. */
   readonly step: StepName
   /** The digest of the batch that this step names to go on from: nothing else follows that one. */
   readonly after?: string

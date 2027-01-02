@@ -2,6 +2,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { ANYONE, SIGNED_IN, accountSubject } from '@chronolog/authority'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { sealGroupLockbox } from './log-session-identity.js'
@@ -199,7 +200,7 @@ describe('a device joins and writes with no other device online', () => {
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
       expect((await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
       expect((await (await app.write('notes', 'add', { text: 'before you came' })).materialized()).outcome).toBe('accepted')
-      if (approval) await app.session.submitAuthority([{ relation: 'admission_mode', mode: 'approval' }])
+      if (approval) await app.session.submitAuthority([ruleStatement(approvedFirst('unnamed'))])
       const { token, inviteId } = await app.createInvite({ role, maxUses: 1 })
       await app.sync()
 

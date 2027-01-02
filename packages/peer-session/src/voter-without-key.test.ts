@@ -9,6 +9,7 @@ import { closePagesAfterEach, meshPage, query, SECRET } from './log-peer-mesh-fi
 import { createPseudonym } from './log-session-identity.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
+import { onlyHere, ruleStatement } from './log-session-rules.js'
 import { CLOCK_NOISE_MS } from './vote-due.js'
 import { said, votesBy } from './votes.fixture.js'
 import { createInProcessSandbox } from '@chronolog/materializer'
@@ -24,7 +25,7 @@ async function pair({ hidden = false } = {}) {
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t, finality: { signers: { keys: [owner.id, voter.id] }, quorum: 2, quietMs: SLACK, intervalMs: 0 },
     settings: { '/': { readers: { group: GROUP }, ...(hidden ? { authorTime: 'sealed' } : {}) } },
-    initialAuthority: [{ relation: 'target_policy', target: `keys:${GROUP}`, inherit: false }],
+    initialAuthority: [ruleStatement(onlyHere(`keys ${GROUP}`))],
     initialGroups: [groupEpoch(GROUP, key, hidden ? [pseudonym.publicKey] : [])],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: voter.id, role: 'reader' })

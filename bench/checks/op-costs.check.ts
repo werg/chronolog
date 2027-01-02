@@ -22,6 +22,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
 import { sharedPolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
+import { onlyHere, ruleStatement } from '../../packages/peer-session/src/log-session-rules.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
 import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Gate, type Meter } from './page-harness.js'
@@ -76,9 +77,9 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
     // Votes follow every entry half a second later, whatever is measured then. They have a budget of their own (`server-load.check.ts`), so none is due here, and the service doesn't look
     finality: sharedPolicy(service.info().voterId, { quietMs: 3_600_000, intervalMs: 3_600_000 }),
     settings: { notes: { readers: { group: SECRET } } },
-    // The secret group is the writer's (1): a cut keeps page readers out of its keys
+    // The secret group is the writer's (1): a rule keeps page readers out of its keys
     initialAuthority: [
-      { relation: 'target_policy', target: `keys:${SECRET}`, inherit: false },
+      ruleStatement(onlyHere(`keys ${SECRET}`)),
       { relation: 'grant', subject: deviceSubjectOf(identities[1]!.publicKeyHex), role: 'writer', target: `keys:${SECRET}` },
     ],
     initialGroups: [groupEpoch(SECRET, secretKey)],

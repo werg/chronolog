@@ -1,4 +1,5 @@
 import { RIGHTS_REF } from '@chronolog/authority/rights'
+import { wholeCheck } from '../../peer-session/src/authority-page.fixture.js'
 import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
@@ -8,6 +9,7 @@ import {
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   applyAuthorityEntry,
+  approvedFirst,
   capable,
   createAuthorityEntry,
   createLogIdentity,
@@ -17,6 +19,7 @@ import {
   guestStanding,
   isJoined,
   replayAuthority,
+  ruleStatement,
   signJoinAttestation,
   type AuthorityAssertion,
   type AuthorityGenesis,
@@ -86,7 +89,7 @@ describe('join-carried display names (Layer 3)', () => {
       let t = 1_000
       const attempt = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], from = regs) => {
         const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
-        return { fact, res: applyAuthorityEntry(genesis, from, fact.said, t) }
+        return { fact, res: applyAuthorityEntry(genesis, from, fact.said, t, wholeCheck) }
       }
       const commit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         const { fact, res } = attempt(author, assertions)
@@ -101,7 +104,8 @@ describe('join-carried display names (Layer 3)', () => {
       for (const a of actions) {
         t += 1
         if (a.kind === 'approval') {
-          commit(owner, [{ relation: 'admission_mode', mode: a.on ? 'approval' : 'attested' }])
+          const there = regs.ruleAt.get('/')?.[0]
+          if (a.on === (there === undefined)) commit(owner, [there === undefined ? ruleStatement(approvedFirst('unnamed')) : { relation: 'end', id: there }])
           continue
         }
         const device = devices[a.device]!
@@ -152,7 +156,7 @@ describe('join-carried display names (Layer 3)', () => {
         for (const [k, v] of before.displayNames) if (k !== key) expect(regs.displayNames.get(k)).toBe(v)
         for (const k of regs.displayNames.keys()) if (k !== key) expect(before.displayNames.has(k)).toBe(true)
       }
-      expect(new Map(replayAuthority(genesis, history).registers.displayNames)).toEqual(new Map(regs.displayNames))
+      expect(new Map(replayAuthority(genesis, history, wholeCheck).registers.displayNames)).toEqual(new Map(regs.displayNames))
     }), {
       numRuns: 40,
       // seed 102724640, path 25:2:4:3:3:4: an open page that requires approval holds a named open

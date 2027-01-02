@@ -655,7 +655,7 @@ describe('Pushing updates, proof-carrying advisories, and agentic upgrades (issu
         'std/yanked-only': '1.1.0',
       },
       schemaVersions: { 'std/major-app': '1', 'std/sealed-app': '1', 'std/custom-tpl': '1', 'std/yanked-only': '1' },
-      seals: ['bind:sealed-app'],
+      sealed: ['std/sealed-app'],
       detachedTargets: ['std/custom-tpl'],
       policy: { allowAutoApply: true, allowMajor: false },
       importedEntries: {
@@ -673,12 +673,17 @@ describe('Pushing updates, proof-carrying advisories, and agentic upgrades (issu
     expect(matrixPlan.summary).toMatchObject({ total: 4, needsApproval: 2, blocked: 1, haltedYanked: 1 })
 
     // What came without a proof is never put in unattended
-    const unproven = buildAgenticUpgradePlan({
+    const planUnproven = () => buildAgenticUpgradePlan({
       stream, session: app, policy: { allowAutoApply: true }, schemaVersions: { [key]: '2' }, topicMap: { [key]: 'notes' },
       importedEntries: { [key]: { version: '9.0.0', seq: 99, pkgRef: v2GoodRef, stateSchemaVersion: '2', security: 'critical', publishedAtMs: 100, revoked: false } },
     })
+    const unproven = planUnproven()
     expect(unproven.items[0]).toMatchObject({ classification: 'auto-apply-safe', autoApplyPermitted: false, verification: { verified: false } })
     expect(await applyAgenticUpgrade(app, unproven, { policy: { allowAutoApply: true } })).toMatchObject({ upgraded: 0, skipped: 1, records: [{ outcome: 'skipped-policy' }] })
+
+    // A seal counts wherever it stands on the way to the topic
+    expect(await app.session.submitAuthority([{ relation: 'rule', at: '/', may: ['bind'], ways: [] }])).toMatchObject({ ok: true })
+    expect(planUnproven().items[0]).toMatchObject({ classification: 'blocked', code: 'TRACK_BLOCKED_BY_SEAL' })
   }, 90_000)
 
   it('supports watchUpdates via live releaseSessions + pollFetch + gossip relay, and evaluates haltedYanked & supersedes in chronolog/upgrade-planner', async () => {

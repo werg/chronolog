@@ -689,8 +689,8 @@ or else at its next sync. Until there is one, a new device waits and says so (`H
 
 Each domain's record binds a verifier and its policy (`DomainRecord.finality`, a `VerifierBinding`;
 so far only the anchor quorum: `{ verifier: 'anchor-quorum', policy }`). The genesis has them in its
-`settings`, as the `order` of the topic a domain begins at and of `authority`, and whoever governs changes one with a
-`settings` fact, which `seal` with action `settings.order` can freeze
+`settings`, as the `order` of the topic a domain begins at and of `authority`, and whoever governs there changes one with a
+`settings` fact, which a rule about `settings.order` can hold back or freeze
 ([sovereign domains](SOVEREIGN_DOMAINS.md)). `createLog`'s `finality` option is the policy of the
 root and of the authority. A topic in `settings` with an `order` has that one, and a domain without one has that of the nearest name above it:
 

@@ -3,13 +3,14 @@
  * are open to whoever reads it, and this is all anybody else hears: whether the key is on the page, waits or was
  * removed, what it may do, and what it needs for a step it has begun. Never another member, nor how many there are.
  */
+import { approvalByProposal } from './approval-by-proposal.js'
 import { accountSubject, ANYONE, PAGE, SIGNED_IN, type Signers, type SignersAsk } from '@chronolog/authority'
 import type { PrincipalId } from '@chronolog/canonical'
 import { subjectsOf } from './authority-rights.js'
 import { takenOver, type TakenOver } from './device-confirm.js'
 import { workerOf } from './authority-members.js'
 import {
-  approvalByProposal, authorityStateOf, capable, deviceSubjectOf, groupAdmits, isBannedSigner, recoveryShareCount,
+  authorityStateOf, capable, deviceSubjectOf, groupAdmits, isBannedSigner, recoveryShareCount,
   type AuthorityGenesis, type AuthorityRegisters, type GrantRegister, type RecoveryExchange, type SealedRecoveryShare, type WorksFor,
 } from './datalog-authority.js'
 
@@ -28,7 +29,7 @@ export interface LogStanding {
   readonly grants: readonly Pick<GrantRegister, 'role' | 'target' | 'untilMs'>[]
   /** The current epoch of each key group it holds. */
   readonly epochs: Readonly<Record<string, string>>
-  /** While it waits and only the page's quorum lets it in: the proposal for it, and how many have to confirm still. */
+  /** While it waits and takes the agreement of several to come in: the proposal for it, and how many have to agree still. */
   readonly approval: { readonly proposalId: string | null; readonly endorsements: number; readonly threshold: number | null; readonly missing: number | null } | null
   /** Its own request for recovery, and the shares its guardians sealed to it. */
   readonly recovery: StandingRecovery | null
@@ -97,7 +98,7 @@ export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, 
   const device = deviceSubjectOf(who), mine = new Set(subjectsOf(authorityStateOf(genesis, regs), device, nowMs)), waits = regs.joinRequests.get(who)
   mine.delete(ANYONE)
   mine.delete(SIGNED_IN)
-  const approval = approvalByProposal(genesis, regs, who), g = regs.guardians, guard = g?.guardians.find(x => x.principalHex === who)
+  const approval = approvalByProposal(regs, who), g = regs.guardians, guard = g?.guardians.find(x => x.principalHex === who)
   const accountId = regs.accountOf(who) ?? waits?.accountId ?? null, worker = workerOf(regs, who)
   return {
     reads: capable(genesis, regs, who, 'read', PAGE, nowMs),

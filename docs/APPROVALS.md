@@ -5,33 +5,35 @@ The entry itself carries the approval, signed by the passkey's key. Every device
 
 ## What a log asks for
 
-One rule in the log's authority, set with `app.setApproval(rule)`:
+Ordinary rules of the log's authority ([authority model](AUTHORITY_MODEL.md#27-rules)), which `app.askFirst(places, ask)` writes:
 
 ```js
-await app.setApproval({
-  origin: 'https://home.example',           // the page that may ask
-  on: ['branch:main', 'topic:source'],      // what is guarded
+await app.askFirst(['branch main', 'source'], {   // what is guarded
+  origin: 'https://home.example',                 // the page that may ask
 })
 ```
 
 | Guarded | What then takes an approval |
 |---|---|
-| `topic:<name>` | another program for the topic (or for the template it is made from, `account/*`), another release line for it, another log behind a name its domain goes by ([other logs](SHOWN.md)), withdrawing an entry of its domain, and what its program says takes one |
-| `branch:<name>` | publishing on it or taking its release back, and who gets which branch |
-| any | the rule itself |
+| a topic, `source` | another program for the topic (or for the template it is made from, `account/*`), another release line for it, another log behind a name its domain goes by ([other logs](SHOWN.md)), withdrawing an entry of its domain, and what its program says takes one |
+| a branch, `branch main` | publishing on it or taking its release back, and who gets which branch |
+| any | the rules themselves |
 
 - `source` asks for an approval for every change of the default branch, and `publications` for publishing on it. A program of your own reads `tx.approved`: true or false where its topic is guarded, absent where it isn't.
-- **Setting the rule** takes a device of the owner, and a passkey of theirs that signs here. `setApproval` lets that key in, so it can do what it approves. An administrator who isn't the owner can't set it. Changing or ending it takes an approval.
+- **Setting it** takes `govern`, and there has to be a passkey of the owner that signs here. `askFirst` lets that key in, so it can do what it approves. Changing it, or ending it (`askFirst(places, null)`), takes an approval.
+- **What it writes:** at each place a rule about `bind`, `release`, `sources` and `withdraw`, which is met `together`, by one of the owner's passkeys, `from` that page. Beside them stand rules at `/` about `route` or `sources`. For anything else, write such a rule yourself:
+  `app.rule({ at: 'ledger', may: ['govern'], ways: [agree({ of, need: 1, keys: ['passkey'], together: true, from: origin })] })`.
+  Without `above` among the ways it binds whoever governs the page too.
 - **Upgrades still arrive.** What the release line of a topic brings (`follows`, [releases](SHOWN.md)) needs no approval. Following another line does, and so does putting another log behind its name (`setSource`).
-- **In a log that a group has**, `by` names whose approval counts, a key of each. The group sets the rule by a proposal that its `signers` agree to, never one of them alone. What they agree to in this way needs no window, so they can put
+- **In a log that a group has**, `by` names whose approval counts, a key of each. As many of the group's `signers` as a step takes can agree in its place, by a proposal and without a window. So they can put
   another approver in the place of one who is gone.
 
 - **`need: 2`** is for whoever doesn't want to rely on the window alone: see [two keys](#two-keys).
-- **A lost passkey** is replaced by a step of who signs, with the recovery code or the devices ([authority model](AUTHORITY_MODEL.md)). `setApproval` with the same rule lets the new one in.
+- **A lost passkey** is replaced by a step of who signs, with the recovery code or the devices ([authority model](AUTHORITY_MODEL.md)). `askFirst` with the same lets the new one in.
 
 ## What counts as an approval
 
-An entry whose part `approved` names its commands and statements and the page that asked ([format](ENTRY_FORMAT.md)), and whose author is an approver: a passkey among the owner's proofs, or a key in `by`. The page has to be the rule's `origin`. A key that only a sign-in service let in doesn't count until somebody confirmed it.
+An entry whose part `approved` names its commands and statements and the page that asked ([format](ENTRY_FORMAT.md)), and whose author is an approver: a passkey among the owner's proofs, or a key in `by`. The page has to be the one that the rule names (`from`). A key that only a sign-in service let in doesn't count until somebody confirmed it.
 The window writes that origin as the browser told it, so a page can't pass for another.
 
 It counts for what it names, once. A merge names the commit that is there, the one that comes, and the entry that put the first one there. So an approval from before main went away and came back is refused (`source:review_changed`). A release names the
@@ -39,7 +41,7 @@ release it replaces (`AUTHORITY_RELEASE_STALE`).
 
 ## Two keys
 
-With `need: 2` an approval takes two of the owner's keys. The passkey approves in the window, and a second key signs along the same entry (`with`, [format](ENTRY_FORMAT.md)):
+With `need: 2` an approval takes two of the owner's keys. A second rule stands beside the first, and both have to be met. The passkey approves in the window, and a second key signs along the same entry (`with`, [format](ENTRY_FORMAT.md)):
 
 - **A device that signs for the log.** The page's session does it by itself, so nobody clicks more than before. Only a step lets such a device in ([authority model](AUTHORITY_MODEL.md)): one that merely signed in, or that an administrator let in, doesn't count.
 - **Or a second passkey, in a window at another host.** `alsoApproved(first, other.second(publicKey))` puts them together. The second window shows what the first one signed, from its bytes, and signs just that.
@@ -57,7 +59,7 @@ for all it says. So a window that shows one thing and signs another gets a signa
 - **Make the second passkey at the other host,** and not in the first window. The log can't see where one was made: whoever makes both in one window has one lock with two keys in it.
 - **A device protects as far as its program does.** If one host serves the page and the window, it could change both. Then take the second passkey elsewhere, or a device whose program comes from another place, such as a command-line program.
 - If you lose one of the two, a step replaces it. The rule itself changes only with both.
-- A group counts by people instead, with its `quorum`.
+- A group counts by people instead, with a rule of its own (`agree`, [authority model](AUTHORITY_MODEL.md#29-several-agree-and-changes-that-wait)).
 
 ## Asking
 
@@ -71,7 +73,7 @@ button.onclick = async () => {
 }
 ```
 
-`confirmDevice`, `letSign` and `removeDevice` take the window as `with` or in `proofs`. `submit`, `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic`, `rebindTopic`, `setSource` and `setApproval` take `approved`. It works from a page whose session runs in a Worker too.
+`confirmDevice`, `letSign` and `removeDevice` take the window as `with` or in `proofs`. `submit`, `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic`, `rebindTopic`, `setSource`, `voice` and `stop` take `approved`, and `askFirst`, `rule` and `endRule` in their options. It works from a page whose session runs in a Worker too.
 
 - `removeDevice(device, { approved })` locks a lost device out ([shown rows](SHOWN.md) §1). It asks for two entries under one yes: a vote that names the device, and the device that comes in for it, and what the passkey says
   of who signs for the log. The window shows both as one thing, "Lock out this device, everywhere, now?", with the devices' numbers
@@ -113,7 +115,7 @@ What the page says stands in a log is only its word. `checkedRows(shown, log, do
 ## What this doesn't protect from
 
 - **Whoever serves the window can serve a false one.** It could show one thing and sign another. If you don't want to rely on one host, ask for [two keys](#two-keys). Several people
-  can also agree with a `quorum` that gates `bind` and `govern`: one proposes it, and `endorse(id, { approved })` comes last. There a passkey and a device of one account count as one.
+  can also agree, by a rule with `agree` about `bind` and `govern`: one proposes it, and the others say `voice(id, 'yes', { approved })`. There a passkey and a device of one account count as one.
 - **Files in Git are named by SHA-1.** Somebody who can write into a repository and make two files with one hash could show the harmless one. Nobody has done that to a chosen file, but pairs made on purpose exist.
 - **The window knows keys by their numbers only.** When it shows a device's key, compare it with the one that device shows.
 - **A device of the owner can do all that the rule doesn't name.** Guard what matters by name.

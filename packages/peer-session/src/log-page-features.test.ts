@@ -196,7 +196,7 @@ describe('members name themselves', () => {
     await a.sync()
     expect(a.members().find(m => m.principalHex === ada.id)).toMatchObject({ accountId: 'user:ada', displayName: 'Ada' })
     // Under approval the request shows the name; approving makes it the member's
-    await a.setAdmissionMode('approval')
+    await a.approveNewcomers('unnamed')
     const grace = createLogIdentity()
     const c = await open(grace)
     await c.join({ ...attested(grace, 'user:grace'), displayName: 'Grace' })

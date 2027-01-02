@@ -14,6 +14,8 @@ import { exactNames, needsBindingSync, takesOver, syncBinding } from './binding-
 import { type EntryOffer, LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { HAS_DIGITS } from './log-session-types.js'
+import { placeOfDomain } from './authority-acts.js'
+import { isSealedAt } from './log-session-rules.js'
 import { topicNotQueryable, unknownTopic } from './operation-error.js'
 import { familyListing, authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
 import { domainLabel, domainsOf, domainWith, foldEngineOptionsOf, fuelOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
@@ -91,7 +93,7 @@ import type { Approver } from './log-approver.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, reportFault, sha256Sync, principalOf, type PrincipalId, hexToBytes, ROOT_TOPIC, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
-import { PAGE, USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
+import { PAGE, USUAL_WAIT_MS, type EndsNamed, type Place } from '@chronolog/authority'
 import { preloadRights } from '@chronolog/authority/rights'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
@@ -102,7 +104,7 @@ import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type Byte
 import { casRef, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
 import { keysChanged } from './layered-map.js'
-import { isProposable, holdsOrder, needsMore, setsMore, setsOrder, type FoldsOnto, AuthorityRegisters, domainFactKey, domainUsesAt, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
+import { isProposable, lawPolicyAt, holdsOrder, needsMore, setsMore, setsOrder, type FoldsOnto, AuthorityRegisters, domainFactKey, domainUsesAt, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { LogSessionTrialsAccess, SessionTrials } from './log-session-trials.js'
 import { SparedEntries } from './spared-entries.js'
 import type { FollowedLine } from './release-lines.js'
@@ -367,7 +369,7 @@ const nameOfEnd = (instance: string, { throughMs, atMs, votes }: EndSaid): strin
 /** Those that go for any time: two can begin at once where a step goes on from where another did. */
 const lasting = (bindings: readonly FinalitySegment[]): readonly FinalitySegment[] => bindings.filter((b, i) => bindings[i + 1]?.from !== b.from)
 /** The bindings of the time that is over at `end`. */
-const upTo = (bindings: readonly FinalitySegment[], { throughMs }: NamedEnd): readonly FinalitySegment[] => [...bindings.filter(b => b.from <= throughMs), { from: throughMs + 1, verifier: NO_VERIFIER, step: NO_STEP }]
+const upTo = (bindings: readonly FinalitySegment[], { throughMs }: NamedEnd): readonly FinalitySegment[] => [...bindings.filter(b => b.from <= throughMs), { from: throughMs + 1, verifier: NO_VERIFIER, by: { step: NO_STEP } }]
 const laterOf = (a: Settled | null, b: Settled | null): Settled | null =>
   a === null || b === null ? a ?? b : { throughMs: Math.max(a.throughMs, b.throughMs), of: fact => (fact.t <= a.throughMs ? a : b).of(fact) }
 /** What stands while the votes that a step names are missing or don't reach the time it names: nothing after `settled` is decided. */
@@ -503,6 +505,7 @@ export {
   type LogServiceInfo,
   type OpenLogParams,
   type AuthorityFactResult,
+  type RuleAsks,
   type StartingEpochKey,
   type RebindTopicResult,
   type BatchBindRefused,
@@ -789,8 +792,8 @@ const namesOf = (params: Pick<BindTopicParams, 'topic'>): readonly string[] => t
 export const withApproval = ({ approved }: Pick<BindTopicParams, 'approved'>): SubmitAuthorityOptions | undefined => (approved === undefined ? undefined : { approved })
 
 type BindAssertion = Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>
-/** `res`, with the change to propose where only the log's quorum makes it. */
-const orProposed = <R extends AuthorityFactResult>(res: R, a: BindAssertion): R => (!res.ok && res.code === 'AUTHORITY_QUORUM_REQUIRED' && isProposable(a) ? { ...res, assertions: [a] } : res)
+/** `res`, with what to propose for the same change where a rule asks for the agreement of others (the epochs of keys follow once it applies). */
+const orProposed = (res: AuthorityFactResult, asked: readonly AuthorityAssertion[]): AuthorityFactResult => (!res.ok && res.code === 'AUTHORITY_RULE_ASKS' ? { ...res, assertions: asked.filter(isProposable) } : res)
 function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { readonly relation: 'bind' }> {
   return {
     relation: 'bind',
@@ -3357,8 +3360,8 @@ export class LogSession {
     const from = first !== null && sameStep(first.under, step) && first.cut.throughMs > (last?.through ?? Number.NEGATIVE_INFINITY) ? { throughMs: first.cut.throughMs, root: first.stateRoot } : null
     const at = from ?? (last === null ? null : { throughMs: last.through, root: last.root })
     if (at === null || at.throughMs < view.startsAtMs || at.throughMs > (this.#decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
-    const registers = this.#authorityRoots.signedAs(view.atTime(at.throughMs).registers, at.root)
-    if (registers === null) return null
+    const { registers } = view.atTime(at.throughMs)
+    if (this.#authorityRoots.rootOf(registers) !== at.root) return null
     const votes = offered !== null && from !== null ? offered.votes : (await this.#entries.opened(votesDomain(AUTHORITY_DOMAIN), new Set(last!.votes))).map(showRoot)
     return { throughMs: at.throughMs, votes, registers }
   }
@@ -3683,10 +3686,11 @@ export class LogSession {
     return (await this.#batchCalls()).held(this.domainOf(topic), topic, atMs, at)
   }
 
-  /** Enrolled proof checkers and liar bound `L` (`law_policy`), or null if none. */
-  lawPolicy(): LawPolicy | null {
+  /** Who checks the laws that are asked at `at`, and how many of them may lie (`law_policy`): what is said there or at the nearest place above. Null: nobody. */
+  lawPolicy(at: Place = '/'): LawPolicy | null {
     this.#assertOpen()
-    return this.#authorityView?.latest().registers.lawPolicy ?? null
+    const registers = this.#authorityView?.latest().registers
+    return registers === undefined ? null : lawPolicyAt(registers, at)
   }
 
   /** The `ShownRecord` for `(program, law)`, or null if never shown. */
@@ -3734,9 +3738,9 @@ export class LogSession {
     return out
   }
 
-  /** Set or clear enrolled law checkers and liar bound `L` (`law_policy`). */
-  async setLawPolicy(policy: LawPolicy | null, options?: SubmitAuthorityOptions): Promise<AuthorityFactResult | BatchBindRefused> {
-    return this.submitAuthority([{ relation: 'law_policy', policy }], options)
+  /** Say who checks the laws that are asked at `at` and below, and how many of them may lie (`law_policy`); null: whoever stands above does. */
+  async setLawPolicy(policy: LawPolicy | null, { at = '/', ...options }: SubmitAuthorityOptions & { readonly at?: Place } = {}): Promise<AuthorityFactResult | BatchBindRefused> {
+    return this.submitAuthority([{ relation: 'law_policy', at, policy }], options)
   }
 
   /** Phase-1 anti-copying commitment by an enrolled checker for `(program, law)` (`law_commit`). */
@@ -3880,7 +3884,7 @@ export class LogSession {
       atFinal: (domain, read) => this.#atFinal(domain, read),
       logRows: (domain, count) => this.#logRows(domain, count),
       bindings: () => [...this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []],
-      interpreterRef: name => this.#resolveRegistry(name, Number.MAX_SAFE_INTEGER)?.ref ?? '',
+      interpreterRef: (name, topic) => this.#registryOf(this.domainOf(topic))(name, Number.MAX_SAFE_INTEGER)?.ref ?? '',
       programFor: binding => this.#programFor(binding),
     }))
     this.#batchCallsLoaded.catch(() => { this.#batchCallsLoaded = null })
@@ -5298,7 +5302,7 @@ export class LogSession {
     if (problem !== null) return problem
     // The binding declares what it names: the service settles it only once it holds all of it
     await this.#contentAhead(bindContent(params))
-    return orProposed(await this.#submitAuthority([bindAssertion(params)], withApproval(params)), bindAssertion(params))
+    return this.#submitAuthority([bindAssertion(params)], withApproval(params))
   }
 
   /**
@@ -5426,13 +5430,13 @@ export class LogSession {
     if (problem !== null) return problem
     await this.#contentAhead(plan.hashes)
     const res = await this.#submitAuthority([plan.assertion], withApproval(params))
-    return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : orProposed(res, plan.assertion)
+    return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : res
   }
 
-  /** What a topic would run that is bound like this: `program` is what a law is shown of, and `bound` what that is the hash of, for whoever proves or checks it. */
-  programToBind(params: Omit<BindTopicParams, 'topic'>): { readonly program: string; readonly bound: Uint8Array } {
+  /** What a topic would run that is bound like this in `domain` (by default the page's): `program` is what a law is shown of, and `bound` what that is the hash of, for whoever proves or checks it. */
+  programToBind({ domain = ROOT_TOPIC, ...params }: Omit<BindTopicParams, 'topic'> & { readonly domain?: string }): { readonly program: string; readonly bound: Uint8Array } {
     const { module, exportName = 'default', imports = {}, builtins = {}, config, interpreter = DEFAULT_INTERPRETER } = params
-    const bound = programBytes({ module, exportName, imports, builtins, ...(config === undefined || config === null ? {} : { config }), interpreterRef: this.#resolveRegistry(interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? '' })
+    const bound = programBytes({ module, exportName, imports, builtins, ...(config === undefined || config === null ? {} : { config }), interpreterRef: this.#registryOf(domain)(interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? '' })
     return { program: bytesToHex(sha256Sync(bound)), bound }
   }
 
@@ -5448,14 +5452,14 @@ export class LogSession {
       interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
     }
     // The interpreter as the registry names it now (the fold resolves it again where the entry lands)
-    const interpreterRef = this.#resolveRegistry(program.interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? ''
+    const interpreterRef = this.#registryOf(bound.domain)(program.interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? ''
     const programHash = bindingProgramHash({ ...program, interpreterRef })
     const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
     // A no-op answered here only where the fold would call it one: it checks `bind` on the topic and
     // its seal first, so a caller without `bind`, or a sealed binding, submits and gets the fold's refusal
     const view = this.#authorityView, topics = namesOf(params)
     const mayNoOp = view !== null && topics.join() === bound.topics.join() && topics.every(t =>
-      view.can(this.identity.publicKeyHex, 'bind', `topic:${t}`, Number.MAX_SAFE_INTEGER) && !view.latest().registers.isBindSealed(t))
+      view.can(this.identity.publicKeyHex, 'bind', `topic:${t}`, Number.MAX_SAFE_INTEGER) && !isSealedAt(view.latest().registers, 'bind', t))
     const { withdrawn: _, ...line } = bound.follows ?? {}, follows = params.follows === undefined && params.module === bound.module && bound.follows ? line as Omit<FollowedLine, 'withdrawn'> : params.follows ?? undefined
     if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState) && sameJsonValue(follows ?? null, bound.follows ? line : null) && (params.laws ?? []).every(law => bound.laws?.includes(law) === true)) return { ok: true, submitted: false, programHash }
     const assertion = {
@@ -5469,7 +5473,7 @@ export class LogSession {
 
   /** What stands against binding a batch program as `a` says, in place of `bound` or as the first (`BatchCalls.problem`), or null, as for any other. */
   async #batchProblem(a: BindAssertion, domain: string, bound?: BindRegister): Promise<BatchBindRefused | null> {
-    const ref = this.#resolveRegistry(a.interpreter ?? DEFAULT_INTERPRETER, Number.MAX_SAFE_INTEGER)?.ref
+    const ref = this.#registryOf(domain)(a.interpreter ?? DEFAULT_INTERPRETER, Number.MAX_SAFE_INTEGER)?.ref
     return ref !== BATCH_INTERPRETER_REF && (bound === undefined || !takesOver(bound)) || this.#modulePrograms === null ? null : (await this.#batchCalls()).problem(a, domain, bound)
   }
 
@@ -5592,7 +5596,7 @@ export class LogSession {
     this.#assertOpen()
     const names = this.#refusePrivateNames(assertions)
     if (names !== undefined) await names
-    return this.#change('ask' in author ? await this.#approvedChange(author, assertions) : createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions }))
+    return orProposed(await this.#change('ask' in author ? await this.#approvedChange(author, assertions) : createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })), assertions)
   }
 
   /**
@@ -5760,7 +5764,7 @@ export class LogSession {
     for (const s of starting) this.#startingKeys.delete(s.epoch)
     // Another log that goes by this one hears of it once it is final (`signRights`)
     if (res.ok && (this.#authorityView?.latest().registers.askedMs ?? 0) > 0) this.askClosing(AUTHORITY_DOMAIN, res.factId)
-    return res
+    return orProposed(res, asked)
   }
 
   /** Keys of epochs this device is starting (`submitAuthority`'s `epochKeys`) not folded yet, by epoch. */
@@ -5876,7 +5880,9 @@ export class LogSession {
     const before = view.atTime(t - 1)
     await this.#readyFor([said], before.registers)
     const applied = applyAuthorityEntry(authorityGenesisOf(genesis), before.registers, said, t, this.#shownCheck ?? undefined)
-    return applied.ok ? null : { ok: false, code: applied.code, reason: applied.reason }
+    if (applied.ok) return null
+    const { code, reason, rules, together } = applied
+    return { ok: false, code, reason, ...(rules === undefined ? {} : { rules }), ...(together === undefined ? {} : { together }) }
   }
 
   /** The changes on their way to the service, whoever sends them. A service that is slow to answer is asked once. */
@@ -7158,7 +7164,7 @@ export class LogSession {
       proven: (verifier, statement, stark) => {
         const regs = view.atTime(place.position, place.placeMs).registers
         if (domainUsesAt(regs, domain, place.position)?.includes(verifier) !== true) return 'unlisted'
-        const seg = registryAt(regs, verifier, place.position)
+        const seg = registryAt(regs, verifier, place.position, placeOfDomain(domain))
         if (seg === undefined || seg.registry !== 'proof' || seg.ref !== ZK_SHOWN_VERIFIER_REF || seg.profile !== ZK_SHOWN_PROFILE) return 'unlisted'
         return this.#zkRuntime === null ? 'not-loaded' : this.#zkRuntime.checkRaw(statement, stark)
       },
@@ -7785,7 +7791,7 @@ export class LogSession {
   /** The authority starts from this state. */
   #startAuthority(base: Parameters<LogAuthorityView['installBase']>[0]): void {
     // Kept or signed by an earlier build: judged as if this device had folded every entry itself
-    this.#ensureAuthorityView().installBase({ ...base, registers: base.registers.inThisForm() })
+    this.#ensureAuthorityView().installBase(base)
     this.#heedDomains()
     const { order } = base.registers
     if (order === null) return
@@ -8137,19 +8143,19 @@ export class LogSession {
     return bytes
   }
 
-  /** The registry entry `name` has at `position`, as this replica's authority view folds it. */
-  readonly #resolveRegistry: ResolveRegistry = (name, position) => {
+  /** The registry entry that a name has for `domain` at a position, as this replica's authority view folds it. */
+  #registryOf(domain: string): ResolveRegistry { return (name, position) => {
     const view = this.#authorityView
     // A genesis segment starts before any position: the genesis seeds the registry at its own
-    return view === null ? undefined : registryAt(view.latest().registers, name, Math.max(position, GENESIS_POSITION))
-  }
+    return view === null ? undefined : registryAt(view.latest().registers, name, Math.max(position, GENESIS_POSITION), placeOfDomain(domain))
+  } }
 
   /** The binding segments of `domain` (`followSettings`; the genesis seeds the first). */
   #finalityBindings(domain: string): readonly FinalitySegment[] {
     const segments = this.#authorityView?.latest().registers.domainFinality?.get(domain)
     if (segments !== undefined && segments.length > 0) return segments
     const binding = this.#specOf(domain)?.finality
-    return binding === undefined ? [] : [{ from: Number.NEGATIVE_INFINITY, verifier: binding, step: NO_STEP }]
+    return binding === undefined ? [] : [{ from: Number.NEGATIVE_INFINITY, verifier: binding, by: { step: NO_STEP } }]
   }
 
   /** The decision record of `domain`: per binding segment its cut, decided ids and binding, and the verifier state roots. */
@@ -8938,10 +8944,10 @@ export class LogSession {
   /** What every order goes by here, that of the rules too. */
   #inLane(domain: string): Pick<LaneInput, 'resolve' | 'isVoid' | 'certifies' | 'genesisMs'> {
     const voided = this.#voidEntries.get(domain)
-    return { resolve: this.#resolveRegistry, isVoid: id => voided?.has(id) === true, certifies: policy => this.#seatIn(policy) >= 0, genesisMs: this.#genesis.createdAtMs }
+    return { resolve: this.#registryOf(domain), isVoid: id => voided?.has(id) === true, certifies: policy => this.#seatIn(policy) >= 0, genesisMs: this.#genesis.createdAtMs }
   }
   /** The bindings of every order that `domain` had. */
-  #laneBindings(domain: string): readonly SequenceBinding[] { return this.#lanes.bindings(this.#laneSegments(domain) ?? [], this.#resolveRegistry) }
+  #laneBindings(domain: string): readonly SequenceBinding[] { return this.#lanes.bindings(this.#laneSegments(domain) ?? [], this.#registryOf(domain)) }
 
   /** Members a rotation named since certify what waited for them. */
   #judgeWaiting(domain: string): void {
@@ -8975,7 +8981,7 @@ export class LogSession {
     const authorityFinal = this.#authorityFinal(), given: readonly FinalitySegment[] = segment?.bindings ?? this.#finalityBindings(domain)
     // Where a step goes on counts once the step is final
     const begun = given.filter(b => b.goesOn === undefined || b.goesOn.atMs <= authorityFinal), ends = endsIn(begun), those = lasting(begun)
-    const bindings = segment === undefined || !Number.isFinite(segment.until) ? those : [...those, { from: segment.until + 1, verifier: NO_VERIFIER, step: NO_STEP }]
+    const bindings = segment === undefined || !Number.isFinite(segment.until) ? those : [...those, { from: segment.until + 1, verifier: NO_VERIFIER, by: { step: NO_STEP } }]
     if (bindings.length === 0) return null
     const view = this.#authorityView
     // The authority is final through the genesis from the start: an authority entry dated before it
@@ -9028,7 +9034,7 @@ export class LogSession {
     const byVotes = (name: string, bindings: readonly FinalitySegment[], book: VoteBook, facts: readonly HeldFact[]) => (settled: Settled | null): DomainDecisions => {
       const over = settled === null ? [] : facts.filter(f => f.t <= settled.throughMs && outside?.has(f.id) !== true), from = Math.max(floor, settled?.throughMs ?? Number.NEGATIVE_INFINITY)
       const result = this.#verifiers.decide(name, {
-        resolve: this.#resolveRegistry,
+        resolve: this.#registryOf(domain),
         bindings, isAuthority: false, authorityFinal, held: facts, seed: () => book.evidence(),
         segmentsOf,
         ...(Number.isFinite(from) ? { floor: from } : {}),
@@ -9040,7 +9046,7 @@ export class LogSession {
     const decide = (name: string, bindings: readonly FinalitySegment[], book: VoteBook, facts: readonly HeldFact[], before: Settled | null, said?: VoteBook): DomainDecisions => {
       const votes = byVotes(name, bindings, book, facts), since = (settled: Settled | null) => votes(laterOf(before, settled))
       return (this.#closes(bindings) ? this.#members.for(domain) : null)?.closings.decide(domain, name, since, finalThroughMs => ({
-        ...this.#heldForClosings(held, base?.throughMs), votes: book, stretches: this.#stretches(bindings, segmentsOf), signersKnownThrough: authorityFinal, finalThroughMs, withdrawn: copy => elsewhere.has(copy),
+        ...this.#heldForClosings(held, base?.throughMs), votes: book, stretches: this.#stretches(domain, bindings, segmentsOf), signersKnownThrough: authorityFinal, finalThroughMs, withdrawn: copy => elsewhere.has(copy),
       }), said) ?? since(null)
     }
     const over = this.#decideEnds(domain, instance, bindings, ends, floor, segmentsOf, (name, end, said, before) => decide(name, upTo(bindings, end), said, facts.filter(f => f.t <= end.throughMs), before, said))
@@ -10261,7 +10267,7 @@ export class LogSession {
     const input = (bindings: readonly FinalitySegment[], votes: VoteBook, facts: readonly HeldFact[], settled: Settled | null) => {
       const over = settled === null ? [] : facts.filter(f => f.t <= settled.throughMs), from = Math.max(floor, settled?.throughMs ?? Number.NEGATIVE_INFINITY)
       return { over, of: {
-        resolve: this.#resolveRegistry,
+        resolve: this.#registryOf(AUTHORITY_DOMAIN),
         bindings, isAuthority: true, authorityFinal: Number.POSITIVE_INFINITY, held: facts, seed: () => votes.evidence(), segmentsOf, commit: false,
         ...(Number.isFinite(from) ? { floor: from } : {}),
         ...(over.length > 0 ? { excluded: new Set(over.map(f => f.id)) } : {}),
@@ -10269,7 +10275,7 @@ export class LogSession {
       } }
     }
     const heldFor = (bindings: readonly FinalitySegment[], votes: VoteBook, facts: readonly HeldFact[], finalThroughMs: number | null): HeldNow => ({
-      ...this.#heldForClosings(facts, base?.throughMs), votes, stretches: this.#stretches(bindings, segmentsOf), signersKnownThrough: Number.POSITIVE_INFINITY, finalThroughMs,
+      ...this.#heldForClosings(facts, base?.throughMs), votes, stretches: this.#stretches(AUTHORITY_DOMAIN, bindings, segmentsOf), signersKnownThrough: Number.POSITIVE_INFINITY, finalThroughMs,
       untilIf: (from, span, taken) => this.#authorityUntil(view, segmentsOf, from, facts.filter(f => f.t > span.afterMs && f.t <= span.throughMs && !taken.includes(f.id)).map(f => f.id)),
     })
     const endsSettled = () => {
@@ -10371,8 +10377,8 @@ export class LogSession {
   }
 
   /** The stretches of time with the same voters under the same policy, as far as the standard program decides them. */
-  #stretches(bindings: readonly { readonly from: number; readonly verifier: VerifierBinding }[], segmentsOf: (policy: ResolvedSettlement) => readonly SignerSegment[]): Stretch[] {
-    const standard = bindings.map(({ from, verifier }) => ({ from, policy: this.#resolveRegistry(verifier.verifier, from)?.ref === ANCHOR_QUORUM_PROGRAM.ref ? settlementOf(verifier) : null }))
+  #stretches(domain: string, bindings: readonly { readonly from: number; readonly verifier: VerifierBinding }[], segmentsOf: (policy: ResolvedSettlement) => readonly SignerSegment[]): Stretch[] {
+    const standard = bindings.map(({ from, verifier }) => ({ from, policy: this.#registryOf(domain)(verifier.verifier, from)?.ref === ANCHOR_QUORUM_PROGRAM.ref ? settlementOf(verifier) : null }))
     return stretchesOf(standard, segmentsOf, this.#genesis.createdAtMs)
   }
 
@@ -10389,7 +10395,7 @@ export class LogSession {
   #authorityUntil(view: LogAuthorityView, segmentsOf: (policy: ResolvedSettlement) => readonly SignerSegment[], from: number, out: readonly string[]): number {
     const before = view.excluded
     view.exclude(new Set([...before, ...out]))
-    try { return this.#stretches(this.#finalityBindings(AUTHORITY_DOMAIN), segmentsOf).find(s => s.from === from)?.untilMs ?? from - 1 } finally { view.exclude(before) }
+    try { return this.#stretches(AUTHORITY_DOMAIN, this.#finalityBindings(AUTHORITY_DOMAIN), segmentsOf).find(s => s.from === from)?.untilMs ?? from - 1 } finally { view.exclude(before) }
   }
 
   /** An entry's standing here: final, accepted (inclusion certain), provisional, refused (`refusalOf` says why) or unknown. */
@@ -11969,7 +11975,7 @@ export class LogSession {
         else if (!this.#compared.has(key)) given.set(key, { at, by: [by] })
       }
       for (const [key, { at, by }] of [...given].sort(([, a], [, b]) => b.at.through - a.at.through || b.at.authority - a.at.authority).slice(0, MAX_COMPARED)) {
-        const own = await this.#rootAsOf(domain, at.through, at.authority, at.root)
+        const own = await this.#rootAsOf(domain, at.through, at.authority)
         if (own === 'later') continue
         if (this.#compared.size >= MAX_ROOTS) this.#compared.clear()
         this.#compared.add(key)
@@ -12145,9 +12151,9 @@ export class LogSession {
 
 
   /** What this device's own entries give as `domain`'s root at a cut. Null where they never will: they lie before what it started from, or what the state left out then is not known any more. `later`: not yet. */
-  async #rootAsOf(domain: string, throughMs: number, authorityMs: number, given: string): Promise<{ readonly root: string | null; readonly folded: boolean } | 'later'> {
+  async #rootAsOf(domain: string, throughMs: number, authorityMs: number): Promise<{ readonly root: string | null; readonly folded: boolean } | 'later'> {
     const view = this.#authorityView, decided = this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null, never = { root: null, folded: false }
-    const rights = () => { const { registers } = view!.atTime(throughMs); return this.#authorityRoots.signedAs(registers, given) === null ? this.#authorityRoots.rootOf(registers) : given }
+    const rights = () => this.#authorityRoots.rootOf(view!.atTime(throughMs).registers)
     if (domain === AUTHORITY_DOMAIN) {
       if (view === null || decided === null || decided < authorityMs) return 'later'
       return authorityMs < view.startsAtMs || (this.#checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY) >= throughMs || throughMs !== authorityMs ? never

@@ -62,7 +62,7 @@ export interface LogSessionAuthoringAccess {
   keepKeys(ids: readonly Uint8Array[]): void
   /** Who began the log. */
   readonly creator: () => PrincipalId
-  /** An approver, with this device's key beside it where the log takes two (`ApprovalRule.need`). */
+  /** An approver, with this device's key beside it where a rule takes one, too (`withDevice`). */
   /** Keep the whole key of somebody whose entry goes out from here. */
   learnKey(publicKey: Uint8Array): void
   readonly service: LogServiceApi | null

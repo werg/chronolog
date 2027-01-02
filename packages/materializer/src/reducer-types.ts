@@ -107,8 +107,8 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
    */
   readonly approved?: boolean
   /**
-   * Present in the domain where voices on the log's own proposals stand (`QuorumConfig.votes`), in topics that name an open vote in their second part
-   * (`decision/<vote>`, `decision/<vote>/…`).
+   * Present in the domain where voices on the log's own proposals stand (`votes` of a rule's `agree`), in the topic of an open vote and those below it
+   * (`<votes>/<vote>`, `<votes>/<vote>/…`).
    */
   readonly ballot?: ReducerBallot
   /** The author's account is an agent's. Absent where it isn't. */
@@ -119,6 +119,8 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
 
 export interface ReducerBallot {
   readonly vote: string
+  /** The place of the rule that counts it. */
+  readonly at: string
   /** What is proposed, by the names of its relations. */
   readonly kinds: readonly string[]
   readonly openedMs: number

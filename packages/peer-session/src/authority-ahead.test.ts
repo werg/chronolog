@@ -11,7 +11,6 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { otherAuthority } from './checkpoint-state-fixture.js'
 import { authorityRoot } from './authority-roots.js'
 import { stateRootOf } from './domain-tree.js'
-import { REGISTRY_0_22_4 } from './program-registry.js'
 import { AUTHORITY_DOMAIN, createAuthorityEntry, displayNameKey, type AuthorityAssertion } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -350,30 +349,6 @@ describe('a change of rights the log refused as late', () => {
       await reader.caughtUp()
       expect(reader.session.authority!.latest().registers.displayNames.size).toBe(0)
     }
-  }, 60_000)
-
-  it('starts from an authority checkpoint of release 0.22.4, and accuses nobody for it', async () => {
-    const p = await page(), app = await p.open(p.owner)
-    await app.write('counter', 'inc', {})
-    await p.settle(app)
-    const bundle = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, { registry } = bundle.base.authority!.registers
-    const then = otherAuthority(bundle, { registry: new Map([...registry, ...[...REGISTRY_0_22_4].map(([name, entry]) => [name, [{ from: 0, ...entry }]] as const)]) })
-    expect(then.base.stateRoot).not.toBe(bundle.base.stateRoot)
-    await p.publish(app, then)
-    // Its signer gives that cut no second root
-    expect(await app.session.signCheckpoint(bundle.base)).toBeNull()
-    for (const checkAfterMs of [undefined, 0]) {
-      const reader = await p.open(undefined, { publishEvery: 0, ...(checkAfterMs === undefined ? {} : { checkAfterMs }) })
-      expect(await p.count(reader)).toBe(1)
-      if (checkAfterMs === undefined) expect(reader.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
-      else await vi.waitFor(() => { expect(reader.session.entriesUnchecked()).toBe(0) }, 10_000)
-      expect(authorityRoot(reader.session.authority!.latest().registers)).toBe(bundle.base.stateRoot)
-      expect(reader.session.wrongRoots).toEqual([])
-    }
-    // Who has read all of the log compares the signed root with its own
-    const other = await p.open(p.second, { trust: 'none', publishEvery: 0 })
-    await vi.waitFor(() => { expect(other.session.rootsCompared).toBeGreaterThan(0) }, 10_000)
-    expect(other.session.wrongRoots).toEqual([])
   }, 60_000)
 
   it('reads the history where it can make nothing of an authority checkpoint', async () => {

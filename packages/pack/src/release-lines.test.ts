@@ -157,7 +157,7 @@ describe('a binding that follows a release line', () => {
   it('brings its releases without an approval where the topic asks for one, and only the owner\'s approval changes the line', async () => {
     const passkey = createLogIdentity(), origin = 'https://home.example', approved = approvedBy(passkey, origin)
     const w = await world({ proofs: { [passkey.id]: 'passkey' } }), a = await w.session(w.genesis, w.writer)
-    await w.page.setApproval({ origin, on: ['topic:notes'] }, { approved })
+    await w.page.askFirst('notes', { origin }, { approved })
     await w.page.sync()
     await w.release('1.1.0', notes(1, '!'), { stateSchemaVersion: '1' })
     await w.hears(a, 1)
@@ -165,8 +165,8 @@ describe('a binding that follows a release line', () => {
     expect(a.topic('notes')).toEqual({ form: 1, notes: ['one!'] })
     await w.page.sync()
     const mine = { topic: 'notes', module: await w.store(w.page, notes(1, ' (mine)')), config: { kept: true } }, elsewhere = { logId: 'ab'.repeat(32), domain: '/', topics: ['releases'] }
-    await expect(w.page.rebindTopic(mine)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
-    await expect(w.page.setSource('desk', elsewhere)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(w.page.rebindTopic(mine)).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS', together: true })
+    await expect(w.page.setSource('desk', elsewhere)).rejects.toMatchObject({ code: 'AUTHORITY_RULE_ASKS', together: true })
     await w.page.setSource('desk', elsewhere, { approved })
     expect(w.page.followedReleases()).toMatchObject([{ line: { source: 'desk', seq: 1 } }])
   }, 90_000)
