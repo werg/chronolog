@@ -1,5 +1,5 @@
 //! What becomes of one try at a split run, by what its three seats say of it; when there may be another; and that no key of a dealing serves twice. At the end what a drawn group goes by: from which seed it is drawn, what its
-//! seats agree on, and how many may be replaced. Without any state or other code, so that the translator to Lean can follow it: what is proved about these functions stands in `proof/`.
+//! seats agree on, how many may be replaced, and until when a name without a person holds. Without any state or other code, so that the translator to Lean can follow it: what is proved about these functions stands in `proof/`.
 
 /// 32 bytes, as two numbers.
 #[derive(Clone, Copy)]
@@ -184,3 +184,14 @@ pub fn may_replace(before: u32, more: u32, n: u32) -> bool {
     if more > most { return false }
     before <= most - more
 }
+
+// ---- Names without a person ----
+
+pub const DAY: u64 = 86_400_000;
+pub const WEEK: u64 = 604_800_000;
+pub const SEASON: u64 = 2_419_200_000;
+/// Until when a name holds that is proved at `now`: the end of this season of four weeks, and in its last week that of the next. It is one moment for all who prove theirs within four weeks, so it tells nobody apart, and whoever
+/// renews has a week for it.
+pub fn season_end(now: u64) -> u64 { ((now + WEEK) / SEASON + 1) * SEASON }
+/// Since when somebody has to be in the log who proves that at `now`. It changes once a week, so nobody is told apart by when they came. Whoever is new waits a day at least and eight at most.
+pub fn member_by(now: u64) -> u64 { if now < DAY { 0 } else { (now - DAY) / WEEK * WEEK } }

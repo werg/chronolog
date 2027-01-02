@@ -1,22 +1,21 @@
 /**
- * Matching and scoring under a person's own key (docs/HOMOMORPHIC.md §10.4). The asker sends a query, the answerer gives one flooded number
- * for each item asked, and counts those answers against the asker's person mark before they go out. How the two talk is the app's.
+ * Matching and scoring under a person's own key (docs/HOMOMORPHIC.md §10.4): the calls of the module. The asker sends a query, the answerer gives
+ * one flooded number for each item asked. Between two devices of a log, `match-log.ts` carries them, and the program `match` counts the answers
+ * before they go out (§10.5).
  *
  * ```ts
  * // asker, with a key for this query alone
  * const { secretKey, publicKey } = he.keygen({ set: 'B12', t: shape.t })
  * const query = he.matchQuery({ shape, publicKey, query: Int32Array.from(mine) })
- * // answerer
- * const row = he.matchTake({ tally: await rows.get(personMark), period, cap, count: asked.length })
- * await rows.put(personMark, row)                                   // first: a crash after this loses answers, never gives more
- * const answers = he.matchAnswer({ shape, query, items: Int32Array.from(ours), asked })
+ * // answerer, once the count is final
+ * const answers = he.matchAnswer({ shape, query, items: Int32Array.from(ours), asked, coins })
  * // asker
  * const [{ score }] = he.matchOpen({ shape, secretKey, answers, asked })
  * ```
  */
-import { decode, encode, HeFormatError } from './codec.js'
+import { encode, HeFormatError } from './codec.js'
 import type { HeModule } from './module.js'
-import { MatchShape, MatchTally } from './records.js'
+import { MatchShape } from './records.js'
 
 const randomBytes = (length: number): Uint8Array<ArrayBuffer> => globalThis.crypto.getRandomValues(new Uint8Array(length))
 const big = (b: Uint8Array): bigint => b.reduce((n, byte) => n << 8n | BigInt(byte), 0n)
@@ -37,8 +36,10 @@ export function matchQuery(wasm: HeModule, { shape, publicKey, query, seed = ran
 }
 
 /**
- * Bytes of a `MatchAnswer` for each item `asked` (strictly rising, below `blocks`). **Count them first** with `matchTake`, by the asker's person
- * mark, and write that row down before any answer goes out. `items`: up to `blocks·d` entries, each at most `most`.
+ * Bytes of a `MatchAnswer` for each item `asked` (strictly rising, below `blocks`). **Count them first**, in a log that the asker can't go round
+ * (the program `match`), and let no answer out before that count is final. `items`: up to `blocks·d` entries, each at most `most`. Coins that
+ * are drawn anew for a call that gives the same answers again give the difference of the two floods away: whoever may be asked twice for one count
+ * takes them from the ask (§10.5).
  */
 export function matchAnswer(wasm: HeModule, { shape, query, items, asked, coins = randomBytes(32) }: { readonly shape: MatchShape; readonly query: Uint8Array; readonly items: Int32Array; readonly asked: readonly number[]; readonly coins?: Uint8Array }): readonly Uint8Array[] {
   return wasm.list('match_answer', { shape: encode(MatchShape, shape), query, items: Array.from(items), asked: [...asked], coins })
@@ -56,9 +57,4 @@ export function matchOpen(wasm: HeModule, { shape, secretKey, answers, asked }: 
     if (typeof score !== 'bigint' || !(noise instanceof Uint8Array)) throw new HeFormatError('an opening of another form')
     return { score, noise: big(noise) }
   })
-}
-
-/** The answerer's row for one person mark after `count` more answers in `period`. Throws `HeError` with reason `budget` past `cap`, or for a row of a later period. */
-export function matchTake(wasm: HeModule, { tally, period, cap, count }: { readonly tally: MatchTally | null; readonly period: bigint; readonly cap: number; readonly count: number }): MatchTally {
-  return decode(MatchTally, wasm.record('match_take', { tally: tally === null ? null : encode(MatchTally, tally), period, cap, count }))
 }

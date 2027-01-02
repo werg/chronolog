@@ -19,7 +19,7 @@ const OPS = {
   single_keygen: 1, encrypt: 2, decrypt_single: 3, add: 4, sub: 5, add_plain: 6, mul_scalar: 7, mul_plain: 8, mul: 9, mod_switch: 10, seal_statement: 11,
   box_seal: 12, box_open: 13, box_open_with_coins: 14, derive: 15, bgv_part: 16, bgv_public: 17, lk_part: 18, lk_public: 19, lk_encaps: 20, lk_decaps: 21,
   share: 22, combine: 23, rkg_round1: 24, rkg_sum1: 25, rkg_round2: 26, rkg_finish: 27, eval: 28, result: 29, nu_max: 30, hash: 31, day_leaves: 32,
-  day_path: 33, window_public: 34, reseal: 35, reseal_open: 36, match_bounds: 37, match_query: 38, match_answer: 39, match_open: 40, match_take: 41,
+  day_path: 33, window_public: 34, reseal: 35, reseal_open: 36, match_bounds: 37, match_query: 38, match_answer: 39, match_open: 40,
 } as const
 export type HeOp = keyof typeof OPS
 /** An input: integers as numbers too, and maps as objects. A field that is `undefined` is left out. */

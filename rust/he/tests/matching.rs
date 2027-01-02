@@ -174,8 +174,6 @@ fn the_cap_counts_by_period_and_never_goes_over() {
         assert!(given <= 8, "after call {i}");
     }
     assert_eq!(given, 8);
-    let t = MatchTally { period: 1 << 40, used: 17 };
-    assert_eq!(MatchTally::decode(&t.encode()), Ok(t));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------

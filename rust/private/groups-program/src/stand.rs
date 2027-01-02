@@ -4,7 +4,8 @@
 //! without a signature. One entry brings the numbers of many, and anybody may bring what others left out.
 use crate::cbor::Val;
 use crate::fold::{content_hash, Fold, DAY, KEPT_MS};
-use crate::rules::{news, seed_after, Draw, News, HOUR};
+use crate::names::person_scope;
+use crate::rules::{news, season_end, seed_after, Draw, News, HOUR, WEEK};
 use crate::shown::Shown;
 use crate::state::{at, Path, Step};
 use crate::{Id, No, AGAIN, BARRED, FULL, NO_SEED, NUMBER, PERSON, TIME, UNKNOWN};
@@ -20,8 +21,6 @@ pub const AWAY: u64 = 168;
 pub const SEEDS_MS: u64 = 2 * DAY;
 /// More than are ever kept: each hour brings one of each at most, and takes away the old ones.
 pub const MOST_HOURS: u32 = 64;
-/// `steady` is whoever was there in 9 of the last 10 calls, and stands for a week.
-const WEEK: u64 = 7 * DAY;
 /// People in one row of a call, each with their name and provider.
 pub const IN_ROW: u64 = 64;
 /// Who declared no provider has this one, all the same.
@@ -41,15 +40,16 @@ fn hex(id: &Id) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `[steady, provider, number, hour, calls, since]`: `number` is that for `hour`, the latest that was shown. `calls` has a bit for each of the last ten, the lowest for `hour`.
-struct Chain { steady: bool, provider: Id, number: Id, hour: u64, calls: u64, since: u64 }
+/// `[steady, provider, number, hour, calls, since, until]`: `number` is that for `hour`, the latest that was shown. `calls` has a bit for each of the last ten, the lowest for `hour`. `until`: when the proof that they are in the log
+/// ends, and null for whoever showed their account.
+struct Chain { steady: bool, provider: Id, number: Id, hour: u64, calls: u64, since: u64, until: Option<u64> }
 impl Chain {
     fn to_val(&self) -> Val {
-        Val::Array(vec![Val::Bool(self.steady), (&self.provider).into(), (&self.number).into(), self.hour.into(), self.calls.into(), self.since.into()])
+        Val::Array(vec![Val::Bool(self.steady), (&self.provider).into(), (&self.number).into(), self.hour.into(), self.calls.into(), self.since.into(), self.until.into()])
     }
     fn from_val(value: Val) -> Option<Self> {
-        let [steady, provider, number, hour, calls, since] = value.of()?;
-        Some(Chain { steady: steady == Val::Bool(true), provider: provider.id()?, number: number.id()?, hour: hour.uint()?, calls: calls.uint()?, since: since.uint()? })
+        let [steady, provider, number, hour, calls, since, until] = value.of()?;
+        Some(Chain { steady: steady == Val::Bool(true), provider: provider.id()?, number: number.id()?, hour: hour.uint()?, calls: calls.uint()?, since: since.uint()?, until: until.maybe().and_then(Val::uint) })
     }
 }
 
@@ -63,13 +63,35 @@ impl Fold<'_> {
         self.shown.iter().filter_map(|shown| Some((shown, shown.value(&["registers", row.as_str()])?))).max_by_key(|(shown, _)| shown.at)
     }
 
-    /// The name is that of a device of the log, and the entry shows whose. Each person stands once, with the last one.
-    pub(crate) fn stand(&mut self, steady: bool, key: &[u8], provider: Option<&Id>, number: &Id) -> Result<(), No> {
+    /// Whose name that of the author is, and until when that is known. Either it is a device of the log and the entry shows its account, or the entry has a proof of somebody who doesn't say who. A domain takes one of the two: with
+    /// both each person could stand twice.
+    fn person(&self) -> Result<(Id, Option<u64>), No> {
+        if self.ctx.hidden {
+            let until = season_end(self.now);
+            return Ok((self.mark(person_scope(self.ctx), until).ok_or(PERSON)?, Some(until)));
+        }
         let (shown, account) = self.account(&self.who).ok_or(PERSON)?;
         if shown.at + DAY < self.now {
             return Err(PERSON);
         }
-        let person = content_hash(account.text().ok_or(PERSON)?.as_bytes());
+        let account = account.text().ok_or(PERSON)?;
+        // An agent has an account of its own, and one person may have many of them
+        if account.starts_with("agent:") || account.starts_with("mcp:") {
+            return Err(PERSON);
+        }
+        Ok((content_hash(account.as_bytes()), None))
+    }
+    /// Whether whoever stands so may be drawn: as this domain has it now, and as long as the proof holds.
+    fn holds(&self, chain: &Chain) -> bool {
+        match chain.until {
+            None => !self.ctx.hidden,
+            Some(until) => self.ctx.hidden && self.now < until,
+        }
+    }
+
+    /// Each person stands once, with the last name.
+    pub(crate) fn stand(&mut self, steady: bool, key: &[u8], provider: Option<&Id>, number: &Id) -> Result<(), No> {
+        let (person, until) = self.person()?;
         if self.rows.count(&at("barred", &person)) > self.now {
             return Err(BARRED);
         }
@@ -85,7 +107,23 @@ impl Fold<'_> {
         let hour = seed_after(self.now, self.ctx.margin) + (AGED - 1) * HOUR;
         self.rows.set(at("stand", &who), Val::Array(vec![key.into(), (&person).into()]));
         self.rows.set(at("person", &person), Val::from(&who));
-        self.rows.set(at("chain", &who), Chain { steady, provider: *provider.unwrap_or(&NOBODYS), number: *number, hour, calls: 0, since: self.now }.to_val());
+        self.rows.set(at("chain", &who), Chain { steady, provider: *provider.unwrap_or(&NOBODYS), number: *number, hour, calls: 0, since: self.now, until }.to_val());
+        Ok(())
+    }
+    /// The same person is still in the log. So a name goes on over the end of its season, with its hours and its chain.
+    pub(crate) fn prove(&mut self) -> Result<(), No> {
+        let who = self.who;
+        let mut chain = self.chain(&who).ok_or(UNKNOWN)?;
+        let (person, until) = self.person()?;
+        // Of somebody else, or from before the domain had names without a person, or since it has none any more
+        if until.is_none() || self.person_of(&who) != Some(person) {
+            return Err(PERSON);
+        }
+        if chain.until >= until {
+            return Err(AGAIN);
+        }
+        chain.until = until;
+        self.rows.set(at("chain", &who), chain.to_val());
         Ok(())
     }
     /// It stands no more. Nothing if it didn't.
@@ -101,13 +139,13 @@ impl Fold<'_> {
         let [_, person] = self.rows.get(&at("stand", name))?.of().expect("who stands");
         person.id()
     }
-    /// Makes room: of somebody who was away for a week, or whose device is none of the log's any more.
+    /// Makes room: of somebody who was away for a week, whose device is none of the log's any more, or whose proof ran out.
     pub(crate) fn lapsed(&mut self, name: &Id) -> Result<(), No> {
         let chain = self.chain(name).ok_or(UNKNOWN)?;
         let away = self.now > chain.hour + AWAY * HOUR;
-        // An older state can be from before they came
-        let removed = self.account(name).is_some_and(|(shown, account)| shown.at > chain.since && account == Val::Null);
-        if !away && !removed {
+        // An older state can be from before they came. Of a name without a person the log has no device, and that says nothing
+        let removed = chain.until.is_none() && self.account(name).is_some_and(|(shown, account)| shown.at > chain.since && account == Val::Null);
+        if !away && !removed && self.holds(&chain) {
             return Err(TIME);
         }
         self.lay_down(name);
@@ -122,7 +160,7 @@ impl Fold<'_> {
         let mut new = [Vec::new(), Vec::new()];
         let mut counted = false;
         for (name, number) in all {
-            let mut chain = self.chain(name).ok_or(UNKNOWN)?;
+            let mut chain = self.chain(name).filter(|chain| self.holds(chain)).ok_or(UNKNOWN)?;
             if chain.hour == hour {
                 continue;
             }
@@ -140,6 +178,7 @@ impl Fold<'_> {
             (chain.number, chain.hour) = (*number, hour);
             self.rows.set(at("chain", name), chain.to_val());
             counted = true;
+            // `steady` is whoever was there in 9 of the last 10 calls, and stands for a week
             if !chain.steady || chain.calls.count_ones() >= 9 && self.now - chain.since >= WEEK {
                 new[usize::from(chain.steady)].extend([*name, chain.provider].concat());
             }
@@ -190,7 +229,7 @@ impl Fold<'_> {
         self.tidy(now.from);
         Ok(())
     }
-    /// The hours for which a table has something.
+    /// The hours for which a table has something, or the days.
     pub(crate) fn hours(&self, table: &'static str) -> Vec<u64> {
         self.state.keys(&[Step::Text(table)], MOST_HOURS).into_iter().map(|key| u64::from_be_bytes(key.try_into().expect("an hour"))).collect()
     }
@@ -206,10 +245,11 @@ impl Fold<'_> {
         }
     }
 
-    pub(crate) fn bar(&mut self, name: &Id) {
-        if let Some(person) = self.person_of(name) {
-            self.rows.set(at("barred", &person), self.now + KEPT_MS);
-            self.lay_down(name);
+    /// This person stands for no group for a month, also if they lay down meanwhile or took another name.
+    pub(crate) fn bar(&mut self, person: &Id) {
+        self.rows.set(at("barred", person), self.now + KEPT_MS);
+        if let Some(name) = self.rows.get(&at("person", person)) {
+            self.lay_down(&name.id().expect("a name"));
         }
     }
 }

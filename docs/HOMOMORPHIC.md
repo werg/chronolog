@@ -717,7 +717,7 @@ and it is refused unless `2^40·X ≤ 2B + 1`. `X`, `R` and `B` depend on the sh
 
 **The query** `MatchQuery {v, pk: bstr, ct: bstr}` holds the canonical bytes of a `PublicKey` and of a `Ciphertext` of it. A encrypts `m_j = q_{d−1−j}` for `j < d` and 0 beyond, with `|q_i| ≤ queryMost`, under fresh coins. B takes a query only if: both records are canonical; the key is of B12, of one person (`s = 1`) and of the shape's `t`; the ciphertext is of that key (same `kid`, `t`, `s`), at level 4; and its `nu` is `ν` exactly. B never reads anything else of it. Whether the ciphertext is really an encryption, and of what, B cannot tell, and the bound below does not need it.
 
-**The answer to item `i`** (`0 ≤ i < blocks`) is at `k = i·d + d − 1`. With `V_{i·d+j} = v_{i,j}` (zero beyond the items) and B's fresh 32 bytes `coins`:
+**The answer to item `i`** (`0 ≤ i < blocks`) is at `k = i·d + d − 1`. With `V_{i·d+j} = v_{i,j}` (zero beyond the items) and B's 32 bytes `coins`, which are never used for other items or another query (two floods of one answer with coins drawn twice give their difference away; §10.5 takes them from the ask):
 
 ```text
 ĉ     = mul_plain(ct, V)  +  encrypt(pk, 0, PRF(coins, "match-zero", ε))          the operations of §10.1, ciphertext by ciphertext
@@ -739,7 +739,7 @@ So `β + Σ_j α_j·s_j = m_k + t·(v_k + F) (mod Q)`, where `m_k = Σ_j q_j·v_
 
 - **The numbers, `β`: a bound on information, with no assumption.** For everything else fixed, `β = c + t·F (mod Q)`, and since `t` is invertible modulo the odd `Q`, the `2B + 1` values of `F` give `2B + 1` different residues. So each value of `β` has probability `1/(2B + 1)` or 0, whatever `b`, the query or A's earlier answers were. Guessing anything about B's items after `r` answers succeeds at most `(Q/(2B + 1))^r` times as often as before: `log2(Q/(2B + 1))` bits an answer, which is `log2 t` to within `10^−4` of a bit (24 for `t = 2^24`). A malformed query gains nothing over an honest one with a freely chosen query.
 - **The vector `α`: hidden only under RLWE.** `α` is extracted from `c1·V + â·u' + t·e1'`, with `â` from the hash of `kid` and `u'`, `e1'` fresh from B's coins. That is pseudorandom if RLWE with secret `u'` is hard. It holds whatever `pk.b` A chose, since `b` does not enter `c1`.
-- **Bits add up over answers**, across A's keys and devices. So B answers at most `cap` items for each person and period, counted by the person mark of Spec 13 and not by key: `MatchTally {period: u64, used: uint}` is B's own row for that person, and it is written, with the answers counted, **before** any answer goes out. `take(tally, period, cap, count)`: with no row or one of an earlier period, `used` starts at 0 in `period`; a row of a later period is refused (a clock that went back); `used + count > cap` is refused; else the row becomes `{period, used + count}`. A vector of int8 with `d = 512` has 4,096 bits, which about 171 answers of 24 bits read.
+- **Bits add up over answers**, across A's keys and devices. So B answers at most `cap` items for each asker and period, and at most `all` for all askers together, counted **before** any answer goes out, in a log that neither A nor B can go round (§10.5). `take(tally, period, cap, count)` with `MatchTally {period, used}`: with no tally or one of an earlier period, `used` starts at 0 in `period`; a tally of a later period is refused (a clock that went back); `used + count > cap` is refused; else the tally becomes `{period, used + count}`. A vector of int8 with `d = 512` has 4,096 bits, which about 171 answers of 24 bits read.
 
 **What an honest A's view says of B's noise.** `v_k` is a function of `b` and shifts a flood that is uniform on `2B + 1` points by at most `X`: the distance from a view without it is at most `X/(2B + 1)`.
 
@@ -750,6 +750,42 @@ So `β + Σ_j α_j·s_j = m_k + t·(v_k + F) (mod Q)`, where `m_k = Σ_j q_j·v_
 | 2^24 | int8, `d` = 512, eight blocks | 520,192 | 2^35.16 | 2^78.88 | 2^−44.7 | 24.0 |
 | 2^32 | int8, `d` = 256, one block | 32,512 | 2^31.16 | 2^70.88 | 2^−40.7 | 32.0 |
 | 2^32 | int8, `d` = 512, one block | | | | 2^−39.7 | **refused** |
+
+### 10.5 Between two devices of a log: the topic `match`
+
+What §10.4 leaves to the app is carried out by three pieces: the batch program `match` (`rust/he/match-program`, built into `packages/he/wasm/match.wasm` by `node tools/build-match-program.ts`), bound to a topic `match` with the config `[periodMs, lifeMs]` (`matchConfig`); the sessions `MatchAnswerer` and `MatchAsker` (`packages/he/src/match-log.ts`); and what a device does next with an ask (`match-step.ts`), which `match-step.tla.ts` runs with two devices of the answerer, restarts, a change of items and every order of the log. The program's entries, rows and rules are in its `lib.rs`. The two sides never talk directly: everything goes through entries of the log and their content, so either may be offline while the other acts. A session needs of the log only `MatchLog {me, post, final, content}`, which an app or a command line fills in with its `LogSession`.
+
+**An ask, step by step.**
+
+1. B's devices share 32 secret bytes. From them: the seed of an ML-KEM-768 key, `HKDF(secret, ε, "chronolog/match/v1/ek", 64)`, and the nonce of an offer of items, `HKDF(secret, SHA-256(CBOR [shape, items]), "chronolog/match/v1/offer", 32)`. One device posts `offer` with the nonce, the shape, `cap`, `all`, the key, and the other devices that answer for it (`by`).
+2. A reads the offer at the final cut, draws a B12 key for this ask alone and 32 bytes `reply`, and seals `{query: MatchQuery, asked, reply}` to the offer's key: HPKE with ML-KEM-768 and AES-256-GCM, info `chronolog/match/v1/ask`, AAD `H("match-ask", A, B, nonce)`. The content is the encapsulation and the ciphertext; the ask's id is its file. A writes the key's seed, `reply`, `asked` and the shape into its `SecretStore` first, then posts `ask`.
+3. A device of B opens the query and works out the answers at once, with `coins = HKDF(secret, id ‖ nonce, "chronolog/match/v1/coins", 32)`, and keeps them in memory. It refuses an ask whose query doesn't open (`unreadable`), doesn't fit the shape (`shape`), or names another offer than the one in the log (`offer`). Else it posts `count` with the number of items asked.
+4. Only once that count is **final** does it post `answer`: the answers under AES-256-GCM with the key `HKDF(reply, id, "chronolog/match/v1/answer", 32)`, the nonce the first 12 bytes of the SHA-256 of what is sealed, AAD the id. The coins and the nonce follow from what is asked, so two devices, or one after a restart, send the same bytes, and the program takes the first.
+5. A opens the answers, deletes the key from its store, and only then hands out the scores. A clears the ask once it is closed; anybody may once its life is over.
+
+**Why the count comes first.** The content of an entry is with the log's service once the entry is sent, even if the program refuses the entry. So what B sends before the count is final is a count, which gives nothing away, and the program makes each period hold `used ≤ cap` for each asker and `used ≤ all` for all of them, whatever B's devices send at once. A count past either is written as `refused: budget`, and that ask is never answered. Coins drawn anew for a second try would give the difference of two floods, that is the exact answer; coins from the ask make a second try the same answer. Items are bound in through the nonce, so other items never meet the same coins.
+
+**What each side learns.**
+
+| Who | Learns | Doesn't learn |
+|---|---|---|
+| A, honest | one score for each item asked: the dot product of its query with that item | anything else of B's items, beyond what those scores imply |
+| A, choosing its query freely, malformed or not | at most `log2 t` bits of B's items for each answer, with no assumption (the bound on `β` in §10.4), and nothing from `α` under RLWE: at most `cap·log2 t` bits a period for each asking device, `all·log2 t` for all of them | more, by any query |
+| B, honest or not | which device of A asks, when, which items (the indices in `asked`), and how many | the query (encrypted under A's key, under RLWE) and the scores |
+| The log's service, its operator and whoever reads the log | who asks whom, when, how many items (the count, and the size of the answer: 53 KB an item), the offer's shape, `cap`, `all` and key, refusals and their reasons | the query, the items, the indices asked and the scores: they are sealed with ML-KEM-768 and AES-256-GCM, and under the asker's B12 key |
+
+**What a dishonest side can do, and what it can't.**
+
+- **A asks as several devices.** The program sees the signing device, not the person: somebody with `k` devices in the log gets `k·cap` a period. `all` is the bound that holds for everybody together. Over many periods the bits still add up without a bound: B chooses `cap`, `all` and the period, and withdraws the offer when enough was given. Counting by person, as §10.4 once said with the person mark of Spec 13, needs a mark that a batch program can see; there is none yet.
+- **A sends somebody else's envelope again, or its own after clearing it.** Someone else's doesn't open, since the AAD names the asker: `unreadable`, and nothing is counted. Its own is counted again and gives the same bytes, so nothing new.
+- **B makes up answers.** The program checks no cryptography, only order and counts, and A can't check a score (§10.3). An answer `(0, e_j)` opens to a part of A's key for this ask. The key encrypted the query, so **whatever A does with a score that B can see tells B about that key, and through it about the query**: up to what that reaction shows. The key is gone before any score is handed out, so no later answer is opened with it; the reaction itself is the app's to keep rare. B can also answer with other items than it offered, and nobody can tell.
+- **B refuses or stays silent.** A gets `refused` with the reason, or the ask lapses after `lifeMs`: a count that comes later is `refused: late`.
+- **B changes its items.** The new offer has another nonce; asks of the old one are refused `offer`, and a count for them is too, so no answer is ever made from two sets of items with the same coins.
+- **The operator** can delay or drop entries, as with any entry of the log, and sees what the table says. It reads nothing sealed.
+
+**Refused, never shown.** Nothing falls back to showing data. An answer that doesn't open gives A `refused: broken`, never a score. While nothing is final, a session waits: there is no provisional answer. Without a final count no answer is sent. A pass over the open asks that finds the query not yet there waits too.
+
+**Known limits.** A re-offer of the same items with the same secret has the same nonce, so readers see that the items are the same. Whoever gets B's secret can open the queries of open asks, which gives the indices and `reply`, not the query itself or the scores (those need A's B12 key). The query is about 160 KB of content, each answer 53 KB.
 
 ---
 
@@ -814,7 +850,6 @@ Cryptographic objects:
 | `MatchShape` | `v, t, d, blocks, most, queryMost`, all `uint`, in the ranges of §10.4 |
 | `MatchQuery` | `v, pk: bstr, ct: bstr` (the canonical bytes of a `PublicKey` and a `Ciphertext`) |
 | `MatchAnswer` | `v, kid: bstr32, t: uint, k: uint (below 4,096), a: bstr53248, b: bstr13` (§10.4) |
-| `MatchTally` | `v, period: u64, used: uint`: the answerer's own row for one person mark |
 | `LkemCt` | `v, lid: bstr32, c1: bstr3328, c0: bstr832` |
 | `SealedPayload` | `v, day: u64, window: uint, kem: LkemCt, body: bstr` |
 | `SealedContent` | `v, kem: LkemCt, body: bstr` (§7.2) |
@@ -1209,7 +1244,6 @@ Matching (§10.4) has the same numbers in the module that is built now, after it
 | 38 | `match_query` | `{shape, pk, q: [int], seed}` | `MatchQuery` |
 | 39 | `match_answer` | `{shape, query, items: [int], asked: [uint], coins}` | `[bstr]`, a `MatchAnswer` for each item asked |
 | 40 | `match_open` | `{shape, sk, answers: [bstr], asked: [uint]}` | `[{score: int, noise: bstr16}]` |
-| 41 | `match_take` | `{tally: bstr or null, period, cap, count}` | `MatchTally` |
 
 ### 15.3 TypeScript (`@chronolog/he`)
 

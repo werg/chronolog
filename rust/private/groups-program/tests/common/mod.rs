@@ -20,6 +20,9 @@ pub const BOB: Id = [2; 32];
 pub const SEATS: [Id; 3] = [[3; 32], [4; 32], [5; 32]];
 pub const WORK: Id = [0xf0; 32];
 pub const CIRCUIT: Id = [0xf1; 32];
+/// Where the program runs.
+pub const LOG: Id = [7; 32];
+pub const DOMAIN: &str = "work";
 
 #[derive(Default)]
 pub struct Mem(pub BTreeMap<Vec<Step>, Vec<u8>>);
@@ -75,10 +78,12 @@ pub struct World {
     pub minimum: (u64, bool, u64),
     /// The most risk of a drawn group.
     pub risk5: u128,
+    /// People don't say who they are.
+    pub hidden: bool,
 }
 impl World {
     pub fn new() -> Self {
-        World { mem: Mem::default(), askers: Vec::new(), minimum: (1, true, 0), risk5: u128::MAX }
+        World { mem: Mem::default(), askers: Vec::new(), minimum: (1, true, 0), risk5: u128::MAX, hidden: false }
     }
     /// One in which the three seats serve, the first two at the same provider.
     pub fn serving() -> Self {
@@ -90,8 +95,9 @@ impl World {
     }
     fn message(&mut self, kind: &str, more: Vec<(&str, Val)>) -> Val {
         let (c, named, providers) = self.minimum;
-        let config = encode(&Val::Array(vec![DEAL.into(), RUN.into(), Val::Array(self.askers.iter().map(Val::from).collect()), Val::Array(vec![c.into(), Val::Bool(named), providers.into(), (&self.risk5.to_be_bytes()[..]).into()]), MARGIN.into()]));
-        let mut fields = vec![("kind", kind.into()), ("config", Val::Bytes(config))];
+        let config = encode(&Val::Array(vec![DEAL.into(), RUN.into(), Val::Array(self.askers.iter().map(Val::from).collect()), Val::Array(vec![c.into(), Val::Bool(named), providers.into(), (&self.risk5.to_be_bytes()[..]).into()]), MARGIN.into(), Val::Bool(self.hidden)]));
+        let place = map(vec![("log", (&LOG).into()), ("domain", DOMAIN.into()), ("creator", (&ANN).into()), ("module", (&[8; 32]).into())]);
+        let mut fields = vec![("kind", kind.into()), ("config", Val::Bytes(config)), ("place", place)];
         fields.extend(more);
         decode(&message::answer(&encode(&map(fields)), &mut self.mem)).expect("an answer")
     }

@@ -15,10 +15,10 @@ if grep -qi 'could not translate' translate.out || grep -qE 'sorry|^axiom' Group
 lib=$AENEAS_LEAN/.lake; lean=$(ls -d "$HOME"/.elan/toolchains/*"$(sed 's/.*://' "$AENEAS_LEAN/lean-toolchain")")/bin/lean
 LEAN_PATH=$dir:$lib/build/lib/lean$(printf ':%s' "$lib"/packages/*/.lake/build/lib/lean); export LEAN_PATH
 "$lean" -M 6000 -o GroupRules.olean GroupRules.lean > made.out 2>&1 || { cat made.out; exit 1; }
-for proof in GroupRulesProof GroupDrawnProof; do
+for proof in GroupRulesProof GroupDrawnProof GroupNamesProof; do
   "$lean" -M 6000 -Dweak.linter.all=false -o $proof.olean $proof.lean > $proof.out 2>&1 || { cat $proof.out; exit 1; }
   if grep -qE 'warning|sorry' $proof.out; then cat $proof.out; exit 1; fi
   if grep 'depends on axioms' $proof.out | sed 's/.*\[//; s/\]//; s/propext\|Classical.choice\|Quot.sound\|,\| //g' | grep -q .; then echo "$proof: an axiom of its own"; exit 1; fi
 done
-n=$(cat GroupRulesProof.out GroupDrawnProof.out | grep -c 'depends on axioms\|does not depend' || true); [ "$n" -gt 0 ] || { echo "it names no theorem"; exit 1; }
+n=$(cat GroupRulesProof.out GroupDrawnProof.out GroupNamesProof.out | grep -c 'depends on axioms\|does not depend' || true); [ "$n" -gt 0 ] || { echo "it names no theorem"; exit 1; }
 echo "groups-program: $n theorems"

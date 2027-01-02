@@ -6,8 +6,9 @@
 //! ask.rs      a request: read from its canonical JSON, and taken in
 //! deal.rs     what the owners of the data deal to the seats
 //! named.rs    the life of a run among three who were named
-//! rules.rs    what becomes of a try by the words of its seats, when there is another, and that keys serve once; which seeds count, what a group agreed on, and how many may be replaced. Proved in proof/
+//! rules.rs    what becomes of a try by the words of its seats, when there is another, and that keys serve once; which seeds count, what a group agreed on, and how many may be replaced, and until when a name without a person holds. Proved in proof/
 //! shown.rs    what the log's authority says, as an entry shows it
+//! names.rs    a proof that somebody is in the log, without who it is
 //! stand.rs    who may be drawn, who is there, and the seeds
 //! drawn.rs    a request with a drawn group, until its owners dealt
 //! epoch.rs    what a drawn group says of a try that failed and settles, who steps in, and the shares that are dealt anew
@@ -41,10 +42,11 @@
 //!
 //! | Entry | By | Does |
 //! |---|---|---|
-//! | `["stand", class, key, provider, number]` | a device of the log | offers to be drawn. `class`: `"short"` or `"steady"`. `number`: the first of its chain (`stand::before`). It shows whose device it is: `m/accounts/<id>` of the authority's registers, not older than a day. Each person stands once |
+//! | `["stand", class, key, provider, number]` | a device of the log | offers to be drawn. `class`: `"short"` or `"steady"`. `number`: the first of its chain (`stand::before`). It shows whose device it is: `m/accounts/<id>` of the authority's registers, not older than a day, and no agent's. With `hidden` it is by any key, and shows a proof of names.rs in place of that row. Each person stands once |
+//! | `["prove"]` | whoever stands, with `hidden` | shows a newer proof of the same person, so that the name goes on over the end of its season. That can be done in its last week |
 //! | `["there", hour, [[name, number], …]]` | anybody | those who show their number for that hour were there, up to 64 |
 //! | `["seed"]` | anybody | it shows `validators.draw` of the authority's registers: `from`, `seed` and `made`. Somebody has to do so each hour |
-//! | `["lapsed", name]` | anybody | that one was away for a week, or the entry shows that it is no device of the log any more |
+//! | `["lapsed", name]` | anybody | that one was away for a week, or the entry shows that it is no device of the log any more, or its proof ran out |
 //! | `["draw", id]` | anybody | the group, once there is the seed for it |
 //! | `["share", id, file]` | each owner | declares the dealing to the group |
 //! | `["halt", id, try, rounds]` | a seat that computes | it stopped after so many rounds, or waited in vain in the last of them. Null: others stopped, and it has as many rounds as the first of them |
@@ -119,14 +121,16 @@
 //! | Path | What |
 //! |---|---|
 //! | `stand`, name | `[key, person]` |
-//! | `chain`, name | `[steady, provider, number, hour, calls, since]` |
-//! | `person`, hash of the account | the name that they stand with |
-//! | `barred`, the same | until when they can't stand |
+//! | `chain`, name | `[steady, provider, number, hour, calls, since, until]`. `until`: when its proof runs out, and null without `hidden` |
+//! | `person`, hash of the account, or the mark of a proof | the name that they stand with |
+//! | `barred`, the same | until when they can't stand, with any name |
+//! | `pass`, day, mark | it served. Days are counted from 1970. Yesterday's are still there |
 //! | `call`, hour, class | how many were there, and with a piece after the class 64 of them: name and provider |
 //! | `seed`, hour | the seed of it; `last` has `[from, made]` of the newest draw that was shown |
 //! | `group`, id | `drawn::Group::to_val` |
 //! | `sits`, id, epoch | name and provider of each seat; `queue`, id: of those who come after them |
 //! | `sealing`, id, seat | the key with which whoever sits there stood when they got the seat. Nothing if they stood no more, and then the seat is out. It stays as it is until the seat goes to another |
+//! | `whose`, id, seat | the person of that name, as in `person`. With the key, and as long |
 //! | `shared`, id, owner | the file; `renewed`, id, epoch, seat: the same |
 //! | `halts`, id | for each seat null, or `[rounds]` with null for who stopped since others did. Of this try |
 //! | `told`, id, seat | the file, as `cas:sha256-…`. Of this try |
@@ -139,17 +143,20 @@
 //!
 //! # Config
 //!
-//! `[dealMs, runMs, askers, [c, named, providers, risk5], marginMs]`: how long owners have for a try's dealings, and seats from the last of them to `done`; who may ask; and the domain's minimum: how many have to be withstood, whether seats may be named,
-//! and at how many declared providers they are, and the greatest risk of a drawn group, 16 bytes in parts of 2^95. A seat that declared none counts for none. No `askers`: everybody whose entries get here. That is for a private domain, since the runner asks for no right of the log.
+//! `[dealMs, runMs, askers, [c, named, providers, risk5], marginMs, hidden]`: how long owners have for a try's dealings, and seats from the last of them to `done`; who may ask; and the domain's minimum: how many have to be withstood, whether seats may be named,
+//! and at how many declared providers they are, and the greatest risk of a drawn group, 16 bytes in parts of 2^95. A seat that declared none counts for none. No `askers`: everybody whose entries get here, as often as they like with keys that they make. That is for a private domain, since the runner asks for no right of the log.
 //! Everybody can read it all by `groups/config/1`.
 //!
 //! `marginMs`: so long after its date an entry is taken to be final, a day at most.
+//!
+//! `hidden`: people stand without saying who they are, and without `askers` they ask so too, each eight times a day. Whoever reads the log then sees names, and not whose they are. It takes a public domain: in a private one nobody gets in with a key that
+//! the log doesn't know. One `groups` stands in a domain, since a mark is for the domain and two of them would show whose names belong together. What it doesn't hide is in the table of §5.7.
 //!
 //! # Not here yet
 //!
 //! Outputs for the log or for somebody else than who asked, from named seats (§5.6): no seat makes any, so a request for them is refused. A drawn group may be asked for them, and the sessions of `packages/derivations/src/split` refuse that.
 //!
-//! That nobody can connect a name with a person: who stands shows their account in the open. A proof that hides it (§5.7) would take the place of that row.
+//! That somebody without a name pays or is paid: nothing is paid here at all, and what the ledger needs for it is in §5.7.
 pub mod ask;
 #[path = "../../tasks-program/src/cbor.rs"]
 pub mod cbor;
@@ -163,6 +170,7 @@ pub mod message;
 #[path = "../../tasks-program/src/module.rs"]
 mod module;
 mod named;
+mod names;
 pub mod rules;
 mod shown;
 pub mod stand;
@@ -214,7 +222,7 @@ pub const OVER: No = No("over");
 pub const RUNNING: No = No("running");
 /// There were as many tries as the request allows.
 pub const REDOS: No = No("redos");
-/// It doesn't show whose device that is, by a state of the last day.
+/// It doesn't show whose device that is, by a state of the last day, or that somebody of the log has this name.
 pub const PERSON: No = No("person");
 /// Somebody of theirs cheated in a group.
 pub const BARRED: No = No("barred");

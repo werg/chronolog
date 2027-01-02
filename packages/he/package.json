@@ -6,7 +6,8 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./he.wasm": "./wasm/he.wasm"
+    "./he.wasm": "./wasm/he.wasm",
+    "./match.wasm": "./wasm/match.wasm"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

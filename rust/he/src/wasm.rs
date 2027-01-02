@@ -47,7 +47,6 @@
 //! | 38 `match_query` | `{shape, pk, q: [int], seed}` | `MatchQuery` |
 //! | 39 `match_answer` | `{shape, query, items: [int], asked: [uint], coins}` | `[bstr]`, a `MatchAnswer` for each item asked |
 //! | 40 `match_open` | `{shape, sk, answers: [bstr], asked: [uint]}` | `[{score: int, noise: bstr16}]` |
-//! | 41 `match_take` | `{tally: bstr or null, period, cap, count}`: the answerer's row for one person mark | `MatchTally` |
 
 use crate::bgv::{self, Ciphertext, KeyShape, Plaintext, PublicKey, RelinKey, SecretKey};
 use crate::ceremony::{self, PartProof};
@@ -55,7 +54,7 @@ use crate::circuit::{self, Input, Job, JobHeader};
 use crate::codec::{decode, encode, map, read_ranked, Fields, LkemCt, Record, Val};
 use crate::committee::Committee;
 use crate::lkem;
-use crate::matching::{self, MatchAnswer, MatchQuery, MatchShape, MatchTally};
+use crate::matching::{self, MatchAnswer, MatchQuery, MatchShape};
 use crate::params::Set;
 use crate::records::{pack_residues, unpack_residues, Contribution};
 use crate::ring::{pack, unpack, Poly};
@@ -312,12 +311,6 @@ pub fn call(op: u32, input: &[u8]) -> Result<Vec<u8>> {
             let answers = bytes(f, "answers")?.iter().map(|a| MatchAnswer::decode(a)).collect::<Result<Vec<_>>>()?;
             let opened = matching::open(sk, &shape, &answers, &uints(f, "asked")?)?;
             encode(&list(opened.into_iter().map(|(score, noise)| map(vec![("score", score.into()), ("noise", noise.to_be_bytes().to_vec().into())]))))
-        }
-        41 => {
-            let tally = f.take("tally")?;
-            let tally = if tally.is_null() { None } else { Some(MatchTally::decode(&tally.bytes()?)?) };
-            let (period, cap, count) = (f.take("period")?.uint()?, f.take("cap")?.u32()?, f.take("count")?.u32()?);
-            matching::take(tally, period, cap, count)?.encode()
         }
         _ => return Err(BAD),
     };

@@ -223,7 +223,7 @@ What is left to design against:
 - **Different people hosted by one provider.** A cloud can read the memory of all its tenants, so seats at one provider are one seat for it. Each executor declares its provider and region, and a group holds at most `⌊(k − 1)/2⌋` seats of one provider, where `k` is the reconstruction threshold. **This is a declaration, and nobody can check it.** An executor shown to have declared falsely loses its bond and gets `distrust`.
 - **Rented seats:** one person lets another's machine serve their seat. It breaks the rule of one place per person without breaking admission. Weak signs are latency, identical hosts, and keys used from the same address. What helps is a bond per seat that the renter risks, and a rule that a seat's key lives on the person's own machine. It cannot be fully detected.
 - **Correlated outages:** a region or provider going down takes out many seats at once. That costs liveness, not privacy. Diversity helps here too, and Shamir groups continue with any `k`.
-- **An adversary that corrupts executors after they were drawn** (adaptive), within the run's life. Short runs bound it. Hiding who was drawn until they have spoken (YOSO, Benhamouda et al., TCC 2020 [lit.]) would close it, at much higher cost. It is not in the first build.
+- **An adversary that corrupts executors after they were drawn** (adaptive), within the run's life. Short runs bound it. Hiding who was drawn until they have spoken (YOSO, Benhamouda et al., TCC 2020 [lit.]) would close it, at much higher cost. It is not in the first build. What is built says who was drawn by a name that isn't a person's ([phases 2 to 4, §5.7](PRIVATE_COMPUTE_PHASE2-4.md)): the names are in the log as soon as the group is, so a name can still be attacked while it computes, where somebody knows how to reach it.
 
 ### 6.4 Delivering shares
 
@@ -270,7 +270,7 @@ In the target L1 ledger **executing is on by default** for every admitted person
 - **Resource limits, set by the device and changeable by the person:** only while charging (phones), only on an unmetered network, at most one core and a share of it (default 25%), a memory cap (default 256 MB on phones), a storage cap for shares and content, and never while the person is using the device heavily. The OS's battery and network signals decide. A browser executes only while its page is open.
 - **Sandboxing strangers' programs.** In `split` and `keyed` a device runs a compiled circuit through a fixed engine (the MPC library or the HE library), never a stranger's code. That is the main reason default executors take only private modes. Checks of `trusted` runs' public parts run Wasm under `wasi-proc-v3` with fuel and memory limits, no network, and no imports beyond the profile's. **In a separate process or worker, with its own storage, never in the process that holds the person's keys**, because of side channels between code in one process.
 - **Draws weigh persons, not devices.** One ticket per person (the mark of Spec 13 §5). The person's own devices decide among themselves which device takes a seat, by tier and caps. **Two devices of one person never hold two seats of one group:** that would give one person two shares.
-- **Pseudonymity: working shows when somebody is online.** A drawn executor answers or doesn't, at times everybody sees. So **executor work is done under a name used for nothing else**, as validators do (Spec 10 §5, PROOFS_BY_DESIGN.md §10.3). What still links:
+- **Pseudonymity: working shows when somebody is online.** A drawn executor answers or doesn't, at times everybody sees. So **executor work is done under a name used for nothing else**, as validators do (Spec 10 §5, PROOFS_BY_DESIGN.md §10.3). Names with a mark in place of the account are built for domains that want them, and [a table](PRIVATE_COMPUTE_PHASE2-4.md) (§5.7) says what each step shows. All names of one person in a domain have the same mark, so a new name doesn't end what was learnt about the old one. What still links:
   - the name's times against the person's other names: one right name out of 10,000 after 3 to 6 days at ten signs of life a day (PROOFS_BY_DESIGN.md §10.3, calculated there). What helps: a device that stays on, or fixed watches (say each evening while charging) kept for a season;
   - pay to the executor name, unless it is paid into hidden coins (§13);
   - the network address, unless through the relay;
@@ -471,7 +471,7 @@ Two parties, A with `a` and B with `b`, want `⟨a, b⟩` (or a set overlap as a
   - **The vector, `α`, only under RLWE.** It is extracted from `c1·b + â·u' + t·e1'`, with `â` from the hash of `kid` and `u'`, `e1'` fresh from B's coins, whatever public key A sent. If RLWE with these parameters were broken, `α` would tell more.
   - **A malformed query gains nothing over an honest query with a freely chosen `a`**, which gives `log2 t` bits anyway, for example `a = (1, 2^8, 2^16)` packs three int8 entries of `b` into one score.
 - **That is a bound on information, not simulation security.** A can learn a linear form of `b` at a scale no honest `a` gives, still at most 24 bits. Range proofs on `a` would not help much: the honest score alone has about 24 bits.
-- **So what limits A is how many answers B gives, and the bits add up over all of them.** B's vector (int8, d = 512) has 4,096 bits: about 171 answers of 24 bits read it all. **B answers at most `cap` items per person per period, over all of that person's keys and devices**, counting by the person mark (Spec 13), not by key, in a row of B's own that is written, with the answers counted, **before** any of them goes out (`bounds::take`). B enforces this itself because it is B's data. A crash between the two loses answers and never gives more.
+- **So what limits A is how many answers B gives, and the bits add up over all of them.** B's vector (int8, d = 512) has 4,096 bits: about 171 answers of 24 bits read it all. **B answers at most `cap` items per asker and `all` items to all askers in a period**, counted in the log by the program `match` **before** any of them goes out, and answered only once that count is final (HOMOMORPHIC.md §10.5). *Corrected 2 January 2027:* this said that answers were counted by the person mark of Spec 13 in B's own row. A batch program sees the signing device, not the person, so somebody with `k` devices gets `k·cap`; `all` is the bound for everybody together, and over many periods the bits still add up. A count on B's own device alone would not hold either when B has two devices, or gives an answer again after a crash with fresh coins, which shows the difference of two floods: the coins now follow from the ask.
 - **Coarser answers:** (a) B adds discrete Gaussian noise to the score slot before extraction. It is B's noise protecting B's data, so no trust is needed. Example: `σ = 3.65·10^5` is 0.044 in cosine units, and is zCDP `ρ = 0.5` per query against a change of one coordinate. (b) A threshold bit needs a comparison, which takes `split` or TFHE. (c) A bucket of the score, the same.
 - **Proving well-formedness** (cut-and-choose with rejection sampling, or a lattice proof) fits B12 only for int4: it needs `2^98.6` against `2^102.9`, and `2^110.7` for int8. It is not needed once extraction caps the leak.
 
@@ -482,6 +482,8 @@ Two parties, A with `a` and B with `b`, want `⟨a, b⟩` (or a set overlap as a
 - **If A ever sends a decrypted value back to B, B can learn A's key:** the answer `(0, X^j)` decrypts to `s_j` and passes the noise check. **One key per query when anything computed from the decryption goes back.** Keys cost milliseconds.
 - **Correctness against B** needs `b` committed and the product checked: by `split`, or by keyholders.
 
+The sessions that carry this between two devices of a log, and the table of what each side, the operator and readers of the log learn, are HOMOMORPHIC.md §10.5.
+
 ### 10.5 Both learning, and stronger variants
 
 - **Mutual learning:** A learns the score, B learns nothing. Running it both ways lets each use a different vector. Fairness between two parties is impossible in general (Cleve 1986 [lit.]). **For both to learn the same correct score, run it in `split`:** a dot product costs one multiplication in replicated sharing [lit.], and the group opens it to both at once.
@@ -490,7 +492,7 @@ Two parties, A with `a` and B with `b`, want `⟨a, b⟩` (or a set overlap as a
 
 | Variant | A cheating | B cheating | Cost per match |
 |---|---|---|---|
-| keyed, two parties, extraction | ≤ 24 bits per answer by the numbers, the rest under RLWE; a cap per person | wrong result; 1 bit per A's reaction | 159 KB, ~2 ms, one round trip, no third party |
+| keyed, two parties, extraction | ≤ 24 bits per answer by the numbers, the rest under RLWE; a cap per asking device, and one for all askers | wrong result; 1 bit per A's reaction | 159 KB, ~2 ms, one round trip, no third party |
 | keyed + B's DP noise | ≤ 24 bits, noisy | same | same |
 | split (21) | only the score, of range-checked inputs | only the score; correct | one multiplication, ~10 round trips with checks, 21 executors |
 | keyholders with abort (§6.6) | same | same | Prio3 contributions (~66 KB each for d = 512), 5 steps of the `he` domain |
@@ -626,7 +628,7 @@ A high tolerance marks a valuable target, so a user may want `c` and `d` hidden.
 
 ## 13. Anonymity of the commissioner
 
-Who commissions a run should not be recognisable to executors, to the ledger's members and readers, or to network observers, so that nobody can target a particular patron with selective failure, cheating, or attention. This builds on designs that are **not built and not reviewed**: hidden coins (ledger Spec 13 §3–4, Spec 28 §6), names (Spec 28 §7, PROOFS_BY_DESIGN.md §10 and §10.6), and the relay.
+Who commissions a run should not be recognisable to executors, to the ledger's members and readers, or to network observers, so that nobody can target a particular patron with selective failure, cheating, or attention. **Built, not reviewed from outside:** asking with a key for one use and a proof of being in the log, eight times a day, where nobody is paid ([phases 2 to 4, §5.7](PRIVATE_COMPUTE_PHASE2-4.md)). The rest builds on designs that are **not built and not reviewed**: hidden coins (ledger Spec 13 §3–4, Spec 28 §6), names (Spec 28 §7, PROOFS_BY_DESIGN.md §10 and §10.6), and the relay.
 
 ### 13.1 From funding to refund
 

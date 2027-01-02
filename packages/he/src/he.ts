@@ -4,10 +4,10 @@ import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import { decode, encode, HeFormatError } from './codec.js'
 import { committeeOf } from './committee.js'
 import { Keyholder, type KeyholderSeat } from './keyholder.js'
-import { matchAnswer, type MatchBounds, matchBounds, matchOpen, matchQuery, matchTake, type Opened } from './matching.js'
+import { matchAnswer, type MatchBounds, matchBounds, matchOpen, matchQuery, type Opened } from './matching.js'
 import { type HeModule, loadModule } from './module.js'
 import { boxId, DAY_MS, windowLabelId } from './names.js'
-import { Ciphertext, type HeEpoch, type HeSet, LkemCt, type MatchShape, type MatchTally, Plaintext, type Predicate, PublicKey, SealedContent, SealedPayload, SealInput, SETS } from './records.js'
+import { Ciphertext, type HeEpoch, type HeSet, LkemCt, type MatchShape, Plaintext, type Predicate, PublicKey, SealedContent, SealedPayload, SealInput, SETS } from './records.js'
 
 const NONCE = 24
 const randomBytes = (length: number): Uint8Array<ArrayBuffer> => globalThis.crypto.getRandomValues(new Uint8Array(length))
@@ -64,7 +64,6 @@ export class He {
   matchQuery(opts: Parameters<typeof matchQuery>[1]): Uint8Array { return matchQuery(this.wasm, opts) }
   matchAnswer(opts: Parameters<typeof matchAnswer>[1]): readonly Uint8Array[] { return matchAnswer(this.wasm, opts) }
   matchOpen(opts: Parameters<typeof matchOpen>[1]): readonly Opened[] { return matchOpen(this.wasm, opts) }
-  matchTake(opts: { readonly tally: MatchTally | null; readonly period: bigint; readonly cap: number; readonly count: number }): MatchTally { return matchTake(this.wasm, opts) }
 
   // Sealing
 

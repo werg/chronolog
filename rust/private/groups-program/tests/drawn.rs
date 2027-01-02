@@ -157,7 +157,7 @@ fn a_person_stands_once_and_shows_whose_device_it_is() {
     let mut w = World::new();
     let (a, b, entry) = (person(0), person(1), stand("short", None, number(0, 0)));
     assert_eq!(w.says(&a, START, entry.clone()), "person");
-    for (shown, code) in [(account(START, &b, Some("ann")), "person"), (account(START, &a, None), "person"), (account(START - DAY - 1, &a, Some("ann")), "person"), (account(START - DAY, &a, Some("ann")), "accepted")] {
+    for (shown, code) in [(account(START, &b, Some("ann")), "person"), (account(START, &a, None), "person"), (account(START, &a, Some("agent:1")), "person"), (account(START, &a, Some("mcp:1")), "person"), (account(START - DAY - 1, &a, Some("ann")), "person"), (account(START - DAY, &a, Some("ann")), "accepted")] {
         assert_eq!(w.says_showing(&a, START, entry.clone(), Some(shown)), code);
     }
     // With another device the first one stands no more
@@ -301,7 +301,7 @@ fn what_k_seats_say_alike_is_settled() {
     assert_eq!([w.says(&sits[0].name, now, one("give", &id)), w.says(&sits[0].name, now, one("give", &id)), w.says(&sits[7].name, now, one("give", &id)), w.says(&ANN, now, one("give", &id))], ["accepted", "again", "content", "author"]);
     assert_eq!(w.read("given", &[&id, &[0]]), Some(Val::from(&format!("cas:sha256-{}", hex(&[0xe0; 32]))[..])));
     assert_eq!([w.says(&BOB, now + RUN + 30 * DAY, clear(&id)), w.says(&ANN, now, clear(&id))], ["author", "accepted"]);
-    for table in ["request", "sits", "sealing", "queue", "shared", "renewed", "halts", "told", "word", "found", "took", "basis", "outputs", "given", "group"] {
+    for table in ["request", "sits", "sealing", "whose", "queue", "shared", "renewed", "halts", "told", "word", "found", "took", "basis", "outputs", "given", "group"] {
         assert!(!w.mem.0.keys().any(|path| path[0] == chronolog_groups_program::state::Step::Text(table)), "{table}");
     }
 }
@@ -436,6 +436,20 @@ fn who_cheated_alone_stands_for_none_a_month_long() {
     assert!(w.read("stand", &[&cheat]).is_none());
     let entry = stand("short", None, [1; 32]);
     assert_eq!([w.says_showing(&cheat, now, entry.clone(), Some(shown(now, &cheat))), w.says_showing(&cheat, now + 30 * DAY, entry, Some(shown(now + 30 * DAY, &cheat)))], ["barred", "accepted"]);
+}
+/// Whoever sees that the others found them out can't get out of it by laying down first, or by standing with another device.
+#[test]
+fn who_cheated_is_barred_also_if_they_stood_otherwise_meanwhile() {
+    for leaves in [true, false] {
+        let (mut w, id, sits, now) = running(14, "short", 1);
+        w.all_say(now, &sits, &[0, 1], &word(&id, 0, "cheat", &[4]));
+        let (cheat, other) = (sits[4].name, [0x77; 32]);
+        let account_of = format!("person {}", cheat[0] - 0x20);
+        let stands = |w: &mut World| w.says_showing(&other, now, stand("short", None, [1; 32]), Some(account(now, &other, Some(&account_of))));
+        assert_eq!(if leaves { w.says(&cheat, now, leave()) } else { stands(&mut w) }, "accepted");
+        w.all_say(now, &sits, &[2], &word(&id, 0, "cheat", &[4]));
+        assert_eq!((w.read("stand", &[&other]), stands(&mut w)), (None, "barred".into()));
+    }
 }
 
 /// So many people stand for what stays, and were there for nine of ten calls and a week. The group of one of them's request, which has its dealing and stays for 100 days, and when that was.

@@ -6,6 +6,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+### Private runs
+
+- Private matching between two devices of a log ([what each side learns](docs/HOMOMORPHIC.md)): the program `match` (`@chronolog/he/match.wasm`), and `MatchAnswerer` and `MatchAsker` in `@chronolog/he`. The log counts answers per asking device and for all askers in a period. The other side and the log's operator see who asks whom, when, and which items, not the query or the scores. **Breaking:** `matchTake` (op 41 of `he.wasm`) is gone.
+- **Breaking: names in place of accounts in drawn groups** ([what it hides, and what it doesn't](docs/PRIVATE_COMPUTE_PHASE2-4.md#57-anonymous-asking)). The config of the program `groups` ends with a sixth value, `hidden`. Where it is true, whoever stands to be drawn or asks has a new key and proves to be one of the log's people without saying which (`standClaim`, `askClaim` of `@chronolog/derivations/split`, with `proveSeat`). Each person stands once and asks eight times a day. The circuit had no review from outside, so call it neither private nor anonymous yet.
+- Whoever cheated in a drawn group is barred also if they left, or stood with another device, before the others said so. An agent's account can't stand any more, since one person may have many.
+
 ### Powers
 
 - **Breaking (`@chronolog/state-tree`, `@chronolog/zk-seat`, `@chronolog/home-identity`):** removed unsalted digests, dead fields, and fail-open optional parameters:

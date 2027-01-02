@@ -64,6 +64,8 @@ pub enum Entry {
     Clear { request: Id },
     // Drawn groups
     Stand { steady: bool, key: Vec<u8>, provider: Option<Id>, number: Id },
+    /// Of whoever stands already: a newer proof that they are in the log.
+    Prove,
     Lapsed { name: Id },
     There { hour: u64, numbers: Vec<(Id, Id)> },
     Seed,
@@ -137,6 +139,10 @@ impl Entry {
                     _ => return None,
                 };
                 Entry::Stand { steady, key: sealing(key)?, provider: id_or_null(provider)?, number: number.id()? }
+            }
+            "prove" => {
+                let [] = rest.of()?;
+                Entry::Prove
             }
             "lapsed" => {
                 let [name] = rest.of()?;

@@ -59,19 +59,6 @@ impl Record for MatchShape {
     }
 }
 
-impl Record for MatchTally {
-    fn to_val(&self) -> Val<'_> {
-        map(vec![("v", 1u8.into()), ("period", self.period.into()), ("used", self.used.into())])
-    }
-    fn from_val(v: Val<'_>) -> Result<Self> {
-        let mut f = Fields::of(v)?;
-        f.version()?;
-        let tally = MatchTally { period: f.take("period")?.uint()?, used: f.take("used")?.u32()? };
-        f.done()?;
-        Ok(tally)
-    }
-}
-
 /// What the asker sends: its public key and the encrypted query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MatchQuery {

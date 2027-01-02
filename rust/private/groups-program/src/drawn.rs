@@ -232,17 +232,20 @@ impl Fold<'_> {
         self.keep_group(request, &g);
         Ok(())
     }
-    /// The key with which that seat stands now. To it its shares are sealed and by it the others know it, whatever it stands with later. Whoever lay down has none, and then it is false.
+    /// The key with which that seat stands now, and whose it is. To the key its shares are sealed and by it the others know it, whatever it stands with later, and the person answers for it, whatever name they take. Whoever lay down has
+    /// neither, and then it is false.
     pub(crate) fn keep_key(&mut self, request: &Id, seat: usize, name: &Id) -> bool {
-        let row = within("sealing", request, &[seat as u8]);
+        let [row, whose] = ["sealing", "whose"].map(|table| within(table, request, &[seat as u8]));
         match self.rows.get(&at("stand", name)) {
             Some(stand) => {
-                let [key, _] = stand.of().expect("who stands");
+                let [key, person] = stand.of().expect("who stands");
                 self.rows.set(row, key);
+                self.rows.set(whose, person);
                 true
             }
             None => {
                 self.rows.drop_row(row);
+                self.rows.drop_row(whose);
                 false
             }
         }

@@ -140,10 +140,10 @@ fn what_makes_no_sense_is_refused_and_never_panics() {
     assert!(ask(31, vec![("tag", "eid".into()), ("x", vec![1u8].into()), ("y", Val::Null)]).is_err());
 }
 
-/// Matching through the module (§10.4): shape, query, answers, opening, and the answerer's row.
+/// Matching through the module (§10.4): shape, query, answers and opening. The answerer's count is the program `match` (match-program).
 #[test]
 fn matching_through_the_module() {
-    use chronolog_he::matching::{MatchShape, MatchTally};
+    use chronolog_he::matching::MatchShape;
     let shape = MatchShape { t: 1 << 16, d: 4, blocks: 2, most: 7, query_most: 7 }.encode();
     let bounds = ask(37, vec![("shape", shape.clone().into())]).unwrap();
     assert_eq!(field(&bounds, "room").len(), 16);
@@ -164,10 +164,6 @@ fn matching_through_the_module() {
     let scores: Vec<i64> = opened.into_iter().map(|o| Fields::of(o).unwrap().take("score").unwrap().int().unwrap()).collect();
     assert_eq!(scores, [9, 2 - 3 + 49]);
     assert_eq!(open(vec![1u8.into(), 0u8.into()]), Err(HeError::Job));
-    // More than the cap
-    let row = ask(41, vec![("tally", Val::Null), ("period", 3u8.into()), ("cap", 2u8.into()), ("count", 2u8.into())]).unwrap();
-    assert_eq!(MatchTally::decode(&row).unwrap(), MatchTally { period: 3, used: 2 });
-    assert_eq!(ask(41, vec![("tally", row.into()), ("period", 3u8.into()), ("cap", 2u8.into()), ("count", 1u8.into())]), Err(HeError::Budget));
     // A shape that is refused
     let mut bad = shape.clone();
     let last = bad.len() - 1;

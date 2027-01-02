@@ -285,5 +285,3 @@ export function resultValues(rows: readonly Rows['values'][], lengths: readonly 
 
 export const MatchShape = record({ t: modulus, d: uint(4096, 1), blocks: uint(4096, 1), most: uint(2 ** 31, 1), queryMost: uint(2 ** 31, 1) })
 export type MatchShape = Of<typeof MatchShape>
-export const MatchTally = record({ period: u64(), used: uint() })
-export type MatchTally = Of<typeof MatchTally>

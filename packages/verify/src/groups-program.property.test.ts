@@ -20,7 +20,7 @@ const LIMITS = { maxBytes: 1 << 20, maxDepth: 16, maxArrayItems: 10_000, maxMapI
 const encode = encodeCanonicalCbor, decode = (bytes: Uint8Array) => decodeCanonicalCbor(bytes, LIMITS)
 const fields = (all: Readonly<Record<string, CborValue>>): CborValue => new Map(Object.entries(all))
 const big = (n: number) => BigInt(n), fill = (n: number) => new Uint8Array(32).fill(n)
-const configOf = (askers: readonly Uint8Array[]) => encode([big(DEAL), big(RUN), [...askers], [1n, true, 0n, new Uint8Array(16)], 0n])
+const configOf = (askers: readonly Uint8Array[]) => encode([big(DEAL), big(RUN), [...askers], [1n, true, 0n, new Uint8Array(16)], 0n, false])
 
 // ---- What everybody writes ----
 

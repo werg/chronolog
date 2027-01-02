@@ -3,6 +3,7 @@ use crate::cbor::{decode, Val};
 use crate::entry::Entry;
 use crate::shown::{authority, Shown};
 use crate::state::{at, sayings_from_val, within, Draft, Run, Sayings, State, Writes};
+pub use crate::rules::DAY;
 use crate::{Id, No, AUTHOR, MALFORMED, UNKNOWN};
 use runs::readers::Minimum;
 use sha2::{Digest, Sha256};
@@ -14,7 +15,6 @@ pub const MOST_OF_ALL: u64 = 1_024;
 pub const MOST_SEATS: u64 = 1_024;
 /// After so long anybody may clear a request whose last try ran out of time. And so long somebody who cheated in a drawn group stands for none.
 pub const KEPT_MS: u64 = 30 * DAY;
-pub const DAY: u64 = 24 * 3_600_000;
 /// Bytes of a request's JSON in one row.
 pub const PIECE: usize = 4_096;
 /// Rows of `count`: of all askers together, and of the seats.
@@ -29,18 +29,23 @@ pub struct Ctx {
     pub(crate) minimum: Minimum,
     /// So long after an entry's date it is taken to be final.
     pub(crate) margin: u64,
+    /// People stand and ask without saying who they are (names.rs).
+    pub(crate) hidden: bool,
+    pub(crate) log: Id,
+    pub(crate) domain: String,
 }
 impl Ctx {
-    /// None: that is no config.
-    pub fn new(config: &[u8]) -> Option<Self> {
-        let [deal, run, askers, minimum, margin] = decode(config)?.of()?;
+    /// None: that is no config. `log` and `domain`: where the program runs.
+    pub fn new(config: &[u8], log: Id, domain: String) -> Option<Self> {
+        let [deal, run, askers, minimum, margin, hidden] = decode(config)?.of()?;
+        let Val::Bool(hidden) = hidden else { return None };
         let (deal, run, margin) = (deal.uint()?, run.uint()?, margin.uint()?);
         let fits = |ms: &u64| (60_000..=30 * 86_400_000).contains(ms);
         let [c, named, providers, risk5] = minimum.of()?;
         let Val::Bool(named) = named else { return None };
         // Only split requests come here
         let minimum = Minimum { trusted: false, split: true, keyed: false, strict: false, c: c.uint()?.try_into().ok()?, risk5: u128::from_be_bytes(risk5.bytes()?.try_into().ok()?), named, providers: providers.uint()?.try_into().ok()? };
-        (fits(&deal) && fits(&run) && margin <= DAY).then_some(Ctx { deal, run, askers: askers.array()?.into_iter().map(Val::id).collect::<Option<_>>()?, minimum, margin })
+        (fits(&deal) && fits(&run) && margin <= DAY).then_some(Ctx { deal, run, askers: askers.array()?.into_iter().map(Val::id).collect::<Option<_>>()?, minimum, margin, hidden, log, domain })
     }
 }
 pub struct Fact<'a> {
@@ -53,7 +58,7 @@ pub struct Fact<'a> {
 
 pub fn run(ctx: &Ctx, state: &dyn State, fact: &Fact) -> Result<Writes, No> {
     let entry = Entry::decode(fact.payload).ok_or(MALFORMED)?;
-    let mut fold = Fold { ctx, now: fact.at_ms, who: fact.author.ok_or(AUTHOR)?, state, rows: Draft::new(state), shown: authority(fact.shown) };
+    let mut fold = Fold { ctx, now: fact.at_ms, who: fact.author.ok_or(AUTHOR)?, state, rows: Draft::new(state), shown: authority(fact.shown), payload: fact.payload };
     match entry {
         Entry::Serve { key, provider } => fold.serve(&key, provider.as_ref())?,
         Entry::Leave => fold.leave()?,
@@ -66,6 +71,7 @@ pub fn run(ctx: &Ctx, state: &dyn State, fact: &Fact) -> Result<Writes, No> {
         Entry::Clear { request } if fold.is_drawn(&request) => fold.clear_drawn(&request)?,
         Entry::Clear { request } => fold.clear(&request)?,
         Entry::Stand { steady, key, provider, number } => fold.stand(steady, &key, provider.as_ref(), &number)?,
+        Entry::Prove => fold.prove()?,
         Entry::Lapsed { name } => fold.lapsed(&name)?,
         Entry::There { hour, numbers } => fold.there(hour, &numbers)?,
         Entry::Seed => fold.seed()?,
@@ -89,6 +95,7 @@ pub(crate) struct Fold<'a> {
     pub(crate) rows: Draft<'a>,
     /// What the entry shows of the log's authority.
     pub(crate) shown: Vec<Shown<'a>>,
+    pub(crate) payload: &'a [u8],
 }
 impl Fold<'_> {
     fn is_drawn(&self, id: &Id) -> bool {

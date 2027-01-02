@@ -127,6 +127,10 @@ impl Fold<'_> {
         if !self.ctx.askers.is_empty() && !self.ctx.askers.contains(&self.who) {
             return Err(AUTHOR);
         }
+        // Keys cost nothing. So where nobody says who they are, each person has a few requests a day, and nobody sees which of them are whose
+        if self.ctx.hidden && self.ctx.askers.is_empty() {
+            self.take_pass()?;
+        }
         let asked = read(json).ok_or(MALFORMED)?;
         let (seats, redos) = match &asked.how.runs {
             Runs::Named { seats, redos } => ([0, 1, 2].map(|i| id_of(&seats.ids[i])), *redos),

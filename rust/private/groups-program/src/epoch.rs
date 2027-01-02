@@ -170,7 +170,8 @@ impl Fold<'_> {
             g.out |= 1 << seat;
             // Of a pair one is honest, and nobody knows which
             if why == Out::Cheat {
-                self.bar(&sits[usize::from(*seat)].name);
+                let person = self.rows.get(&within("whose", id, &[*seat])).and_then(Val::id).expect("who isn't out is somebody");
+                self.bar(&person);
             }
         }
         self.rows.drop_row(at("halts", id));
@@ -305,7 +306,7 @@ impl Fold<'_> {
         if g.asker != self.who && self.now <= self.until(&g) + KEPT_MS {
             return Err(AUTHOR);
         }
-        for table in ["request", "sits", "sealing", "queue", "shared", "renewed", "halts", "told", "word", "found", "took", "basis", "outputs", "given"] {
+        for table in ["request", "sits", "sealing", "whose", "queue", "shared", "renewed", "halts", "told", "word", "found", "took", "basis", "outputs", "given"] {
             self.rows.cut(at(table, id));
         }
         self.rows.drop_row(at("group", id));

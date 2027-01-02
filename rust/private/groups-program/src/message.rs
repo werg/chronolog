@@ -19,9 +19,9 @@ const READ: &str = "groups/read/1";
 const ALL: &str = "groups/all/1";
 const CONFIG: &str = "groups/config/1";
 /// Each with how many keys lead to a row of it.
-const TABLES: [(&str, usize); 29] = [
-    ("run", 1), ("keys", 1), ("past", 1), ("count", 1), ("seat", 1), ("request", 2), ("dealt", 2), ("words", 2), ("given", 2), ("stand", 1), ("chain", 1), ("person", 1), ("barred", 1), ("call", 2), ("last", 1), ("seed", 1), ("group", 1), ("queue", 1),
-    ("basis", 1), ("outputs", 1), ("sits", 2), ("sealing", 2), ("shared", 2), ("halts", 1), ("told", 2), ("word", 2), ("found", 2), ("took", 2), ("renewed", 3),
+const TABLES: [(&str, usize); 31] = [
+    ("run", 1), ("keys", 1), ("past", 1), ("count", 1), ("seat", 1), ("request", 2), ("dealt", 2), ("words", 2), ("given", 2), ("stand", 1), ("chain", 1), ("person", 1), ("barred", 1), ("pass", 2), ("call", 2), ("last", 1), ("seed", 1), ("group", 1), ("queue", 1),
+    ("basis", 1), ("outputs", 1), ("sits", 2), ("sealing", 2), ("whose", 2), ("shared", 2), ("halts", 1), ("told", 2), ("word", 2), ("found", 2), ("took", 2), ("renewed", 3),
 ];
 
 /// Ends a call without an answer. The runner's own fault, or the config's.
@@ -45,7 +45,8 @@ fn said(message: &[u8], state: &mut dyn State) -> Result<Val, Fault> {
         return Ok(map(vec![("kind", "about".into()), ("interfaces", Val::Array(vec![READ.into(), ALL.into(), CONFIG.into()])), ("adopts", Val::Array(Vec::new()))]));
     }
     let config = field(&m, "config", Val::bytes)?;
-    let ctx = Ctx::new(&config).ok_or(Fault("config"))?;
+    let place = m.raw("place").and_then(Parts::of).ok_or(MESSAGE)?;
+    let ctx = Ctx::new(&config, field(&place, "log", Val::id)?, field(&place, "domain", Val::text)?).ok_or(Fault("config"))?;
     match &kind[..] {
         "bound" => {
             let payload = field(&m, "payload", Val::bytes)?;

@@ -95,6 +95,7 @@ Runs that three named seats do on shares of hidden inputs, so that none of them 
 | `sealGroupDealing`, `openGroupOutput` | the same for a drawn group: the asker's inputs for all its seats, and the outputs from the file of any one of them |
 | `nextOfTry`, `stoppedAt` | what a seat of a drawn group says in the log after a run that failed, until the group knows who is out |
 | `computing` | which places of the group compute. Seats are told apart by their place in this list |
+| `standClaim`, `askClaim`, `seasonEnd` | what somebody proves who stands or asks in a domain with `hidden`, so that the log sees a name and not whose it is. `proveSeat` of `@chronolog/peer-session/zk-seat` makes the proof. [§5.7](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE_PHASE2-4.md) says what the log's readers learn all the same |
 | `seatEntry`, `reasonOf`, `SPLIT_REASONS` | the entry of `groups` that says how a seat ended, and why a seat doesn't go on, in the words that the program takes |
 
 **Nothing goes to the asker before the log says that the attempt is done.** Until then any seat can end it, and the next one may run on other data: one request would have two outputs. The program `groups` ([§6.6](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE_PHASE2-4.md)) is that log's side. A seat writes `done` with the hashes that it ended with, and `giveSplitOutput` takes those that the program has as agreed on, from its final state. They are never the seat's own: a liar can tell each seat another hash.
@@ -108,7 +109,7 @@ Runs that three named seats do on shares of hidden inputs, so that none of them 
 | Module | |
 |---|---|
 | `./engine.wasm` | the engine, which `splitEngine` has in it already |
-| `./groups.wasm` | the program `groups`, to bind in a domain. A run's seats have the keys in its row `keys`, as they were when it was asked. The query `groups/config/1`, asked null, gives the config: `[dealMs, runMs, askers, minimum, marginMs]` |
+| `./groups.wasm` | the program `groups`, to bind in a domain. A run's seats have the keys in its row `keys`, as they were when it was asked. The query `groups/config/1`, asked null, gives the config: `[dealMs, runMs, askers, minimum, marginMs, hidden]` |
 | `./secret-compiler.wasm` | a WASI program that makes a circuit of a program over hidden values ([secret programs](https://github.com/werg/chronolog/blob/main/docs/SECRET_PROGRAMS.md)) |
 | `./secret-programs.wasm` | example programs for it, such as `second_price` |
 

@@ -15,7 +15,6 @@ interface Matching {
     readonly query: Long; readonly items: readonly number[]; readonly coins: string; readonly asked: readonly number[]
     readonly answers: readonly { readonly bytes: Long; readonly score: number; readonly noise: string }[]
   }[]
-  readonly tally: readonly { readonly tally: { readonly period: number; readonly used: number } | null; readonly period: number; readonly cap: number; readonly count: number; readonly out: { readonly period: number; readonly used: number } | null }[]
 }
 const matching = (vectors as unknown as { readonly matching: Matching }).matching
 const shapeOf = ({ t, d, blocks, most, queryMost }: Shape): MatchShape => ({ t, d, blocks, most, queryMost })
@@ -50,15 +49,6 @@ describe('matching', () => {
       if (c.asked.length > 1) expect(() => he.matchOpen({ shape, secretKey, answers, asked: [...c.asked].reverse() })).toThrow(HeError)
       const other = he.keygen({ set: 'B12', t: shape.t }).secretKey
       expect(() => he.matchOpen({ shape, secretKey: other, answers, asked: c.asked })).toThrow(HeError)
-    }
-  })
-
-  it('counts answers for a person as the reference does', () => {
-    for (const x of matching.tally) {
-      const tally = x.tally && { period: BigInt(x.tally.period), used: x.tally.used }
-      const take = (): unknown => he.matchTake({ tally, period: BigInt(x.period), cap: x.cap, count: x.count })
-      if (x.out === null) expect(take).toThrow(expect.objectContaining({ reason: 'budget' }) as Error)
-      else expect(take()).toEqual({ period: BigInt(x.out.period), used: x.out.used })
     }
   })
 

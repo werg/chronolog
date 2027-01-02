@@ -14,6 +14,7 @@
  *   engine.ts     the computing itself, here or in a worker
  *   output.ts     the outputs of three, sealed for the asker, and how they are read from any two of them
  *   reasons.ts    why a seat doesn't go on, in the log's words
+ *   names.ts      what somebody proves who stands or asks without saying who they are
  */
 export { SplitFormatError, type Id, type SplitFormatCode } from './form.js'
 export { circuitShape, type CircuitOutput, type CircuitShape } from './circuit.js'
@@ -23,6 +24,7 @@ export { openGroupOutput, sealGroupDealing } from './drawn.js'
 export { linkWay, SeatWays, streamWay, type SeatWay, type SplitCarrier } from './carrier.js'
 export { splitEngine, workerEngine, type EngineDeal, type EngineGroup, type EngineSaid, type EngineStart, type EngineTold, type EngineTrial, type EngineVerdict, type EngineWorker, type SplitCost, type SplitEngine } from './engine.js'
 export type { SplitStore } from './journal.js'
+export { askClaim, PASSES_A_DAY, seasonEnd, standClaim, type NamedEntry, type NamePlace, type SeatClaim } from './names.js'
 export { nextOfTry, stoppedAt, type GroupTry, type TryEntry, type TryMove, type TrySeat } from './naming.js'
 export { openSplitOutput, type SplitOpened } from './output.js'
 export { reasonOf, SPLIT_REASONS, type SplitReason, type SplitStop } from './reasons.js'
