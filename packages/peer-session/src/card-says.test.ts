@@ -20,6 +20,16 @@ import {
   type CardSaysProofBundle, type CardSaysStatement, type EvidenceField,
 } from './card-says.js'
 
+// A proof computes for tens of seconds without giving the worker a turn, in which it reads what vitest answers; after
+// 60 s without one the run is given up (`Timeout calling "onTaskUpdate"`). Two turns pass through one read of messages
+const turn = (): Promise<void> => new Promise(resolve => { setImmediate(() => { setImmediate(resolve) }) })
+const prove = async (input: Parameters<typeof proveCardSays>[0]) => {
+  await turn()
+  const proved = await proveCardSays(input)
+  await turn()
+  return proved
+}
+
 const salt = (seed: number): Uint8Array => {
   const out = new Uint8Array(32)
   for (let i = 0; i < 32; i++) out[i] = ((seed + i * 7) & 0xff) | 1
@@ -300,7 +310,7 @@ describe('card-says.wasm execution and hiding wasm-native/v1 proofs', () => {
     ]
 
     for (const item of cases) {
-      const proved = await proveCardSays({ module, statement: item.statement, opening: item.opening, expectedProgramRef: CARD_SAYS_REF })
+      const proved = await prove({ module, statement: item.statement, opening: item.opening, expectedProgramRef: CARD_SAYS_REF })
       expect(await verifyCardSaysProof(proved.bundle, item.statement)).toEqual({
         format: CARD_SAYS_FORMAT,
         ...item.statement,
@@ -376,13 +386,13 @@ describe('card-says.wasm execution and hiding wasm-native/v1 proofs', () => {
     expect(openEvidenceField(tShortName, 'legal_name').index).toBe(0)
     expect(openEvidenceField(tLongName, 'legal_name').index).toBe(15)
 
-    const pShortName = await proveCardSays({
+    const pShortName = await prove({
       module,
       statement: { root: tShortName.root, case: c, predicate: nameEqPredicate(shortName) },
       opening: openEvidenceField(tShortName, 'legal_name'),
       expectedProgramRef: CARD_SAYS_REF,
     })
-    const pLongName = await proveCardSays({
+    const pLongName = await prove({
       module,
       statement: { root: tLongName.root, case: c, predicate: nameEqPredicate(longName) },
       opening: openEvidenceField(tLongName, 'legal_name'),
@@ -401,13 +411,13 @@ describe('card-says.wasm execution and hiding wasm-native/v1 proofs', () => {
       ...Array.from({ length: 13 }, (_, i) => ({ name: `pad_${i}`, value: 'x', salt: salt(110 + i) })),
       { name: 'doc_country', value: 'NL', salt: salt(130) },
     ], { preserveOrder: true })
-    const pFirst = await proveCardSays({
+    const pFirst = await prove({
       module,
       statement: { root: tFirst.root, case: c, predicate: list },
       opening: openEvidenceField(tFirst, 'doc_country'),
       expectedProgramRef: CARD_SAYS_REF,
     })
-    const pLast = await proveCardSays({
+    const pLast = await prove({
       module,
       statement: { root: tLast.root, case: c, predicate: list },
       opening: openEvidenceField(tLast, 'doc_country'),
@@ -424,13 +434,13 @@ describe('card-says.wasm execution and hiding wasm-native/v1 proofs', () => {
       ...Array.from({ length: 14 }, (_, i) => ({ name: `pad_${i}`, value: 'x', salt: salt(150 + i) })),
       { name: 'birth_date', value: '1999-12-31', salt: salt(170) },
     ], { preserveOrder: true })
-    const pEarly = await proveCardSays({
+    const pEarly = await prove({
       module,
       statement: { root: tEarly.root, case: c, predicate: before },
       opening: openEvidenceField(tEarly, 'birth_date'),
       expectedProgramRef: CARD_SAYS_REF,
     })
-    const pLate = await proveCardSays({
+    const pLate = await prove({
       module,
       statement: { root: tLate.root, case: c, predicate: before },
       opening: openEvidenceField(tLate, 'birth_date'),
