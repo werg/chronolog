@@ -3,12 +3,13 @@
  * how long it waits then, who stops it meanwhile, and what came of voices that stand in a domain of their own. Which rules something asks for says the
  * rights module, and the fold does what was decided (`datalog-authority.ts`): here voices are counted and nothing is judged. With it comes what changes the
  * settings of topics (`authority-settings.ts`). Few pages have any of it, so it loads with the first such rule or setting (`AuthorityCheck.decides`).
- * The counting itself is `decide` of `@chronolog/authority`.
+ * How a ballot stands says `authority-counts.ts`.
  */
 import { accountSubject, agreesOf, closesMs, decide, decidingOf, MAX_VOICES, readDecidingRule, startMinute, type Enough, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, principalOf, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry, type ShownRows } from '@chronolog/kernel'
-import { fallbackOf, inPlaces, takenBy } from './authority-acts.js'
+import { fallbackOf, inPlaces } from './authority-acts.js'
+import { agreesFor, isFor, isOpen, openedAt, signersNeed, standOf } from './authority-counts.js'
 import { registerRowChanges, registerRowPath } from './authority-index.js'
 import { writeStatement } from './authority-relations.js'
 import type { AuthorityState } from './authority-rights.js'
@@ -17,27 +18,15 @@ import { bodyOf, speaksFor, votersOf } from './authority-voters.js'
 import { equal } from './domain-records.js'
 import { decisionTopic, outcomePath, voteOf, votesTopics } from './votes-binding.js'
 import {
-  assertionOf, mayAgree, MAX_BALLOTS, MAX_PROPOSAL_TTL_MS, memberIndex, voterName,
+  assertionOf, isJoined, mayAgree, MAX_BALLOTS, MAX_PROPOSAL_TTL_MS, memberIndex,
   type AuthorityAssertion, type AuthorityRegisters, type AuthorityRejected, type ProposalBallot, type ProposalRegister,
 } from './datalog-authority.js'
 
+export { openedAt } from './authority-counts.js'
 export { beginDomain, changeSettings, holdSettings } from './authority-settings.js'
 
 export type Refusal = Pick<AuthorityRejected, 'code' | 'reason'>
 const refuse = (code: AuthorityRejected['code'], reason: string): Refusal => ({ code, reason })
-/** How many of the log's signers it takes now (`need: 'signers'`). */
-const signersNeed = ({ signers }: Pick<AuthorityRegisters, 'signers'>): number => signers.need ?? 1
-
-/** Whether an `agree` is for all that is said: it has each statement by its name or its act, and of settings every part. */
-function isFor({ acts }: Enough, said: readonly AuthorityAssertion[], regs: AuthorityRegisters): boolean {
-  if (acts === undefined) return true
-  const names = (act: string): boolean => acts.includes(act) || acts.includes(act.split(':', 1)[0]!)
-  return said.every(a => {
-    if (acts.includes(a.relation)) return true
-    const taken = takenBy(a, regs) ?? []
-    return taken.length > 0 && taken.every(({ acts: of }) => of.length > 0 && (a.relation === 'settings' ? of.every(names) : of.some(names)))
-  })
-}
 
 // Met by one entry
 
@@ -97,18 +86,6 @@ function opened(state: AuthorityState, id: string, rule: RuleRow, ways: readonly
   if (!rolls.some(isOpen)) return refuse('AUTHORITY_RULE_ASKS', `rule ${rule.id} at ${rule.at}: ${why}`)
   return { rule: rule.id, at: rule.at, rolls, ...(rolls.some(roll => typeof roll === 'number' && roll > 0) ? { vote: voteOf(id, rule.id) } : {}) }
 }
-/** Whether anybody can vote by this way. */
-const isOpen = (roll: readonly string[] | number): boolean => (typeof roll === 'number' ? roll : roll.length) > 0
-
-/** A key of each who counts by a rule of the log, in an order that every member has: as one of them a proposal is judged whose maker can't do it themselves. */
-export function standIns(state: AuthorityState): readonly PrincipalId[] {
-  const { regs } = state
-  const who = new Set([...regs.rules.values()].flatMap(rule => agreesOf(rule).flatMap(enough => votersOf(state, rule, enough, regs.timeMs))))
-  return [...who].sort().flatMap(body => {
-    const keys = (body.startsWith('pid:') ? [body] : [...memberIndex(regs).devices.get(body)?.keys() ?? []]).map(subject => principalOf(subject.slice(4))).filter(key => bodyOf(regs, key) === body)
-    return keys.sort().slice(0, 1)
-  })
-}
 /** The ballots for these rules, with everybody who may vote in them from now on, or why there can be none. */
 export function ballotsOf(state: AuthorityState, id: string, asks: readonly RowId[], by: PrincipalId): readonly ProposalBallot[] | Refusal {
   const out: ProposalBallot[] = [], { regs } = state
@@ -142,12 +119,6 @@ export function fallbackRule(row: RuleRow): Rule {
   const { relation: _r, instead: _i, ...rule } = made
   return rule
 }
-/** How enough agree to a proposal by a rule: as it says, or, where those who stand by propose, as it would with them in the place of its people (`fallbackOf`), and by no other way. */
-function agreesFor({ fallback }: Pick<ProposalRegister, 'fallback'>, rule: RuleRow): readonly Enough[] {
-  const ways = agreesOf(rule), instead = fallback === true ? fallbackOf(rule) : null
-  // What they propose is a rule, whatever the people whose place they take decide about
-  return instead === null ? ways : agreesOf(instead).map((enough, i) => { const { acts: _, ...rest } = enough; return ways[i]!.fallback === undefined ? { ...enough, of: [] } : rest })
-}
 /** The ballot of those who stand by. They can do one thing: take the place of the people of that rule. */
 export function fallbackBallots(state: AuthorityState, id: string, assertions: readonly AuthorityAssertion[], by: PrincipalId): readonly ProposalBallot[] | Refusal {
   const [a, ...more] = assertions, { regs } = state, rule = a?.relation === 'rule' && a.instead !== undefined ? regs.rules.get(a.instead) : undefined, only = rule === undefined ? null : fallbackOf(rule)
@@ -158,34 +129,6 @@ export function fallbackBallots(state: AuthorityState, id: string, assertions: r
 
 // Counting
 
-/** Since when a ballot takes voices: since it was proposed, or since its rule came in. */
-export const openedAt = (p: Pick<ProposalRegister, 'proposedAtMs'>, rule: Pick<RuleRow, 'madeMs'>): number => Math.max(p.proposedAtMs, rule.madeMs)
-/** The voices that count for one way of a ballot now: of those who were on its roll and still count by the rule, one each. */
-function voicesIn(state: AuthorityState, p: ProposalRegister, rule: RuleRow, enough: Enough, roll: readonly string[], nowMs: number): ReadonlyMap<string, Says> {
-  const on = new Set(roll), own = new Map<string, Says>(), lent = new Map<string, Says[]>()
-  for (const [who, { by, says }] of Object.entries(p.voices)) {
-    const as = by.map(key => speaksFor(state, rule, enough, key, p.assertions, nowMs)).find(name => name !== null && on.has(name))
-    if (as === undefined || as === null) continue
-    if (as === who) own.set(as, says)
-    else lent.set(as, [...lent.get(as) ?? [], says])
-  }
-  // Agents speak for somebody who says nothing themselves, and say nothing where they don't say the same
-  for (const [person, [first, ...others]] of lent) if (!own.has(person) && others.every(says => equal(says, first))) own.set(person, first!)
-  if (![...own.values()].some(says => typeof says === 'object')) return own
-  // Somebody has a name at each place, and whoever hands their voice on may say any of them
-  const names = new Map(p.ballots.flatMap(({ at, rolls }) => rolls.flatMap(people => (typeof people === 'number' ? [] : people.map(who => [voterName(state.genesis.logId, at, who), who] as const)))))
-  return new Map([...own].map(([who, says]) => [who, typeof says === 'object' ? { for: names.get(says.for) ?? '' } : says]))
-}
-
-/** Whether this way of a ballot has passed, can't any more, or is still open. */
-function stands(state: AuthorityState, p: ProposalRegister, ballot: ProposalBallot, rule: RuleRow, enough: Enough, way: number, nowMs: number): 'passed' | 'refused' | 'open' {
-  const roll = ballot.rolls[way], { regs } = state
-  if (roll === undefined || !isOpen(roll) || !isFor(enough, p.assertions, regs)) return 'refused'
-  // What comes of voices elsewhere is shown (`readOutcome`)
-  if (typeof roll === 'number') return ballot.passed?.way === way ? 'passed' : 'open'
-  return decide(decidingOf(enough, signersNeed(regs)), { people: roll.length, openedMs: openedAt(p, rule), nowMs, voices: voicesIn(state, p, rule, enough, roll, nowMs) })
-}
-
 /**
  * Count every ballot anew: after a voice, and after whatever changes who counts. One in which enough agree has passed since then, and if they are enough no more
  * it has not: so its wait begins again. Null: refused, since one of its ballots can't pass any more.
@@ -195,11 +138,11 @@ export function counted(state: AuthorityState, p: ProposalRegister, nowMs: numbe
   for (const ballot of p.ballots) {
     const rule = state.regs.rules.get(ballot.rule)
     if (rule === undefined) return null
-    const ways = agreesFor(p, rule), stand = ways.map((enough, way) => stands(state, p, ballot, rule, enough, way, nowMs)), { passed: was, ...open } = ballot
+    const ways = agreesFor(p, rule), stand = standOf(state, p, ballot, nowMs), { passed: was, ...open } = ballot
     // By the way that lets it be done first
-    const passed = stand.flatMap((s, way) => (s === 'passed' ? [way === was?.way ? was : { way, atMs: nowMs }] : []))
+    const passed = stand.flatMap(({ is, way }) => (is === 'passed' ? [way === was?.way ? was : { way, atMs: nowMs }] : []))
       .reduce<NonNullable<ProposalBallot['passed']> | undefined>((a, b) => (a === undefined || b.atMs + (ways[b.way]!.waitMs ?? 0) < a.atMs + (ways[a.way]!.waitMs ?? 0) ? b : a), undefined)
-    if (passed === undefined && !stand.includes('open')) return null
+    if (passed === undefined && !stand.some(({ is }) => is === 'open')) return null
     ballots.push(passed === was ? ballot : passed === undefined ? open : { ...open, passed })
   }
   if (ballots.every((ballot, i) => ballot === p.ballots[i])) return p
@@ -301,6 +244,33 @@ export function stopsOf(state: AuthorityState, p: ProposalRegister, key: Princip
 }
 
 // Carrying it out
+
+/** A key of each who counts by a rule of the log: the one with the lowest id whose yes would count. */
+function keysThatCount(state: AuthorityState): readonly PrincipalId[] {
+  const { regs } = state
+  const who = new Set([...regs.rules.values()].flatMap(rule => agreesOf(rule).flatMap(enough => votersOf(state, rule, enough, regs.timeMs))))
+  return [...who].flatMap(body => {
+    const keys = (body.startsWith('pid:') ? [body] : [...memberIndex(regs).devices.get(body)?.keys() ?? []]).map(subject => principalOf(subject.slice(4)))
+    return keys.filter(key => bodyOf(regs, key) === body && mayAgree(regs, key)).sort().slice(0, 1)
+  })
+}
+/** The keys that said yes to a proposal and still count in it. */
+export const agreedTo = (state: AuthorityState, p: ProposalRegister): readonly PrincipalId[] =>
+  Object.values(p.voices).flatMap(({ by, says }) => (says === 'yes' ? by.filter(key => mayAgree(state.regs, key) && !isGuest(state, p, key)) : []))
+/** Whether a statement is about whoever says it without naming them: a keyring is its enroller's, guardians recover who set them, and somebody accepts a job for themselves. */
+const ofItsSayer = (a: AuthorityAssertion): boolean => (a.relation === 'admit' && a.keyringScope !== undefined) || (a.relation === 'guardians' && a.guardians !== null) || a.relation === 'accept'
+/**
+ * In whose name a proposal can be carried out, in the order in which that is tried: the first who may do all that it says does it. That is its proposer, and after them, by
+ * their ids, those who said yes: nobody's rights are used for what they didn't agree to. While it is being opened nobody has said anything, so then it is those who count by some rule,
+ * and whoever opens it looks whether they have a voice in it. Letting somebody in is the same act whoever does it, so there the proposer comes last: the log says the same of it,
+ * whoever proposed it. What speaks of its sayer stays the proposer's: else a voter would get a keyring that somebody else holds.
+ */
+export function doersOf(state: AuthorityState, p: ProposalRegister | Pick<ProposalRegister, 'proposer' | 'assertions'>): readonly PrincipalId[] {
+  const proposer = isJoined(state.regs, p.proposer) ? [p.proposer] : []
+  if (p.assertions.some(ofItsSayer)) return proposer
+  const others = [...'voices' in p ? agreedTo(state, p) : keysThatCount(state)].sort()
+  return [...new Set(p.assertions.every(a => a.relation === 'approve_join') ? [...others, ...proposer] : [...proposer, ...others])]
+}
 
 /** The registers that say how the log is set up, and what its programs are. Where one of them is another than when something passed, that waits anew. */
 const SET_UP: ReadonlySet<string> = new Set([

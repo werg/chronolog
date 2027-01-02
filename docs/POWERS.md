@@ -113,6 +113,12 @@ A rule holds back the words or acts it names, at its place and below. Its `ways`
 - `*` is every word, and neither an act nor `enter`.
 - **`fixed`**: nobody at the place or below changes or ends it; those above can. All rules there have to pass, so a stricter one may be added and none gets around it. A fixed rule about `govern`, with its voters and its wait, is a **constitution**. Laws aren't enough for that: they speak of what programs answer, and a quorum could hand itself to one person.
 
+### 2.4 Keys and jobs (agreed for step 4, not built)
+
+- **`rekey { id, key }`** puts another key under the same account, which is what programs see and what owns rows. The power keeps its id and what was lent from it. The holder signs it with the old key, and needs nobody; whoever could make the power may do it without the old key, for one that is lost or stolen, and then the loans made by the old key are dead for good.
+- **`rekey { id, key: null }`** lets a power rest: a job keeps its id and its rows, and nothing acts for it until a key is set again.
+- **`endsWithPerson: true`** ends the power when who answers for it is removed, instead of letting whoever may `admit` take it over (§6.1). Handing it on is `instead` by the one who takes it, after an offer that they accept.
+
 ## 3. A subtree that governs itself
 
 A place governs itself if it has a rule about `govern`. The rule is in the entry that begins it, so there is no moment in which its founder still has everything. That entry still goes by the rules above, or a helper could leave a quorum by writing a rule of their own. The place has its own voters, notice, approvals, roles, limits and settings, and may begin subtrees that govern themselves in turn.
@@ -166,6 +172,8 @@ One list for grants, programs, SQL, sessions and screens:
 - **Any word can be given to anybody,** `@anyone` and `@signed-in` too: a page that everybody may rebuild is a use. Only `anchor` takes a list, since finality is counted over one. What a device lacks that only signed in is a setting of the log, one list in place of three.
 - Gone: `administrator`, `publisher`, `writer`, `member`, `reader`, `admin`, `deliver_keys`, `scope:<x>`, `requiredScope`, `requiredCapability`. `administrator` meant `bind` or `govern`, so each of its uses is decided one by one. The rest is renaming.
 
+- **Agreed for step 4, not built:** a program says of a word `lend: 'never'` or `'once'`. `never`: only given, and only to a person's own key or account; not to one marked as an agent, not carried by a device that a loan made, and not part of `'*'`. It is judged at each use, so a program that is rebound can tighten it. `once`: what is lent of it is lent no further.
+
 ### 4.1 Asking
 
 ```ts
@@ -179,6 +187,8 @@ session.why(word, { at, who })      // by what power; or what is missing, and wh
 `confirmed`, `agent` and circles are facts about somebody and no words: `tx.confirmed`, `tx.agent`, `ctx.inCircle(id, who?)`. A program that stands for more than its own topic asks with a place: a drive that asks about the machine names the machine.
 
 A refusal says which word is missing and where: `AUTHORITY_ASK:<word>@<place>`, with `lacks: { word, at, who?, by? }`, so that it can become a question. Only the host makes it, from `write`, a declared need or `ctx.need`, so it is always true that the word is missing. It isn't always true that it is *needed*: a program can ask for anything. So the question names the program that asks (`by`).
+
+For a lent power a program is also told who is at the head of the line, and always who answers for the signer (agreed for step 4, not built). A line has at most 8 loans after the power that was given.
 
 ### 4.2 Naming the power
 
@@ -199,6 +209,9 @@ E = { of: who, need: number | { part, of } | 'signers', least?, each?, acts?, ke
 - **Where one who has a word is enough, whoever uses it has met the rule:** `agree({ of: ['has:<word>'], need: 1 })` with nothing more said asks nobody else. Proposed all the same, it has a ballot that their own voice passes at once. Agents don't meet it so, nor a key that a host has too.
 - **A voice is a power of the rule that counts it.** Letting somebody in among those who count takes that rule's own decision, unless a sign-in service vouches for them. Otherwise one person with `admit` lets in a hundred keys and decides.
 - A voice can be handed on. If too few are left at `/`, `fallback` puts new voters in their place, after the rule's wait and 30 days more, and does nothing else. A rule about `govern` there with `votes` has to have one.
+- **It is done in the name of somebody who said so:** its proposer if they may do all of it, else of those who said yes and count the one with the lowest id who may. So a yes also lends one's own rights to what is proposed, and nobody else's are used. A proposal opens only if its proposer may do it once the rules agree, or somebody may who has a voice in it. To let somebody in is the same act whoever does it, so there those who said yes come before the proposer. What is about whoever says it (a keyring that is let in, guardians, accepting a job) is done by the proposer or not at all.
+- If enough agree but none of them may do it, a further yes is refused, and so is carrying it out, until one who may says yes. Taking a yes back is never refused, and then the wait begins again.
+- **Whatever shows a count shows what counts now** (`standOf`), as the decision itself does: no voice of somebody who is gone, and those that were handed on.
 - Whoever proposed a change withdraws it until it has passed. From then on only changed voices, `stop` or the end of its rule undo it, and no second proposal does.
 
 | Uses `E` | Stays apart, and why |

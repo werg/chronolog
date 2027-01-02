@@ -3295,7 +3295,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, en
   const a = assertions[0]
   const id = a?.relation === 'propose' ? proposalIdOf(genesis.logId, a.nonce, a.assertions) : a?.relation === 'voice' || a?.relation === 'carry_out' ? a.proposalId : undefined
   if (id === undefined || !next.proposals.has(id)) return { ok: true, registers: next }
-  const out = goOn(genesis, next, id, entry, nowMs, check)
+  const out = goOn(genesis, next, id, entry, a?.relation === 'voice' && a.says !== 'yes', nowMs, check)
   if (!out.ok || a!.relation !== 'carry_out' || entry.shown.length > 0) return out
   const was = regs.proposals.get(id)!, is = out.registers.proposals.get(id)
   if (is === undefined || JSON.stringify([was.ballots, was.passed]) !== JSON.stringify([is.ballots, is.passed])) return out
@@ -3346,15 +3346,23 @@ function countedNow(genesis: AuthorityGenesis, regs: AuthorityRegisters, was: Pr
   return p === null ? null : { p, dueMs: decidesOf(check).dueMs(regs, p) }
 }
 
-/** Go on with a proposal as far as its voices and the time let it: it stays open, waits, is carried out, or is gone. */
-function goOn(genesis: AuthorityGenesis, next: AuthorityRegisters, id: string, entry: Stated, nowMs: number, check: AuthorityCheck | undefined): AuthorityApplyResult {
+/** Go on with a proposal as far as its voices and the time let it: it stays open, waits, is carried out, or is gone. `takesBack`: the entry is a word on it other than yes. */
+function goOn(genesis: AuthorityGenesis, next: AuthorityRegisters, id: string, entry: Stated, takesBack: boolean, nowMs: number, check: AuthorityCheck | undefined): AuthorityApplyResult {
   const failed = ({ code, reason }: AuthorityRejected): AuthorityRejected => reject(code, `proposal ${id}: ${reason}`)
   for (;;) {
     const now = countedNow(genesis, next, next.proposals.get(id)!, nowMs, check)
     if (now === null) { next.proposals.delete(id); return { ok: true, registers: next } }
     if (now.dueMs === null) { next.proposals.set(id, open(now.p)); return { ok: true, registers: next } }
     const made = carried(genesis, next, id, now.p, entry, nowMs, check)
-    if (!made.ok) return failed(made)
+    if (!made.ok) {
+      if (!takesBack) return failed(made)
+      // Nobody is left who agrees and may do it. Whoever takes their yes back can always do so, and the wait begins again once somebody can
+      next.proposals.set(id, { ...open(now.p), ballots: now.p.ballots.map(ballot => {
+        const { passed, ...rest } = ballot
+        return passed?.root === undefined ? rest : ballot
+      }) })
+      return { ok: true, registers: next }
+    }
     if (made.asks.length > 0) {
       // Another rule holds it back by now: those whom that one names are asked too, and what they said already counts
       const more = decidesOf(check).alsoAsked(authorityStateOf(genesis, next), id, now.p, made.asks)
@@ -3386,25 +3394,20 @@ function goOn(genesis: AuthorityGenesis, next: AuthorityRegisters, id: string, e
   }
 }
 
-/**
- * What a proposal makes of the registers once the rules of its ballots are met. Letting somebody in is the same act whoever does it, so it is that of the one with
- * the lowest id among those who agreed and may, whoever proposed it. All else may say something about whoever says it, so it stays the proposer's; for one who has left since, it is the one's whose
- * voice made it pass, or of all who said yes the one with the lowest id.
- */
+/** What a proposal makes of the registers once the rules of its ballots are met, in the name of the first of `doersOf` who may do all of it. */
 function carried(genesis: AuthorityGenesis, regs: AuthorityRegisters, id: string, p: ProposalRegister, entry: Stated, nowMs: number, check: AuthorityCheck | undefined): Applied {
-  const state = authorityStateOf(genesis, regs), counts = (key: PrincipalId): boolean => mayAgree(regs, key) && !decidesOf(check).isGuest(state, p, key)
-  const yes = Object.values(p.voices).flatMap(({ by, says }) => (says === 'yes' ? by.filter(counts) : [])).sort(), proposer = isJoined(regs, p.proposer) ? [p.proposer] : []
-  const by = p.assertions.every(a => a.relation === 'approve_join') ? [...new Set([...yes, ...proposer])] : [...proposer, ...(yes.includes(entry.by) ? [entry.by] : []), ...yes].slice(0, 1)
+  const state = authorityStateOf(genesis, regs)
   // A device that its person's own keyring let in comes back through that
   const [a] = p.assertions, account = p.assertions.length === 1 && a!.relation === 'approve_join' ? regs.joinRequests.get(a.principalHex)?.accountId : undefined
-  const keyring = account === undefined ? undefined : yes.find(key => regs.keyringOwners.get(key)?.accountId === account)
-  let first: Applied | undefined
-  for (const one of by) {
+  const keyring = account === undefined ? undefined : [...decidesOf(check).agreedTo(state, p)].sort().find(key => regs.keyringOwners.get(key)?.accountId === account)
+  let best: Applied | undefined
+  for (const one of decidesOf(check).doersOf(state, p)) {
     const made = judgeProposed(genesis, regs, one, p.assertions, { proposal: id, met: p.ballots.map(ballot => ballot.rule), from: p.at, ...(keyring === undefined ? {} : { keyring }) }, entry, nowMs, check)
     if (made.ok && made.asks.length === 0) return made
-    first ??= made
+    // One who may once another rule is met too comes before any who may not at all
+    if (best === undefined || (made.ok && !best.ok)) best = made
   }
-  return first ?? reject('AUTHORITY_UNAUTHORIZED', 'whoever proposed this has left: propose it anew')
+  return best ?? reject('AUTHORITY_UNAUTHORIZED', 'whoever proposed this has left, and nobody else can do it for them: propose it anew')
 }
 const judgeProposed = (genesis: AuthorityGenesis, regs: AuthorityRegisters, by: PrincipalId, assertions: readonly Said[], decided: Decided, entry: Stated, nowMs: number, check: AuthorityCheck | undefined): Applied =>
   applyAs(genesis, regs, { id: entry.id, by, says: [], along: [], shown: [] }, assertions, nowMs, check, decided)
@@ -4499,23 +4502,26 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (a.expiresAtMs <= nowMs || a.expiresAtMs > nowMs + MAX_PROPOSAL_TTL_MS) return reject('AUTHORITY_MALFORMED', `a proposal lapses after now and within ${MAX_PROPOSAL_TTL_MS} ms`)
           const id = proposalIdOf(genesis.logId, a.nonce, a.assertions)
           if (next.proposals.has(id)) return reject('AUTHORITY_MALFORMED', 'this proposal is already pending')
-          // Anybody who is let in may propose. What it takes follows from who does it: its maker if they can, else one who counts and can
-          const judge = (key: PrincipalId) => judgeProposed(genesis, regs, key, a.assertions, { proposal: id, met: [], opens: true, ...(a.at === undefined ? {} : { from: a.at }) }, entry, nowMs, check)
-          let tried = judge(author)
-          if (!tried.ok && tried.code === 'AUTHORITY_UNAUTHORIZED') {
-            for (const key of decides().standIns(before)) {
-              const as = judge(key)
-              if (as.ok && as.asks.length > 0) { tried = as; break }
-            }
+          /** The proposal as it opens where `key` does what it says, or why it can't. */
+          const opened = (key: PrincipalId): AuthorityRejected | { readonly ok: true; readonly p: ProposalRegister } => {
+            const tried = judgeProposed(genesis, regs, key, a.assertions, { proposal: id, met: [], opens: true, ...(a.at === undefined ? {} : { from: a.at }) }, entry, nowMs, check)
+            if (!tried.ok) return reject(tried.code, `what is proposed: ${tried.reason}`)
+            if (tried.asks.length === 0) return reject('AUTHORITY_NOTHING_ASKED', 'this takes nobody else: do it')
+            const ballots = a.fallback === true ? decides().fallbackBallots(before, id, a.assertions, author) : decides().ballotsOf(before, id, tried.asks, author)
+            if ('code' in ballots) return reject(ballots.code, ballots.reason)
+            // Those who stand by take the place of the people of one rule, and of no other
+            const other = a.fallback === true ? tried.asks.filter(rule => rule !== ballots[0]!.rule) : []
+            if (other.length > 0) return asksFor(regs, other, a.assertions)
+            return { ok: true, p: proposed(genesis, regs, author, ballots, { assertions: a.assertions, nonce: a.nonce, expiresAtMs: a.expiresAtMs, ...(a.fallback === true ? { fallback: true } : {}) }, nowMs, check) }
           }
-          if (!tried.ok) return reject(tried.code, `what is proposed: ${tried.reason}`)
-          if (tried.asks.length === 0) return reject('AUTHORITY_NOTHING_ASKED', 'this takes nobody else: do it')
-          const ballots = a.fallback === true ? decides().fallbackBallots(before, id, a.assertions, author) : decides().ballotsOf(before, id, tried.asks, author)
-          if ('code' in ballots) return reject(ballots.code, ballots.reason)
-          // Those who stand by take the place of the people of one rule, and of no other
-          const other = a.fallback === true ? tried.asks.filter(rule => rule !== ballots[0]!.rule) : []
-          if (other.length > 0) return asksFor(regs, other, a.assertions)
-          const p = proposed(genesis, regs, author, ballots, { assertions: a.assertions, nonce: a.nonce, expiresAtMs: a.expiresAtMs, ...(a.fallback === true ? { fallback: true } : {}) }, nowMs, check)
+          // Anybody who is let in may propose. If they may not do it themselves, somebody has to be able to who has a voice in it: it is done in the name of one who said yes (`doersOf`)
+          let opens = opened(author)
+          if (!opens.ok && opens.code === 'AUTHORITY_UNAUTHORIZED') for (const key of decides().doersOf(before, { proposer: author, assertions: a.assertions })) {
+            const as = key === author ? opens : opened(key)
+            if (as.ok && decides().voiceRefused(before, as.p, key, nowMs) === null) { opens = as; break }
+          }
+          if (!opens.ok) return opens
+          const { p } = opens
           if (a.fallback === true && p.guest === true) return reject('AUTHORITY_UNAUTHORIZED', 'only those who stand by take the place of the others')
           queueProposal(next, id, p, nowMs)
           break
