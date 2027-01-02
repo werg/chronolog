@@ -11,7 +11,7 @@
 use crate::cbor::Val;
 use crate::fold::{Fold, ALL, MOST_OF_ALL, MOST_OF_ONE, PIECE};
 use crate::state::{at, within, Run};
-use crate::{Id, No, AUTHOR, BELOW, CONTENT, FULL, KNOWN, MALFORMED, MODE, NO_SEED, SEAT};
+use crate::{Id, No, AUTHOR, BELOW, CONTENT, FULL, KNOWN, MALFORMED, MODE, SEAT};
 use runs::form::{Cursor, Place, Read};
 use runs::readers::{meets, Seen};
 use runs::Runs;
@@ -130,18 +130,10 @@ impl Fold<'_> {
         let asked = read(json).ok_or(MALFORMED)?;
         let (seats, redos) = match &asked.how.runs {
             Runs::Named { seats, redos } => ([0, 1, 2].map(|i| id_of(&seats.ids[i])), *redos),
-            Runs::Drawn { .. } => return Err(NO_SEED),
+            Runs::Drawn { .. } => return self.ask_drawn(&asked, json),
             _ => return Err(MODE),
         };
-        let owners: Vec<Id> = asked.how.owners.iter().map(id_of).collect();
-        // With one owner that is the asker. With several each says yes by dealing, whoever asks
-        if matches!(&owners[..], [one] if *one != self.who) {
-            return Err(AUTHOR);
-        }
-        // By the draft, since that is what the keys of its dealings are bound to. So a draft stands in one request, for good
-        if self.rows.has(&at("past", &asked.draft)) {
-            return Err(KNOWN);
-        }
+        let owners = self.owners(&asked)?;
         // Whoever declared no provider may be at any of them, so they count for none
         let mut providers: Vec<Id> = Vec::new();
         for seat in &seats {
@@ -156,6 +148,23 @@ impl Fold<'_> {
         if !meets(&self.ctx.minimum, &asked.how.runs, &Seen { risk5: 0, providers: providers.len() as u32 }) {
             return Err(BELOW);
         }
+        self.take_in(&asked, json)?;
+        let run = Run { asker: self.who, seats, owners, circuit: asked.circuit, redos, attempt: 0, began: self.now, dealt: None, deals: vec![0; redos as usize + 1], outputs: None };
+        self.keep(&asked.id, &run);
+        Ok(())
+    }
+    /// Whose data it is. This draft wasn't asked before.
+    pub(crate) fn owners(&self, asked: &Asked) -> Result<Vec<Id>, No> {
+        let owners: Vec<Id> = asked.how.owners.iter().map(id_of).collect();
+        // With one owner that is the asker. With several each says yes by dealing, whoever asks
+        if matches!(&owners[..], [one] if *one != self.who) {
+            return Err(AUTHOR);
+        }
+        // By the draft, since that is what the keys of its dealings are bound to. So a draft stands in one request, for good
+        if self.rows.has(&at("past", &asked.draft)) { Err(KNOWN) } else { Ok(owners) }
+    }
+    /// The request itself, if there is room for it.
+    pub(crate) fn take_in(&mut self, asked: &Asked, json: &[u8]) -> Result<(), No> {
         if !self.rows.declared(&asked.work) || !self.rows.declared(&asked.circuit) {
             return Err(CONTENT);
         }
@@ -167,8 +176,6 @@ impl Fold<'_> {
         for (i, piece) in json.chunks(PIECE).enumerate() {
             self.rows.set(within("request", &asked.id, &[i as u8]), piece);
         }
-        let run = Run { asker: who, seats, owners, circuit: asked.circuit, redos, attempt: 0, began: self.now, dealt: None, deals: vec![0; redos as usize + 1], outputs: None };
-        self.keep(&asked.id, &run);
         Ok(())
     }
 }

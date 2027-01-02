@@ -13,6 +13,8 @@ pub const START: u64 = 500_000 * HOUR;
 /// How long owners have to deal, and seats to compute.
 pub const DEAL: u64 = HOUR;
 pub const RUN: u64 = 2 * HOUR;
+/// So long after its date an entry is taken to be final.
+pub const MARGIN: u64 = 10 * MINUTE;
 pub const ANN: Id = [1; 32];
 pub const BOB: Id = [2; 32];
 pub const SEATS: [Id; 3] = [[3; 32], [4; 32], [5; 32]];
@@ -71,10 +73,12 @@ pub struct World {
     pub askers: Vec<Id>,
     /// How many have to be withstood, whether seats may be named, and their providers.
     pub minimum: (u64, bool, u64),
+    /// The most risk of a drawn group.
+    pub risk5: u128,
 }
 impl World {
     pub fn new() -> Self {
-        World { mem: Mem::default(), askers: Vec::new(), minimum: (1, true, 0) }
+        World { mem: Mem::default(), askers: Vec::new(), minimum: (1, true, 0), risk5: u128::MAX }
     }
     /// One in which the three seats serve, the first two at the same provider.
     pub fn serving() -> Self {
@@ -86,14 +90,20 @@ impl World {
     }
     fn message(&mut self, kind: &str, more: Vec<(&str, Val)>) -> Val {
         let (c, named, providers) = self.minimum;
-        let config = encode(&Val::Array(vec![DEAL.into(), RUN.into(), Val::Array(self.askers.iter().map(Val::from).collect()), Val::Array(vec![c.into(), Val::Bool(named), providers.into()])]));
+        let config = encode(&Val::Array(vec![DEAL.into(), RUN.into(), Val::Array(self.askers.iter().map(Val::from).collect()), Val::Array(vec![c.into(), Val::Bool(named), providers.into(), (&self.risk5.to_be_bytes()[..]).into()]), MARGIN.into()]));
         let mut fields = vec![("kind", kind.into()), ("config", Val::Bytes(config))];
         fields.extend(more);
         decode(&message::answer(&encode(&map(fields)), &mut self.mem)).expect("an answer")
     }
     pub fn says(&mut self, who: &Id, at_ms: u64, entry: Val) -> String {
+        self.says_showing(who, at_ms, entry, None)
+    }
+    /// With rows of other domains, as the runner tells them.
+    pub fn says_showing(&mut self, who: &Id, at_ms: u64, entry: Val, shown: Option<Val>) -> String {
         let before = self.mem.0.clone();
-        let fact = map(vec![("id", (&[4u8; 32]).into()), ("author", who.into()), ("atMs", at_ms.into()), ("payload", Val::Bytes(encode(&entry))), ("seal", Val::Bytes(vec![]))]);
+        let mut fields = vec![("id", (&[4u8; 32]).into()), ("author", who.into()), ("atMs", at_ms.into()), ("payload", Val::Bytes(encode(&entry))), ("seal", Val::Bytes(vec![]))];
+        fields.extend(shown.map(|shown| ("shown", shown)));
+        let fact = map(fields);
         let Val::Map(said) = self.message("run", vec![("fact", fact)]) else { panic!("a map") };
         let code = said.into_iter().find(|(name, _)| name == "code").and_then(|(_, code)| code.text()).expect("a code");
         if code != "accepted" {

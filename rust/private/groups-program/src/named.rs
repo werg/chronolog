@@ -1,7 +1,7 @@
 //! The life of a run among three named seats, from their offers to what they give out (§5.5). The three are the same in every try: who else may read is another request.
 use crate::cbor::Val;
 use crate::entry::Said;
-use crate::fold::{content, Fold, KEPT_MS, MOST_SEATS, SEATS};
+use crate::fold::{content, Fold, ALL, KEPT_MS, MOST_SEATS, SEATS};
 use crate::rules::{self, Outcome};
 use crate::state::{at, sayings_to_val, within, word, words};
 use crate::{Id, No, AGAIN, ATTEMPT, AUTHOR, CONTENT, DEALT, FULL, MALFORMED, OVER, REDOS, RUNNING, TIME, UNKNOWN};
@@ -15,15 +15,16 @@ impl Fold<'_> {
         self.rows.set(row, Val::Array(vec![key.into(), provider.into()]));
         Ok(())
     }
-    /// What was asked of it before goes on.
+    /// What was asked of it before goes on. It isn't drawn any more either.
     pub(crate) fn leave(&mut self) -> Result<(), No> {
-        let row = at("seat", &self.who);
-        if !self.rows.has(&row) {
-            return Err(UNKNOWN);
+        let who = self.who;
+        let (named, drawn) = (self.rows.has(&at("seat", &who)), self.stands(&who));
+        if named {
+            self.rows.drop_row(at("seat", &who));
+            self.add("count", SEATS, false);
         }
-        self.rows.drop_row(row);
-        self.add("count", SEATS, false);
-        Ok(())
+        self.lay_down(&who);
+        if named || drawn { Ok(()) } else { Err(UNKNOWN) }
     }
 
     pub(crate) fn say(&mut self, id: &Id, attempt: u32, said: Said) -> Result<(), No> {
@@ -98,8 +99,12 @@ impl Fold<'_> {
             self.rows.cut(at(table, id));
         }
         self.rows.drop_row(at("run", id));
-        self.add("count", &run.asker, false);
-        self.add("count", &crate::fold::ALL, false);
+        self.forget(&run.asker);
         Ok(())
+    }
+    /// A request of theirs makes room.
+    pub(crate) fn forget(&mut self, asker: &Id) {
+        self.add("count", asker, false);
+        self.add("count", &ALL, false);
     }
 }

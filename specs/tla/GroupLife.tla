@@ -10,7 +10,7 @@
 \* The owner may deal other data with each try. Dealing ahead isn't told apart from dealing when the try begins: what counts is which keys serve for what.
 \*
 \* Not in here: that fewer than three parts say nothing (rust/private/shares), that the engine finds what was spoiled (rust/private/engine), and entries that come before the log is final: an honest seat waits for that. Seats that are
-\* replaced within a group, with a resharing, and the pair in dispute come with drawn groups (GroupKept). Among three named there is neither, and without `NoSwap` and `SameGroup` one sees why.
+\* replaced within a group, with a resharing, and the pair in dispute are those of drawn groups (GroupKept). Among three named there is neither, and without `NoSwap` and `SameGroup` one sees why.
 \*
 \* Without one of these an invariant fails:
 \*   -reused      FreshKeys FALSE     the keys of the first dealing serve for the next                           Hidden

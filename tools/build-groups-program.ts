@@ -12,10 +12,10 @@ import { sourceBytes } from './lib/workspace-source.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const workspace = 'rust/private', crate = `${workspace}/groups-program`
-// All that the module is made of: itself, three files of the program `tasks`, who can read under which `runs`, and the state tree. The workspace's files change with its other crates too, and then it has to be built anew
-const sources = ['rust-toolchain.toml', `${workspace}/Cargo.lock`, `${workspace}/Cargo.toml`, `${crate}/Cargo.toml`, `${workspace}/runs/Cargo.toml`, 'rust/core/Cargo.toml', 'rust/core/tree/Cargo.toml',
+// All that the module is made of: itself, three files of the program `tasks`, who can read under which `runs`, the draw, and the state tree. The workspace's files change with its other crates too, and then it has to be built anew
+const sources = ['rust-toolchain.toml', `${workspace}/Cargo.lock`, `${workspace}/Cargo.toml`, `${crate}/Cargo.toml`, `${workspace}/runs/Cargo.toml`, `${workspace}/draw/Cargo.toml`, 'rust/core/Cargo.toml', 'rust/core/tree/Cargo.toml',
   ...['cbor', 'state', 'module'].map(name => `${workspace}/tasks-program/src/${name}.rs`)]
-for (const folder of [`${crate}/src`, `${workspace}/runs/src`, 'rust/core/tree/src']) for (const f of await readdir(join(root, folder), { recursive: true })) if (f.endsWith('.rs')) sources.push(`${folder}/${f}`)
+for (const folder of [`${crate}/src`, `${workspace}/runs/src`, `${workspace}/draw/src`, 'rust/core/tree/src']) for (const f of await readdir(join(root, folder), { recursive: true })) if (f.endsWith('.rs')) sources.push(`${folder}/${f}`)
 sources.sort()
 // More than any log allows: the host lowers it
 const FLAGS = '-C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=131072'

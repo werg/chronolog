@@ -1,5 +1,5 @@
 //! What an entry brings: canonical CBOR of `[name, …]`, as in the table in lib.rs.
-use crate::cbor::{decode, Val};
+use crate::cbor::{decode, encode, Val};
 use crate::Id;
 use sha2::{Digest, Sha256};
 
@@ -18,6 +18,17 @@ pub enum Said {
     Gone(u8),
 }
 
+/// What a seat of a drawn group says of an epoch. Seats are in order, and each once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// The hash of what each seat gives out, or none where it has nothing.
+    Done(Vec<Option<Id>>),
+    /// These go. `named`: one of them cheated, as the group worked out (§6.5): the one, or one of the two.
+    Out { named: bool, seats: Vec<u8> },
+    /// What these holders dealt is right, and the shares of this epoch are made from it.
+    Took(Vec<u8>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
     Serve { key: Vec<u8>, provider: Option<Id> },
@@ -29,7 +40,20 @@ pub enum Entry {
     Again { request: Id, attempt: u32 },
     Give { request: Id },
     Clear { request: Id },
+    // Drawn groups
+    Stand { steady: bool, key: Vec<u8>, provider: Option<Id>, number: Id },
+    Lapsed { name: Id },
+    There { hour: u64, numbers: Vec<(Id, Id)> },
+    Seed,
+    Draw { request: Id },
+    Share { request: Id, file: Id },
+    /// `what`: the hash of `heard`, by which two words are compared.
+    Word { request: Id, epoch: u32, heard: Heard, what: Id },
+    Renew { request: Id, epoch: u32, file: Id },
+    Keep { request: Id, until: u64 },
 }
+/// Of one entry `there`.
+pub const MOST_NUMBERS: usize = 64;
 fn number(value: Val) -> Option<u32> {
     value.uint()?.try_into().ok()
 }
@@ -48,11 +72,7 @@ impl Entry {
         Some(match &name[..] {
             "serve" => {
                 let [key, provider] = rest.of()?;
-                let provider = match provider.maybe() {
-                    None => None,
-                    Some(id) => Some(id.id()?),
-                };
-                Entry::Serve { key: key.bytes().filter(|key| key.len() == KEY_BYTES)?, provider }
+                Entry::Serve { key: sealing(key)?, provider: id_or_null(provider)? }
             }
             "leave" => {
                 let [] = rest.of()?;
@@ -84,8 +104,84 @@ impl Entry {
                 let request = request.id()?;
                 if name == "give" { Entry::Give { request } } else { Entry::Clear { request } }
             }
+            "stand" => {
+                let [class, key, provider, number] = rest.of()?;
+                let steady = match &class.text()?[..] {
+                    "short" => false,
+                    "steady" => true,
+                    _ => return None,
+                };
+                Entry::Stand { steady, key: sealing(key)?, provider: id_or_null(provider)?, number: number.id()? }
+            }
+            "lapsed" => {
+                let [name] = rest.of()?;
+                Entry::Lapsed { name: name.id()? }
+            }
+            "there" => {
+                let [hour, numbers] = rest.of()?;
+                let numbers = numbers.array()?.into_iter().map(|one| {
+                    let [name, number] = one.of()?;
+                    Some((name.id()?, number.id()?))
+                }).collect::<Option<Vec<_>>>()?;
+                Entry::There { hour: hour.uint()?, numbers: Some(numbers).filter(|all| (1..=MOST_NUMBERS).contains(&all.len()))? }
+            }
+            "seed" => {
+                let [] = rest.of()?;
+                Entry::Seed
+            }
+            "draw" => {
+                let [request] = rest.of()?;
+                Entry::Draw { request: request.id()? }
+            }
+            "share" => {
+                let [request, file] = rest.of()?;
+                Entry::Share { request: request.id()?, file: file.id()? }
+            }
+            "word" => {
+                let [request, epoch, said] = rest.of()?;
+                let what = Sha256::digest(encode(&said)).into();
+                Entry::Word { request: request.id()?, epoch: number(epoch)?, heard: heard(said)?, what }
+            }
+            "renew" => {
+                let [request, epoch, file] = rest.of()?;
+                Entry::Renew { request: request.id()?, epoch: number(epoch)?, file: file.id()? }
+            }
+            "keep" => {
+                let [request, until] = rest.of()?;
+                Entry::Keep { request: request.id()?, until: until.uint()? }
+            }
             _ => return None,
         })
+    }
+}
+fn sealing(key: Val) -> Option<Vec<u8>> {
+    key.bytes().filter(|key| key.len() == KEY_BYTES)
+}
+fn id_or_null(value: Val) -> Option<Option<Id>> {
+    match value.maybe() {
+        None => Some(None),
+        Some(id) => Some(Some(id.id()?)),
+    }
+}
+/// `["done", hash or null, …]`, `["pair", seat, seat]`, `["cheat", seat]`, `["gone", seat, …]` or `["took", seat, …]`. There is one way to say a thing.
+fn heard(said: Val) -> Option<Heard> {
+    let mut list = said.array()?;
+    if list.len() < 2 || list.len() > 32 {
+        return None;
+    }
+    let name = list.remove(0).text()?;
+    if name == "done" {
+        return Some(Heard::Done(list.into_iter().map(id_or_null).collect::<Option<_>>()?));
+    }
+    let seats = list.into_iter().map(|seat| seat.uint()?.try_into().ok()).collect::<Option<Vec<u8>>>()?;
+    if !seats.is_sorted_by(|a, b| a < b) {
+        return None;
+    }
+    match (&name[..], seats.len()) {
+        ("pair", 2) | ("cheat", 1) => Some(Heard::Out { named: true, seats }),
+        ("gone", _) => Some(Heard::Out { named: false, seats }),
+        ("took", _) => Some(Heard::Took(seats)),
+        _ => None,
     }
 }
 pub(crate) fn why(text: &str) -> Option<&'static str> {

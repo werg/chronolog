@@ -57,6 +57,7 @@ dependencies = [
 name = "chronolog-groups-program"
 version = "0.1.0"
 dependencies = [
+ "chronolog-draw",
  "chronolog-tree",
  "chronolog_shares",
  "runs",

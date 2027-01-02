@@ -5,7 +5,7 @@
 //! | Interface | Asked | Answered |
 //! |---|---|---|
 //! | `groups/read/1` | `[table, key, …]`, as the table in lib.rs has them | the row, or nothing |
-//! | `groups/all/1` | null | the ids of all requests |
+//! | `groups/all/1` | null | the ids of all requests: those with named seats, then those with drawn ones |
 use crate::cbor::{decode, encode, map, Parts, Val};
 use crate::entry::Entry;
 use crate::fold::{run, Ctx, Fact, MOST_OF_ALL};
@@ -17,7 +17,10 @@ pub const TOPIC: &str = "groups";
 const READ: &str = "groups/read/1";
 const ALL: &str = "groups/all/1";
 /// Each with how many keys lead to a row of it.
-const TABLES: [(&str, usize); 8] = [("run", 1), ("past", 1), ("count", 1), ("seat", 1), ("request", 2), ("dealt", 2), ("words", 2), ("given", 2)];
+const TABLES: [(&str, usize); 24] = [
+    ("run", 1), ("past", 1), ("count", 1), ("seat", 1), ("request", 2), ("dealt", 2), ("words", 2), ("given", 2), ("stand", 1), ("chain", 1), ("person", 1), ("barred", 1), ("call", 2), ("last", 1), ("seed", 1), ("group", 1), ("queue", 1),
+    ("basis", 1), ("outputs", 1), ("sits", 2), ("shared", 2), ("word", 2), ("took", 2), ("renewed", 3),
+];
 
 /// Ends a call without an answer. The runner's own fault, or the config's.
 struct Fault(&'static str);
@@ -62,7 +65,7 @@ fn said(message: &[u8], state: &mut dyn State) -> Result<Val, Fault> {
                 None => None,
             };
             let (at_ms, payload) = (field(&f, "atMs", Val::uint)?, field(&f, "payload", Val::bytes)?);
-            let result = run(&ctx, &*state, &Fact { author, at_ms, payload: &payload });
+            let result = run(&ctx, &*state, &Fact { author, at_ms, payload: &payload, shown: f.raw("shown").unwrap_or_default() });
             let code = match &result {
                 Ok(writes) => {
                     writes.apply(state);
@@ -80,7 +83,7 @@ fn said(message: &[u8], state: &mut dyn State) -> Result<Val, Fault> {
             let (name, ask) = (field(&m, "interface", Val::text)?, field(&m, "ask", Val::bytes)?);
             let bytes = match &name[..] {
                 READ => read(&ask, state).unwrap_or_default(),
-                ALL => encode(&Val::Array(state.keys(&[Step::Text("run")], MOST_OF_ALL as u32).into_iter().map(Val::Bytes).collect())),
+                ALL => encode(&Val::Array(["run", "group"].iter().flat_map(|table| state.keys(&[Step::Text(table)], MOST_OF_ALL as u32)).map(Val::Bytes).collect())),
                 _ => return Err(Fault("interface")),
             };
             Ok(map(vec![("kind", "answer".into()), ("bytes", Val::Bytes(bytes))]))

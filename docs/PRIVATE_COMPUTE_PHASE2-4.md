@@ -14,7 +14,7 @@ Marks: **[ours]** is a composition of our own that needs outside review before v
 - **Comparisons are the price of drawn groups.** One 64-bit word taken apart into bits costs each seat about 55 B among three named seats and about 8 KB among 31 drawn ones **[calc]**. Multiplying is cheap in both.
 - **The design's risk numbers were too low.** Liars are always awake and honest phones are not. With a third of the honest awake, 5% dishonest among the enrolled is 15% of those drawn from (§6.2).
 - **Default drawn group: 31 seats, 14 needed to read, 27 to compute, 4 may be away.** PC's 21 seats with all 21 online can compute only a third of the time at 95% uptime.
-- **A private run need not wait for the next draw.** Groups are drawn for an hour ahead. Somebody's own data goes to one of them at once. Waiting for the next seed is needed only where others rely on the result or add data of their own (§6.3).
+- **A private run need not wait for the next draw.** Somebody's own data goes at once to a group drawn by this hour's seed. Waiting for the next seed is needed only where others rely on the result or add data of their own (§6.3).
 - **A group's decision reaches the log as 32-byte secrets that the owner prepared,** and not as 14 signatures (§5.6) **[ours]**.
 - **Nothing is called anonymous before hidden coins and names exist and were reviewed.** They are in phase 3 and have a gate of their own (§5.7).
 
@@ -445,15 +445,16 @@ anon = { key: the purse's ML-DSA-65 key, class: 0..15, back: 32 B sealed name, r
 
 One function, `drawn`, in Rust; the program, the devices and the evaluator in Lean agree on it.
 
-1. **Eligible** in class `C`: an executor's name that proved the mark for the place `executor` this season (one for each person, §5.7 step 1); enrolled before the last three seeds were made (`AGED` of `member-draw.ts`); not barred; for `steady`, there in 9 of its last 10 calls, and for a week at least.
-2. **Call.** As validators do: each enrolled name has a hash chain with a number for each hour, and shows it to be counted. Asked are those with the lowest `H(seed ‖ class ‖ name)`, as many as the groups need with the class's uptime. One entry has a bit for each and no signature for any.
-3. **Groups for the hour.** Those there, in the order of that hash, are put one by one into the first group that has room and fewer than `⌊(k − 1)/2⌋` of their declared provider. Groups that aren't full are dropped. How many groups there are follows from the last day's asks, between 1 and what the pool gives.
-4. **The seed** is that of the log's validators (Spec 10 §6), shown to the program as a row of the log's authority. **A log whose members don't draw has no seed, and no drawn groups:** the ask is refused with `no_seed`, and only named ones work there.
+1. **Who stands.** An executor's name, which is a device of the log, says `stand` with its class, key, provider and the first number of a hash chain. It shows the row `m/accounts/<name>` of the log's authority, so a person stands once. **That is in the open: everybody sees which account an executor belongs to.** The hidden mark of §5.7 would take the place of that row; its circuit waits for outside review. Somebody who cheated alone can't stand for 30 days, with no device of theirs.
+2. **Call.** Each name has a number for each hour and shows it to be counted. One entry holds up to 64 numbers and no signatures. **Anybody may bring numbers that others left out,** so nobody can keep somebody out. The first hour is three seeds after they stood. `steady` is whoever was there in 9 of the last 10 calls and has stood for a week. All who stand are asked, up to 1,024 of a class.
+3. **The seed** is that of the log's validators (Spec 10 §6): `validators.draw` stands in the authority's state, and an entry shows its rows under `of: ['self', 'authority']` (SHOWN.md). Anybody posts it, and somebody has to each hour. **A seed counts only if it has numbers of its own hour,** that is if it follows the last one shown by an hour and `made` went up. Otherwise it follows from the one before, and everybody knows it in advance. So there are no drawn groups in a log whose members don't draw, and none where fewer than 16 validate: the ask is refused with `no_seed`, or the draw waits.
+4. **Each request has a draw of its own,** not one of the hour's groups: everybody who was there, in the order of `H(H(seed ‖ request id) ‖ class ‖ name)`, goes through `drawn`. So groups share nobody's choice of a group, and there is no number of groups to agree on. One name may sit in several groups at a time.
+5. **All that the draw goes by is there before the seed can be known.** Validators begin to show the numbers for the seed of hour `F` at `F − 1 h − 6 min`. Who is there for `F` is counted in the hour that ends `marginMs` before that, and a request takes the first seed whose call hadn't ended. A program sees dates and not what is final, so `marginMs` is the config's: longer than the log takes to close.
 
 **`now` and `next`.**
 
-- `now`: the asker's device picks one of this hour's groups at random. *Is that safe?* A dishonest asker could pick a group of friends. It is their own data, so they give away nothing that is somebody else's. A colluding group knows that it is one, and can't draw asks to itself.
-- `next`: the group follows from the first seed made after the request *and all dealings' owners* are final: `H(seed ‖ request id)` names it. **Required** as soon as `owners` has more than one, or an output goes to the log for anybody but the asker's own account. The program refuses `now` there. Dealings follow once the group is known.
+- `now`: the seed of this hour. *Is that safe?* A dishonest asker could try ids until a group of friends comes out. It is their own data, so they give away nothing that is somebody else's.
+- `next`: the first seed that counts after the request and its owners. Nobody chooses it: an hour with too few people, or with more risk than the domain allows, is passed over for good. **Required** as soon as `owners` has more than one, or an output goes to the log or to anybody but the asker. The program refuses `now` there. Dealings follow once the group is known, for two days at most.
 - **Stopping good groups on purpose** is the attack left: whoever sits in many groups with one seat can make runs fail until they land in a bad one. That is why a failed run first replaces the pair in dispute and keeps the group, why `redos` is small, and why every redo adds its own group's figure to the risk that is shown (§6.2).
 
 ### 6.4 Dealing to a drawn group: `gr32-v1`
@@ -477,7 +478,7 @@ Only after a failed check, in the group itself:
 
 ### 6.6 The life of a group: the program `groups`
 
-A batch program in Rust (`rust/private/groups-program`), in a domain of its own; its module is in no package yet. It is where split requests go, named groups (phase 3) too. **Built for three named seats only**; a drawn request is refused with `no_seed`. An entry is a CBOR list; `seat` is 0, 1 or 2 in the order of the request, `try` counts from 0.
+A batch program in Rust (`rust/private/groups-program`), in a domain of its own; its module is in no package yet. It is where split requests go, named groups (phase 3) too. An entry is a CBOR list; `seat` is 0, 1 or 2 in the order of the request, `try` counts from 0.
 
 | Entry | By | Does, and what is refused |
 |---|---|---|
@@ -495,25 +496,40 @@ A batch program in Rust (`rust/private/groups-program`), in a domain of its own;
 - **The program can't see inside a dealing.** The names of its three keys stand in the entry, each a hash of draft id, part and key, and a seat has to compare them with the file before it uses it (the sessions leave that to their caller, and have `dealingNames` for it). So the program can't notice a key reused for another part number or request: the owner's device draws fresh keys each time.
 - It moves nothing and gives no right.
 
-**Drawn groups add** (not built):
+**Drawn groups add** these, and use `leave`, `ask`, `give` and `clear` as above. `epoch` counts from 0, `seat` is a place in the group:
 
-| Entry | By | Refused if |
+| Entry | By | Does, and what is refused |
 |---|---|---|
-| `stand { class, key, provider, region, chain, mark }` | an executor's name | the mark is taken; no proof |
-| `there { period, bits, numbers }` | who has the turn, as `member-call.ts` | not right, or not the period |
-| `ask`, with `group?` | the asker | `now` where `next` is needed; a shape the pool can't fill |
-| `keep { request, untilMs }` | the asker | a kept group is for one task, a year at most |
-| `verdict { request, attempt, pair or seat }` | each of `k` seats | not in the group |
-| `renew { request, epoch, commitments, dealings }` | each of `2c + 1` seats | not this epoch; too few |
-| `done` | by beats (§4.4) | |
+| `["stand", class, key, provider, number]` | an executor's name | §6.3. Refused: no account shown, or one older than a day; barred; more than 1,024 of the class |
+| `["there", hour, [[name, number], …]]` | anybody | counts up to 64. Refused: not in the hour of its call; a number that isn't the next |
+| `["seed"]` | anybody | shows `from`, `seed` and `made` of `validators.draw` |
+| `["lapsed", name]` | anybody | makes room: of one that was away for a week, or is no device of the log any more |
+| `["draw", request]` | anybody | the group, and who comes after it. Refused before there is the seed for it |
+| `["share", request, file]` | each owner | declares the dealing, once |
+| `["word", request, epoch, said]` | a seat | counts once `k` say the same, and may be changed until then |
+| `["renew", request, epoch, file]` | a holder of that epoch | declares the dealing of its own share to the seats of the next. In a kept group the first one begins it, a day after the last |
+| `["keep", request, untilMs]` | the asker | keeps a `steady` group, a year at most. Never shorter than before |
 
-**A domain's minimums** stand in the program's config, `[dealMs, runMs, askers, [c, named, providers]]`: how many have to be withstood, whether seats may be named, and at how many declared providers they are. The program refuses an ask below them, by `meets` of the crate `runs`. With drawn groups comes the most risk that is allowed.
+What a seat says with `word`:
+
+| `said` | Then |
+|---|---|
+| `["done", hash or null, …]` | that came out, from at least `2c + 1` seats. Not in a kept group: what it computes belongs to its task |
+| `["pair", a, b]`, `["cheat", a]`, `["gone", a, …]` | their seats go to the next of the draw and the shares are dealt anew. `cheat` bars that person for 30 days. Refused: more than `⌊n/4⌋` in all, fewer than `2c + 1` left, or no redo left |
+| `["took", a, …]` | said by the seats of the next epoch: these `2c + 1` or more holders dealt right, and the new shares are made from theirs. With that the epoch begins |
+
+- **No entry gives a seat to somebody without new shares.** Replacement, redo and the daily resharing are one step.
+- A failed check that names nobody ends the run with its time, since a group can't be drawn again by whoever spoils it. To ask again is a new request.
+- **The program knows the risk of the group as it was drawn** (`risk_of`, 5% of all who stand lying) and compares it with the domain's. With up to `⌊n/4⌋` replaced it would be too much work for an entry: the owner's device reckons that before it seals, and the page shows that figure.
+- No session deals to a drawn group or runs one yet (4C to 4E), so the program has been run with the real draw, the real seeds and the real resharing, and not with an engine.
+
+**A domain's minimums** stand in the program's config, `[dealMs, runMs, askers, [c, named, providers, risk5], marginMs]`: how many have to be withstood, whether seats may be named, at how many declared providers they are, and the greatest risk of a drawn group (16 bytes, parts of 2^95). The program refuses an ask below them, by `meets` of the crate `runs`.
 
 **A kept group** holds a standing task's hidden state between slots:
 
 - **Resharing at each epoch** (a day by default), and when a seat is replaced: each of `2c + 1` holders deals its own share anew with the right to check of §6.4, and the new shares are the known combination of those. Old shares and new ones together say nothing, as long as no more than `c` of *one* epoch are in one hand.
 - **A replaced seat's old share is worthless only after the next resharing.** So a replacement and a resharing are one step, never two.
-- At most `⌊n/4⌋` replacements before the owner is asked; then a new group, which is a new draw and is shown as one.
+- At most `⌊n/4⌋` replacements before the asker is asked; then a new group, which is a new draw and is shown as one.
 - **Nobody can check that old shares were erased.** The page says: "unless 14 of those who held it in one day work together".
 - If fewer than `k` are left, the secret is lost. The owner's device keeps the input and deals again when it is next on. It is told beforehand that this can happen.
 
@@ -600,7 +616,7 @@ Owns `rust/private/Cargo.toml`, `rust/private/runs/src/{lib,form,readers,shape,w
 | | Owns | Gives | Proved, modelled | Needs |
 |---|---|---|---|---|
 | **4A** draw and risk | `rust/private/draw/**` with `proof/`, `formal`-side evaluator `specs/lean/draw/**` | `drawn`, `next_seat`, `risk`, and `risk_of` the group that was drawn, over redos and replacements too | Lean: one seat for a name; same group for all; the cap holds for what was declared; `risk` is never below the share of groups with `k` bad ones, over different people; `risk_of` neither, for the parts that the limit makes and any spread of the bad ones; tries add up. Table of §6.1 and §6.2 made by a test from the function | – **now** |
-| **4B** program `groups`, drawn part | `rust/private/groups-program/src/{stand,there,period,keep,renew,verdict,minimum}.rs`, `specs/tla/{ExecutorCall,GroupKept}*` | §6.3, §6.6 | TLA: request and owners final before the seed (mutant: `now` with two owners); `GroupKept`: an adversary that keeps every share it ever had reads only if it held `k` of one epoch. Mutants: replacement without resharing; disputed pair kept; weaker redo | 3E, 4A; the seed as a row that a program can be shown. **Look first** whether `validators.draw` stands in the authority's tree; if not, ask who owns `peer-session` |
+| **4B** program `groups`, drawn part | `rust/private/groups-program/src/{shown,stand,drawn,epoch}.rs`, `specs/tla/{ExecutorCall,GroupKept}*` | §6.3, §6.6 | TLA: request and owners final before the seed (mutant: `now` with two owners); `GroupKept`: an adversary that keeps every share it ever had reads only if it held `k` of one epoch. Mutants: replacement without resharing; disputed pair kept; weaker redo | 3E, 4A. The seed is a row that a program can be shown already |
 | **4C** pair, spares, resharing in the engine | `rust/private/engine-life/**` with `proof/` | §6.5, spares, moving a run to another seat | Lean: a pair that `k` seats name has a liar; what is opened for it is uniform. An engine that lies at each message gets itself or a pair with itself named. TLA over the real step function: spares never send in flight | 3B, 4A; lawyer's word on §2.5 before release |
 | **4D** names of executors | `packages/executor-name/**` | `stand` with its mark, keys, chain of numbers, lease among one's own devices, all through the relay | `lease.tla.ts` over the real function: never two seats for one person in a group, also after a split | 3S, the relay |
 | **4E** what a device gives | `packages/executor/**` (browser, Node, hooks for iOS and Android), `packages/ui/src/executor/**` | `gives`, classes, the switch, weekly account, worker with fixed memory | by a model over `gives`: off is off within one look; never above a cap. By test with real signals in Chromium; **phones: time, heat, battery and data measured and recorded, or the class `short` stays off there** | 3D, 4D |

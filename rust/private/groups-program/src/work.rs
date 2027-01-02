@@ -1,10 +1,19 @@
 //! How much fuel an entry may take (docs/BATCH_PROGRAMS.md, "What work costs"), from its bytes and the config alone. More than that stops it, so this is rather too much. What it did take is counted by the runner.
 use crate::entry::Entry;
 use crate::fold::PIECE;
+use crate::stand::{AWAY, IN_ROW, MOST_HOURS, MOST_STANDS};
 use runs::MOST_REDOS;
 
 /// A row read and written again, with the evidence of the steps to it.
 const ROW: u64 = 400;
+/// What an entry shows beside itself is no part of its bytes.
+const SHOWN: u64 = 6_000;
+/// A number hashed once.
+const STEP: u64 = 1;
+/// The names of the hours of two tables, and a few of them taken away.
+const TIDY: u64 = 2 * (ROW + MOST_HOURS as u64 * 20) + 4 * ROW;
+/// Everybody of a class put in order, and the risk of the group. It is the sum over how 52 liars of 1,024 are spread over the parts of a group: some 2.3 million means of two numbers of 128 bits, if five providers have six seats each.
+const DRAWING: u64 = 300_000;
 
 /// The message alone: an entry that is none is refused with it.
 pub fn reading(config: usize, payload: usize) -> u64 {
@@ -18,8 +27,20 @@ pub fn most(config: usize, payload: usize, entry: &Entry) -> u64 {
         // With the owner's dealings for all tries
         Entry::Deal { .. } => (4 + u64::from(MOST_REDOS), 0),
         Entry::Say { .. } | Entry::Again { .. } | Entry::Give { .. } => (4, 0),
-        // Four tables of the request, its row, and two counts
-        Entry::Clear { .. } => (10, 0),
+        // The tables of the request, its row, and two counts
+        Entry::Clear { .. } => (18, 0),
+        // Three rows each of up to three names, two counts, and if the person is barred
+        Entry::Stand { .. } => (14, SHOWN),
+        Entry::Lapsed { .. } => (6, SHOWN),
+        // And the rows of two calls, which grow with each entry
+        Entry::There { numbers, .. } => (6 + numbers.len() as u64, TIDY + numbers.len() as u64 * AWAY * STEP),
+        Entry::Seed => (4, SHOWN + TIDY),
+        Entry::Draw { .. } => (8 + MOST_STANDS.div_ceil(IN_ROW), TIDY + DRAWING),
+        Entry::Share { .. } => (5, 0),
+        // With a renewal of each seat, or with who comes after them
+        Entry::Word { .. } => (50, 0),
+        Entry::Renew { .. } => (6, 0),
+        Entry::Keep { .. } => (2, 0),
     };
     reading(config, payload) + rows * ROW + more
 }

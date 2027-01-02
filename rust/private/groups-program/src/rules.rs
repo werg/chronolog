@@ -1,5 +1,5 @@
-//! What becomes of one try at a split run, by what its three seats say of it; when there may be another; and that no key of a dealing serves twice. Without any state or
-//! other code, so that the translator to Lean can follow it: what is proved about these functions stands in `proof/`.
+//! What becomes of one try at a split run, by what its three seats say of it; when there may be another; and that no key of a dealing serves twice. At the end what a drawn group goes by: from which seed it is drawn, what its
+//! seats agree on, and how many may be replaced. Without any state or other code, so that the translator to Lean can follow it: what is proved about these functions stands in `proof/`.
 
 /// 32 bytes, as two numbers.
 #[derive(Clone, Copy)]
@@ -125,4 +125,62 @@ pub fn fresh(used: &[Hash], a: &Hash, b: &Hash, c: &Hash) -> bool {
     if has(used, b) { return false }
     if has(used, c) { return false }
     true
+}
+
+// ---- Drawn groups ----
+
+/// A period of those who vote while they are there, for which there is a seed (`VOTING_PERIODS` of packages/peer-session).
+pub const HOUR: u64 = 3_600_000;
+/// The numbers that make the seed from `t` on are shown this long before the period before `t` begins, and not earlier (`nextCall`: notice and call).
+pub const LEAD: u64 = 360_000;
+
+/// The first period whose seed nobody knew until `margin` after `at`. What is dated `at` may be drawn by this seed or a later one. Who is there for a period is counted in the hour that ends `margin` before its seed opens,
+/// and that is the hour of all `at` with this answer.
+pub fn seed_after(at: u64, margin: u64) -> u64 { ((at + margin + LEAD) / HOUR + 2) * HOUR }
+
+/// What the log's authority says of its draw: from when on it holds, and how many seeds before it had numbers in them.
+#[derive(Clone, Copy)]
+pub struct Draw { pub from: u64, pub made: u64 }
+#[derive(Clone, Copy)]
+pub enum News {
+    Old,
+    /// Later than what was known. That its numbers came in its own hour doesn't follow.
+    Later,
+    /// The next one, with numbers in it. So nobody knew it before its hour.
+    Opened,
+}
+/// A seed without numbers follows from the one before, and then everybody knows it in advance: that is so in a log of fewer than 16 who validate, and whenever none of those drawn was there.
+pub fn news(last: &Option<Draw>, now: &Draw) -> News {
+    match last {
+        None => News::Later,
+        Some(l) => {
+            if now.from <= l.from { return News::Old }
+            if now.from - l.from != HOUR { return News::Later }
+            if l.made < now.made { News::Opened } else { News::Later }
+        }
+    }
+}
+
+/// What a seat of a drawn group said last, by its hash. `there`: it said something.
+#[derive(Clone, Copy)]
+pub struct Ballot { pub there: bool, pub what: Hash }
+fn says(b: &Ballot, what: &Hash) -> bool { if b.there { same(&b.what, what) } else { false } }
+/// How many seats say this.
+pub fn voices(all: &[Ballot], what: &Hash) -> usize {
+    let (mut n, mut i) = (0, 0);
+    while i < all.len() {
+        let one = all[i];
+        if says(&one, what) { n += 1 }
+        i += 1;
+    }
+    n
+}
+/// Settled by as many as could read, since an honest one is among them.
+pub fn agreed(all: &[Ballot], what: &Hash, k: usize) -> bool { k <= voices(all, what) }
+
+/// A quarter of the group at most. After that whoever asked is asked again, and that is a new draw.
+pub fn may_replace(before: u32, more: u32, n: u32) -> bool {
+    let most = n / 4;
+    if more > most { return false }
+    before <= most - more
 }

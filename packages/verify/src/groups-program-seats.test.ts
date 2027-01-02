@@ -57,7 +57,7 @@ async function openLog() {
   const ann = sessions.get('ann')!, others = PEOPLE.slice(1).map(who => sessions.get(who)!)
   const put = async (bytes: Uint8Array) => (await putBlobDag(store, bytes, 'public')).hash
   t += 1
-  const config = batchConfig(encode([BigInt(HOUR), BigInt(HOUR), [], [1n, true, 0n]]))
+  const config = batchConfig(encode([BigInt(HOUR), BigInt(HOUR), [], [1n, true, 0n, new Uint8Array(16)], 0n]))
   expect(await ann.bindTopic({ topic: 'groups', module: `cas:sha256-${await store.put(PROGRAM, [], 'public')}`, interpreter: 'batch', config, initialState: await putGenesis(store, encode(new Map())) })).toMatchObject({ ok: true })
   for (const s of others) await reconcilePeerSessions(ann, s)
 
