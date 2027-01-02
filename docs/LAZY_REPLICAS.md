@@ -321,7 +321,7 @@ Status:
 | Site | What happens | Status |
 |---|---|---|
 | `materializer/src/wasi-proc-v3-vfs.ts:117`, `vfs.ts:248,271,288` | Reading one file under `/pkg/<name>` fetches the whole package | later: mark per-file roots, so a miss fetches the file's tree |
-| `peer-session/src/log-application.ts:3202-3215` `#startFromCheckpointsNow` | Downloads the checkpoint of every empty domain at boot | later: per domain on first observation |
+| `peer-session/src/log-application-checkpoint-starts.ts` `#startFromCheckpointsNow` | Downloads the checkpoint of every empty domain at boot | later: per domain on first observation |
 | `peer-session/src/log-session.ts:911-945` `#applyNewBindings` | Fetches every bound program as soon as the binding is known | later: on the first fold that runs the topic |
 | `peer-session/src/log-session.ts:1646-1658` fold read-ahead | Up to 24 sibling nodes, 512 KiB, 16 windows per fold | kept: bounded, and it saves round trips |
 | `peer-session/src/content-fetch.ts:20` `CONTENT_TREE_FETCH_LIMITS` | Whole-tree fetch up to 1 GiB for readers that read whole trees | kept: a toolchain is read whole by its run; the bound is the largest toolchain |
@@ -332,7 +332,7 @@ Status:
 | Site | What happens | Status |
 |---|---|---|
 | `peer-session/src/log-session-persistence.ts:79,92` | Reopen checks every fold snapshot and rebuilds every domain | later: restore the observed domains first |
-| `peer-session/src/log-application.ts:3311` `#checkpointIfDue` | An admin device exports a checkpoint every 256 final facts per domain, verifying every claimed answer | duty, kept; its verification follows the policy |
+| `peer-session/src/log-application-checkpoint-publishing.ts` `publishDue` | An admin device exports a checkpoint every 256 final facts per domain, verifying every claimed answer | duty, kept; its verification follows the policy |
 
 ## Plan
 

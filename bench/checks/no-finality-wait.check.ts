@@ -15,6 +15,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import { utf8 } from '../../packages/canonical/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
+import { LogOperations } from '../../packages/peer-session/src/log-application-operations.js'
 import { onlyHere, ruleStatement } from '../../packages/peer-session/src/log-session-rules.js'
 import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
 import { committeePolicy } from '../../packages/peer-session/src/log-anchors.js'
@@ -36,12 +37,13 @@ const BOUND_MS = 20_000
 const KNOWN_FINALITY_WAITS = new Set<string>([])
 
 let whenFinalCalls = 0
-const original = LogApplicationSession.prototype.whenFinal
-LogApplicationSession.prototype.whenFinal = function whenFinal(this: LogApplicationSession, ...args: Parameters<typeof original>) {
+// Where the application's calls and the session's own both end
+const original = LogOperations.prototype.whenFinal
+LogOperations.prototype.whenFinal = function whenFinal(this: LogOperations, ...args: Parameters<typeof original>) {
   whenFinalCalls += 1
   return original.apply(this, args)
 }
-afterAll(() => { LogApplicationSession.prototype.whenFinal = original })
+afterAll(() => { LogOperations.prototype.whenFinal = original })
 
 async function waitFor(cond: () => boolean | Promise<boolean>, timeoutMs = BOUND_MS): Promise<number | null> {
   const t0 = performance.now()

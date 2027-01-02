@@ -32,7 +32,7 @@ import { createInProcessSandbox } from '../../packages/materializer/src/reducer-
 
 const SIZES = (process.env.BENCH_LOAD_SIZES ?? '2,6,12').split(',').map(Number)
 const MINUTES = Number(process.env.BENCH_LOAD_MINUTES ?? 15)
-/** `CHANGE_SYNC_LINKED_MS` of `log-application.ts`: a linked member fetches what can wait so late at the latest. */
+/** `CHANGE_SYNC_LINKED_MS` of `log-application-change-notices.ts`: a linked member fetches what can wait so late at the latest. */
 const LINKED_NEWS_MS = 10 * 60_000
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 /** Calls the page Durable Object serves in Tendriller (the relay); the rest are the Worker and R2. */
