@@ -70,16 +70,26 @@ fn share(id: &Id, file: u8) -> Val {
 fn renew(id: &Id, epoch: u64, file: u8) -> Val {
     list(vec!["renew".into(), id.into(), epoch.into(), (&[file; 32]).into()])
 }
-fn word(id: &Id, epoch: u64, name: &str, seats: &[usize]) -> Val {
+/// In the try with this number, and for the epoch with this one.
+fn word_of(id: &Id, epoch: u64, attempt: u64, name: &str, seats: &[usize]) -> Val {
     let mut said: Vec<Val> = vec![name.into()];
     said.extend(seats.iter().map(|seat| Val::from(*seat as u64)));
-    list(vec!["word".into(), id.into(), epoch.into(), list(said)])
+    list(vec!["word".into(), id.into(), epoch.into(), attempt.into(), list(said)])
+}
+fn word(id: &Id, attempt: u64, name: &str, seats: &[usize]) -> Val {
+    word_of(id, 0, attempt, name, seats)
+}
+fn halt(id: &Id, attempt: u64, rounds: Option<u64>) -> Val {
+    list(vec!["halt".into(), id.into(), attempt.into(), rounds.into()])
+}
+fn tell(id: &Id, attempt: u64, file: u8) -> Val {
+    list(vec!["tell".into(), id.into(), attempt.into(), (&[file; 32]).into()])
 }
 /// The seats in `none` have nothing to give out.
-fn outputs_word(id: &Id, epoch: u64, none: &[usize]) -> Val {
+fn outputs_word(id: &Id, attempt: u64, none: &[usize]) -> Val {
     let mut said: Vec<Val> = vec!["done".into()];
     said.extend((0..N).map(|seat| if none.contains(&seat) { Val::Null } else { Val::from(&[0xe0 + seat as u8; 32]) }));
-    list(vec!["word".into(), id.into(), epoch.into(), list(said)])
+    list(vec!["word".into(), id.into(), 0u64.into(), attempt.into(), list(said)])
 }
 fn keep(id: &Id, until: u64) -> Val {
     list(vec!["keep".into(), id.into(), until.into()])
@@ -291,7 +301,7 @@ fn what_k_seats_say_alike_is_settled() {
     assert_eq!([w.says(&sits[0].name, now, one("give", &id)), w.says(&sits[0].name, now, one("give", &id)), w.says(&sits[7].name, now, one("give", &id)), w.says(&ANN, now, one("give", &id))], ["accepted", "again", "content", "author"]);
     assert_eq!(w.read("given", &[&id, &[0]]), Some(Val::from(&format!("cas:sha256-{}", hex(&[0xe0; 32]))[..])));
     assert_eq!([w.says(&BOB, now + RUN + 30 * DAY, clear(&id)), w.says(&ANN, now, clear(&id))], ["author", "accepted"]);
-    for table in ["request", "sits", "sealing", "queue", "shared", "renewed", "word", "took", "basis", "outputs", "given", "group"] {
+    for table in ["request", "sits", "sealing", "queue", "shared", "renewed", "halts", "told", "word", "found", "took", "basis", "outputs", "given", "group"] {
         assert!(!w.mem.0.keys().any(|path| path[0] == chronolog_groups_program::state::Step::Text(table)), "{table}");
     }
 }
@@ -307,12 +317,6 @@ fn a_seat_has_the_key_with_which_it_stood_when_it_got_the_seat() {
     };
     assert_eq!([again(&mut w, &sits[1].name), w.says(&sits[2].name, now, leave())], ["accepted", "accepted"]);
     assert!((0..N as u8).all(|seat| key(&mut w, seat) == Some(9)));
-    // Who comes next may have another key by then than when the group was drawn
-    let next = seats(&w.read("queue", &[&id]).unwrap().bytes().unwrap())[0].name;
-    assert_eq!(again(&mut w, &next), "accepted");
-    w.all_say(now, &sits, &[3, 4, 5], &word(&id, 0, "gone", &[0]));
-    assert_eq!(w.sits(&id, 1)[0].name, next);
-    assert_eq!([key(&mut w, 0), key(&mut w, 1), key(&mut w, 2)], [Some(5), Some(9), Some(9)]);
 
     // Half of them lie down after they were there, and before the draw
     let mut w = standing(14, "short");
@@ -327,6 +331,10 @@ fn a_seat_has_the_key_with_which_it_stood_when_it_got_the_seat() {
     let without: Vec<u8> = (0..N as u8).filter(|seat| key(&mut w, *seat).is_none()).collect();
     assert_eq!(without, (0..N as u8).filter(|seat| sits[usize::from(*seat)].name[0] < 0x27).collect::<Vec<_>>());
     assert!((1..N).contains(&without.len()));
+    // They are out from the beginning
+    assert_eq!(w.group(&id).out, without.iter().fold(0, |out, seat| out | 1 << seat));
+    assert_eq!(w.says(&ANN, open(FIRST), share(&id, 0xe0)), "accepted");
+    assert_eq!(w.group(&id).phase, if without.len() > 3 { Phase::Failed } else { Phase::Running });
 }
 
 type Shares = Vec<Elem<u64>>;
@@ -346,57 +354,78 @@ fn read_by(at: &[usize], shares: &Shares) -> Option<u64> {
     same(&word, &embed(word.c0)).then_some(word.c0)
 }
 
+/// Eight seats of which five compute, so three can go.
 #[test]
-fn a_seat_goes_to_another_only_with_new_shares() {
-    let (mut w, id, sits, now) = running(14, "short", 1);
+fn who_stood_by_steps_in_with_the_shares_they_have() {
+    let (mut w, id, sits, now) = running(14, "short", 7);
     let secret = 0x0123_4567_89ab_cdef;
     let first = dealt(embed(secret), 1);
-    assert_eq!(read_by(&[1, 3, 4, 6, 7], &first), Some(secret));
+    assert_eq!(w.group(&id).computing(), [0, 1, 2, 3, 4]);
 
     // Two contradict each other. Whoever they are, three seats say so
-    let pair = word(&id, 0, "pair", &[2, 5]);
-    assert_eq!([w.says(&sits[0].name, now, word(&id, 0, "gone", &[1, 2, 3])), w.says(&sits[0].name, now, word(&id, 0, "gone", &[8])), w.says(&sits[0].name, now, word(&id, 0, "pair", &[5, 2]))], ["replaced", "malformed", "malformed"]);
+    let pair = word(&id, 0, "pair", &[2, 4]);
+    assert_eq!([w.says(&sits[0].name, now, word(&id, 0, "gone", &[8])), w.says(&sits[0].name, now, word(&id, 0, "pair", &[4, 2])), w.says(&sits[0].name, now, word(&id, 1, "pair", &[2, 4]))], ["malformed", "malformed", "try"]);
     w.all_say(now, &sits, &[0, 1, 2], &pair);
     let g = w.group(&id);
-    assert_eq!((g.phase, g.epoch, g.replaced, g.tries, g.gone), (Phase::Renewing, 0, 2, 1, vec![sits[2].name, sits[5].name]));
-    let (next, queue) = (w.sits(&id, 1), seats(&w.read("queue", &[&id]).unwrap().bytes().unwrap()));
-    for (seat, now) in next.iter().enumerate() {
-        assert_eq!(now, match seat { 2 => &queue[0], 5 => &queue[1], _ => &sits[seat] });
-    }
-    // Nobody is barred, since one of the two is honest
-    assert!(w.read("stand", &[&sits[2].name]).is_some());
+    assert_eq!((g.phase, g.epoch, g.replaced, g.tries, g.began, g.gone.len()), (Phase::Running, 0, 0, 1, now, 0));
+    assert_eq!(g.computing(), [0, 1, 3, 5, 6]);
+    assert_eq!(read_by(&g.computing(), &first), Some(secret));
+    assert_eq!(w.read("found", &[&id, &0u32.to_be_bytes()]), Some(list(vec!["pair".into(), 2u64.into(), 4u64.into()])));
+    // Nobody is barred, since one of the two is honest, and no seat went to anybody
+    assert!(w.read("stand", &[&sits[2].name]).is_some() && w.read("stand", &[&sits[4].name]).is_some() && w.read("sits", &[&id, &1u32.to_be_bytes()]).is_none());
 
-    // Who went deals nothing, and who came has nothing to deal yet
-    assert_eq!([w.says(&sits[2].name, now, renew(&id, 0, 0xe0)), w.says(&next[2].name, now, renew(&id, 0, 0xe0)), w.says(&sits[0].name, now, renew(&id, 1, 0xe0))], ["author", "author", "try"]);
-    let holders = [0, 1, 3, 4, 6];
-    for (i, seat) in holders.iter().enumerate() {
-        assert_eq!(w.says(&next[*seat].name, now, word(&id, 1, "took", &holders)), "few", "{i} dealt");
-        assert_eq!(w.says(&sits[*seat].name, now, renew(&id, 0, 0xe0 + *seat as u8)), "accepted");
-    }
-    assert_eq!([w.says(&sits[0].name, now, renew(&id, 0, 0xe0)), w.says(&next[2].name, now, word(&id, 1, "took", &holders[..4])), w.says(&next[2].name, now, outputs_word(&id, 1, &[]))], ["again", "few", "try"]);
-    // By the seats of the next epoch, and so the new ones too. Who went has no say
-    assert_eq!(w.says(&sits[5].name, now, word(&id, 1, "took", &holders)), "author");
-    w.all_say(now, &next, &[2, 5, 0], &word(&id, 1, "took", &holders));
+    // What was said of the last try counts for nothing in this one
+    assert_eq!([w.says(&sits[3].name, now, pair), w.says(&sits[3].name, now, outputs_word(&id, 0, &[]))], ["try", "try"]);
+    assert!(w.read("word", &[&id, &0u32.to_be_bytes()]).is_none());
+    // Nobody is out twice. One who is has a say all the same: three are needed, and no more than two lie
+    assert_eq!(w.says(&sits[0].name, now, word(&id, 1, "gone", &[2, 3])), "again");
+    w.all_say(now, &sits, &[2, 0, 1], &word(&id, 1, "gone", &[6]));
     let g = w.group(&id);
-    assert_eq!((g.phase, g.epoch), (Phase::Running, 1));
-    assert_eq!(w.read("basis", &[&id]), Some(list(holders.iter().map(|seat| Val::from(*seat as u64)).collect())));
-    assert!(w.read("sits", &[&id, &0u32.to_be_bytes()]).is_none() && w.read("renewed", &[&id, &0u32.to_be_bytes(), &[3]]).is_some());
-
-    // The same with shares: what the program named is what the crate takes
-    let points: Vec<u8> = holders.iter().map(|seat| *seat as u8 + 1).collect();
-    let renewal = Renewal::new(&points, C).expect("enough holders");
-    let given: Vec<Shares> = holders.iter().map(|seat| dealt(first[*seat], 100 + *seat as u64)).collect();
-    let second: Shares = (0..N).map(|seat| renewal.share(&given.iter().map(|d| d[seat]).collect::<Vec<_>>()).expect("a share")).collect();
-    assert_eq!([read_by(&[2, 5, 7], &second), read_by(&[0, 1, 2, 3, 4, 5, 6, 7], &second)], [Some(secret); 2]);
-    // The two who went and one of the new epoch have three shares, and read nothing
-    let mixed: Shares = (0..N).map(|seat| if seat == 2 || seat == 5 { first[seat] } else { second[seat] }).collect();
-    assert_ne!(read_by(&[2, 5, 7], &mixed), Some(secret));
-
-    // That was the redo, and a quarter of the group
-    assert_eq!(w.says(&next[0].name, now, word(&id, 1, "gone", &[1])), "replaced");
-    w.all_say(now, &next, &[2, 5, 7], &outputs_word(&id, 1, &[]));
+    assert_eq!((g.phase, g.tries, g.computing()), (Phase::Running, 2, vec![0, 1, 3, 5, 7]));
+    w.all_say(now, &sits, &[0, 1, 3], &outputs_word(&id, 2, &[2, 4, 6]));
     assert_eq!(w.group(&id).phase, Phase::Done);
-    assert_eq!([w.says(&next[2].name, now, one("give", &id)), w.says(&sits[2].name, now, one("give", &id))], ["accepted", "author"]);
+    assert_eq!([w.says(&sits[7].name, now, one("give", &id)), w.says(&sits[2].name, now, one("give", &id))], ["accepted", "content"]);
+}
+
+#[test]
+fn without_enough_seats_or_tries_it_has_failed() {
+    // Four can't go
+    let (mut w, id, sits, now) = running(14, "short", 7);
+    w.all_say(now, &sits, &[5, 6, 7], &word(&id, 0, "gone", &[0, 1, 2, 3]));
+    assert_eq!(w.group(&id).phase, Phase::Failed);
+    assert_eq!([w.says(&sits[5].name, now, word(&id, 1, "gone", &[4])), w.says(&sits[5].name, now, outputs_word(&id, 1, &[])), w.says(&sits[5].name, now, halt(&id, 1, Some(1))), w.says(&sits[5].name, now, renew(&id, 0, 0xe0)), w.says(&sits[5].name, now, one("give", &id))], ["over", "over", "over", "over", "running"]);
+    assert_eq!([w.says(&BOB, now + RUN + 30 * DAY, clear(&id)), w.says(&BOB, now + RUN + 30 * DAY + 1, clear(&id))], ["author", "accepted"]);
+    // Nor is there a try more than the request allows, and who lies in the last one is named all the same
+    let (mut w, id, sits, now) = running(14, "short", 0);
+    w.all_say(now, &sits, &[0, 1, 2], &word(&id, 0, "cheat", &[4]));
+    assert_eq!(w.group(&id).phase, Phase::Failed);
+    assert!(w.read("stand", &[&sits[4].name]).is_none());
+}
+
+#[test]
+fn all_halt_before_anybody_tells() {
+    let (mut w, id, sits, now) = running(14, "short", 1);
+    let say = |w: &mut World, seat: usize, said: Val| w.says(&sits[seat].name, now, said);
+    // Somebody has to have stopped. Who stands by has nothing to stop
+    assert_eq!([say(&mut w, 0, halt(&id, 0, None)), say(&mut w, 5, halt(&id, 0, Some(3))), say(&mut w, 0, halt(&id, 1, Some(3))), w.says(&ANN, now, halt(&id, 0, Some(3)))], ["running", "author", "try", "author"]);
+    assert_eq!([say(&mut w, 1, halt(&id, 0, Some(3))), say(&mut w, 1, halt(&id, 0, Some(2))), say(&mut w, 1, tell(&id, 0, 0xe1))], ["accepted", "again", "running"]);
+    for seat in [0, 2, 3] {
+        assert_eq!(say(&mut w, seat, halt(&id, 0, None)), "accepted");
+    }
+    assert_eq!([say(&mut w, 1, tell(&id, 0, 0xe1)), say(&mut w, 4, halt(&id, 0, Some(9))), say(&mut w, 1, tell(&id, 0, 1)), say(&mut w, 1, tell(&id, 0, 0xe1)), say(&mut w, 1, tell(&id, 0, 0xe2))], ["running", "accepted", "content", "accepted", "again"]);
+    let halts: Vec<Val> = [None, Some(3), None, None, Some(9)].into_iter().map(|rounds: Option<u64>| list(vec![rounds.into()])).chain([Val::Null, Val::Null, Val::Null]).collect();
+    assert_eq!(w.read("halts", &[&id]), Some(list(halts)));
+    // Those who stand by speak about what the others said
+    assert_eq!(say(&mut w, 6, tell(&id, 0, 0xe6)), "running");
+    for seat in [0, 2, 3, 4] {
+        assert_eq!(say(&mut w, seat, tell(&id, 0, 0xe0)), "accepted");
+    }
+    assert_eq!(say(&mut w, 6, tell(&id, 0, 0xe6)), "accepted");
+    assert_eq!(w.read("told", &[&id, &[1]]), Some(Val::from(&format!("cas:sha256-{}", hex(&[0xe1; 32]))[..])));
+    w.all_say(now, &sits, &[5, 6, 7], &word(&id, 0, "cheat", &[1]));
+    // All of that was about the last try. Who is out says nothing of the next one
+    assert!(w.read("halts", &[&id]).is_none() && (0..8).all(|seat| w.read("told", &[&id, &[seat]]).is_none()));
+    assert_eq!([say(&mut w, 1, halt(&id, 1, Some(1))), say(&mut w, 1, tell(&id, 1, 0xe0)), say(&mut w, 5, halt(&id, 1, Some(1)))], ["author", "author", "accepted"]);
 }
 
 #[test]
@@ -407,31 +436,86 @@ fn who_cheated_alone_stands_for_none_a_month_long() {
     assert!(w.read("stand", &[&cheat]).is_none());
     let entry = stand("short", None, [1; 32]);
     assert_eq!([w.says_showing(&cheat, now, entry.clone(), Some(shown(now, &cheat))), w.says_showing(&cheat, now + 30 * DAY, entry, Some(shown(now + 30 * DAY, &cheat)))], ["barred", "accepted"]);
-    // No redo is left
-    let next = w.sits(&id, 1);
-    for seat in [0, 1, 2, 3, 5] {
-        assert_eq!(w.says(&sits[seat].name, now, renew(&id, 0, 0xe0)), "accepted");
+}
+
+/// So many people stand for what stays, and were there for nine of ten calls and a week. The group of one of them's request, which has its dealing and stays for 100 days, and when that was.
+fn staying(people: u8) -> (World, Id, Vec<Seat>, u64) {
+    let mut w = World::new();
+    for i in 0..people {
+        let who = person(i);
+        assert_eq!(w.says_showing(&who, START, stand("steady", Some([i + 1; 32]), number(i, 0)), Some(account(START, &who, Some(&format!("person {i}"))))), "accepted");
     }
-    w.all_say(now, &next, &[0, 1, 2], &word(&id, 1, "took", &[0, 1, 2, 3, 5]));
-    assert_eq!(w.says(&next[0].name, now, word(&id, 1, "gone", &[1])), "redos");
+    let week = FIRST + 7 * DAY;
+    let hours = (week - FIRST) / HOUR + 1;
+    for back in (0..10).rev() {
+        let all: Vec<(Id, Id)> = (0..people).map(|i| (person(i), number(i, hours - back))).collect();
+        assert_eq!(w.says(&BOB, call(week - back * HOUR), there(week - back * HOUR, &all)), "accepted");
+        if back < 2 {
+            assert_eq!(w.says_showing(&BOB, open(week - back * HOUR), one_seed(), Some(draw_row(week - back * HOUR, 50 - back))), "accepted");
+        }
+    }
+    let json = request('Y', &drawn_runs("now", "steady", &[ANN], "\"reply\"", 0));
+    let (id, now) = (id_of(&json), open(week));
+    assert_eq!([w.says(&ANN, now, ask(&json)), w.says(&ANN, now, one("draw", &id)), w.says(&ANN, now, share(&id, 0xe0)), w.says(&ANN, now, keep(&id, now + 100 * DAY))], ["accepted"; 4]);
+    let sits = w.sits(&id, 0);
+    (w, id, sits, now)
 }
 
 #[test]
-fn nobody_takes_a_seat_if_nobody_is_left() {
-    // Nine people for eight seats
-    let (mut w, id, sits, now) = running(9, "short", 2);
-    let (pair, gone) = (word(&id, 0, "pair", &[0, 1]), word(&id, 0, "gone", &[7]));
-    w.all_say(now, &sits, &[2, 3], &pair);
-    assert_eq!(w.says(&sits[4].name, now, pair), "nobody");
-    // One can go
-    w.all_say(now, &sits, &[2, 3, 4], &gone);
-    assert_eq!(w.group(&id).phase, Phase::Renewing);
-    // Whoever lay down has no key, so they aren't asked
-    let (mut w, id, sits, now) = running(10, "short", 2);
+fn a_seat_goes_to_another_only_with_new_shares() {
+    let (mut w, id, sits, now) = staying(14);
+    let secret = 0x0123_4567_89ab_cdef;
+    let first = dealt(embed(secret), 1);
+    // One spare is left after this, and nobody new comes
+    w.all_say(now, &sits, &[0, 1, 2], &word(&id, 0, "pair", &[2, 5]));
+    assert_eq!((w.group(&id).phase, w.group(&id).tries, w.group(&id).computing()), (Phase::Running, 1, vec![0, 1, 3, 4, 6]));
+    // The first of the queue takes another key meanwhile, and the next one lies down
     let queue = seats(&w.read("queue", &[&id]).unwrap().bytes().unwrap());
-    assert_eq!(w.says(&queue[0].name, now, leave()), "accepted");
-    w.all_say(now, &sits, &[2, 3, 4], &word(&id, 0, "gone", &[7]));
-    assert_eq!(w.sits(&id, 1)[7], queue[1]);
+    let person_of = |who: &Id| format!("person {}", who[0] - 0x20);
+    let (i, other) = (queue[0].name[0] - 0x20, stand_with(5, "steady", Some(queue[0].provider), number(queue[0].name[0] - 0x20, 0)));
+    assert!(i < 14);
+    assert_eq!([w.says_showing(&queue[0].name, now, other, Some(account(now, &queue[0].name, Some(&person_of(&queue[0].name))))), w.says(&queue[1].name, now, leave())], ["accepted", "accepted"]);
+    // And this was the last spare. Now two of the three who are out make room, since that is a quarter of the group
+    w.all_say(now, &sits, &[0, 1, 3], &word(&id, 1, "gone", &[4]));
+    let g = w.group(&id);
+    assert_eq!((g.phase, g.epoch, g.replaced, g.tries, g.out, g.gone), (Phase::Renewing, 0, 2, 2, 1 << 5, vec![sits[2].name, sits[4].name]));
+    let next = w.sits(&id, 1);
+    for (seat, now) in next.iter().enumerate() {
+        assert_eq!(now, match seat { 2 => &queue[0], 4 => &queue[2], _ => &sits[seat] }, "{seat}");
+    }
+    assert_eq!([0u8, 2, 4].map(|seat| w.read("sealing", &[&id, &[seat]]).map(|key| key.bytes().expect("a key")[0])), [Some(9), Some(5), Some(9)]);
+
+    // Who went deals nothing, nor who is out, and who came has nothing to deal yet
+    assert_eq!([w.says(&sits[2].name, now, renew(&id, 0, 0xe0)), w.says(&sits[5].name, now, renew(&id, 0, 0xe0)), w.says(&next[2].name, now, renew(&id, 0, 0xe0)), w.says(&sits[0].name, now, renew(&id, 1, 0xe0))], ["author", "author", "author", "try"]);
+    let (holders, took) = ([0, 1, 3, 6, 7], |from: &[usize]| word_of(&id, 1, 2, "took", from));
+    for (i, seat) in holders.iter().enumerate() {
+        assert_eq!(w.says(&next[*seat].name, now, took(&holders)), "few", "{i} dealt");
+        assert_eq!(w.says(&sits[*seat].name, now, renew(&id, 0, 0xe0 + *seat as u8)), "accepted");
+    }
+    assert_eq!([w.says(&sits[0].name, now, renew(&id, 0, 0xe0)), w.says(&next[2].name, now, took(&holders[..4])), w.says(&next[2].name, now, word_of(&id, 1, 2, "gone", &[0]))], ["again", "few", "try"]);
+    // By the seats of the next epoch, and so the new ones too. Who went has no say
+    assert_eq!(w.says(&sits[4].name, now, took(&holders)), "author");
+    w.all_say(now, &next, &[2, 4, 0], &took(&holders));
+    let g = w.group(&id);
+    assert_eq!((g.phase, g.epoch, g.computing()), (Phase::Running, 1, vec![0, 1, 2, 3, 4]));
+    assert_eq!(w.read("basis", &[&id]), Some(list(holders.iter().map(|seat| Val::from(*seat as u64)).collect())));
+    assert!(w.read("sits", &[&id, &0u32.to_be_bytes()]).is_none() && w.read("renewed", &[&id, &0u32.to_be_bytes(), &[3]]).is_some());
+
+    // The same with shares: what the program named is what the crate takes
+    let points: Vec<u8> = holders.iter().map(|seat| *seat as u8 + 1).collect();
+    let renewal = Renewal::new(&points, C).expect("enough holders");
+    let given: Vec<Shares> = holders.iter().map(|seat| dealt(first[*seat], 100 + *seat as u64)).collect();
+    let second: Shares = (0..N).map(|seat| renewal.share(&given.iter().map(|d| d[seat]).collect::<Vec<_>>()).expect("a share")).collect();
+    assert_eq!([read_by(&[2, 4, 7], &second), read_by(&[0, 1, 2, 3, 4, 5, 6, 7], &second)], [Some(secret); 2]);
+    // The two who went and one of the new epoch have three shares, and read nothing
+    let mixed: Shares = (0..N).map(|seat| if seat == 2 || seat == 4 { first[seat] } else { second[seat] }).collect();
+    assert_ne!(read_by(&[2, 4, 7], &mixed), Some(secret));
+
+    // That was a quarter of the group. So nobody comes any more, and the last spares step in
+    w.all_say(now, &next, &[0, 1, 2], &word_of(&id, 1, 2, "gone", &[6, 7]));
+    assert_eq!((w.group(&id).phase, w.group(&id).replaced, w.group(&id).out), (Phase::Running, 2, 0b1110_0000));
+    w.all_say(now, &next, &[0, 1, 2], &word_of(&id, 1, 3, "gone", &[0]));
+    assert_eq!(w.group(&id).phase, Phase::Failed);
 }
 
 #[test]
@@ -467,15 +551,19 @@ fn a_group_that_stays_deals_anew_each_day() {
     for holder in &sits[1..5] {
         assert_eq!(w.says(&holder.name, day, renew(&id, 0, 0xe0)), "accepted");
     }
-    w.all_say(day, &sits, &[5, 6, 7], &word(&id, 1, "took", &[0, 1, 2, 3, 4]));
-    // Redos count for a run, and here only how many were replaced
-    w.all_say(day, &sits, &[5, 6, 7], &word(&id, 1, "gone", &[0]));
-    assert_eq!((w.group(&id).phase, w.group(&id).replaced), (Phase::Renewing, 1));
+    w.all_say(day, &sits, &[5, 6, 7], &word_of(&id, 1, 0, "took", &[0, 1, 2, 3, 4]));
+    // Tries aren't counted in a group that stays. Two spares are left, and the seat is empty until the shares are dealt anew
+    w.all_say(day, &sits, &[5, 6, 7], &word_of(&id, 1, 0, "gone", &[0]));
+    assert_eq!((w.group(&id).phase, w.group(&id).tries, w.group(&id).replaced, w.group(&id).computing()), (Phase::Running, 1, 0, vec![1, 2, 3, 4, 5]));
+    let second = day + DAY;
+    assert_eq!([w.says(&sits[0].name, second, renew(&id, 1, 0xe0)), w.says(&sits[1].name, second, renew(&id, 1, 0xe0))], ["author", "accepted"]);
+    assert_eq!((w.group(&id).phase, w.group(&id).replaced, w.group(&id).out), (Phase::Renewing, 1, 0));
     let next = w.sits(&id, 2);
-    for holder in &sits[1..6] {
-        assert_eq!(w.says(&holder.name, day, renew(&id, 1, 0xe0)), "accepted");
+    assert!(next[0].name != sits[0].name && next[1..] == sits[1..]);
+    for holder in &sits[2..6] {
+        assert_eq!(w.says(&holder.name, second, renew(&id, 1, 0xe0)), "accepted");
     }
-    w.all_say(day, &next, &[0, 1, 7], &word(&id, 2, "took", &[1, 2, 3, 4, 5]));
+    w.all_say(second, &next, &[0, 1, 7], &word_of(&id, 2, 1, "took", &[1, 2, 3, 4, 5]));
     // What was dealt for the epoch before last is nobody's business any more
     assert!(w.read("renewed", &[&id, &0u32.to_be_bytes(), &[1]]).is_none() && w.read("renewed", &[&id, &1u32.to_be_bytes(), &[1]]).is_some());
     assert_eq!(w.says(&next[1].name, end + 1, renew(&id, 2, 0xe0)), "time");

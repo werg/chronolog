@@ -1,5 +1,5 @@
 /**
- * `engine.wasm`: what three named seats, or those of a drawn group, compute on shares (`rust/private/engine`, whose README says what a host owes it). It is an automaton: messages in, messages out, and the same seed and
+ * `engine.wasm`: what three named seats, or those of a drawn group, compute on shares (`rust/private/engine`, whose README says what a host owes it, with who lied from `rust/private/engine-life`). It is an automaton: messages in, messages out, and the same seed and
  * messages give the same. It knows neither time nor network, and gives an output only after its own check.
  */
 import { compileWasm, concatBytes, instantiateWasm, unpack } from '@chronolog/canonical'
@@ -27,6 +27,20 @@ export type EngineSaid =
   | { readonly says: 'going'; readonly messages: readonly Uint8Array[] }
   | { readonly says: 'right'; readonly shares: Uint8Array }
   | { readonly says: 'wrong'; readonly why: 'check' | 'message' | 'broken'; readonly who: readonly number[] }
+/** What a seat of a drawn group has of a run that failed. `seat` is as it was started. */
+export interface EngineTold {
+  readonly seat: EngineStart & { readonly group: EngineGroup }
+  /** After how many rounds the first seat stopped. */
+  readonly rounds: number
+  /** What came in each round, as it went to `step`, as far as it is there. */
+  readonly inboxes: readonly (readonly Uint8Array[])[]
+  /** Places that this seat waited for in vain in the round after these. */
+  readonly lacks: readonly number[]
+}
+/** `lied`: one of the two seats did, or the one if both are the same. `off`: this one's share of the inputs doesn't fit, by its own fault or the owner's. `lines`: those who stand by have to say theirs. Seats by their numbers, from 1. */
+export type EngineVerdict = { readonly is: 'lied'; readonly seats: readonly [number, number] } | { readonly is: 'off'; readonly seat: number } | { readonly is: 'lines' } | { readonly is: 'nobody' }
+/** What the seats of a run that failed said, by place, and the place of the one that stopped first. */
+export interface EngineTrial { readonly group: EngineGroup; readonly stopper: number; readonly said: readonly Uint8Array[] }
 /** What a run costs each seat, from its circuit alone: bytes sent (in the mean, without seals) and rounds, how much of both comes before the first input is used, and products of two hidden things. */
 export interface SplitCost {
   readonly bytes: bigint
@@ -54,6 +68,16 @@ export interface SplitEngine {
   mask(circuit: Uint8Array, shares: Uint8Array, pads: Uint8Array): Promise<Uint8Array>
   /** The masked outputs, from what all who computed showed, in their order. Null where these don't fit together. */
   open(circuit: Uint8Array, group: EngineGroup, shown: readonly Uint8Array[]): Promise<readonly bigint[] | null>
+  /** The places of those whose masked outputs don't fit the others'. Null where nobody can say. It needn't be their fault. */
+  misfits(circuit: Uint8Array, group: EngineGroup, shown: readonly Uint8Array[]): Promise<readonly number[] | null>
+
+  // After a run of drawn seats that failed (naming.ts)
+  /** What a seat that computed says of it. **Once in a run, and never of other rounds than the others.** */
+  statement(what: EngineTold): Promise<Uint8Array>
+  /** What a seat that stood by says of its shares of the inputs, once in a run. Null if it has nothing to say. */
+  line(circuit: Uint8Array, trial: EngineTrial, shares: Uint8Array): Promise<Uint8Array | null>
+  /** Who lied. The same for all who have the same of it. */
+  verdict(trial: EngineTrial, lines: readonly { readonly seat: number; readonly line: Uint8Array }[]): Promise<EngineVerdict>
 }
 
 interface Exports {
@@ -69,6 +93,10 @@ interface Exports {
   engine_held(): number
   engine_mask(): number
   engine_open(): number
+  engine_misfits(): number
+  engine_statement(): number
+  engine_line(): number
+  engine_verdict(): number
 }
 const groupBytes = (group: EngineGroup | undefined): Uint8Array => group === undefined ? Uint8Array.of(3, 0) : Uint8Array.of(group.seats.length, group.t, ...group.seats)
 
@@ -135,6 +163,30 @@ export async function splitEngine(module?: WebAssembly.Module): Promise<SplitEng
       const bytes = said(), view = viewOf(bytes)
       return Array.from({ length: bytes.length / 8 }, (_, i) => view.getBigUint64(8 * i, true))
     },
+    async misfits(circuit, group, shown) {
+      give(concatBytes(groupBytes(group), packList([circuit, ...shown])))
+      return wasm.engine_misfits() === 0 ? [...said()] : null
+    },
+    async statement({ seat: { group, place, context, seed, circuit, shares }, rounds, inboxes, lacks }) {
+      const missing = Uint8Array.from(group.seats, (_, p) => lacks.includes(p) ? 1 : 0)
+      give(concatBytes(groupBytes(group), Uint8Array.of(place), context, seed, packList([circuit, shares]), count(rounds), missing, count(inboxes.length), ...inboxes.map(packList)))
+      if (wasm.engine_statement() !== 0) throw new TypeError('this is not what a seat has of a run')
+      return said()
+    },
+    async line(circuit, { group, stopper, said: all }, shares) {
+      give(concatBytes(groupBytes(group), Uint8Array.of(stopper), packList([circuit, ...all]), shares))
+      const code = wasm.engine_line()
+      if (code < 0) throw new TypeError('these are no shares for the circuit')
+      return code === 0 ? said() : null
+    },
+    async verdict({ group, stopper, said: all }, lines) {
+      give(concatBytes(groupBytes(group), Uint8Array.of(stopper), packList(all), ...lines.flatMap(({ seat, line }) => [Uint8Array.of(seat), packList([line])])))
+      const code = wasm.engine_verdict(), [one, other] = said()
+      if (code === 0) return { is: 'lied', seats: [one!, other!] }
+      if (code === 1) return { is: 'off', seat: one! }
+      if (code < 0) throw new TypeError('no trial')
+      return { is: code === 2 ? 'lines' : 'nobody' }
+    },
   }
 }
 
@@ -147,7 +199,10 @@ export type EngineCall =
   | { readonly id: number; readonly does: 'deal'; readonly what: EngineDeal }
   | { readonly id: number; readonly does: 'held'; readonly words: number; readonly bits: number; readonly text: Uint8Array }
   | { readonly id: number; readonly does: 'mask'; readonly circuit: Uint8Array; readonly shares: Uint8Array; readonly pads: Uint8Array }
-  | { readonly id: number; readonly does: 'open'; readonly circuit: Uint8Array; readonly group: EngineGroup; readonly shown: readonly Uint8Array[] }
+  | { readonly id: number; readonly does: 'open' | 'misfits'; readonly circuit: Uint8Array; readonly group: EngineGroup; readonly shown: readonly Uint8Array[] }
+  | { readonly id: number; readonly does: 'statement'; readonly what: EngineTold }
+  | { readonly id: number; readonly does: 'line'; readonly circuit: Uint8Array; readonly trial: EngineTrial; readonly shares: Uint8Array }
+  | { readonly id: number; readonly does: 'verdict'; readonly trial: EngineTrial; readonly lines: readonly { readonly seat: number; readonly line: Uint8Array }[] }
 export type EngineAnswer = { readonly id: number; readonly gives: unknown } | { readonly id: number; readonly refuses: string; readonly circuit: boolean }
 
 /** A worker that runs `@chronolog/derivations/split/worker`: Node's, or a browser's. */
@@ -194,5 +249,9 @@ export function workerEngine(worker: EngineWorker): SplitEngine {
     held: (words, bits, text) => ask(id => ({ id, does: 'held', words, bits, text })),
     mask: (circuit, shares, pads) => ask(id => ({ id, does: 'mask', circuit, shares, pads })),
     open: (circuit, group, shown) => ask(id => ({ id, does: 'open', circuit, group, shown })),
+    misfits: (circuit, group, shown) => ask(id => ({ id, does: 'misfits', circuit, group, shown })),
+    statement: what => ask(id => ({ id, does: 'statement', what })),
+    line: (circuit, trial, shares) => ask(id => ({ id, does: 'line', circuit, trial, shares })),
+    verdict: (trial, lines) => ask(id => ({ id, does: 'verdict', trial, lines })),
   }
 }

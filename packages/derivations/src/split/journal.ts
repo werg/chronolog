@@ -5,8 +5,10 @@
  * - `start`: the seed, the boxes for the other seats, and which dealings the attempt was begun with. Before anything leaves.
  * - `pairs`: the keys with the others, once all of them have them.
  * - `0`, `1`, …: the messages of the others in each round. Before the next round's own messages leave.
- * - `end`: the sealed output, or that the seat stopped. Then all of the above is overwritten with nothing. Were it gone, another process could write something else there.
+ * - `end`: the sealed output, or that the seat stopped. Then all of the above is overwritten with nothing. Were it gone, another process could write something else there. **In a drawn group it stays for now,** since a seat may have to say
+ *   what it saw (naming.ts). It is overwritten once it said that, or once an output was agreed on.
  * - `heard`: the hashes of all three sealed outputs, as this seat heard them.
+ * - `told`: what it said of a run that failed.
  *
  * Each is written once. Where something is there already, from another process with the same disk, that counts. All of it is sealed under a key that follows from the seat's own secret key,
  * so neither a seed nor a share lies readable on a disk.
@@ -27,10 +29,10 @@ export interface SplitStart {
   readonly dealt: Uint8Array
   readonly boxes: readonly PairBox[]
 }
-/** The end, with what is needed to say once more what the others may lack. `keys` are `PairKeys.keys`, `last` the messages of the round before. */
+/** The end, with what is needed to say once more what the others may lack. `keys` are `PairKeys.keys`, `last` the messages of the round before. Of a drawn seat that stopped `now` are those of `round`, if it sent them. Empty where there are none. `named`: if it waited in vain, for whom the first of `who` said that it waits itself. */
 export type SplitClosed = { readonly keys: readonly Uint8Array[]; readonly round: number } & (
   | { readonly output: Uint8Array; readonly last: readonly Uint8Array[] }
-  | { readonly why: SplitStop; readonly who: readonly number[] }
+  | { readonly why: SplitStop; readonly who: readonly number[]; readonly last: readonly Uint8Array[]; readonly now: readonly Uint8Array[]; readonly named: number | null }
 )
 
 const STRICT = { durability: 'strict' } as const
@@ -41,8 +43,11 @@ export class SplitJournal {
   readonly #store: SplitStore
   readonly #name: string
   readonly #key: Uint8Array
+  readonly #stays: boolean
 
-  constructor(store: SplitStore, context: Uint8Array, place: number, secretKey: Uint8Array) {
+  /** `stays`: that of a drawn group, where the end doesn't overwrite the rest. */
+  constructor(store: SplitStore, context: Uint8Array, place: number, secretKey: Uint8Array, stays = false) {
+    this.#stays = stays
     this.#store = store
     this.#name = `split/${bytesToHex(context)}/${place}`
     this.#key = hkdfSha256(secretKey, context, tag('chronolog-split-disk/v1'), 32)
@@ -86,22 +91,25 @@ export class SplitJournal {
     return there
   }
 
-  /** The end if there is one, with the rest overwritten, also where a crash came between the two. */
+  /** The seed, if the attempt began and nothing was overwritten. */
+  async seed(): Promise<Uint8Array | null> { return (await this.#kept('start', this.#read('start')))?.[0] ?? null }
+
+  /** The end if there is one. Among three named seats the rest is overwritten, also where a crash came between the two. */
   async end(): Promise<SplitClosed | null> {
     const parts = await this.#read('end')
     if (parts === null) return null
-    await this.#clear()
+    if (!this.#stays) await this.clear()
     return readClosed(parts)
   }
   async close(end: SplitClosed): Promise<SplitClosed> {
     const there = await this.#once('end', [u32be(end.round), packList(end.keys), ...'output' in end
       ? [end.output, packList(end.last)]
-      : [Uint8Array.of(STOPS.indexOf(end.why), ...end.who)]])
-    await this.#clear()
+      : [Uint8Array.of(STOPS.indexOf(end.why), ...end.who), packList(end.last), packList(end.now), Uint8Array.from(end.named === null ? [] : [end.named])]])
+    if (!this.#stays) await this.clear()
     return readClosed(there)
   }
-  /** `start` is the last one, and so says whether it was done. */
-  async #clear(): Promise<void> {
+  /** Overwrites all but the end and what was told. Nobody needs it any more. `start` is the last one, and so says whether it was done. */
+  async clear(): Promise<void> {
     if ((await this.#read('start'))?.length === 0) return
     const nothing = (name: string) => this.#store.put(`${this.#name}/${name}`, this.#seal(name, []), STRICT)
     for (let n = 0; await this.#store.get(`${this.#name}/${n}`) !== null; n++) await nothing(String(n))
@@ -112,16 +120,23 @@ export class SplitJournal {
   async forget(): Promise<void> {
     const drop = (name: string) => this.#store.delete(`${this.#name}/${name}`, STRICT)
     for (let n = 0; await this.#store.get(`${this.#name}/${n}`) !== null; n++) await drop(String(n))
-    for (const name of ['pairs', 'start', 'heard', 'end']) await drop(name)
+    for (const name of ['pairs', 'start', 'heard', 'told', 'end']) await drop(name)
   }
 
   keepHeard(hashes: readonly Uint8Array[]): Promise<readonly Uint8Array[]> { return this.#once('heard', hashes) }
   heard(): Promise<readonly Uint8Array[] | null> { return this.#read('heard') }
+  /** Before it goes to the log: a seat says it once, and not two things. */
+  async keepTold(file: Uint8Array): Promise<Uint8Array> {
+    const [there] = await this.#once('told', [file])
+    return there!
+  }
+  async told(): Promise<Uint8Array | null> { return (await this.#read('told'))?.[0] ?? null }
 }
 
-function readClosed([at, pairs, body, last]: readonly Uint8Array[]): SplitClosed {
+function readClosed([at, pairs, body, before, sent, other]: readonly Uint8Array[]): SplitClosed {
   const keys = pairs === undefined ? null : readList(pairs)
-  if (at === undefined || body === undefined || keys === null) throw new Error('SPLIT_JOURNAL_DAMAGED: end')
+  const last = before === undefined ? null : readList(before), now = sent === undefined ? undefined : readList(sent)
+  if (at === undefined || body === undefined || keys === null || last === null || now === null) throw new Error('SPLIT_JOURNAL_DAMAGED: end')
   const round = viewOf(at).getUint32(0)
-  return last === undefined ? { keys, round, why: STOPS[body[0] ?? 0] ?? 'broken', who: [...body.subarray(1)] } : { keys, round, output: body, last: readList(last) ?? [] }
+  return now === undefined ? { keys, round, output: body, last } : { keys, round, why: STOPS[body[0] ?? 0] ?? 'broken', who: [...body.subarray(1)], last, now, named: other?.[0] ?? null }
 }

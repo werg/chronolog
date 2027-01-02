@@ -6,8 +6,8 @@
 //!
 //! **Times.** What a seat does, and the length of everything it sends, follow from the circuit and the group. No branch and no memory access depends on a share, a
 //! seed or a hidden word. On values that were opened, and are uniform, the code does branch (the numbers of the check, `m` in a `split`).
-#![cfg_attr(not(feature = "module"), no_std)]
-#![cfg_attr(not(feature = "module"), forbid(unsafe_code))]
+#![no_std]
+#![forbid(unsafe_code)]
 #![allow(clippy::type_complexity)]
 extern crate alloc;
 
@@ -27,11 +27,9 @@ mod scheme;
 pub mod seat;
 pub mod steps;
 mod three;
-#[cfg(feature = "module")]
-pub mod wasm;
 
 pub use circuit::{Circuit, Gate};
 pub use cost::{cost, Cost};
 pub use drawn::COVER;
 pub use line::Stop;
-pub use seat::{masked, open_drawn, open_three, Group, Seat, Shares, Step};
+pub use seat::{masked, misfits, open_drawn, open_three, Group, Seat, Shares, Step};

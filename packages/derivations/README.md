@@ -93,12 +93,15 @@ Runs that three named seats do on shares of hidden inputs, so that none of them 
 | `giveSplitOutput` | the seat's sealed output, once the log has the word of two seats for the same hashes |
 | `openSplitOutput` | reads the output from any two of the three sealed ones (null for one that didn't come). `{ values, misfits }`: `misfits` is who gave something else than it should. Without `values` two or three were there and didn't fit, or fewer than two opened: try again when another one comes |
 | `sealGroupDealing`, `openGroupOutput` | the same for a drawn group: the asker's inputs for all its seats, and the outputs from the file of any one of them |
+| `nextOfTry`, `stoppedAt` | what a seat of a drawn group says in the log after a run that failed, until the group knows who is out |
 | `computing` | which places of the group compute. Seats are told apart by their place in this list |
 | `seatEntry`, `reasonOf`, `SPLIT_REASONS` | the entry of `groups` that says how a seat ended, and why a seat doesn't go on, in the words that the program takes |
 
 **Nothing goes to the asker before the log says that the attempt is done.** Until then any seat can end it, and the next one may run on other data: one request would have two outputs. The program `groups` ([§6.6](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE_PHASE2-4.md)) is that log's side. A seat writes `done` with the hashes that it ended with, and `giveSplitOutput` takes those that the program has as agreed on, from its final state. They are never the seat's own: a liar can tell each seat another hash.
 
-**For a drawn group** a `SplitRun` also has `drawn`: who asked, and the names and keys of all seats, from the final rows `group`, `sits` and `sealing`. `attempt` is the epoch, 0. The asker posts the file of `sealGroupDealing` with `share`, the seats `seatEntry`, and one of them `give`. `giveSplitOutput` takes the row `outputs`. A seat that stopped has no entry (`seatEntry` gives null), and the run ends with its time: nobody is named or replaced yet.
+**For a drawn group** a `SplitRun` also has `drawn`: who asked, and the names and keys of all seats and who is out, from the final rows `group`, `sits` and `sealing`. `attempt` is the field `tries` of `group`, and the epoch has to be 0. The asker posts the file of `sealGroupDealing` with `share`, the seats `seatEntry`, and one of them `give`. `giveSplitOutput` takes the row `outputs`. 
+
+**If a run of a drawn group fails,** the seats find out who spoiled it, and the next try goes on without that one. For a seat that stopped `seatEntry` gives null. Instead each seat of the group, also one that stood by or is out, calls `nextOfTry` with the final rows `halts` and `told` whenever they change, and posts the entry with its file. As soon as somebody halted the host tells each running seat `stopAt(stoppedAt(halts))`, and leaves it open, since others may still ask it for what it said. Once `tries` has gone up, whoever computes now takes a seat with the new run. All of them need the same `waitMs`. `late` is the host's word that the others had their time: too early it can cost an honest seat its place.
 
 **What a host takes from here:**
 
@@ -113,7 +116,7 @@ They are built by `tools/build-engine-wasm.ts`, `tools/build-groups-program.ts` 
 
 Circuit and outputs are named as a log names content (`putBlobDag`), which isn't the SHA-256 of their bytes.
 
-The seat checks the circuit's name and no more: that the dealings are the ones that count and have the `dealingNames` that their entries say, and that the circuit is what the compiler makes of the work, is for the caller. It stops without saying why, and `gone` names whom it was waiting for, which is not blame. **Not here yet:** drawn groups with the data of several or with a seat that is replaced, and outputs that go to the log or to another than the asker.
+The seat checks the circuit's name and no more: that the dealings are the ones that count and have the `dealingNames` that their entries say, and that the circuit is what the compiler makes of the work, is for the caller. It stops without saying why, and `gone` names whom it was waiting for, which is not blame. **Not here yet:** drawn groups with the data of several or that stay for more than a day, and outputs that go to the log or to another than the asker.
 
 **The protocol over our ring is our own composition and has had no review from outside.** Until it has, use it for your own data only.
 

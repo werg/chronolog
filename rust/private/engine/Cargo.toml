@@ -6,13 +6,6 @@ publish = false
 license = "MIT"
 description = "Computes on hidden words that seats hold in shares (docs/PRIVATE_COMPUTE_PHASE2-4.md §5.3): three named seats, or 2t + 1 drawn ones"
 
-# No cdylib here: without std that has no panic handler. check.sh builds the module with `cargo rustc --crate-type cdylib --features module`
-
-[features]
-default = []
-# The exports of engine.wasm, with std's allocator
-module = []
-
 [dependencies]
 chronolog_shares = { path = "../shares", features = ["dealing", "tower"] }
 sha2 = { version = "=0.10.9", default-features = false }

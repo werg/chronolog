@@ -32,8 +32,10 @@ pub enum Phase {
     /// The holders of `epoch` deal their shares anew to the seats of the next.
     Renewing,
     Done,
+    /// So many seats are out that the others can't compute, or there were as many tries as the request allows.
+    Failed,
 }
-const PHASES: [Phase; 5] = [Phase::Waiting, Phase::Dealing, Phase::Running, Phase::Renewing, Phase::Done];
+const PHASES: [Phase; 6] = [Phase::Waiting, Phase::Dealing, Phase::Running, Phase::Renewing, Phase::Done, Phase::Failed];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
@@ -52,8 +54,9 @@ pub struct Group {
     /// Since when it is in this phase.
     pub began: u64,
     pub epoch: u32,
-    /// How many seats were given to others, and how often that was a redo.
+    /// How many seats were given to others.
     pub replaced: u32,
+    /// How many tries failed, which is the number of the one that runs.
     pub tries: u32,
     /// A bit for each owner who dealt.
     pub dealt: u32,
@@ -61,6 +64,8 @@ pub struct Group {
     pub until: u64,
     /// Who sat there once. They don't come back.
     pub gone: Vec<Id>,
+    /// A bit for each seat that does nothing any more: it has no key, or the group put it out. Until it goes to another.
+    pub out: u32,
 }
 impl Group {
     pub fn to_val(&self) -> Val {
@@ -68,20 +73,40 @@ impl Group {
         let n = |n: u32| Val::from(u64::from(n));
         Val::Array(vec![
             (&self.asker).into(), ids(&self.owners), n(self.n), n(self.c), Val::Bool(self.steady), Val::Bool(self.next), n(self.redos), self.asked.into(), self.hour.into(), (self.phase as u64).into(), self.began.into(), n(self.epoch),
-            n(self.replaced), n(self.tries), n(self.dealt), self.until.into(), ids(&self.gone),
+            n(self.replaced), n(self.tries), n(self.dealt), self.until.into(), ids(&self.gone), n(self.out),
         ])
     }
     pub fn from_val(value: Val) -> Option<Self> {
-        let [asker, owners, n, c, steady, next, redos, asked, hour, phase, began, epoch, replaced, tries, dealt, until, gone] = value.of()?;
+        let [asker, owners, n, c, steady, next, redos, asked, hour, phase, began, epoch, replaced, tries, dealt, until, gone, out] = value.of()?;
         let ids = |all: Val| all.array()?.into_iter().map(Val::id).collect::<Option<Vec<Id>>>();
         let small = |n: Val| u32::try_from(n.uint()?).ok();
         Some(Group {
             asker: asker.id()?, owners: ids(owners)?, n: small(n)?, c: small(c)?, steady: steady == Val::Bool(true), next: next == Val::Bool(true), redos: small(redos)?, asked: asked.uint()?, hour: hour.uint()?,
-            phase: *PHASES.get(small(phase)? as usize)?, began: began.uint()?, epoch: small(epoch)?, replaced: small(replaced)?, tries: small(tries)?, dealt: small(dealt)?, until: until.uint()?, gone: ids(gone)?,
+            phase: *PHASES.get(small(phase)? as usize)?, began: began.uint()?, epoch: small(epoch)?, replaced: small(replaced)?, tries: small(tries)?, dealt: small(dealt)?, until: until.uint()?, gone: ids(gone)?, out: small(out)?,
         })
     }
     pub fn k(&self) -> u32 {
         self.c + 1
+    }
+    /// How many compute.
+    pub fn seats_of_a_try(&self) -> usize {
+        2 * self.c as usize + 1
+    }
+    pub fn is_out(&self, seat: usize) -> bool {
+        self.out >> seat & 1 == 1
+    }
+    /// The seats that hold shares and aren't out, in their order.
+    pub fn holders(&self) -> Vec<usize> {
+        (0..self.n as usize).filter(|seat| !self.is_out(*seat)).collect()
+    }
+    /// **The first `2c + 1` of them compute,** and the others stand by. So who stood by steps in by the same rule by which the others sit, and no share moves.
+    pub fn computing(&self) -> Vec<usize> {
+        let mut all = self.holders();
+        all.truncate(self.seats_of_a_try());
+        all
+    }
+    pub fn over(&self) -> bool {
+        matches!(self.phase, Phase::Done | Phase::Failed)
     }
 }
 
@@ -140,7 +165,7 @@ impl Fold<'_> {
             Phase::Dealing => g.began + self.ctx.deal,
             Phase::Running | Phase::Renewing if g.until > 0 => g.until,
             Phase::Renewing => g.began + self.ctx.deal,
-            Phase::Running | Phase::Done => g.began + self.ctx.run,
+            Phase::Running | Phase::Done | Phase::Failed => g.began + self.ctx.run,
         }
     }
 
@@ -170,7 +195,7 @@ impl Fold<'_> {
         let steady = matches!(class, Class::Steady);
         let now = self.now;
         self.keep_group(&asked.id, &Group {
-            asker: who, owners, n: s.n, c: s.c, steady, next, redos, asked: now, hour: 0, phase: Phase::Waiting, began: now, epoch: 0, replaced: 0, tries: 0, dealt: 0, until: 0, gone: Vec::new(),
+            asker: who, owners, n: s.n, c: s.c, steady, next, redos, asked: now, hour: 0, phase: Phase::Waiting, began: now, epoch: 0, replaced: 0, tries: 0, dealt: 0, until: 0, gone: Vec::new(), out: 0,
         });
         Ok(())
     }
@@ -197,7 +222,9 @@ impl Fold<'_> {
             let sits: Vec<Seat> = d.sits.iter().map(|s| Seat { name: id(&s.name), provider: id(&s.provider) }).collect();
             self.rows.set(within("sits", request, &0u32.to_be_bytes()), seat_bytes(&sits));
             for (seat, s) in sits.iter().enumerate() {
-                self.keep_key(request, seat, &s.name);
+                if !self.keep_key(request, seat, &s.name) {
+                    g.out |= 1 << seat;
+                }
             }
             self.rows.set(at("queue", request), seat_bytes(&queue(&d.rest, g.n as usize / 4)));
             (g.phase, g.began) = (Phase::Dealing, self.now);
@@ -205,27 +232,31 @@ impl Fold<'_> {
         self.keep_group(request, &g);
         Ok(())
     }
-    /// The key with which that seat stands now. To it its shares are sealed and by it the others know it, whatever it stands with later. Whoever lay down has none, and their seat is silent.
-    pub(crate) fn keep_key(&mut self, request: &Id, seat: usize, name: &Id) {
+    /// The key with which that seat stands now. To it its shares are sealed and by it the others know it, whatever it stands with later. Whoever lay down has none, and then it is false.
+    pub(crate) fn keep_key(&mut self, request: &Id, seat: usize, name: &Id) -> bool {
         let row = within("sealing", request, &[seat as u8]);
         match self.rows.get(&at("stand", name)) {
             Some(stand) => {
                 let [key, _] = stand.of().expect("who stands");
                 self.rows.set(row, key);
+                true
             }
-            None => self.rows.drop_row(row),
+            None => {
+                self.rows.drop_row(row);
+                false
+            }
         }
     }
     fn filled(&self, g: &Group, pool: &[Stand]) -> Option<Drawn> {
         let (n, k) = (g.n as usize, g.k() as usize);
-        // Somebody of them may have lain down since, and has no key any more. Their seat is silent then like that of anybody who goes away. To draw again would let everybody in a group they don't like ask for another
+        // Somebody of them may have lain down since, and has no key any more. Their seat is out then like that of anybody who goes away. To draw again would let everybody in a group they don't like ask for another
         let d = drawn(pool, n, k)?;
         // Liars are always awake, so they are a part of all who stand
         let enrolled = self.rows.count(&at("count", class_of(g.steady).as_bytes())).max(pool.len() as u64) as u32;
         (risk_of(&parts(pool, &d.sits, k, 0), k, part(enrolled, 5) as usize) <= self.ctx.minimum.risk5).then_some(d)
     }
 
-    /// An owner's dealing to all seats of the first epoch (§6.4). There is one for a request: after that the holders deal. A seat that can't use it says nothing, and the run ends with its time.
+    /// An owner's dealing to all seats of the first epoch (§6.4). There is one for a request: after that the holders deal. A seat that can't use it says nothing, and the others call it gone.
     pub(crate) fn share(&mut self, request: &Id, file: &Id) -> Result<(), No> {
         let mut g = self.group(request)?;
         let owner = g.owners.iter().position(|owner| *owner == self.who).ok_or(AUTHOR)?;
@@ -246,7 +277,9 @@ impl Fold<'_> {
         self.rows.set(within("shared", request, &[owner as u8]), content(file));
         g.dealt |= 1 << owner;
         if g.dealt.count_ones() as usize == g.owners.len() {
-            (g.phase, g.began) = (Phase::Running, self.now);
+            // With too many who had no key at the draw there is nothing to begin
+            let phase = if g.holders().len() < g.seats_of_a_try() { Phase::Failed } else { Phase::Running };
+            (g.phase, g.began) = (phase, self.now);
         }
         self.keep_group(request, &g);
         Ok(())

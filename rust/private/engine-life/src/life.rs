@@ -5,10 +5,9 @@
 //!
 //! **Who stands by sends nothing while a run goes on,** and gets nothing. With a seat more that sends, a liar would have answers to compare (§2.4).
 use crate::judge::Named;
-use crate::naming::{piece_bytes, read_line, Statement, Trial};
+use crate::naming::{self, Verdict};
 use crate::ring::Elem;
 use alloc::vec::Vec;
-use chronolog_engine::audit::{input_line, Again};
 use chronolog_engine::seat::Run;
 use chronolog_engine::{Circuit, Group, Seat, Shares, Step, COVER};
 use chronolog_shares::dealing::{stream, Key};
@@ -301,55 +300,37 @@ impl<'a> Member<'a> {
             return Err("it was said already");
         }
         let Some(now) = &self.now else { return Ok(None) };
-        let (have, rounds) = (now.inboxes.len(), rounds as usize);
-        let statement = if have >= rounds {
-            let (context, seed) = self.keys();
-            let run = Run { circuit: self.circuit, place: now.place, context, seed };
-            Statement::of(&Again::new(&run, &self.group()?, self.shares()?, &now.inboxes[..rounds])?)
-        } else {
-            let first = lacks.iter().position(|l| *l).ok_or("nothing is missing, so the round has to be taken first (`late`)")?;
-            if have + 1 < rounds || lacks.iter().filter(|l| **l).count() > self.life.shape.t as usize {
-                Statement::TooFar
-            } else {
-                Statement::Against(first as u8)
-            }
-        };
+        let (context, seed) = self.keys();
+        let run = Run { circuit: self.circuit, place: now.place, context, seed };
+        let statement = naming::statement(&run, &self.group()?, self.shares()?, &now.inboxes, rounds as usize, lacks)?;
         self.said = true;
         Ok(Some(statement.bytes()))
     }
-    fn trial<'s>(&'s self, said: &'s [Option<Statement>]) -> Option<Trial<'s>> {
+    fn stopper(&self) -> Option<usize> {
         let Phase::Names { stopper, .. } = self.life.phase else { return None };
-        let stopper = self.life.sits.iter().position(|s| *s == stopper)?;
-        (said.len() == self.life.sits.len()).then_some(Trial { seats: &self.life.sits, t: self.life.shape.t as usize, stopper, said })
+        self.life.sits.iter().position(|s| *s == stopper)
     }
-    fn read(&self, said: &[Vec<u8>]) -> Vec<Option<Statement>> {
-        said.iter().map(|raw| Statement::read(raw, self.life.sits.len())).collect()
+    fn who(&self) -> (&[u8], usize) {
+        (&self.life.sits, self.life.shape.t as usize)
     }
     /// From a seat that stands by, and once in a run: what it says of the owner's shares. None if nobody has to. `said`: all statements, by place.
     pub fn line(&mut self, said: &[Vec<u8>]) -> Option<Vec<u8>> {
         if self.lined || !self.life.stands_by().contains(&self.me) {
             return None;
         }
-        let said = self.read(said);
-        let key = self.trial(&said)?.asks()?;
-        let line = input_line(self.circuit, &key, &self.shares().ok()?)?;
+        let line = naming::line(self.circuit, self.who(), self.stopper()?, said, &self.shares().ok()?)?;
         self.lined = true;
-        Some(piece_bytes(&line))
+        Some(line)
     }
-    /// Who lied, from all statements by place, and the lines of those who stand by, with their numbers. The same for all honest members. It is this seat's verdict, and only
+    /// Who is out, from all statements by place, and the lines of those who stand by, with their numbers. The same for all honest members. It is this seat's verdict, and only
     /// what enough of them say counts (`judge::agreed` with `Shape::enough`).
     pub fn verdict(&self, said: &[Vec<u8>], lines: &[(u8, Vec<u8>)]) -> Option<Named> {
-        let said = self.read(said);
-        let trial = self.trial(&said)?;
         let by = self.life.stands_by();
-        let mut seen = [false; 32];
-        let mut read = Vec::new();
-        for (seat, raw) in lines {
-            // One of each, and only from who may
-            if by.contains(seat) && !core::mem::replace(&mut seen[*seat as usize], true) {
-                read.extend(trial.size().and_then(|size| read_line(raw, size)).map(|p| (*seat, p)));
-            }
+        let lines: Vec<(u8, Vec<u8>)> = lines.iter().filter(|(seat, _)| by.contains(seat)).cloned().collect();
+        match naming::verdict(self.who(), self.stopper()?, said, &lines) {
+            Verdict::Lied(named) => Some(named),
+            Verdict::Off(seat) => Some(Named { one: seat, other: seat }),
+            Verdict::Lines | Verdict::Nobody => None,
         }
-        trial.named(&read)
     }
 }

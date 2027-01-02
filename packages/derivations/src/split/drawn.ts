@@ -17,6 +17,8 @@
  * The seats see masked outputs before the log has anything. Were the asker and a seat to work together, they would read the output then. They get nothing by it that the log wouldn't let them have: there is one
  * dealing for a request, which stands in the log before anybody computes, and no later run on other data.
  *
+ * **If a run fails, another try goes on with the same dealing** (naming.ts). It has other pads and another cover, and one or two seats less. So what was said of the failed one says nothing of the next one's.
+ *
  * specs/tla/GroupReveals.tla has the rules of this end, each with a mutant.
  */
 import { concatBytes, equalBytes, throwHostFault, utf8 } from '@chronolog/canonical'
@@ -41,6 +43,13 @@ const BOX_BYTES = MLKEM_ENCAPSULATED_KEY_BYTES + KEY_BYTES + TAG_BYTES
 /** The key of a body serves once. */
 const NONCE = new Uint8Array(12)
 
+/**
+ * For each try the asker deals random words and bits after the inputs, and the engine covers with them what its first check of the inputs shows: `COVER` of rust/private/engine, so many words, and 64 times as many bits. Without them nobody could say who
+ * lied there. They serve once, as the pads do. So both are dealt for as many tries as the request allows.
+ */
+const COVER = 45
+const COVER_BITS = 64 * COVER
+
 /** Of a drawn group those who compute, as the engine takes them. */
 export function engineGroup(run: SplitRun): EngineGroup | undefined {
   const { runs } = run.request
@@ -53,9 +62,13 @@ interface Plan {
   readonly c: number
   readonly inputs: readonly number[]
   readonly outputs: readonly CircuitOutput[]
-  /** Of the inputs, and of the pads. */
+  /** How many tries there can be. */
+  readonly tries: number
+  /** Of the inputs, and of the pads of one try. */
   readonly given: { readonly words: number; readonly bits: number }
   readonly pads: { readonly words: number; readonly bits: number }
+  /** In the file these stand behind each other: the inputs, the pads of each try, the covers of each try. The words, and then the bits. */
+  readonly all: { readonly words: number; readonly bits: number }
   /** What everything in the file is bound to, and how the file begins. */
   readonly bound: Uint8Array
   readonly head: Uint8Array
@@ -65,31 +78,34 @@ interface Plan {
 function planOf(run: SplitRun): Plan {
   const { request, circuit, drawn } = run, { runs } = request
   if (runs.scheme !== 'gr32-v1' || drawn === undefined) throw new TypeError('no drawn group')
-  // That it is a group which can compute, the circuit that was asked for, and epoch 0
+  // That it is a group which can compute, the circuit that was asked for, and a try that it allows
   splitContext(run)
   const { inputs, outputs } = circuitShape(circuit), { n, c } = runs.group.drawn, given = sizeOf(inputs)
   if (request.gives[0] !== inputs.length) throw new SplitFormatError('invalid_circuit', 'the owner gives another number of inputs')
   const pads = { words: widthsOf(outputs, true).length, bits: widthsOf(outputs, false).reduce((sum, width) => sum + width, 0) }
-  const words = given.words + pads.words, bits = given.bits + pads.bits
+  const tries = runs.redos + 1, words = given.words + tries * (pads.words + COVER), bits = given.bits + tries * (pads.bits + COVER_BITS)
   const bound = concatBytes(idBytes(splitDraftId(request)), idBytes(runs.owners[0]!), hashOf('chronolog-group/v1', ...drawn.names.map(idBytes)))
-  return { n, c, inputs, outputs, given, pads, bound, head: concatBytes(DEALING, bound, Uint8Array.of(n, c), u32be(words), u32be(bits)), bodyBytes: SHARE_BYTES * (words + lanesOf(bits)) + TAG_BYTES }
+  return { n, c, tries, inputs, outputs, given, pads, all: { words, bits }, bound, head: concatBytes(DEALING, bound, Uint8Array.of(n, c), u32be(words), u32be(bits)), bodyBytes: SHARE_BYTES * (words + lanesOf(bits)) + TAG_BYTES }
 }
 const boundTo = (plan: Plan, seat: number): Uint8Array => concatBytes(plan.bound, Uint8Array.of(seat))
 const bodyKey = (key: Uint8Array): Uint8Array => hmacSha256Sync(key, tag('chronolog-group-body/v1'))
 
 /** A byte for each bit. */
 const bitsOf = (lanes: BigUint64Array, count: number): Uint8Array => Uint8Array.from({ length: count }, (_, i) => Number(lanes[Math.floor(i / 64)]! >> BigInt(i % 64) & 1n))
-const padsOf = (key: Uint8Array, { pads }: Plan): SplitPart => streamOf(key, { words: new BigUint64Array(pads.words), lanes: new BigUint64Array(lanesOf(pads.bits)) })
+/** Those of all tries, one after the other. */
+const padsOf = (key: Uint8Array, { pads, tries }: Plan): SplitPart => streamOf(key, { words: new BigUint64Array(tries * pads.words), lanes: new BigUint64Array(lanesOf(tries * pads.bits)) })
 
 /** The asker's inputs in the order of the circuit's, for all seats of the group. New random numbers each time, and only the one that the log took counts. */
 export async function sealGroupDealing(run: SplitRun, values: readonly bigint[], engine: SplitEngine): Promise<Uint8Array> {
-  const plan = planOf(run), { n, c, inputs, given, pads, bound, head } = plan, hidden = partOf(inputs, values)
+  const plan = planOf(run), { n, c, tries, inputs, given, pads, all, bound, head } = plan, hidden = partOf(inputs, values)
   const keys = Array.from({ length: n }, () => random(KEY_BYTES)), padKey = random(KEY_BYTES), pad = padsOf(padKey, plan)
   try {
-    const words = new BigUint64Array(given.words + pads.words)
+    const words = new BigUint64Array(all.words), cover = tries * COVER
     words.set(hidden.words)
     words.set(pad.words, given.words)
-    const parts = await engine.deal({ t: c, n, words, bits: concatBytes(bitsOf(hidden.lanes, given.bits), bitsOf(pad.lanes, pads.bits)), keys: keys.slice(0, c) })
+    globalThis.crypto.getRandomValues(words.subarray(given.words + pad.words.length))
+    const bits = concatBytes(bitsOf(hidden.lanes, given.bits), bitsOf(pad.lanes, tries * pads.bits), bitsOf(globalThis.crypto.getRandomValues(new BigUint64Array(cover)), 64 * cover))
+    const parts = await engine.deal({ t: c, n, words, bits, keys: keys.slice(0, c) })
     const { encapsulatedKey, ciphertext } = await mlkemSealBase(replyKeyOf(run.request), padKey, PADS_INFO, bound), boxes: Uint8Array[] = []
     for (const [i, key] of keys.entries()) {
       const seatKey = run.drawn!.keys[i] ?? null
@@ -113,12 +129,12 @@ function checkForm(bytes: Uint8Array, { n, c, head, bodyBytes }: Plan): void {
   if (bytes.length !== head.length + (n + 1) * BOX_BYTES + (n - c) * bodyBytes || !equalBytes(bytes.subarray(0, head.length), head)) throw new SplitFormatError('unreadable', 'the dealing is not for this run')
 }
 
-/** A seat's shares as the engine takes them: of the inputs, and of the pads. */
+/** A seat's shares for one try, as the engine takes them: of the inputs with the cover behind them, and of the pads. */
 export interface GroupShares { readonly inputs: Uint8Array; readonly pads: Uint8Array }
 
-/** What the seat at `place` among those who compute has of a dealing, or a `SplitFormatError` (`unreadable`). Whether all shares lie as they should shows when they are computed with: a wrong dealing only costs the asker their own run. */
+/** What `seat` of the group, counted from 0, has of a dealing for the try of `run`, or a `SplitFormatError` (`unreadable`). Whether all shares lie as they should shows when they are computed with: a wrong dealing only costs the asker their own run. */
 export async function openGroupDealing(run: SplitRun, bytes: Uint8Array, place: number, secretKey: Uint8Array, engine: SplitEngine): Promise<GroupShares> {
-  const plan = planOf(run), { n, c, head, bodyBytes, given, pads } = plan, seat = computing(run)[place]! + 1
+  const plan = planOf(run), { n, c, tries, head, bodyBytes, given, pads, all } = plan, seat = place + 1
   const bad = (what: string, options?: ErrorOptions) => new SplitFormatError('unreadable', `the dealing: ${what}`, options)
   checkForm(bytes, plan)
   const boxAt = head.length + seat * BOX_BYTES, key = await unbox(secretKey, bytes.subarray(boxAt, boxAt + BOX_BYTES), BOX_INFO, boundTo(plan, seat))
@@ -131,19 +147,29 @@ export async function openGroupDealing(run: SplitRun, bytes: Uint8Array, place: 
       throw bad('the body does not open', { cause: error })
     }
   }
-  const words = given.words + pads.words, all = await engine.held(words, given.bits + pads.bits, text)
+  const held = await engine.held(all.words, all.bits, text)
   key.fill(0)
-  if (all === null) throw bad('no shares')
+  if (held === null) throw bad('no shares')
   // The engine writes the count of words, the words, and the bits
-  const bitsAt = 4 + SHARE_BYTES * words, padsAt = 4 + SHARE_BYTES * given.words
-  const shares = (count: number, raw: Uint8Array, bits: Uint8Array): Uint8Array => {
-    const out = concatBytes(new Uint8Array(4), raw, bits)
-    viewOf(out).setUint32(0, count, true)
+  const bitsAt = 4 + SHARE_BYTES * all.words, { attempt } = run
+  /** From where on, and how many. */
+  type Cut = readonly [from: number, count: number]
+  const shares = (words: readonly Cut[], bits: readonly Cut[]): Uint8Array => {
+    const out = concatBytes(new Uint8Array(4), ...words.map(([from, count]) => held.subarray(4 + SHARE_BYTES * from, 4 + SHARE_BYTES * (from + count))), ...bits.map(([from, count]) => held.subarray(bitsAt + from, bitsAt + from + count)))
+    viewOf(out).setUint32(0, words.reduce((sum, [, count]) => sum + count, 0), true)
     return out
   }
-  return { inputs: shares(given.words, all.subarray(4, padsAt), all.subarray(bitsAt, bitsAt + given.bits)), pads: shares(pads.words, all.subarray(padsAt, bitsAt), all.subarray(bitsAt + given.bits)) }
+  return {
+    inputs: shares([[0, given.words], [given.words + tries * pads.words + attempt * COVER, COVER]], [[0, given.bits], [given.bits + tries * pads.bits + attempt * COVER_BITS, COVER_BITS]]),
+    pads: shares([[given.words + attempt * pads.words, pads.words]], [[given.bits + attempt * pads.bits, pads.bits]]),
+  }
 }
 
+/** How long the shares are that a seat shows of the outputs. */
+export function shownBytes(run: SplitRun): number {
+  const { pads } = planOf(run)
+  return 4 + SHARE_BYTES * pads.words + pads.bits
+}
 /** All shares of the masked outputs lie before each seat, and it goes on only if they fit together. */
 export function drawnEnding(run: SplitRun, place: number, pads: Uint8Array, engine: SplitEngine): Ending {
   const group = engineGroup(run)!
@@ -181,8 +207,8 @@ export async function openGroupOutput(run: SplitRun, dealing: Uint8Array, output
   const padKey = await unbox(replySecret, dealing.subarray(head.length, head.length + BOX_BYTES), PADS_INFO, bound)
   if (padKey === null) throw new SplitFormatError('unreadable', 'the pads do not open')
   if (output.length !== start.length + 8 * outputs.length || !equalBytes(output.subarray(0, start.length), start)) return null
-  const pad = padsOf(padKey, plan), bits = bitsOf(pad.lanes, plan.pads.bits), view = viewOf(output.subarray(start.length))
-  let word = 0, bit = 0
+  const pad = padsOf(padKey, plan), bits = bitsOf(pad.lanes, plan.tries * plan.pads.bits), view = viewOf(output.subarray(start.length))
+  let word = run.attempt * plan.pads.words, bit = run.attempt * plan.pads.bits
   return outputs.map(({ width, word: whole }, i) => {
     const masked = view.getBigUint64(8 * i, true)
     if (whole) return BigInt.asUintN(width, masked - pad.words[word++]!)

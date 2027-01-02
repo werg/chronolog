@@ -1,12 +1,23 @@
 #!/usr/bin/env bash
-# check.sh [lint] [test] [controls] [prove]: every check of this crate but the model (specs/tla/EngineLife.tla). Without words all but `prove`, which needs the tools that prove.sh names.
+# check.sh [lint] [test] [module] [controls] [prove]: every check of this crate but the model (specs/tla/EngineLife.tla). Without words all but `prove`, which needs the tools that prove.sh names.
 # test      a liar at every message, each rule by itself, every order of events, and shares for a new group
+# module    engine.wasm, in rust/private/target/wasm32-unknown-unknown/release/chronolog_engine_life.wasm. It may import nothing
 # controls  takes each rule out once. The test that is named beside it has to fail then, and passes with every rule in place
 set -euo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 export PATH=$HOME/.cargo/bin:$PATH
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 of=(--locked --manifest-path "$here/Cargo.toml" -p chronolog_engine_life)
+
+module() {
+  cargo rustc "${of[@]}" --release --lib --features module --crate-type cdylib --target wasm32-unknown-unknown
+  node -e '
+    const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]))
+    if (WebAssembly.Module.imports(m).length > 0) throw new Error("it imports something")
+    const has = new Set(WebAssembly.Module.exports(m).map(e => e.name))
+    for (const e of ["memory", "engine_room", "engine_said", "engine_said_bytes", "engine_new", "engine_step", "engine_drop", "engine_cost", "engine_deal", "engine_held", "engine_mask", "engine_open", "engine_misfits", "engine_statement", "engine_line", "engine_verdict"]) if (!has.has(e)) throw new Error(`no ${e}`)
+  ' "$here/../target/wasm32-unknown-unknown/release/chronolog_engine_life.wasm"
+}
 
 controls() {
   local at=$work/private n=0 name file suite test from to c
@@ -44,7 +55,7 @@ no statement~engine-life/src/naming.rs~lies~a_liar_that_says_nothing_or_rubbish~
 rounds that weren't~engine-life/src/naming.rs~lies~a_stop_without_a_reason~filter(|s| far(s)).count() > self.t {~filter(|s| far(s)).count() > 9 {
 nothing was wrong~engine-life/src/naming.rs~lies~a_stop_without_a_reason~Failed::Nothing => return Some(self.alone(self.stopper)),~Failed::Nothing => return None,
 who sent none~engine-life/src/naming.rs~lies~a_message_of_a_wrong_length_or_none~return Some(self.in_group(Named { one: place, other: *from as usize }));~return Some(self.alone(place + 0 * *from as usize));
-the owner's shares~engine-life/src/naming.rs~lies~a_wrong_share_of_the_owners~if !known.inputs {~if n < 9 {
+the owner's shares~engine-life/src/naming.rs~lies~a_wrong_share_of_the_owners~.map_or(Verdict::Lines, Verdict::Off)~.map_or(Verdict::Lines, |_| Verdict::Lines)
 only so many runs~engine-life/src/life.rs~life~in_every_order~ && self.failed <= self.shape.redos~
 spares send nothing~engine-life/src/life.rs~life~in_every_order~self.phase == Phase::Runs && self.sits.contains(&seat)~self.phase == Phase::Runs && !self.out.contains(&seat)
 who is out stays out~engine-life/src/life.rs~life~in_every_order~!self.sits.contains(s) && !self.out.contains(s)~!self.sits.contains(s)
@@ -60,10 +71,11 @@ RULES
   echo "$n rules, and a test fails without each"
 }
 
-[ $# -gt 0 ] || set -- lint test controls
+[ $# -gt 0 ] || set -- lint test module controls
 for what in "$@"; do case $what in
-  lint) cargo clippy "${of[@]}" --all-targets -- -D warnings ;;
+  lint) cargo clippy "${of[@]}" --all-targets -- -D warnings; cargo clippy "${of[@]}" --features module -- -D warnings ;;
   test) cargo test "${of[@]}" --release ;;
+  module) module ;;
   controls) controls ;;
   prove) "$here/prove.sh" ;;
   *) echo "check.sh: no $what"; exit 1 ;;

@@ -2,6 +2,8 @@
 \* Who computes in a drawn group and who stands by, over all runs of one request (rust/private/engine-life/src/life.rs, docs/PRIVATE_COMPUTE_PHASE2-4.md §6.5): a run fails, all halt, the seats say who lied, one or two of them are
 \* out, and who stood by takes their seats.
 \*
+\* The program `groups` has the same rules in `halt`, `tell` and `word` (rust/private/groups-program/src/epoch.rs), and takes the first ones who aren't out. Here it may be any of them.
+\*
 \* `Life::step` is Rust, so this isn't that function itself. The crate's test `in_every_order` steps the function over every order of events and looks for what holds of its state. Here are the seats around it: which of them lie, what
 \* each may say, and what went out. A bad seat sends anything and says anything. An honest one stops only if somebody lied in the run, and says what it worked out: that is what `LifeProof.lean` has of a verdict.
 \*

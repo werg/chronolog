@@ -8,10 +8,11 @@ import { tag, viewOf } from './form.js'
 
 /**
  * `hello` and `known` make the key and aren't sealed: after `hello` the sender still waits for an answer. `message` is the engine's, or the hash of an output. `ask` wants the receiver's message of a
- * round once more. `stop` says that the sender stopped, and no more.
+ * round once more. `stop` says that the sender stopped, and no more. `behind` answers an `ask` in a drawn group: the sender itself still waits for somebody in an earlier round. That one's place stands in `piece`, since
+ * nothing else of it may differ under one nonce.
  */
-export type FrameKind = 'hello' | 'known' | 'message' | 'ask' | 'stop'
-const KINDS: readonly FrameKind[] = ['hello', 'known', 'message', 'ask', 'stop']
+export type FrameKind = 'hello' | 'known' | 'message' | 'ask' | 'stop' | 'behind'
+const KINDS: readonly FrameKind[] = ['hello', 'known', 'message', 'ask', 'stop', 'behind']
 
 export interface FrameHead {
   readonly kind: FrameKind

@@ -4,11 +4,14 @@ Package 4C of [PRIVATE_COMPUTE_PHASE2-4.md](../../../docs/PRIVATE_COMPUTE_PHASE2
 it from which everybody works out one liar, or two seats of which one lied. They are out, who stood by takes their seats, and the run begins again.
 
 ```sh
-./check.sh                            # lint, tests, and each rule taken out once
+./check.sh                            # lint, tests, the module, and each rule taken out once
 AENEAS=… AENEAS_LEAN=… ./prove.sh     # the laws, over src/judge.rs itself
 ```
 
-**Nobody from outside has reviewed it,** and when this was written nothing of it had been compiled or run.
+**Nobody from outside has reviewed it.**
+
+`engine.wasm` is built here, with the engine in it (`src/wasm.rs`, feature `module`). `packages/derivations/src/split/naming.ts` takes `statement`, `line` and `verdict` from it, and the program `groups` keeps the rest: who
+computes, the halts, and what `t + 1` say alike. `Life` and `Member` have the same rules in one automaton, for a host without that program. **Only the tests here run those two, and the renewal.**
 
 ## How a run goes
 
@@ -21,7 +24,7 @@ AENEAS=… AENEAS_LEAN=… ./prove.sh     # the laws, over src/judge.rs itself
 What the caller has to do:
 
 - **Statements, lines and events reach all alike and in one order,** by the log or a broadcast. Two honest members with different statements come to different verdicts.
-- Seal them for the group. Who isn't in it has no use for them.
+- They needn't be sealed: any member may see them, and they say nothing of a hidden word. Whoever seals has to show that all got the same.
 - **Say that a message is missing only after as long a wait as an honest seat's may take.** Otherwise two honest seats are named.
 - Give the output away only in `Phase::Done` (`Member::output` holds to that).
 

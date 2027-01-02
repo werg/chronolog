@@ -3,10 +3,12 @@
 //!
 //! - `judge.rs`: from what the seats say, two of which one lied, or one. Proved about this very text (`proof/LifeProof.lean`).
 //! - `naming.rs`: what the seats say, as bytes, and in which order it is looked at.
-//! - `life.rs`: who computes and who stands by, as a state machine, and a member of the group that follows it.
+//! - `wasm.rs`: `engine.wasm`, the engine with the naming, as the sessions of `packages/derivations/src/split` use both.
+//! - `life.rs`: who computes and who stands by, as a state machine, and a member of the group that follows it. In a log that is the program `groups` and those sessions, and this is the same in one place, to try every
+//!   liar on it.
 //! - `renew.rs`: shares for a new group from those of the old one.
-#![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "module"), no_std)]
+#![cfg_attr(not(feature = "module"), forbid(unsafe_code))]
 extern crate alloc;
 
 // As in the proof, where these are modules of one crate
@@ -16,6 +18,8 @@ pub mod judge;
 pub mod life;
 pub mod naming;
 pub mod renew;
+#[cfg(feature = "module")]
+pub mod wasm;
 
 pub use judge::{agreed, Named};
 pub use life::{Dealt, Event, Life, Member, Phase, Shape, Turn};

@@ -23,6 +23,10 @@ async function answer(call: EngineCall): Promise<EngineAnswer> {
       case 'held': return { id, gives: await runs.held(call.words, call.bits, call.text) }
       case 'mask': return { id, gives: await runs.mask(call.circuit, call.shares, call.pads) }
       case 'open': return { id, gives: await runs.open(call.circuit, call.group, call.shown) }
+      case 'misfits': return { id, gives: await runs.misfits(call.circuit, call.group, call.shown) }
+      case 'statement': return { id, gives: await runs.statement(call.what) }
+      case 'line': return { id, gives: await runs.line(call.circuit, call.trial, call.shares) }
+      case 'verdict': return { id, gives: await runs.verdict(call.trial, call.lines) }
     }
   } catch (error) {
     return { id, refuses: error instanceof Error ? error.message : String(error), circuit: error instanceof SplitFormatError }

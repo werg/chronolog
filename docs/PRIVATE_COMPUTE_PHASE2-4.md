@@ -467,7 +467,7 @@ One function, `drawn`, in Rust; the program, the devices and the evaluator in Le
 - Words go into the ring as they are, bits into `GF(32)`, so that 8 bits take 5 bytes. `t` of the shares are streams of seeds; for the other `n − t` the dealing has the full shares, each sealed to its seat with the `aad` of §5.4.
 - **Checking a dealing.** The dealer adds 64 random words to what is dealt. After the dealing is final, the next closing's hash gives 64 rows of coefficients 0 and 1, and the group opens those 64 combinations, each with one of the added words on top. All must lie on one polynomial of degree `t`, and the secret must be a word (the other four coordinates 0). A wrong dealing passes one of them with chance at most 1/2, so all with `2^-64`. The chance over all tries of a dealer who waits for a good hash is `2^-64` for each try. Opened are 64 words, and nothing of the input is in them.
 - For `now` with one owner the check may wait until the run has begun, since a dishonest dealer harms their own run alone.
-- **As built** (`chronolog-group-dealing/v1`, `packages/derivations/src/split/drawn.ts`): one owner, who is the asker, and no check of the dealing, for the reason just given. So with several owners a session refuses. Each seat has a box with a key: for the first `t` it says their shares, for the others it opens theirs. Beside the inputs the asker deals **a random number for each output, its pad** (§6.6), and seals the key of all pads to `reply`. Bound to all of it are the draft, the owner and the names of the whole group. The ring is reckoned in `engine.wasm` alone.
+- **As built** (`chronolog-group-dealing/v1`, `packages/derivations/src/split/drawn.ts`): one owner, who is the asker, and no check of the dealing, for the reason just given. So with several owners a session refuses. Each seat has a box with a key: for the first `t` it says their shares, for the others it opens theirs. Beside the inputs the asker deals **a random number for each output and each try, its pad** (§6.6), and a cover for each try (§6.5), and seals the key of all pads to `reply`. Bound to all of it are the draft, the owner and the names of the whole group. The ring is reckoned in `engine.wasm` alone.
 - **Size for 31 seats, `t = 13`:** `18 · 5 · x`, and 36 KB. A portfolio of 20 positions is 50 KB, an input of 100 KB is 9 MB.
 
 ### 6.5 Naming a pair, and going on **[ours, after Goyal, Song and Zhu 2020 [abstract]]**
@@ -477,10 +477,33 @@ Only after a failed check, in the group itself:
 1. Everybody is bound already: each seat signed, at each checkpoint, one hash over all that it sent and got (one ML-DSA signature for each segment, 3.3 KB).
 2. The halving of §5.3 (5) has led to one product under a mask. Its parts contain no secret wire. Each seat opens what it dealt, sent and got *for that one combination*. Either a seat contradicts itself, and is named alone, or two seats say different things about one message between them, and the pair is named.
 3. `k` seats sign the same verdict. Among them is an honest one, and an honest one signs only what it worked out. So **an honest pair is never named.** If fewer than `k` agree, the run fails without a name.
-4. **Both are out.** Two spare seats take over from the last segment that passed; with no spare left, the next of the draw, with a fresh share from §6.6. The input need not be dealt again. Beyond `redos` the run fails and says why. (A seat keeps no snapshot that it could hand over, §5.3: how a spare catches up is still to be built.)
+4. **Both are out.** Two spare seats take over from the last segment that passed; with no spare left, the next of the draw, with a fresh share from §6.6 (which needs `2c + 1` holders, so a group for one run gets nobody by it). The input need not be dealt again. Beyond `redos` the run fails and says why. (A seat keeps no snapshot that it could hand over, §5.3: how a spare catches up is still to be built.)
 5. The random numbers of the failed segment are thrown away, and the group does the segment again with others.
 
-**As built** (`rust/private/engine-life`), where it differs: a run that failed starts again from the owner's shares, with no restart from a segment, so who takes a seat holds shares from the dealing on. The owner adds 45 random words and 2,880 random bits to each run's inputs, without which a failure at the first check after them names nobody. Each dealer's masks in a check are kept apart. Nobody is named if the dealing isn't of words, if more seats altered their input shares than there are spares, or if a renewal fails. Naming needs statements to reach all alike and a time limit for a missing message: an honest message that is only late can get two honest seats named. Three named seats can't name a liar. It makes drawn groups send about a fifth more (`bench/split/README.md`). Nothing outside the crate calls it yet: `engine.wasm` doesn't offer the audit, the program has no entry for the statements, and the two don't agree on who takes a seat. In the crate a spare of the group computes at once, with the owner's shares. In the program any seat that goes, goes to somebody from the queue, and only after new shares. Until that is settled the sessions add no cover and name nobody.
+**As built** it differs from these steps. A run that failed starts again from the asker's shares, with no restart from a segment. All `n` seats got shares at the dealing. So whoever stood by has what it takes, and **steps in without new shares**. This is a *try*: `redos + 1` of them have the same dealing. For each the asker adds 45 random words and 2,880 random bits to the inputs (the cover, without which a failure where the inputs come in names nobody), and a pad for each output of its own.
+
+What happens then, in the log and by any seat alike (`naming.ts` of the sessions, with the judging in `rust/private/engine-life`):
+
+1. **Halt.** Whoever stops says so with the number of rounds it had. Everybody else goes on only until it has as many, and halts too. The lowest number counts, so all speak of the same rounds.
+2. **Tell.** Each that computed declares one file: what it sent, got and dealt for the one combination that failed, under the cover. If the seats failed in the round of the masked outputs, it is what each was shown there. If nobody lied in any of this, those who stood by add a line about their shares.
+3. **Word.** Every seat works out the same from the same files, and what `c + 1` say counts:
+
+| Word | When | Then |
+|---|---|---|
+| `cheat` | one contradicts more than `c` others, itself or what all saw, says what can't be read, or stopped without a reason | it is out, and its person stands for no group for 30 days |
+| `pair` | one of two lied, and nobody can tell which | both are out of this request. Nobody is barred |
+| `gone` | it doesn't halt or tell in time, more than `c` waited for it and heard nothing, or its shares don't fit the others', which the asker can have caused. Or it is one of three of which one held the run up (below) | out of this request |
+
+4. The next try begins. Whoever is out still has a say: with `c + 1` voices `c` liars settle nothing, and the honest one of a pair is heard.
+
+- **Why an honest seat does all that.** One that doesn't halt or tell is called `gone`. One that does stays, or at worst leaves with a liar and may stand again at once. No pay is tied to it yet (4G).
+- **What a liar gets.** Each failure costs it its seat and at most one honest one, or two if it only held the run up. With `d` who stand by a group outlasts `d` liars that are named alone or keep silent, `⌊d/2⌋` that make pairs, and `⌊d/3⌋` of the last kind. **With more the run fails.** At 31/13/4 that is one to four, and not the 13 that privacy withstands.
+- **The files aren't sealed.** A liar that seals could give two seats two things. What is in them any seat could ask for anyway, and it says nothing of inputs or outputs.
+- **Waiting.** An honest seat that waits for a liar makes all others wait for it, and a liar can time that so that an honest seat gives up on an honest one. No longer wait helps against it. So whoever is asked for what it doesn't have yet **names whom it waits for**, and a seat that gives up puts that name into its file. If more than `c` say the same, the one they waited for and the one it named go (`pair`). Otherwise those two go with who said so (`gone`). Among them is always a liar: who is in a round has all messages of the last one, so whoever is named there sent its own to one and not to the other (`specs/tla/SeatWait.tla`).
+- **What an honest seat can suffer by it.** It loses its place in this request and isn't barred. That happens to one with each liar that makes a pair, and to two with each that holds the run up in this way where no `c + 1` say the same. It rests on honest seats reaching each other, with their own step, within `waitMs`. One that is slower or cut off can be put out, and then maybe without a liar.
+- **Nobody is named** if the dealing isn't of words or has no cover, and if more seats altered their input shares than stand by. Such a run ends with its time. So does one that a liar delays at every message by a little less than `waitMs`.
+- Three named seats can't name a liar.
+- **Traffic.** In a run that goes well the log and the seats carry nothing for it but what the engine sends since a liar can be named: 2.2 KB for a `split` of 32 bits among 27 seats, where it was 1.8 KB, over the gate of 2 KB (`bench/split/README.md`, measured). The cover makes the dealing larger by 3.6 KB for each try and each seat above `c`, at 31/13/4 about 65 KB for each try **[calc]**. A failed run puts some 176 KB for each seat that computed into the log, 4.7 MB for 27 **[calc]**.
 
 **A fallback that is planned for:** if the review or the patent question stops step 2, a failed check ends the run, the whole group is dropped, and a new one needs a new dealing. Then a single seat can stop runs, at the cost of one failed run each time, and nothing names it. Privacy is the same.
 
@@ -516,8 +539,10 @@ A batch program in Rust (`rust/private/groups-program`), in a domain of its own.
 | `["lapsed", name]` | anybody | makes room: of one that was away for a week, or is no device of the log any more |
 | `["draw", request]` | anybody | the group, and who comes after it. Refused before there is the seed for it |
 | `["share", request, file]` | each owner | declares the dealing, once |
-| `["word", request, epoch, said]` | a seat | counts once `k` say the same, and may be changed until then |
-| `["renew", request, epoch, file]` | a holder of that epoch | declares the dealing of its own share to the seats of the next. In a kept group the first one begins it, a day after the last |
+| `["halt", request, try, rounds]` | a seat that computes | once in a try: it stopped after so many rounds, or null, since others did. Refused: null before anybody stopped; of another try |
+| `["tell", request, try, file]` | a seat | once in a try: declares what it says of it (§6.5). Refused before all who compute halted, and for who stands by before all of those told |
+| `["word", request, epoch, try, said]` | a seat | counts once `k` say the same, and may be changed until then. Refused: of another try. Whoever is out has a say too |
+| `["renew", request, epoch, file]` | a holder of that epoch | declares the dealing of its own share to the seats of the next. In a kept group the first one begins it, a day after the last. Refused for who is out |
 | `["keep", request, untilMs]` | the asker | keeps a `steady` group, a year at most. Never shorter than before |
 
 What a seat says with `word`:
@@ -525,22 +550,25 @@ What a seat says with `word`:
 | `said` | Then |
 |---|---|
 | `["done", hash or null, …]` | that came out, from at least `2c + 1` seats. Not in a kept group: what it computes belongs to its task |
-| `["pair", a, b]`, `["cheat", a]`, `["gone", a, …]` | their seats go to the next of the draw and the shares are dealt anew. `cheat` bars that person for 30 days. Refused: more than `⌊n/4⌋` in all, fewer than `2c + 1` left, or no redo left |
+| `["pair", a, b]`, `["cheat", a]`, `["gone", a, …]` | they are out, and the next try begins with the first `2c + 1` of the others. `cheat` bars that person for 30 days, also in the last try. With fewer left, or after `redos` tries more, the run has **failed**. Refused for who is out already |
 | `["took", a, …]` | said by the seats of the next epoch: these `2c + 1` or more holders dealt right, and the new shares are made from theirs. With that the epoch begins |
 
-- **No entry gives a seat to somebody without new shares.** Replacement, redo and the daily resharing are one step.
+- **Spares first.** They hold shares of the same dealing, so a try with them costs no new shares, and shows nobody more than before.
+- **No entry gives a seat to somebody from the queue without new shares.** Only a kept group does it: with the daily resharing, and as soon as its last spare computes. Then the seats that are out go to the next of the draw, `⌊n/4⌋` in all. To deal shares anew takes `2c + 1` seats, as many as to compute. So where the spares don't suffice any more nobody from the queue could help either.
 - A failed check that names nobody ends the run with its time, since a group can't be drawn again by whoever spoils it. To ask again is a new request.
 - **The program knows the risk of the group as it was drawn** (`risk_of`, 5% of all who stand lying) and compares it with the domain's. With up to `⌊n/4⌋` replaced it would be too much work for an entry: the owner's device reckons that before it seals, and the page shows that figure.
 - **A seat's key is that of the draw** (row `sealing`), or of when it took the seat from another. So nobody can change a key under a run.
 
 **The sessions run a drawn group** from the draw to the output (`packages/derivations/src/split`, `groups-program-drawn-seats.test.ts` with the real engine and the real draw in a log):
 
-1. The first `2c + 1` seats that have a key compute. The others stand by. Whoever lay down between the call and the draw has no key, and a spare takes that place from the start.
+1. The first `2c + 1` seats that have a key and aren't out compute. The others stand by. Whoever lay down between the call and the draw has no key, and a spare takes that place from the start.
 2. After the engine's check there is one more round. Each seat adds its share of the pad to its share of each output and shows the sum to all who compute. A seat goes on only if all `2c + 1` fit on one polynomial. At least `c + 1` of them are honest, and these alone say which polynomial it is. So what an honest seat opens is the right output under its pad, and the same bytes at all of them.
 3. Each says `["done", …]` with that one hash for every seat that computed. Once `c + 1` did, **one** `give` is enough, from any of them. The file says nothing without the asker's `reply` secret.
-4. `giveSplitOutput` gives it only for the hashes in the final row `outputs`. An asker who works with a seat reads the output at step 2, before the log has it. They get no second one by that: a request has one dealing, it is in the log before anybody computes, and only epoch 0 runs on it. `specs/tla/GroupReveals.tla` has these rules, each with a mutant.
+4. `giveSplitOutput` gives it only for the hashes in the final row `outputs`. An asker who works with a seat reads the output at step 2, before the log has it. They get no second one by that: a request has one dealing, it is in the log before anybody computes, and all tries run on it, and only in epoch 0. `specs/tla/GroupReveals.tla` has these rules, each with a mutant.
 
-**What it doesn't do yet.** A seat that stops says nothing in the log, and the run ends with its time: one that lies or goes away while it computes costs the run, also where `d` spares stand by. `pair`, `cheat`, `gone` and `renew` are entries that no session writes, and no session keeps a group. So epochs after the first have been run with the real draw, the real seeds and the real resharing, and not with an engine.
+5. After a run that failed each seat asks `nextOfTry` what it says next, until the log has who is out. Then the next try begins with step 1. The test has a liar in the engine, one in the round of the masked outputs, and a seat that does nothing, and each time the asker reads the right output.
+
+**What it doesn't do yet.** No session keeps a group: `renew`, `took` and `keep` are entries that none writes, and the renewal of `engine-life` is run by its tests alone. So epochs after the first have been run with the real draw, the real seeds and the real resharing, and not with an engine.
 
 **A domain's minimums** stand in the program's config, `[dealMs, runMs, askers, [c, named, providers, risk5], marginMs]`: how many have to be withstood, whether seats may be named, at how many declared providers they are, and the greatest risk of a drawn group (16 bytes, parts of 2^95). The program refuses an ask below them, by `meets` of the crate `runs`.
 

@@ -162,13 +162,16 @@ The file begins with `"clgmix01"` and is otherwise built like §4.2. An output i
 
 The compiler reads files, writes one, and uses no clock and no random numbers. Built for `wasm32-wasip1` it is the program of a derivation `circuit = derive(compiler, module, shape)`. Whoever doubts a circuit compiles again and compares bytes.
 
-*Not built:* the pinned module of the compiler, the profile names in the derivation tables, and the command that joins them.
+**The pinned module** is `@chronolog/derivations/secret-compiler.wasm`, and the programs of `rust/secret/programs` are `secret-programs.wasm` beside it. `node tools/build-secret-wasm.ts` builds both, with the same bytes in any folder, and `--check` tells whether they are what the sources give.
+
+*Not built:* the profile names in the derivation tables, and the command that joins them.
 
 ## 7. Checks
 
 ```sh
 rust/secret/check.sh                                # programs, tests, clippy, the compiler for WASI, the proof
 AENEAS=<folder of charon and aeneas> rust/secret/check.sh aeneas
+node tools/build-secret-wasm.ts --check             # the modules in @chronolog/derivations
 ```
 
 The program tests need the example module, which `check.sh` builds first.

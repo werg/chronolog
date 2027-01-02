@@ -3,6 +3,13 @@
   "toolchain": "1.94.1",
   "target": "wasm32-unknown-unknown",
   "sources": [
+    "rust/private/engine-life/Cargo.toml",
+    "rust/private/engine-life/src/judge.rs",
+    "rust/private/engine-life/src/lib.rs",
+    "rust/private/engine-life/src/life.rs",
+    "rust/private/engine-life/src/naming.rs",
+    "rust/private/engine-life/src/renew.rs",
+    "rust/private/engine-life/src/wasm.rs",
     "rust/private/engine/Cargo.toml",
     "rust/private/engine/src/audit.rs",
     "rust/private/engine/src/check.rs",
@@ -19,7 +26,6 @@
     "rust/private/engine/src/seat.rs",
     "rust/private/engine/src/steps.rs",
     "rust/private/engine/src/three.rs",
-    "rust/private/engine/src/wasm.rs",
     "rust/private/shares/Cargo.toml",
     "rust/private/shares/src/dealing.rs",
     "rust/private/shares/src/lib.rs",
@@ -29,6 +35,6 @@
     "rust/private/shares/src/tower.rs",
     "rust/private/shares/src/word.rs"
   ],
-  "sourceSha256": "707e44a2a919950f1510686babecdb8e39da7e838cd7a593182d122e65608ac1",
-  "wasmSha256": "b50f90c07bf2975318e4189f8648345e9cab57beb0ea1b5cae75a96eb1b057b7"
+  "sourceSha256": "390cfbf3b4e9c4631c36deed7c430e98357ab314c88c1fe9625b4fb7cb6833ca",
+  "wasmSha256": "ab2c2412adb306a9e9595cab84523e7f2ab1628fb6e43663dcf9d550099a13b4"
 }

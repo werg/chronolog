@@ -8,19 +8,30 @@
 //! - `engine_cost()` takes the group in the same form, and a circuit. It gives 0 and five u64 (bytes, rounds, those made ahead, products), or −1.
 //! - Shares: count of words (u32), the words (16 bytes each among three, 40 for a drawn seat), and a byte for each bit.
 //!
-//! What stands around a run of drawn seats (`dealt.rs`, `seat::masked`, `seat::open_drawn`). All of these give 0, or −1 where what they got isn't so:
+//! What stands around a run of drawn seats (`dealt.rs` of the engine, and its `seat::masked` and `seat::open_drawn`). All of these give 0, or −1 where what they got isn't so:
 //!
 //! - `engine_deal()` takes `t`, `n`, counts of words and bits (u32 each), the words (8 bytes each), a byte for each bit, and the keys of seats 1 to `t` (32 bytes each). It gives for each seat
 //!   above `t` a length (u32) and its shares as they are sealed.
 //! - `engine_held()` takes both counts, and a key or sealed shares. It gives shares.
 //! - `engine_mask()` takes the circuit's length (u32), the circuit, a length (u32) and shares of its outputs, and shares of the pads. It gives shares.
 //! - `engine_open()` takes the group, the circuit's length, the circuit, and for each place a length and shares. It gives a u64 for each output. −1 also where the shares don't fit together.
-use crate::circuit::Circuit;
-use crate::dealt::{dealt, held};
-use crate::rep3::Pair;
-use crate::ring::Elem;
-use crate::seat::{masked, open_drawn, Group, Run, Seat, Shares, Step};
-use crate::Stop;
+//! - `engine_misfits()` takes the same. It gives the places of those that don't fit, one byte each, and −1 where nobody can say (`seat::misfits`).
+//!
+//! Who lied in a run of drawn seats that failed (`naming.rs`). `rounds` is after how many of them the first one stopped:
+//!
+//! - `engine_statement()` takes what `engine_new` takes, but for the length of the shares (u32) before them, then `rounds` (u32), a byte for each place from which a message of the round after the last one here never came, how
+//!   many rounds are here (u32), and for each round and place a length and the message. It gives what the seat says.
+//! - `engine_line()` takes the group, the place of who stopped first, the circuit's length, the circuit, for each place a length and what it said, and shares of a seat that stood by. It gives what that one says, or 1 and nothing if it
+//!   has nothing to say.
+//! - `engine_verdict()` takes the group, the place of who stopped first, for each place a length and what it said, and for each line the seat's number, a length and the line. It gives 0 and the numbers of two seats of which one lied, which
+//!   are the same if one alone did, 1 and the number of one whose share of the inputs is off, 2 if lines are missing, and 3 if nobody can say.
+use crate::naming::{self, Verdict};
+use chronolog_engine::circuit::Circuit;
+use chronolog_engine::dealt::{dealt, held};
+use chronolog_engine::rep3::Pair;
+use chronolog_engine::ring::Elem;
+use chronolog_engine::seat::{masked, misfits, open_drawn, Group, Run, Seat, Shares, Step};
+use chronolog_engine::Stop;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::vec::Vec;
@@ -121,21 +132,64 @@ fn mask(at: &mut Given<'_>) -> Option<Vec<u8>> {
     say_shares(&mut said, &masked(&circuit, &outputs, &pads)?, numbers);
     Some(said)
 }
-fn opened(at: &mut Given<'_>) -> Option<Vec<u8>> {
+/// The group, its circuit, and what each seat showed of the outputs.
+type Shown = (Group, Circuit, Vec<Shares<Elem<u64>>>);
+fn shown(at: &mut Given<'_>) -> Option<Shown> {
     let (group, circuit) = (at.group()?, at.circuit()?);
     let seats = (0..group.len()).map(|_| Given(at.sized()?).shares(40, elem)).collect::<Option<Vec<_>>>()?;
-    let values = open_drawn(&circuit, &group, &seats).filter(|_| at.0.is_empty())?;
-    Some(values.iter().flat_map(|value| value.to_le_bytes()).collect())
+    at.0.is_empty().then_some((group, circuit, seats))
+}
+fn opened(at: &mut Given<'_>) -> Option<Vec<u8>> {
+    let (group, circuit, seats) = shown(at)?;
+    Some(open_drawn(&circuit, &group, &seats)?.iter().flat_map(|value| value.to_le_bytes()).collect())
+}
+fn off(at: &mut Given<'_>) -> Option<Vec<u8>> {
+    let (group, circuit, seats) = shown(at)?;
+    Some(misfits(&circuit, &group, &seats)?.iter().map(|place| *place as u8).collect())
+}
+fn all_sized(at: &mut Given<'_>, count: usize) -> Option<Vec<Vec<u8>>> {
+    (0..count).map(|_| Some(at.sized()?.to_vec())).collect()
+}
+fn statement(at: &mut Given<'_>) -> Option<(i32, Vec<u8>)> {
+    let group = at.group()?;
+    let (place, context, seed, circuit) = (at.byte()? as usize, at.key()?, at.key()?, at.circuit()?);
+    let (shares, rounds) = (Given(at.sized()?).shares(40, elem)?, at.size()?);
+    let lacks: Vec<bool> = at.take(group.len())?.iter().map(|b| *b != 0).collect();
+    let inboxes = (0..at.size()?).map(|_| all_sized(at, group.len())).collect::<Option<Vec<_>>>()?;
+    let run = Run { circuit: &circuit, place, context, seed };
+    Some((0, naming::statement(&run, &group, shares, &inboxes, rounds, &lacks).ok()?.bytes()))
+}
+fn line(at: &mut Given<'_>) -> Option<(i32, Vec<u8>)> {
+    let (group, stopper, circuit) = (at.group()?, at.byte()? as usize, at.circuit()?);
+    let (said, shares) = (all_sized(at, group.len())?, at.shares(40, elem)?);
+    Some(naming::line(&circuit, (group.seats(), group.drawn_by()?), stopper, &said, &shares).map_or((1, Vec::new()), |line| (0, line)))
+}
+fn verdict(at: &mut Given<'_>) -> Option<(i32, Vec<u8>)> {
+    let (group, stopper) = (at.group()?, at.byte()? as usize);
+    let said = all_sized(at, group.len())?;
+    let mut lines = Vec::new();
+    while !at.0.is_empty() {
+        lines.push((at.byte()?, at.sized()?.to_vec()));
+    }
+    Some(match naming::verdict((group.seats(), group.drawn_by()?), stopper, &said, &lines) {
+        Verdict::Lied(named) => (0, vec![named.one as u8, named.other as u8]),
+        Verdict::Off(seat) => (1, vec![seat as u8]),
+        Verdict::Lines => (2, Vec::new()),
+        Verdict::Nobody => (3, Vec::new()),
+    })
 }
 /// A call that needs no seat.
-fn once(what: fn(&mut Given<'_>) -> Option<Vec<u8>>) -> i32 {
+fn once(what: impl Fn(&mut Given<'_>) -> Option<(i32, Vec<u8>)>) -> i32 {
     HOST.with_borrow_mut(|h| {
         let room = core::mem::take(&mut h.room);
         h.said.clear();
-        let Some(said) = what(&mut Given(&room)) else { return -1 };
+        let Some((code, said)) = what(&mut Given(&room)) else { return -1 };
         h.said = said;
-        0
+        code
     })
+}
+fn bytes(what: fn(&mut Given<'_>) -> Option<Vec<u8>>) -> i32 {
+    once(|at| Some((0, what(at)?)))
 }
 fn answer<P>(said: &mut Vec<u8>, step: Step<P>, words: impl Fn(&P) -> Vec<u64>) -> i32 {
     match step {
@@ -218,7 +272,7 @@ pub extern "C" fn engine_cost() -> i32 {
         h.said.clear();
         let mut at = Given(&room);
         let Some(group) = at.group() else { return -1 };
-        let Ok(c) = Circuit::read(at.0).and_then(|circuit| crate::cost(&circuit, &group)) else { return -1 };
+        let Ok(c) = Circuit::read(at.0).and_then(|circuit| chronolog_engine::cost(&circuit, &group)) else { return -1 };
         for n in [c.bytes, c.rounds, c.ahead_bytes, c.ahead_rounds, c.products] {
             h.said.extend_from_slice(&n.to_le_bytes());
         }
@@ -227,17 +281,33 @@ pub extern "C" fn engine_cost() -> i32 {
 }
 #[no_mangle]
 pub extern "C" fn engine_deal() -> i32 {
-    once(deal)
+    bytes(deal)
 }
 #[no_mangle]
 pub extern "C" fn engine_held() -> i32 {
-    once(holds)
+    bytes(holds)
 }
 #[no_mangle]
 pub extern "C" fn engine_mask() -> i32 {
-    once(mask)
+    bytes(mask)
 }
 #[no_mangle]
 pub extern "C" fn engine_open() -> i32 {
-    once(opened)
+    bytes(opened)
+}
+#[no_mangle]
+pub extern "C" fn engine_misfits() -> i32 {
+    bytes(off)
+}
+#[no_mangle]
+pub extern "C" fn engine_statement() -> i32 {
+    once(statement)
+}
+#[no_mangle]
+pub extern "C" fn engine_line() -> i32 {
+    once(line)
+}
+#[no_mangle]
+pub extern "C" fn engine_verdict() -> i32 {
+    once(verdict)
 }

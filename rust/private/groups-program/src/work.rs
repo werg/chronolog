@@ -30,7 +30,7 @@ pub fn most(config: usize, payload: usize, entry: &Entry) -> u64 {
         Entry::Deal { .. } => (4 + u64::from(MOST_REDOS), 0),
         Entry::Say { .. } | Entry::Again { .. } | Entry::Give { .. } => (4, 0),
         // The tables of the request, its row, the seats' keys, and two counts
-        Entry::Clear { .. } => (20, 0),
+        Entry::Clear { .. } => (24, 0),
         // Three rows each of up to three names, two counts, and if the person is barred
         Entry::Stand { .. } => (14, SHOWN),
         Entry::Lapsed { .. } => (6, SHOWN),
@@ -40,9 +40,11 @@ pub fn most(config: usize, payload: usize, entry: &Entry) -> u64 {
         // Each seat's key is read where it stands, and kept
         Entry::Draw { .. } => (8 + MOST_STANDS.div_ceil(IN_ROW) + 2 * MOST_DRAWN, TIDY + DRAWING),
         Entry::Share { .. } => (5, 0),
-        // With a renewal of each seat, or with who comes after them and the keys of those who do
-        Entry::Word { .. } => (50 + MOST_DRAWN / 2, 0),
-        Entry::Renew { .. } => (6, 0),
+        // Whether each of the others told what it saw
+        Entry::Halt { .. } | Entry::Tell { .. } => (6 + MOST_DRAWN, 0),
+        // With a renewal of each seat, or with what was told of the try, who comes after them and the keys of those who do
+        Entry::Word { .. } => (60 + 2 * MOST_DRAWN, 0),
+        Entry::Renew { .. } => (12 + MOST_DRAWN, 0),
         Entry::Keep { .. } => (2, 0),
     };
     reading(config, payload) + rows * ROW + more

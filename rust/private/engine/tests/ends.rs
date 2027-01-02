@@ -2,7 +2,7 @@
 mod common;
 use chronolog_engine::dealt::{dealt, held};
 use chronolog_engine::seat::Run;
-use chronolog_engine::{masked, open_drawn, Circuit, Gate, Group, Seat, Shares};
+use chronolog_engine::{masked, misfits, open_drawn, Circuit, Gate, Group, Seat, Shares};
 use chronolog_shares::ring::Elem;
 use common::*;
 
@@ -71,6 +71,26 @@ fn shares_open_only_if_all_of_them_fit() {
             let mut p = played(&[1, 2, 3, 4, 5], &mut Made(12));
             change(&mut p.shown[liar]);
             assert!(open_drawn(&p.circuit, &p.group, &p.shown).is_none());
+        }
+    }
+}
+
+/// Two of five are already as many as could have a polynomial of their own.
+#[test]
+fn who_is_off_is_found_up_to_half_of_t() {
+    let change: [fn(&mut Shares<Elem<u64>>); 4] = [|s| s.words[0].c0 ^= 1, |s| s.words[1].c4 ^= 1 << 31, |s| s.bits[0] ^= 1, |s| s.bits[2] ^= 16];
+    for places in [[1, 2, 3, 4, 5], [2, 3, 5, 6, 7]] {
+        for change in change {
+            for liar in 0..5 {
+                let mut p = played(&places, &mut Made(15));
+                assert_eq!(misfits(&p.circuit, &p.group, &p.shown), Some(vec![]));
+                change(&mut p.shown[liar]);
+                assert_eq!(misfits(&p.circuit, &p.group, &p.shown), Some(vec![liar]));
+                change(&mut p.shown[(liar + 1) % 5]);
+                // The same change to both can leave another polynomial, so this one is changed in another place too
+                p.shown[(liar + 1) % 5].words[0].c3 ^= 4;
+                assert_eq!(misfits(&p.circuit, &p.group, &p.shown), None);
+            }
         }
     }
 }

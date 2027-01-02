@@ -1,14 +1,14 @@
-//! The life of a drawn group (§6.5 and §6.6). Its shares belong to an epoch. Another epoch begins when seats are given to others, and each day for a group that stays. Then the holders deal their shares anew, and the old ones say nothing together
-//! with the new ones. **There is no entry that gives a seat to somebody without that.**
+//! The life of a drawn group (§6.5 and §6.6). A try that fails is followed by another one of the same epoch: who lied or went away is out, and who stood by with shares of their own steps in. Another epoch begins each day for a group that stays,
+//! and as soon as it has no spare left. Then seats that are out go to others, the holders deal their shares anew, and the old ones say nothing together with the new ones. **There is no entry that gives a seat to somebody without that.**
 //!
 //! What a group settles it settles by `k` seats that say the same, since then one of them is honest. A seat may change its word until then.
 use crate::cbor::Val;
 use crate::drawn::{seat_bytes, seats, Group, Phase, Seat, LONGEST_MS};
-use crate::entry::Heard;
+use crate::entry::{Heard, Out};
 use crate::fold::{content, Fold, DAY, KEPT_MS};
 use crate::rules::{agreed, may_replace, Ballot, Hash};
 use crate::state::{at, hash, within, Path, Step};
-use crate::{Id, No, AGAIN, ATTEMPT, AUTHOR, CONTENT, FEW, KEPT, MALFORMED, NOBODY, OVER, REDOS, REPLACED, RUNNING, TIME};
+use crate::{Id, No, AGAIN, ATTEMPT, AUTHOR, CONTENT, FEW, KEPT, MALFORMED, OVER, RUNNING, TIME};
 use chronolog_draw::{key_of, next_seat, Key, Stand};
 
 fn epoch_row(table: &'static str, id: &Id, epoch: u32) -> Path {
@@ -24,14 +24,83 @@ fn place_of(all: &[Seat], who: &Id) -> Result<usize, No> {
 }
 
 impl Fold<'_> {
-    pub(crate) fn word(&mut self, id: &Id, epoch: u32, heard: &Heard, what: &Id) -> Result<(), No> {
+    /// The group while it computes, in this try, and the seat of whoever says so.
+    fn trying(&self, id: &Id, attempt: u32) -> Result<(Group, usize), No> {
+        let g = self.group(id)?;
+        if g.over() {
+            return Err(OVER);
+        }
+        if g.phase != Phase::Running || attempt != g.tries {
+            return Err(ATTEMPT);
+        }
+        let seat = place_of(&self.sits(id, g.epoch), &self.who)?;
+        if g.is_out(seat) {
+            return Err(AUTHOR);
+        }
+        if self.now > self.until(&g) {
+            return Err(TIME);
+        }
+        Ok((g, seat))
+    }
+    /// What each seat said of when it stopped. `Some(None)`: others did.
+    fn halts(&self, id: &Id, g: &Group) -> Vec<Option<Option<u32>>> {
+        let one = |said: Val| {
+            let [rounds] = said.maybe()?.of().expect("rounds or nothing");
+            Some(rounds.maybe().map(|rounds| rounds.uint().expect("rounds") as u32))
+        };
+        self.rows.get(&at("halts", id)).map_or(vec![None; g.n as usize], |row| row.array().expect("halts").into_iter().map(one).collect())
+    }
+    /// **A try that failed is first settled as such.** All who compute say when they stopped, so that all speak of the same rounds: those up to the first stop. Before all did nobody says more.
+    pub(crate) fn halt(&mut self, id: &Id, attempt: u32, rounds: Option<u32>) -> Result<(), No> {
+        let (g, seat) = self.trying(id, attempt)?;
+        if !g.computing().contains(&seat) {
+            return Err(AUTHOR);
+        }
+        let mut all = self.halts(id, &g);
+        if all[seat].is_some() {
+            return Err(AGAIN);
+        }
+        // Somebody has to be the one who stopped
+        if rounds.is_none() && all.iter().all(Option::is_none) {
+            return Err(RUNNING);
+        }
+        all[seat] = Some(rounds);
+        let one = |said: &Option<Option<u32>>| said.as_ref().map_or(Val::Null, |rounds| Val::Array(vec![rounds.map(u64::from).into()]));
+        self.rows.set(at("halts", id), Val::Array(all.iter().map(one).collect()));
+        Ok(())
+    }
+    /// What a seat says of the try, once: who computed what it saw, and after all of them who stood by what the owner dealt it. The program doesn't read it.
+    pub(crate) fn tell(&mut self, id: &Id, attempt: u32, file: &Id) -> Result<(), No> {
+        let (g, seat) = self.trying(id, attempt)?;
+        let computing = g.computing();
+        let ready = if computing.contains(&seat) {
+            let halts = self.halts(id, &g);
+            computing.iter().all(|s| halts[*s].is_some())
+        } else {
+            computing.iter().all(|s| self.rows.has(&within("told", id, &[*s as u8])))
+        };
+        if !ready {
+            return Err(RUNNING);
+        }
+        let row = within("told", id, &[seat as u8]);
+        if self.rows.has(&row) {
+            return Err(AGAIN);
+        }
+        if !self.rows.declared(file) {
+            return Err(CONTENT);
+        }
+        self.rows.set(row, content(file));
+        Ok(())
+    }
+
+    pub(crate) fn word(&mut self, id: &Id, (epoch, attempt): (u32, u32), heard: &Heard, what: &Id) -> Result<(), No> {
         let mut g = self.group(id)?;
         // Whoever gets the new shares says whether they came, and all else is for those who hold some
         let (phase, now, table) = if matches!(heard, Heard::Took(_)) { (Phase::Renewing, g.epoch + 1, "took") } else { (Phase::Running, g.epoch, "word") };
-        if g.phase == Phase::Done {
+        if g.over() {
             return Err(OVER);
         }
-        if g.phase != phase || epoch != now {
+        if g.phase != phase || epoch != now || attempt != g.tries {
             return Err(ATTEMPT);
         }
         let sits = self.sits(id, epoch);
@@ -51,7 +120,7 @@ impl Fold<'_> {
                     self.rows.set(at("outputs", id), Val::Array(outputs.iter().map(|one| one.as_ref().into()).collect()));
                     (g.phase, g.began) = (Phase::Done, self.now);
                 }
-                Heard::Out { named, seats } => self.replace(id, &mut g, &sits, *named, seats)?,
+                Heard::Out { why, seats } => self.put_out(id, &mut g, &sits, *why, seats),
                 Heard::Took(from) => {
                     // What they hold now they got from these. All before that is over
                     self.rows.set(at("basis", id), Val::Array(from.iter().map(|seat| u64::from(*seat).into()).collect()));
@@ -70,7 +139,7 @@ impl Fold<'_> {
     }
     /// Whether that can be said of this group at all.
     fn may_be(&self, id: &Id, g: &Group, heard: &Heard) -> Result<(), No> {
-        let (n, compute) = (g.n as usize, 2 * g.c as usize + 1);
+        let (n, compute) = (g.n as usize, g.seats_of_a_try());
         match heard {
             Heard::Done(outputs) => {
                 // What a group that stays comes to is for its task, and no end of it
@@ -80,10 +149,8 @@ impl Fold<'_> {
             }
             Heard::Out { seats, .. } => {
                 if seats.iter().any(|seat| usize::from(*seat) >= n) { return Err(MALFORMED) }
-                if !may_replace(g.replaced, seats.len() as u32, g.n) { return Err(REPLACED) }
-                // So many have to be left to deal the shares anew
-                if n - seats.len() < compute { return Err(FEW) }
-                if g.until == 0 && g.tries >= g.redos { return Err(REDOS) }
+                // Once for each seat, or one liar could be the reason for every new try
+                if seats.iter().any(|seat| g.is_out(usize::from(*seat))) { return Err(AGAIN) }
             }
             Heard::Took(from) => {
                 // With fewer a wrong share could go unseen (`Renewal::new` of the crate `shares`)
@@ -93,33 +160,60 @@ impl Fold<'_> {
         }
         Ok(())
     }
-    /// Their seats go to the next of the draw, and everybody who holds a share deals it anew. What the others held is worth nothing after that.
-    fn replace(&mut self, id: &Id, g: &mut Group, sits: &[Seat], named: bool, out: &[u8]) -> Result<(), No> {
+    /// They are out, and the next try begins with the same shares: **whoever stands by steps in, and nothing is dealt.** Somebody from the queue comes only with new shares, and for those `2c + 1` have to deal. As many compute.
+    /// So where spares don't suffice any more nobody can come either, and a group that stays fills its seats as soon as the last spare computes.
+    fn put_out(&mut self, id: &Id, g: &mut Group, sits: &[Seat], why: Out, out: &[u8]) {
+        let mut said: Vec<Val> = vec![why.name().into()];
+        said.extend(out.iter().map(|seat| Val::from(u64::from(*seat))));
+        self.rows.set(within("found", id, &g.tries.to_be_bytes()), Val::Array(said));
+        for seat in out {
+            g.out |= 1 << seat;
+            // Of a pair one is honest, and nobody knows which
+            if why == Out::Cheat {
+                self.bar(&sits[usize::from(*seat)].name);
+            }
+        }
+        self.rows.drop_row(at("halts", id));
+        self.rows.cut(at("told", id));
+        self.rows.drop_row(epoch_row("word", id, g.epoch));
+        g.tries += 1;
+        g.began = self.now;
+        let left = g.holders().len();
+        if left < g.seats_of_a_try() || g.until == 0 && g.tries > g.redos {
+            g.phase = Phase::Failed;
+        } else if g.until > 0 && left == g.seats_of_a_try() {
+            let next = self.filled_again(id, g, sits);
+            if next != sits {
+                self.renewing(id, g, &next);
+            }
+        }
+    }
+    /// The seats of the next epoch: those who are out make room for the next of the draw, as long as there is somebody and no more than a quarter of the group was replaced. What the others held is worth nothing after that.
+    fn filled_again(&mut self, id: &Id, g: &mut Group, sits: &[Seat]) -> Vec<Seat> {
         let after = seats(&self.rows.get(&at("queue", id)).and_then(Val::bytes).expect("who comes after them"));
         let stand = |place: usize, s: &Seat| Stand { place: Key { high: 0, low: place as u128 }, name: key_of(s.name), provider: key_of(s.provider) };
         let pool: Vec<Stand> = after.iter().enumerate().map(|(i, s)| stand(i, s)).collect();
-        g.gone.extend(out.iter().map(|seat| sits[usize::from(*seat)].name));
-        // One who shows up twice in what they say cheated. Of a pair one is honest, and nobody knows which
-        if let (true, [seat]) = (named, out) {
-            self.bar(&sits[usize::from(*seat)].name);
-        }
-        let mut never: Vec<Key> = g.gone.iter().map(|name| key_of(*name)).collect();
-        let mut stay: Vec<Stand> = sits.iter().enumerate().filter(|(i, _)| !out.contains(&(*i as u8))).map(|(i, s)| stand(i, s)).collect();
+        let mut never: Vec<Key> = g.gone.iter().chain(sits.iter().map(|s| &s.name)).map(|name| key_of(*name)).collect();
+        let mut stay: Vec<Stand> = g.holders().into_iter().map(|seat| stand(seat, &sits[seat])).collect();
         let mut next = sits.to_vec();
-        for seat in out {
-            let new = loop {
-                let i = next_seat(&pool, &stay, &never, g.k() as usize).ok_or(NOBODY)?;
-                if self.stands(&after[i].name) { break i }
+        let out = g.out;
+        for seat in (0..sits.len()).filter(|seat| out >> seat & 1 == 1) {
+            if !may_replace(g.replaced, 1, g.n) {
+                break;
+            }
+            while let Some(i) = next_seat(&pool, &stay, &never, g.k() as usize) {
                 never.push(pool[i].name);
-            };
-            stay.push(pool[new]);
-            next[usize::from(*seat)] = after[new];
-            self.keep_key(id, usize::from(*seat), &after[new].name);
+                if self.keep_key(id, seat, &after[i].name) {
+                    stay.push(pool[i]);
+                    g.gone.push(sits[seat].name);
+                    next[seat] = after[i];
+                    g.out &= !(1 << seat);
+                    g.replaced += 1;
+                    break;
+                }
+            }
         }
-        g.replaced += out.len() as u32;
-        g.tries += 1;
-        self.renewing(id, g, &next);
-        Ok(())
+        next
     }
     fn renewing(&mut self, id: &Id, g: &mut Group, next: &[Seat]) {
         self.rows.set(epoch_row("sits", id, g.epoch + 1), seat_bytes(next));
@@ -137,18 +231,22 @@ impl Fold<'_> {
             Phase::Running if g.until > 0 => true,
             Phase::Running => return Err(KEPT),
             Phase::Waiting | Phase::Dealing => return Err(RUNNING),
-            Phase::Done => return Err(OVER),
+            Phase::Done | Phase::Failed => return Err(OVER),
         };
         if self.now > self.until(&g) || begins && self.now < g.began + DAY {
             return Err(TIME);
         }
         let sits = self.sits(id, epoch);
         let seat = place_of(&sits, &self.who)?;
+        // Who is out doesn't deal, nor whoever's seat went to another
+        if g.is_out(seat) {
+            return Err(AUTHOR);
+        }
         if begins {
-            self.renewing(id, &mut g, &sits);
+            let next = self.filled_again(id, &mut g, &sits);
+            self.renewing(id, &mut g, &next);
             self.keep_group(id, &g);
         }
-        // Whose seat went to another doesn't deal
         if self.sits(id, epoch + 1)[seat].name != self.who {
             return Err(AUTHOR);
         }
@@ -169,7 +267,7 @@ impl Fold<'_> {
         if g.asker != self.who {
             return Err(AUTHOR);
         }
-        if g.phase == Phase::Done {
+        if g.over() {
             return Err(OVER);
         }
         if !g.steady {
@@ -207,7 +305,7 @@ impl Fold<'_> {
         if g.asker != self.who && self.now <= self.until(&g) + KEPT_MS {
             return Err(AUTHOR);
         }
-        for table in ["request", "sits", "sealing", "queue", "shared", "renewed", "word", "took", "basis", "outputs", "given"] {
+        for table in ["request", "sits", "sealing", "queue", "shared", "renewed", "halts", "told", "word", "found", "took", "basis", "outputs", "given"] {
             self.rows.cut(at(table, id));
         }
         self.rows.drop_row(at("group", id));

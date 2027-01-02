@@ -195,7 +195,7 @@ One program in place of `compute`, `compute_sla`'s contract, `jobs` and `Subtask
 | Nothing opens before all checks passed; an abort shows no output | tests with an engine that is made to lie at each message of a small program; TLA (`GroupLife`) for what we do around it |
 | Of three named seats any two outputs give the right one or nothing, and the honest two always give it | TLA (`GroupOpens`, with a mutant for each rule); tests with every lie of one seat in `split.test.ts` |
 | What `c + 1` of a drawn group settled is the right output, an honest seat has it, and a request has one | TLA (`GroupReveals`, with a mutant for each rule). That two polynomials of degree `t` share at most `t` points is taken as given there; that shares which don't fit are refused is tested in `engine/tests/ends.rs` and `drawn.test.ts` |
-| Two members in dispute are both excluded, and an honest pair never is | Lean for the function over signed messages; `GroupLife` |
+| Two members in dispute are both excluded, and an honest pair never is | Lean for the function over what the seats told (`judge_says`, `named_has_a_liar`); TLA (`EngineLife`, `GroupKept`). That a liar goes too whenever a seat gave up waiting is `SeatWait`, on the premise that honest seats reach each other in time (§6.5 of the plan). The round of the masked outputs is judged in `naming.ts` and only tested |
 | The abort doesn't depend on a secret | literature, for additive errors. **Rule:** no protocol with garbled circuits or OT without reopening this line |
 | Multiplication with abort on the keyholders' subsets (PC §6.6), if it is built | it would be ours: Lean that every product term has an honest member, and that a differing post stops the run, over the Rust; then outside review |
 

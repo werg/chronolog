@@ -45,6 +45,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   New besides: `app.lend`, `app.delegate`, `app.end({ madeBy, since })`, `at` of `app.removePerson`, `ctx.via`, SQL `chronolog_via_head`, `tx.answers`, and the note `by` of an entry, which names the powers it goes by.
 - What an app would notice beyond the names: the default that lets people write is a power for `@unnamed` (an attested device that names no account), not for whoever signed in. `*` is every word but `enter`, `vouch`,
   `host` and a program's words that say `lend: 'never'`. Recovering somebody who has no account moves their powers and loans to the new key, and the old key keeps none.
+- **Narrowed powers**: `only: [{ of: 'path', any: ['docs'] }]` on a power, a gift, a loan or an invitation ([how](docs/RIGHTS_IN_PROGRAMS.md#a-right-for-some-things-only)). It counts only where the kind is read: by a command or query that declares `reads` (`ctx.only`, `isMeant`), or by `app.only(word, { at, who, reads })`. New codes `AUTHORITY_ONLY_DROPPED` and `COMMAND_READS_INVALID`.
 - **Security:** whoever comes in by themselves (`enter`) and is in already, by name or from before, is not let in a second time.
 
 ### Outer shell
@@ -61,8 +62,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   and the compiler of circuits with examples (`./secret-compiler.wasm`, `./secret-programs.wasm`). Its protocol has had
   no review from outside.
 - Runs on split data in a drawn group, for the asker's own data: `sealGroupDealing`, `openGroupOutput` and `computing`, and a `SplitRun` with `drawn`. `2c + 1` seats compute, up to `c` of them may lie, and the output of any
-  one of them opens once `c + 1` agreed in the log. A seat that lies or goes away ends the run, and nobody is named or replaced yet. **Breaking:** `SplitRequest.runs` may be a drawn group, so read `runs.scheme` before
-  `runs.group.named`, and `seatEntry` gives null for a drawn seat that stopped. `engine.wasm` and a `SplitEngine` have `deal`, `held`, `mask` and `open`.
+  one of them opens once `c + 1` agreed in the log. A seat that lies or goes silent ends the try: the seats say what they saw (`halt`, `tell`), the program `groups` takes out who lied or stopped, and a spare finishes the run with the same dealing. A dishonest seat of a pair that can't be told apart costs the honest one its place in that request, and more such seats than there are spares end the run. **Breaking:** `SplitRequest.runs` may be a drawn group, so read `runs.scheme` before
+  `runs.group.named`, and `seatEntry` gives null for a drawn seat that stopped. `engine.wasm` and a `SplitEngine` have `deal`, `held`, `mask` and `open`, and `misfits`, `statement`, `line` and `verdict`; the dealing has pads and a cover for every try.
 - Fixed: where a rule counted a named group, a keyring whose secret the host has too, enrolled by somebody of the group,
   could be removed only by somebody whom the rule would let change who counts. It has no voice, so whoever may admit and
   holds what it holds removes it, as any key. The same for a recovery code that no `agree` asks for.

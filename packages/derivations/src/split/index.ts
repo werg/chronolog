@@ -8,6 +8,7 @@
  *   request.ts    what is asked, and the ids that follow from it
  *   dealing.ts    an owner's inputs for the three seats
  *   drawn.ts      an asker's inputs for a drawn group, and its outputs
+ *   naming.ts     what the seats of a drawn group say after a run that failed, so that the next try goes on without who lied or went away
  *   seat.ts       a seat: what it does next is step.ts, what it says frame.ts and pairs.ts, what it keeps journal.ts
  *   carrier.ts    how frames get from seat to seat
  *   engine.ts     the computing itself, here or in a worker
@@ -20,8 +21,9 @@ export { computing, parseSplitRequest, readSplitRequest, splitContext, splitDone
 export { dealingNames, openDealing, sealDealing, type DealingFor, type HeldParts, type SplitPart } from './dealing.js'
 export { openGroupOutput, sealGroupDealing } from './drawn.js'
 export { linkWay, SeatWays, streamWay, type SeatWay, type SplitCarrier } from './carrier.js'
-export { splitEngine, workerEngine, type EngineDeal, type EngineGroup, type EngineSaid, type EngineStart, type EngineWorker, type SplitCost, type SplitEngine } from './engine.js'
+export { splitEngine, workerEngine, type EngineDeal, type EngineGroup, type EngineSaid, type EngineStart, type EngineTold, type EngineTrial, type EngineVerdict, type EngineWorker, type SplitCost, type SplitEngine } from './engine.js'
 export type { SplitStore } from './journal.js'
+export { nextOfTry, stoppedAt, type GroupTry, type TryEntry, type TryMove, type TrySeat } from './naming.js'
 export { openSplitOutput, type SplitOpened } from './output.js'
 export { reasonOf, SPLIT_REASONS, type SplitReason, type SplitStop } from './reasons.js'
 export { forgetSplitSeat, giveSplitOutput, seatEntry, takeSplitSeat, type DrawnEntry, type KeptSeat, type SplitEnd, type SplitSeat, type SplitSeatOptions } from './seat.js'

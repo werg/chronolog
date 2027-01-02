@@ -10,7 +10,7 @@
 //! shown.rs    what the log's authority says, as an entry shows it
 //! stand.rs    who may be drawn, who is there, and the seeds
 //! drawn.rs    a request with a drawn group, until its owners dealt
-//! epoch.rs    what a drawn group settles, who takes an empty seat, and the shares that are dealt anew
+//! epoch.rs    what a drawn group says of a try that failed and settles, who steps in, and the shares that are dealt anew
 //! state.rs    a request and its tries as they are kept
 //! fold.rs     run(ctx, state, fact) -> what it changes, or why nothing
 //! work.rs     how much fuel a payload may take, from its bytes alone
@@ -47,7 +47,9 @@
 //! | `["lapsed", name]` | anybody | that one was away for a week, or the entry shows that it is no device of the log any more |
 //! | `["draw", id]` | anybody | the group, once there is the seed for it |
 //! | `["share", id, file]` | each owner | declares the dealing to the group |
-//! | `["word", id, epoch, said]` | a seat | `said` as in `entry::heard`. It counts once `k` say the same |
+//! | `["halt", id, try, rounds]` | a seat that computes | it stopped after so many rounds, or waited in vain in the last of them. Null: others stopped, and it has as many rounds as the first of them |
+//! | `["tell", id, try, file]` | a seat | declares what it says of the try: who computes, once all of them halted, and who stands by, once all of those told. The program doesn't read it |
+//! | `["word", id, epoch, try, said]` | a seat | `said` as in `entry::heard`. It counts once `k` say the same |
 //! | `["renew", id, epoch, file]` | a holder of this epoch | declares its dealing to the seats of the next one |
 //! | `["keep", id, untilMs]` | the asker | the group stays for a task, a year at most. Only `steady` |
 //!
@@ -77,19 +79,23 @@
 //! ```text
 //! ask ─► draw ─► every owner deals ─► the seats compute ─► done, by k ─► give
 //!                                           │     ▲
-//!                       pair, cheat or gone, by k │ took, by k of the next epoch
-//!                                           ▼     │
-//!                       others in their seats ─► at least 2c + 1 holders deal their shares anew
+//!       halt, by all who compute ─► tell, by all ─► pair, cheat or gone, by k ─► who stood by steps in
 //! ```
+//!
+//! A group that stays deals its shares anew each day, and once it has no spare left. Then the next of the draw come to the seats that are out: at least `2c + 1` holders deal ─► `took`, by `k` of the next epoch.
 //!
 //! - **The seed comes after all that it decides.** Who is there for an hour, and for `next` the request with its owners, is dated a margin before anybody can know the seed. The program sees dates and not what is final: `marginMs` has to be longer
 //!   than the log takes to close. A seed without numbers of its own hour is known in advance, and is passed over. So nobody is drawn in a log of fewer than 16 who validate.
 //! - **A seat's key is that of the draw** (`sealing`), as with named seats. Whoever lies down or stands with another key before they computed changes nothing, and needs the old key's secret until the run is over.
 //! - **Nobody chooses who is there.** Anybody may bring the numbers that others left out.
-//! - **A seat is given to another only together with new shares.** And never more than a quarter of the group: then whoever asked is asked again.
-//! - A redo has the same seats but for those who went, and the same `c` and `k`. Every owner deals once.
-//! - **A failed check that names nobody ends the run with its time.** To ask again is a new request and a new draw, and the risk of both adds up.
-//! - How likely the group can read is at most `risk5` if 5% of all who stand lie, for the group as drawn. What replacements add a device reckons before it seals (`risk_of` with a quarter of the group replaced).
+//! - **Another try has the shares of the same dealing.** All `n` have some, the first `2c + 1` that aren't out compute, and the others stand by. So who stands by steps in with what they have, and nobody gets to know more than before.
+//! - **A seat is given to another only together with new shares.** To deal them takes `2c + 1` seats, as many as to compute. So a run that lost more seats than it had spares can't be saved by anybody from the queue, and it has failed. That is why
+//!   only a group that stays fills its seats, and does so as soon as the last spare computes. Never more than a quarter of the group comes in this way.
+//! - **Out is who `k` seats say is out** (`found`), and so at least one honest one. `cheat`: this one lied, and its person stands for no group for a month. `pair`: one of the two did. `gone`: it said nothing in time, or what it has doesn't fit,
+//!   which can be the owner's fault. Who is out can still say `word`s: with `k = c + 1` no more than `c` liars settle nothing, and the honest one of a pair is heard.
+//! - **All who compute halt before anybody tells,** so that all speak of the same rounds: what a seat says of a try it may say once. A seat that doesn't halt or doesn't tell is called gone by the others.
+//! - Every owner deals once. **A failed try that names nobody ends the run with its time.** To ask again is a new request and a new draw, and the risk of both adds up.
+//! - How likely the group can read is at most `risk5` if 5% of all who stand lie, for the group as drawn. What newcomers add to a group that stays a device reckons before it seals (`risk_of` with a quarter of the group replaced).
 //! - **Whether a dealing is right the program can't see.** The seats find out by the lines of the crate `shares`, and then say `took`, `gone` or nothing.
 //!
 //! **This program moves nothing and gives no right.** What is done with an output is another entry, and for a power that a group's decision has see §5.6 there. Rewards are the contract `group_work`'s.
@@ -120,8 +126,11 @@
 //! | `seed`, hour | the seed of it; `last` has `[from, made]` of the newest draw that was shown |
 //! | `group`, id | `drawn::Group::to_val` |
 //! | `sits`, id, epoch | name and provider of each seat; `queue`, id: of those who come after them |
-//! | `sealing`, id, seat | the key with which whoever sits there stood when they got the seat. Nothing if they stood no more. It stays as it is until the seat goes to another |
+//! | `sealing`, id, seat | the key with which whoever sits there stood when they got the seat. Nothing if they stood no more, and then the seat is out. It stays as it is until the seat goes to another |
 //! | `shared`, id, owner | the file; `renewed`, id, epoch, seat: the same |
+//! | `halts`, id | for each seat null, or `[rounds]` with null for who stopped since others did. Of this try |
+//! | `told`, id, seat | the file, as `cas:sha256-…`. Of this try |
+//! | `found`, id, try | what a failed try came to, as it was said: `["pair", seat, seat]`, `["cheat", seat]` or `["gone", seat, …]`. Four bytes of the try. It stays |
 //! | `word`, id, epoch | a hash for each seat or null; `took`: the same, by the seats of an epoch about what they got |
 //! | `basis`, id | from which seats the shares in force were made |
 //! | `outputs`, id | the hash of what each seat gives out, or null |
@@ -201,7 +210,7 @@ pub const DEALT: No = No("dealt");
 pub const TIME: No = No("time");
 /// The request is done, or this try has failed.
 pub const OVER: No = No("over");
-/// The try still runs.
+/// The try still runs, or others have to speak first.
 pub const RUNNING: No = No("running");
 /// There were as many tries as the request allows.
 pub const REDOS: No = No("redos");
@@ -217,7 +226,3 @@ pub const NOW: No = No("now");
 pub const FEW: No = No("few");
 /// Only for a group that stays, or only for one that doesn't.
 pub const KEPT: No = No("kept");
-/// A quarter of the group was replaced.
-pub const REPLACED: No = No("replaced");
-/// Nobody is left who could take the seat.
-pub const NOBODY: No = No("nobody");

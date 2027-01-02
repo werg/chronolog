@@ -64,7 +64,7 @@ it('a log draws a group by the seed of its own members, and its seats settle wha
   expect([...seats].sort()).toEqual([...SEATS].sort())
 
   const outputs = await Promise.all(seats.map((_, i) => log.put(utf8(`what seat ${i} gives`))))
-  const done: CborValue = ['word', id, 0n, ['done', ...outputs.map(hash => new Uint8Array(hexToBytes(hash)))]]
+  const done: CborValue = ['word', id, 0n, 0n, ['done', ...outputs.map(hash => new Uint8Array(hexToBytes(hash)))]]
   expect([await log.post(seats[0]!, done), await log.post('ann', ['share', id, new Uint8Array(hexToBytes(dealing))], { content: [dealing] }), await log.post('ann', done)]).toEqual(['try', 'accepted', 'author'])
   for (const who of seats.slice(1, 4)) expect(await log.post(who, done)).toBe('accepted')
   expect([await log.post(seats[0]!, ['give', id], { content: [outputs[1]!] }), await log.post(seats[0]!, ['give', id], { content: [outputs[0]!] })]).toEqual(['content', 'accepted'])

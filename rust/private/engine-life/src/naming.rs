@@ -7,8 +7,9 @@ use crate::word::Word;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use chronolog_engine::audit::{Again, Claims, Digests, Failed, Known, Pieces};
-use chronolog_engine::Stop;
+use chronolog_engine::audit::{input_line, Again, Claims, Digests, Failed, Known, Pieces};
+use chronolog_engine::seat::Run;
+use chronolog_engine::{Circuit, Group, Shares, Stop};
 use chronolog_shares::dealing::{read_shares, share_bytes, stream, Key, Lane, SHARE_BYTES};
 
 const BASE: &[u8] = b"chronolog-life-base/v1";
@@ -49,7 +50,7 @@ fn size(p: &Pieces) -> (usize, usize) {
     (p.words.len(), p.lanes.len())
 }
 
-pub(crate) struct Given<'a>(pub &'a [u8]);
+struct Given<'a>(&'a [u8]);
 impl<'a> Given<'a> {
     fn take(&mut self, count: usize) -> Option<&'a [u8]> {
         let (a, b) = self.0.split_at_checked(count)?;
@@ -78,13 +79,13 @@ impl<'a> Given<'a> {
     fn elems<W: Lane>(&mut self, count: usize) -> Option<Vec<Elem<W>>> {
         read_shares(self.take(count.checked_mul(SHARE_BYTES)?)?)
     }
-    pub fn pieces(&mut self, (words, lanes): (usize, usize)) -> Option<Pieces> {
+    fn pieces(&mut self, (words, lanes): (usize, usize)) -> Option<Pieces> {
         Some(Pieces { words: self.elems(words)?, lanes: self.elems(lanes)? })
     }
     fn many(&mut self, count: usize, size: (usize, usize)) -> Option<Vec<Pieces>> {
         (0..count).map(|_| self.pieces(size)).collect()
     }
-    pub fn ends(&self) -> Option<()> {
+    fn ends(&self) -> Option<()> {
         self.0.is_empty().then_some(())
     }
 }
@@ -199,7 +200,7 @@ impl Statement {
         Some(statement)
     }
 }
-pub(crate) fn piece_bytes(p: &Pieces) -> Vec<u8> {
+fn piece_bytes(p: &Pieces) -> Vec<u8> {
     let mut out = Vec::new();
     put_pieces(&mut out, core::slice::from_ref(p));
     out
@@ -241,18 +242,17 @@ impl Trial<'_> {
             })
             .collect()
     }
-    /// With which numbers those who stand by have to make their lines, if the run failed where the owner's shares are in.
+    /// With which numbers those who stand by have to make their lines, if nobody lied about the run and it failed where the owner's shares are in.
     pub fn asks(&self) -> Option<Key> {
         let public = &self.public(&self.parts()?)?.public;
-        if public.known.as_ref()?.inputs {
+        if public.known.as_ref()?.inputs && self.lied().is_none() {
             public.key
         } else {
             None
         }
     }
-    /// Two seats of which one lied, or one that did, by their numbers in the group. None if nobody can say, and then the run fails. `lines` is what those who stood by say
-    /// about the owner's shares (`chronolog_engine::audit::input_line`), with their numbers.
-    pub fn named(&self, lines: &[(u8, Pieces)]) -> Option<Named> {
+    /// Two seats of which one lied, or one that did, by their numbers in the group. None if nobody did, or nobody can say.
+    pub fn lied(&self) -> Option<Named> {
         let n = self.seats.len();
         if let Some(place) = self.said.iter().position(Option::is_none) {
             return Some(self.alone(place));
@@ -295,15 +295,17 @@ impl Trial<'_> {
         if let Some(place) = parts.iter().position(|p| p.claims.is_none()) {
             return Some(self.alone(place));
         }
-        let claims: Vec<&Claims> = parts.iter().filter_map(|p| p.claims.as_ref()).collect();
-        let key = right.public.key.unwrap_or_default();
+        let claims = self.claims(&parts)?;
         let (words, lanes) = right.public.size();
         (0..words)
-            .find_map(|k| self.element(known, &claims, lines, &key, |p| p.words.get(k).copied()))
-            .or_else(|| (0..lanes).find_map(|k| self.element(known, &claims, lines, &key, |p| p.lanes.get(k).copied())))
+            .find_map(|k| self.contradicts(known, &claims, |p| p.words.get(k).copied()))
+            .or_else(|| (0..lanes).find_map(|k| self.contradicts(known, &claims, |p| p.lanes.get(k).copied())))
     }
-    /// The same for one of the elements.
-    fn element<W: Lane>(&self, known: &Known, claims: &[&Claims], lines: &[(u8, Pieces)], key: &Key, of: impl Fn(&Pieces) -> Option<Elem<W>>) -> Option<Named> {
+    fn claims<'p>(&self, parts: &[&'p Part]) -> Option<Vec<&'p Claims>> {
+        parts.iter().map(|p| p.claims.as_ref()).collect()
+    }
+    /// For one of the elements: who contradicts somebody, or what all heard.
+    fn contradicts<W: Lane>(&self, known: &Known, claims: &[&Claims], of: impl Fn(&Pieces) -> Option<Elem<W>>) -> Option<Named> {
         let (n, t) = (self.seats.len(), self.t);
         let row = |all: &[Pieces]| all.iter().map(&of).collect::<Option<Vec<_>>>();
         let table = |f: fn(&Claims) -> &Vec<Pieces>| claims.iter().map(|c| row(f(c))).collect::<Option<Vec<_>>>();
@@ -320,17 +322,29 @@ impl Trial<'_> {
         };
         let others = self.seats[t + 1..].iter().map(|x| weights(self.seats, t + 1, *x)).collect::<Option<_>>()?;
         let rows = Rows { all: weights(self.seats, n, 0)?, first: weights(self.seats, t + 1, 0)?, others, need: t + 1 };
-        if let Some(named) = judge(&line, &rows, known.inputs) {
-            return Some(self.in_group(named));
-        }
-        if !known.inputs {
-            return None;
-        }
-        // All else fits, so what is left over is each seat's share from the owner
-        let own = self.seats.iter().zip(&line.held).zip(&line.total).map(|((seat, held), total)| (*seat, ring::sub(total, &sum(held))));
+        judge(&line, &rows, known.inputs).map(|named| self.in_group(named))
+    }
+    /// The number of a seat whose share of the owner's words is off the polynomial of all others. **It changed its share, or the owner dealt it a wrong one,** and nobody can tell which. `lines` is what those
+    /// who stood by say about the owner's shares (`chronolog_engine::audit::input_line`), with their numbers. Only where `asks` has something.
+    pub fn off_share(&self, lines: &[(u8, Pieces)]) -> Option<usize> {
+        let key = self.asks()?;
+        let parts = self.parts()?;
+        let public = &self.public(&parts)?.public;
+        let (known, claims) = (public.known.as_ref()?, self.claims(&parts)?);
+        let (words, lanes) = public.size();
+        (0..words)
+            .find_map(|k| self.off_one(known, &claims, lines, &key, |p| p.words.get(k).copied()))
+            .or_else(|| (0..lanes).find_map(|k| self.off_one(known, &claims, lines, &key, |p| p.lanes.get(k).copied())))
+    }
+    /// All else fits, so what is left over is each seat's share from the owner.
+    fn off_one<W: Lane>(&self, known: &Known, claims: &[&Claims], lines: &[(u8, Pieces)], key: &Key, of: impl Fn(&Pieces) -> Option<Elem<W>>) -> Option<usize> {
+        let row = |all: &[Pieces]| all.iter().map(&of).collect::<Option<Vec<_>>>();
+        let held = claims.iter().map(|c| row(&c.held)).collect::<Option<Vec<_>>>()?;
+        let total = row(&known.total)?;
+        let own = self.seats.iter().zip(&held).zip(&total).map(|((seat, held), total)| (*seat, ring::sub(total, &sum(held))));
         let (seats, said): (Vec<u8>, Vec<_>) = own.chain(lines.iter().filter_map(|(seat, p)| Some((*seat, of(p)?)))).unzip();
-        let place = (0..SETS).find_map(|set| off_with(&seats, &said, t, &drawn(key, set, seats.len(), t + 1)))?;
-        Some(Named { one: seats[place] as usize, other: seats[place] as usize })
+        let place = (0..SETS).find_map(|set| off_with(&seats, &said, self.t, &drawn(key, set, seats.len(), self.t + 1)))?;
+        Some(seats[place] as usize)
     }
 }
 /// `count` different places of `all`, the same for everybody.
@@ -349,15 +363,69 @@ fn off_with<W: Word + Copy>(seats: &[u8], said: &[Elem<W>], t: usize, base: &[us
     off(&rows, &values, said, 2 * t + 1)
 }
 /// What a seat that stood by says of the owner's shares, as it came. None if it has another form.
-pub(crate) fn read_line(raw: &[u8], size: (usize, usize)) -> Option<Pieces> {
+fn read_line(raw: &[u8], size: (usize, usize)) -> Option<Pieces> {
     let mut at = Given(raw);
     let pieces = at.pieces(size)?;
     at.ends()?;
     Some(pieces)
 }
-impl Trial<'_> {
-    /// How many elements a line has.
-    pub(crate) fn size(&self) -> Option<(usize, usize)> {
-        Some(self.public(&self.parts()?)?.public.size())
+
+// ---- What a seat does ----
+
+/// What a seat that computed says, **once in a run**, about the first `rounds` of them, after which the first one stopped. All as it was given to `Seat::drawn`, and what came in each round. Of a round that it
+/// waited for in vain `lacks` says for each place whether its message is missing, **after as long a wait as a message of an honest seat may take:** if one is only late, two honest seats are named. That isn't looked at
+/// if the seat has as many rounds.
+pub fn statement(run: &Run<'_>, group: &Group, inputs: Shares<Elem<u64>>, inboxes: &[Vec<Vec<u8>>], rounds: usize, lacks: &[bool]) -> Result<Statement, &'static str> {
+    if let Some(inboxes) = inboxes.get(..rounds) {
+        return Ok(Statement::of(&Again::new(run, group, inputs, inboxes)?));
     }
+    if inboxes.len() + 1 < rounds {
+        return Ok(Statement::TooFar);
+    }
+    let first = lacks.iter().position(|l| *l).ok_or("nothing is missing, so the round has to be taken first")?;
+    // `t` of `2t + 1`
+    let many = lacks.iter().filter(|l| **l).count() > group.len() / 2;
+    Ok(if many { Statement::TooFar } else { Statement::Against(first as u8) })
+}
+fn read_all(said: &[Vec<u8>]) -> Vec<Option<Statement>> {
+    said.iter().map(|raw| Statement::read(raw, said.len())).collect()
+}
+/// From a seat that stands by, and **once in a run:** what it says of the owner's shares. None if nobody has to. `said` are all statements, by place.
+pub fn line(circuit: &Circuit, (seats, t): (&[u8], usize), stopper: usize, said: &[Vec<u8>], inputs: &Shares<Elem<u64>>) -> Option<Vec<u8>> {
+    let said = read_all(said);
+    let key = Trial { seats, t, stopper, said: &said }.asks()?;
+    Some(piece_bytes(&input_line(circuit, &key, inputs)?))
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// It lied, or one of the two did.
+    Lied(Named),
+    /// This one's share is off, be it by its own fault or by the owner's.
+    Off(usize),
+    /// Nobody lied about the run, and those who stand by have to say their `line`. With more of them it may be `Off`.
+    Lines,
+    Nobody,
+}
+/// Who lied, from all statements by place, and the lines of those who stand by, with their numbers. The same for all who have the same of these. It is one seat's verdict, and only what `t + 1` say counts.
+pub fn verdict((seats, t): (&[u8], usize), stopper: usize, said: &[Vec<u8>], lines: &[(u8, Vec<u8>)]) -> Verdict {
+    if said.len() != seats.len() || stopper >= seats.len() {
+        return Verdict::Nobody;
+    }
+    let said = read_all(said);
+    let trial = Trial { seats, t, stopper, said: &said };
+    if let Some(named) = trial.lied() {
+        return Verdict::Lied(named);
+    }
+    if trial.asks().is_none() {
+        return Verdict::Nobody;
+    }
+    let size = trial.parts().and_then(|parts| Some(trial.public(&parts)?.public.size()));
+    let mut read: Vec<(u8, Pieces)> = Vec::new();
+    for (seat, raw) in lines {
+        // One of each, and only from who didn't compute
+        if !seats.contains(seat) && read.iter().all(|(s, _)| s != seat) {
+            read.extend(size.and_then(|size| read_line(raw, size)).map(|p| (*seat, p)));
+        }
+    }
+    trial.off_share(&read).map_or(Verdict::Lines, Verdict::Off)
 }

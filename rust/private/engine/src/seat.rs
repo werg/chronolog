@@ -7,13 +7,14 @@ use crate::plan::Plan;
 use crate::rep3::{opened, Pair};
 use crate::ring::{self, Elem};
 use crate::run::run;
+use crate::shamir::{dot, weights};
 use crate::three::Three;
-use crate::word::Bits;
+use crate::word::{Bits, Word};
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
-use chronolog_shares::dealing::{Key, Opener, Part};
+use chronolog_shares::dealing::{stream, Key, Opener, Part};
 use core::cell::RefCell;
 use core::future::Future;
 use core::pin::Pin;
@@ -44,10 +45,12 @@ impl Group {
             self.seats.len()
         }
     }
-    pub(crate) fn seats(&self) -> &[u8] {
+    /// Their numbers, none for three named ones.
+    pub fn seats(&self) -> &[u8] {
         &self.seats
     }
-    pub(crate) fn drawn_by(&self) -> Option<usize> {
+    /// `t` of drawn seats.
+    pub fn drawn_by(&self) -> Option<usize> {
         (!self.seats.is_empty()).then_some(self.t as usize)
     }
 }
@@ -244,6 +247,10 @@ pub fn masked(circuit: &Circuit, outputs: &Shares<Elem<u64>>, pads: &Shares<Elem
     Some(Shares { words: words.collect(), bits: outputs.bits.iter().zip(&pads.bits).map(|(x, pad)| (x ^ pad) & 0x1f).collect() })
 }
 
+fn bit(share: u8) -> Elem<Bits> {
+    let at = |j: u8| Bits { lanes: u64::from((share >> j) & 1) };
+    Elem { c0: at(0), c1: at(1), c2: at(2), c3: at(3), c4: at(4) }
+}
 /// The same for drawn seats, from all of them in their order.
 pub fn open_drawn(circuit: &Circuit, group: &Group, seats: &[Shares<Elem<u64>>]) -> Option<Vec<u64>> {
     circuit.kinds().ok()?;
@@ -260,10 +267,46 @@ pub fn open_drawn(circuit: &Circuit, group: &Group, seats: &[Shares<Elem<u64>>])
     });
     let words = words.collect::<Option<Vec<_>>>()?;
     let bits = (0..b).map(|i| {
-        let bit = |s: &Shares<Elem<u64>>, j: u8| Bits { lanes: u64::from((s.bits[i] >> j) & 1) };
-        let e = for_bits.open(&seats.iter().map(|s| Elem { c0: bit(s, 0), c1: bit(s, 1), c2: bit(s, 2), c3: bit(s, 3), c4: bit(s, 4) }).collect::<Vec<_>>())?;
+        let e = for_bits.open(&seats.iter().map(|s| bit(s.bits[i])).collect::<Vec<_>>())?;
         ring::is_word(&e).then_some(e.c0.lanes as u8)
     });
     let bits = bits.collect::<Option<Vec<_>>>()?;
     assembled(circuit, words, bits)
+}
+
+const MISFITS: &[u8] = b"chronolog-engine-misfits/v1";
+/// How many sets of `t + 1` seats are tried. With `t` = 13 and six misfits, which are the most that count, one in 170 sets has none of them.
+const SETS: u32 = 4_096;
+
+/// Of shares that `open_drawn` doesn't take, the places of those that are off the one polynomial on which all others lie. Empty if all do. None if more than `t / 2` are off: with so many others a polynomial could be one of theirs.
+///
+/// **Who lies off needn't have lied.** With more than `t / 2` liars an honest seat can be off theirs, and whoever dealt the pads may have dealt it a wrong one.
+pub fn misfits(circuit: &Circuit, group: &Group, seats: &[Shares<Elem<u64>>]) -> Option<Vec<usize>> {
+    circuit.kinds().ok()?;
+    let ((w, b), t) = (shape(circuit), group.drawn_by()?);
+    if seats.len() != group.len() || seats.iter().any(|s| s.words.len() != w || s.bits.len() != b) {
+        return None;
+    }
+    let words: Vec<Vec<Elem<u64>>> = widths(circuit).enumerate().map(|(i, k)| seats.iter().map(|s| ring::scale(&s.words[i], &(1u64 << (64 - k)))).collect()).collect();
+    let bits: Vec<Vec<Elem<Bits>>> = (0..b).map(|i| seats.iter().map(|s| bit(s.bits[i])).collect()).collect();
+    (0..SETS).find_map(|set| {
+        let mut base: Vec<usize> = (0..seats.len()).collect();
+        for (i, r) in stream(&[0; 32], &[MISFITS, &[0], &set.to_be_bytes()].concat(), t + 1).iter().enumerate() {
+            base.swap(i, i + (r % (seats.len() - i) as u64) as usize);
+        }
+        base.truncate(t + 1);
+        let (by_words, by_bits) = (off(&group.seats, &base, &words)?, off(&group.seats, &base, &bits)?);
+        let out: Vec<usize> = (0..seats.len()).filter(|i| by_words[*i] || by_bits[*i]).collect();
+        (out.len() <= t / 2).then_some(out)
+    })
+}
+/// For each seat whether any of its shares is off the polynomial through those at `base`.
+fn off<W: Word + Copy>(points: &[u8], base: &[usize], all: &[Vec<Elem<W>>]) -> Option<Vec<bool>> {
+    let from: Vec<u8> = base.iter().map(|i| points[*i]).collect();
+    let rows = points.iter().map(|x| weights::<W>(&from, from.len(), *x)).collect::<Option<Vec<_>>>()?;
+    let fits = |seat: usize, shares: &Vec<Elem<W>>| {
+        let values: Vec<Elem<W>> = base.iter().map(|i| shares[*i]).collect();
+        dot(&rows[seat], &values).is_some_and(|value| ring::same(&value, &shares[seat]))
+    };
+    Some((0..points.len()).map(|seat| !all.iter().all(|shares| fits(seat, shares))).collect())
 }

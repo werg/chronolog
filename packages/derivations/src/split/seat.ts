@@ -6,6 +6,8 @@
  *   seat.close()                       // once the others don't need it any more: until then it says again what they lack
  *   const given = await giveSplitOutput({ run, place, secretKey, store }, agreed)        // the sealed output, once enough seats said the same hashes in the log
  *
+ * In a drawn group a run that fails is followed by another try without who lied, and the seat goes on with `nextOfTry` (naming.ts) until the log has it.
+ *
  * The output goes to the asker by `giveSplitOutput` alone. After a crash the same calls go on where the disk ends. That its dealings are those that count, and that no proof speaks against an owner, the caller has seen on the log.
  */
 import { concatBytes, equalBytes } from '@chronolog/canonical'
@@ -37,7 +39,7 @@ export interface SplitSeatOptions {
   readonly store: SplitStore
   /** After so long without an answer it is asked for again. */
   readonly againMs?: number
-  /** After so long the seat gives up. It has to be longer than a step of the slowest seat. */
+  /** After so long the seat gives up. It has to be longer than a step of the slowest seat. In a drawn group it counts from the beginning of the round, and has to be the same for all seats. */
   readonly waitMs?: number
 }
 export type SplitEnd =
@@ -46,13 +48,13 @@ export type SplitEnd =
    * drawn group all honest seats have the same output, so there this one's own stands for each.
    */
   | { readonly ended: 'right'; readonly outputs: readonly Uint8Array[] }
-  /** Also where this seat's own checks passed and it didn't hear of the others' outputs. If two others agreed on its output all the same, `giveSplitOutput` gives it. `who` are places. Those of `gone` are those that this seat waited for, and they may have waited for somebody else. The other seats hear that it stopped and not why. */
+  /** Also where this seat's own checks passed and it didn't hear of the others' outputs. If two others agreed on its output all the same, `giveSplitOutput` gives it. `who` are places. Those of `gone` are those that this seat waited for, and they may have waited for somebody else. Three named seats hear of each other that one stopped and not why. In a drawn group none of them goes by that, and the log says it. */
   | { readonly ended: 'stopped'; readonly why: SplitStop; readonly who: readonly number[] }
-/** What a seat of a drawn group says of an epoch: the hash of what each of the `n` seats gives out, null for those who didn't compute. */
-export type DrawnEntry = readonly ['word', Uint8Array, bigint, readonly ['done', ...(Uint8Array | null)[]]]
+/** What a seat of a drawn group says of a try that is right: the hash of what each of the `n` seats gives out, null for those who didn't compute. */
+export type DrawnEntry = readonly ['word', Uint8Array, bigint, bigint, readonly ['done', ...(Uint8Array | null)[]]]
 /**
- * The entry of the program `groups` that says how a seat's attempt ended. **Null where a drawn group stopped:** the program has no word for it that wouldn't give a seat to somebody else, and that needs shares dealt anew, which no session
- * does yet. Such a run ends with its time. With several places in `gone` it names the first: the log believes it only if the third seat says the same. The caller may first
+ * The entry of the program `groups` that says how a seat's attempt ended. **Null where a drawn group stopped:** what its seats say then takes several entries, which
+ * `nextOfTry` gives (naming.ts). With several places in `gone` it names the first: the log believes it only if the third seat says the same. The caller may first
  * wait a while with `told`, since the one that stopped knows better why.
  */
 export function seatEntry(run: SplitRun, end: SplitEnd): readonly ['done', Uint8Array, bigint, readonly Uint8Array[]] | readonly ['fail', Uint8Array, bigint, SplitReason] | readonly ['gone', Uint8Array, bigint, bigint] | DrawnEntry | null {
@@ -60,7 +62,7 @@ export function seatEntry(run: SplitRun, end: SplitEnd): readonly ['done', Uint8
   if (runs.scheme === 'gr32-v1') {
     if (end.ended !== 'right') return null
     const compute = computing(run), outputs = Array.from({ length: runs.group.drawn.n }, (_, seat) => end.outputs[compute.indexOf(seat)] ?? null)
-    return ['word', id, attempt, ['done', ...outputs]]
+    return ['word', id, 0n, attempt, ['done', ...outputs]]
   }
   if (end.ended === 'right') return ['done', id, attempt, [...end.outputs]]
   if (end.why !== 'gone') return ['fail', id, attempt, end.why]
@@ -69,6 +71,8 @@ export function seatEntry(run: SplitRun, end: SplitEnd): readonly ['done', Uint8
 export interface SplitSeat {
   /** Fails where the seat can't go on here, as when a disk or a worker fails. Nothing is lost then. */
   readonly done: Promise<SplitEnd>
+  /** In a drawn group, once the log has that somebody stopped after so many rounds (`stoppedAt` of naming.ts): this seat goes on only until it has as many, and can say what was in them. */
+  stopAt(rounds: number): void
   close(): void
 }
 
@@ -81,12 +85,12 @@ const MOST_FRAMES = 4_096
 
 export function takeSplitSeat(options: SplitSeatOptions): SplitSeat {
   const seat = new Seat(options)
-  return { done: seat.done, close: () => { seat.close() } }
+  return { done: seat.done, stopAt: rounds => { seat.stopAt(rounds) }, close: () => { seat.close() } }
 }
 
 /** What finds a seat's attempt on its disk. */
 export type KeptSeat = Pick<SplitSeatOptions, 'run' | 'place' | 'secretKey' | 'store'>
-const journalOf = ({ run, place, secretKey, store }: KeptSeat): SplitJournal => new SplitJournal(store, splitContext(run), place, secretKey)
+export const journalOf = ({ run, place, secretKey, store }: KeptSeat): SplitJournal => new SplitJournal(store, splitContext(run), place, secretKey, run.request.runs.scheme === 'gr32-v1')
 
 /**
  * The output of a seat, for its entry `give`, and what stands for the run (`splitDoneLeaf`). `agreed` are the hashes that enough seats said alike, **from the log's final state**, one for each seat of the group, null while there are
@@ -94,7 +98,9 @@ const journalOf = ({ run, place, secretKey, store }: KeptSeat): SplitJournal => 
  * output or another than was agreed on. Read from the disk, so it also works after a crash, and gives the same bytes each time.
  */
 export async function giveSplitOutput(seat: KeptSeat, agreed: readonly (Uint8Array | null)[] | null): Promise<{ readonly output: Uint8Array; readonly leaf: Uint8Array } | null> {
-  const end = await journalOf(seat).end()
+  const journal = journalOf(seat), end = await journal.end()
+  // Nobody will ask any more what this seat saw
+  if (end !== null && agreed !== null) await journal.clear()
   if (end === null || !('output' in end)) return null
   const on = agreed === null ? 'nothing' : equalBytes(agreed[computing(seat.run)[seat.place]!] ?? EMPTY, contentHash(end.output)) ? 'this' : 'another'
   return giveDoes(on) === 'give' ? { output: end.output, leaf: splitDoneLeaf(seat.run, agreed!) } : null
@@ -146,6 +152,10 @@ class Seat {
   #ending: Ending | null = null
   /** In a drawn group nobody has to hear what the others' outputs are called: they are this one. */
   readonly #alike: boolean
+  /** In a drawn group: after how many rounds the first seat stopped, as the log has it. */
+  #limit = Infinity
+  /** For whom somebody that this one waits for waits itself, as that one said last. It goes to the log if this seat gives up (naming.ts). */
+  readonly #behind = new Map<number, number>()
   /** The hash of the output. */
   #own: Uint8Array = EMPTY
   #stop: { readonly why: SplitStop; readonly who: readonly number[] } = { why: 'broken', who: [] }
@@ -164,7 +174,7 @@ class Seat {
     this.#alike = run.request.runs.scheme === 'gr32-v1'
     this.#context = splitContext(run)
     this.#request = idBytes(splitRequestId(run.request))
-    this.#journal = new SplitJournal(store, this.#context, place, secretKey)
+    this.#journal = journalOf({ run, place, secretKey, store })
     this.#others = places.filter(p => p !== place)
     this.#againMs = againMs
     this.#waitMs = waitMs
@@ -176,6 +186,11 @@ class Seat {
     void this.#run().catch((error: unknown) => { this.#fail(error) }).finally(() => { this.#leave() })
   }
 
+  stopAt(rounds: number): void {
+    if (!this.#alike) throw new TypeError('no drawn group')
+    this.#limit = Math.min(this.#limit, rounds)
+    this.#wake()
+  }
   close(): void {
     this.#closing = true
     this.#wake()
@@ -222,7 +237,7 @@ class Seat {
     const group = engineGroup(run), cost = await engine.cost(run.circuit, group)
 
     // All of them open before anything is written down: with one that doesn't, the attempt never began
-    const given = group === undefined ? null : await openGroupDealing(run, dealings[0]!, place, secretKey, engine)
+    const given = group === undefined ? null : await openGroupDealing(run, dealings[0]!, computing(run)[place]!, secretKey, engine)
     const shares = given?.inputs ?? await this.#heldOfThree(inputs)
     const dealt = hashOf('chronolog-split-dealt/v1', packList(dealings))
     const start = await this.#journal.start({ seed: random(32), dealt, boxes: await makePairBoxes(this.#context, place, seatKeys) })
@@ -262,6 +277,8 @@ class Seat {
   }
 
   async #next(): Promise<void> {
+    // What came in the last round of all it looks at all the same
+    if (this.#says === 'going' && this.#stored >= this.#limit && (this.#shares === null || this.#limit <= this.#round)) this.#halt('told', [])
     if (this.#says !== 'wrong' && !this.#paired) {
       if (!this.#others.every(p => this.#pairs.has(p))) return this.#wait(this.#others.filter(p => !this.#pairs.has(p)))
       this.#pairs.restore(await this.#journal.keepPairs(this.#pairs.keys))
@@ -292,7 +309,7 @@ class Seat {
         return this.#enter()
       }
       case 'stop':
-        this.#adopt(await this.#journal.close({ keys: this.#pairs.keys, round: this.#round, ...this.#stop }))
+        this.#adopt(await this.#journal.close({ keys: this.#pairs.keys, round: this.#round, ...this.#stop, last: this.#alike ? this.#before : [], now: this.#alike && this.#said ? this.#now : [], named: this.#alike && this.#stop.why === 'gone' ? this.#behind.get(this.#stop.who[0]!) ?? null : null }))
         return
       case 'close':
         this.#adopt(await this.#journal.close({ keys: this.#pairs.keys, round: this.#round, output: await this.#end().output(), last: this.#before }))
@@ -327,8 +344,11 @@ class Seat {
     if (this.#ending === null) throw new Error('SPLIT_ENGINE_GONE: no seat')
     return this.#ending
   }
+  /** Whether others may have this round's messages: they went out, maybe before a crash. In a drawn group whoever asks gets the first ones also while this seat still waits for a key with somebody else: that one could otherwise make it look silent to all. */
+  get #said(): boolean { return this.#sent || this.#alike && (!this.#paired || this.#stored > this.#round) }
   /** A round begins. */
   async #enter(): Promise<void> {
+    this.#behind.clear()
     this.#since = performance.now()
     if (!this.#replays || this.#says !== 'going') return
     const kept = await this.#journal.round(this.#round)
@@ -343,18 +363,20 @@ class Seat {
     this.#pairs.restore(end.keys)
     this.#paired = true
     this.#round = end.round
+    this.#before = end.last
     this.#shares = null
     this.#since = performance.now()
     if ('output' in end) {
       this.#says = 'right'
       this.#closed = true
       this.#own = contentHash(end.output)
-      this.#before = end.last
       this.#now = this.#o.seatKeys.map(() => this.#own)
     } else {
       this.#says = 'wrong'
+      this.#now = end.now
+      this.#sent = end.now.length > 0
       this.#finish({ ended: 'stopped', why: end.why, who: end.who })
-      for (const p of this.#others) this.#seal(p, 'stop', 0, EMPTY)
+      if (!this.#alike) for (const p of this.#others) this.#seal(p, 'stop', 0, EMPTY)
     }
   }
   #finish(end: SplitEnd): void {
@@ -389,7 +411,8 @@ class Seat {
   /** Until something comes from one of `missing`, or until it is time to ask them again, or to give up. */
   async #wait(missing: readonly number[]): Promise<void> {
     const now = performance.now(), last = (p: number): number => this.#heard.get(p) ?? -Infinity
-    const gone = missing.filter(p => now - Math.max(this.#since, last(p)) >= this.#waitMs)
+    const late = (p: number): boolean => this.#alike ? now - this.#since >= this.#waitMs : now - Math.max(this.#since, last(p)) >= this.#waitMs
+    const gone = missing.filter(late)
     if (gone.length > 0) { this.#halt('gone', gone); return }
     for (const p of missing) {
       if (now - Math.max(this.#asked.get(p) ?? -Infinity, last(p)) < this.#againMs) continue
@@ -439,8 +462,13 @@ class Seat {
     }
     const key = this.#pairs.way(from, 'in'), text = key === undefined ? null : openFrame(key, this.#context, head, frame)
     if (text === null) return
-    if (kind === 'stop') this.#halt('told', [from])
-    else if (kind === 'ask') this.#answer(from, round)
+    if (kind === 'stop') {
+      // Of a drawn group the log says it. By the word of one seat another would have a round less than it needs to say what it saw
+      if (!this.#alike) this.#halt('told', [from])
+    } else if (kind === 'behind') {
+      // The newest counts: an honest one lacks the others' messages only for as long as they are on their way
+      if (round === this.#round && piece <= this.#others.length && piece !== from) this.#behind.set(from, piece)
+    } else if (kind === 'ask') this.#answer(from, round)
     else {
       const at = round === this.#round ? this.#here : this.#soon, m = at.get(from) ?? { pieces, got: new Map<number, Uint8Array>() }
       // The first one counts. Another one for the same place comes from a liar
@@ -476,10 +504,20 @@ class Seat {
   #answer(to: number, round: number): void {
     const now = performance.now(), last = this.#answered.get(to)
     if (last?.round === round && now - last.at < this.#againMs / 2) return
-    const message = round === this.#round && this.#sent ? this.#now[to] : round === this.#round - 1 ? this.#before[to] : undefined
-    if (this.#says !== 'wrong' && message === undefined) return
+    const message = round === this.#round && this.#said ? this.#now[to] : round === this.#round - 1 ? this.#before[to] : undefined
+    const stopped = this.#says === 'wrong' && !this.#alike, waits = this.#alike && this.#says === 'going' && round > this.#round
+    if (!stopped && !waits && message === undefined) return
     this.#answered.set(to, { round, at: now })
-    if (this.#says === 'wrong') this.#seal(to, 'stop', 0, EMPTY)
-    else this.#seal(to, 'message', round, message ?? EMPTY)
+    if (stopped) this.#seal(to, 'stop', 0, EMPTY)
+    // One that stopped says once more what it said, so that all have as many rounds. Nobody gets anything new of it
+    else if (message !== undefined) this.#seal(to, 'message', round, message)
+    else this.#waits(to, round)
+  }
+  /** Why `to` doesn't get its message yet. */
+  #waits(to: number, round: number): void {
+    const key = this.#pairs.way(to, 'out')
+    if (key === undefined) return
+    const other = this.#others.find(p => this.#paired ? !this.#has(p) : !this.#pairs.has(p))
+    if (other !== undefined) this.#o.carrier.send(to, sealFrame(key, this.#context, this.#head(to, 'behind', round, other, other + 1), EMPTY))
   }
 }

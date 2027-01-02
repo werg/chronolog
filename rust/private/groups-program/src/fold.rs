@@ -71,7 +71,9 @@ pub fn run(ctx: &Ctx, state: &dyn State, fact: &Fact) -> Result<Writes, No> {
         Entry::Seed => fold.seed()?,
         Entry::Draw { request } => fold.draw(&request)?,
         Entry::Share { request, file } => fold.share(&request, &file)?,
-        Entry::Word { request, epoch, heard, what } => fold.word(&request, epoch, &heard, &what)?,
+        Entry::Halt { request, attempt, rounds } => fold.halt(&request, attempt, rounds)?,
+        Entry::Tell { request, attempt, file } => fold.tell(&request, attempt, &file)?,
+        Entry::Word { request, epoch, attempt, heard, what } => fold.word(&request, (epoch, attempt), &heard, &what)?,
         Entry::Renew { request, epoch, file } => fold.renew(&request, epoch, &file)?,
         Entry::Keep { request, until } => fold.keep_until(&request, until)?,
     }

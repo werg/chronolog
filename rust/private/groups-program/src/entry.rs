@@ -20,15 +20,35 @@ pub enum Said {
     Gone(u8),
 }
 
-/// What a seat of a drawn group says of an epoch. Seats are in order, and each once.
+/// What a seat of a drawn group says of a try, or of an epoch. Seats are in order, and each once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Heard {
     /// The hash of what each seat gives out, or none where it has nothing.
     Done(Vec<Option<Id>>),
-    /// These go. `named`: one of them cheated, as the group worked out (§6.5): the one, or one of the two.
-    Out { named: bool, seats: Vec<u8> },
+    /// These are out.
+    Out { why: Out, seats: Vec<u8> },
     /// What these holders dealt is right, and the shares of this epoch are made from it.
     Took(Vec<u8>),
+}
+
+/// Why seats are out of a group, as it worked out (§6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Out {
+    /// One of the two lied, and nobody knows which.
+    Pair,
+    /// This one did.
+    Cheat,
+    /// They said nothing in time, or what they have doesn't fit, which can be another's fault.
+    Gone,
+}
+impl Out {
+    pub fn name(self) -> &'static str {
+        match self {
+            Out::Pair => "pair",
+            Out::Cheat => "cheat",
+            Out::Gone => "gone",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,8 +69,11 @@ pub enum Entry {
     Seed,
     Draw { request: Id },
     Share { request: Id, file: Id },
+    /// `rounds`: after how many it stopped or waited in vain. None: others did.
+    Halt { request: Id, attempt: u32, rounds: Option<u32> },
+    Tell { request: Id, attempt: u32, file: Id },
     /// `what`: the hash of `heard`, by which two words are compared.
-    Word { request: Id, epoch: u32, heard: Heard, what: Id },
+    Word { request: Id, epoch: u32, attempt: u32, heard: Heard, what: Id },
     Renew { request: Id, epoch: u32, file: Id },
     Keep { request: Id, until: u64 },
 }
@@ -139,10 +162,22 @@ impl Entry {
                 let [request, file] = rest.of()?;
                 Entry::Share { request: request.id()?, file: file.id()? }
             }
+            "halt" => {
+                let [request, attempt, rounds] = rest.of()?;
+                let rounds = match rounds.maybe() {
+                    None => None,
+                    Some(rounds) => Some(number(rounds)?),
+                };
+                Entry::Halt { request: request.id()?, attempt: number(attempt)?, rounds }
+            }
+            "tell" => {
+                let [request, attempt, file] = rest.of()?;
+                Entry::Tell { request: request.id()?, attempt: number(attempt)?, file: file.id()? }
+            }
             "word" => {
-                let [request, epoch, said] = rest.of()?;
+                let [request, epoch, attempt, said] = rest.of()?;
                 let what = Sha256::digest(encode(&said)).into();
-                Entry::Word { request: request.id()?, epoch: number(epoch)?, heard: heard(said)?, what }
+                Entry::Word { request: request.id()?, epoch: number(epoch)?, attempt: number(attempt)?, heard: heard(said)?, what }
             }
             "renew" => {
                 let [request, epoch, file] = rest.of()?;
@@ -180,8 +215,9 @@ fn heard(said: Val) -> Option<Heard> {
         return None;
     }
     match (&name[..], seats.len()) {
-        ("pair", 2) | ("cheat", 1) => Some(Heard::Out { named: true, seats }),
-        ("gone", _) => Some(Heard::Out { named: false, seats }),
+        ("pair", 2) => Some(Heard::Out { why: Out::Pair, seats }),
+        ("cheat", 1) => Some(Heard::Out { why: Out::Cheat, seats }),
+        ("gone", _) => Some(Heard::Out { why: Out::Gone, seats }),
         ("took", _) => Some(Heard::Took(seats)),
         _ => None,
     }

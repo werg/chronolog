@@ -6,6 +6,13 @@ publish = false
 license = "MIT"
 description = "What happens around a run of drawn seats (docs/PRIVATE_COMPUTE_PHASE2-4.md §6.5): who lied, who takes their seats, and new shares for a new group"
 
+# No cdylib here: without std that has no panic handler. check.sh builds the module with `cargo rustc --crate-type cdylib --features module`
+
+[features]
+default = []
+# The exports of engine.wasm, with std's allocator
+module = []
+
 [dependencies]
 chronolog_shares = { path = "../shares", features = ["dealing", "tower"] }
 chronolog_engine = { path = "../engine" }

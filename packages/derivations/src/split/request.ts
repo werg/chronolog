@@ -107,18 +107,20 @@ export function splitDraftId({ run, sealed, maxFuel, runs, circuit, gives, reply
 /** What a log calls these bytes as content, as in `cas:sha256-…` and as `putBlobDag` stores them. It isn't their SHA-256, and only by this name can an entry declare them. */
 export const contentHash = (bytes: Uint8Array): Uint8Array => hexToBytes(computeBlobDagHash(bytes))
 
-/** Who was drawn for a request, **as the log has it in its final state**: in the program `groups` the first field of the row `group`, the names in `sits` for epoch 0, and the rows `sealing`. */
+/** Who was drawn for a request, **as the log has it in its final state**: in the program `groups` the first field of the row `group`, the names in `sits`, and the rows `sealing`. **Only of epoch 0:** in later ones the seats have shares that holders dealt anew, and no session does that yet. */
 export interface DrawnSeats {
   readonly asker: Id
   /** All `n` of them, in the order of the draw. */
   readonly names: readonly Id[]
   /** The ML-KEM-768 key of each. Null for somebody who stood no more when the group was drawn. */
   readonly keys: readonly (Uint8Array | null)[]
+  /** Places of those who are out of this try, which the group said in the tries before (`out` of the row `group`, a bit for each). Who has no key needn't stand here. */
+  readonly out: readonly number[]
 }
 /** One attempt of a request, by one group, with one circuit. */
 export interface SplitRun {
   readonly request: SplitRequest
-  /** From 0 to the request's `redos`. Each has dealings and seats of its own. For a drawn group it is the epoch, and that is 0: in later ones the seats have shares that holders dealt anew, and no session does that yet. */
+  /** From 0 to the request's `redos`. Of three named seats each has dealings of its own. In a drawn group it is the field `tries` of the row `group`, and all have the same dealing, which has pads and covers for each of them (drawn.ts). */
   readonly attempt: number
   /** The file that `request.circuit` names. */
   readonly circuit: Uint8Array
@@ -126,7 +128,7 @@ export interface SplitRun {
   readonly drawn?: DrawnSeats
 }
 /**
- * The places in the group, from 0, of those who compute. Of a drawn group these are the first `2c + 1` that have a key. The others have shares and send nothing: with more than these a liar could compare answers (§2.4).
+ * The places in the group, from 0, of those who compute. Of a drawn group these are the first `2c + 1` that have a key and aren't out. The others have shares, and send nothing until one of them is needed: with more than these a liar could compare answers (§2.4).
  * What the sessions call the place of a seat is its place in this list.
  */
 export function computing({ request: { runs }, drawn }: SplitRun): readonly number[] {
@@ -135,14 +137,16 @@ export function computing({ request: { runs }, drawn }: SplitRun): readonly numb
   if (drawn?.names.length !== n || drawn.keys.length !== n) throw new TypeError('a drawn group comes with all of its seats')
   // An owner knows the pads, and the log shows the masked outputs to everybody
   if (runs.owners[0] !== drawn.asker) throw new SplitFormatError('unsupported', 'a drawn group with the data of somebody else than the asker')
-  const some = drawn.keys.flatMap((key, i) => key === null ? [] : [i]).slice(0, 2 * c + 1)
-  if (some.length < 2 * c + 1) throw new SplitFormatError('unsupported', 'too few of the group have a key')
+  const some = holders(drawn).slice(0, 2 * c + 1)
+  if (some.length < 2 * c + 1) throw new SplitFormatError('unsupported', 'too few of the group are left')
   return some
 }
+/** Of a drawn group all who can compute, in their order. */
+export const holders = ({ keys, out }: DrawnSeats): readonly number[] => keys.flatMap((key, seat) => key === null || out.includes(seat) ? [] : [seat])
 /** All that names the attempt, in one order. */
 function named(run: SplitRun): Uint8Array {
   const { request, attempt, circuit, drawn } = run, { runs } = request
-  if (!Number.isSafeInteger(attempt) || attempt < 0 || attempt > (runs.scheme === 'rep3-v1' ? runs.redos : 0)) throw new RangeError('the request has no such attempt')
+  if (!Number.isSafeInteger(attempt) || attempt < 0 || attempt > runs.redos) throw new RangeError('the request has no such attempt')
   const name = contentHash(circuit)
   if (`cas:sha256-${bytesToHex(name)}` !== request.circuit) throw new SplitFormatError('invalid_circuit', 'not the one that the request names')
   const seats = runs.scheme === 'rep3-v1' ? runs.group.named.map(idBytes) : [Uint8Array.from(computing(run)), ...drawn!.names.map(idBytes)]
