@@ -11,7 +11,7 @@ export const WASI_PROC_V3_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor
  */
 export const DESCRIPTOR_CONTENT = {
   format: null, profile: null, program: 'linked', packages: 'linked', image: 'named',
-  queriesLog: null, processes: null, maxMemoryBytes: null, maxFuel: null,
+  queriesLog: null, maxMemoryBytes: null, maxFuel: null,
 } as const satisfies Readonly<Record<keyof WasiProcV3Descriptor, 'linked' | 'named' | null>>
 
 /** Canonical JSON has its keys in order, and this is the first. */

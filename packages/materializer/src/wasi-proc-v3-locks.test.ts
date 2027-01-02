@@ -6,7 +6,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@ch
 import type { JsonValue } from '@chronolog/protocol'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 // File locks between the processes of a job (`wasi_ext.fd_lock`, docs/WASI_PROCESSES.md).
 
@@ -43,7 +43,7 @@ function assemble(body: string): Uint8Array {
 const lock = (file: string, op: number) => `(call $code (call $lock ${file} (i32.const ${op})))`
 const A = '(local.get $a)', B = '(local.get $b)', OWN = '(call $at)'
 
-async function setup(wasm: Uint8Array, resident: boolean, posix = false) {
+async function setup(wasm: Uint8Array, resident: boolean) {
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
   const ref = casRef((await putBlobDag(cas, utf8('x'), 'public')).hash)
@@ -53,7 +53,7 @@ async function setup(wasm: Uint8Array, resident: boolean, posix = false) {
   const program = resident
     ? await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm, { allowWasi: true, maxMemoryBytes: 1 << 20, stackMemoryBytes: 64 * 1024 }), 'public')
     : casRef((await putBlobDag(cas, wasm, 'public')).hash)
-  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(posix ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}), program, maxMemoryBytes: 1 << 20, maxFuel: 100_000_000 }
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 100_000_000 }
   return async (quantum: Record<string, JsonValue> = {}, on = cas) => (await executeWasiProcV3({
     cas: on, descriptor, partition: 'public', context, inputs: resident ? { quantum: { entry: '_start', ...quantum } } : { args: ['t'] },
   })).output as { status?: string; stdout: string; checkpointRoot?: string }
@@ -70,7 +70,7 @@ it('keeps two open descriptions of a file from locking it against each other, in
     (drop (call $waitpid (i32.load (i32.const 40)) (i32.const 44) (i32.const 0)))
     ;; The parent still has its descriptor, so the lock is there
     ${lock(B, 1)} ${lock(A, 8)} ${lock(B, 2)}`)
-  for (const posix of [false, true]) expect((await (await setup(wasm, false, posix))()).stdout).toBe('00' + '00' + '06' + '06' + '06' + '00' + '00')
+  expect((await (await setup(wasm, false))()).stdout).toBe('00' + '00' + '06' + '06' + '06' + '00' + '00')
 })
 
 it('keeps the locks of a long-running program over a checkpoint', async () => {

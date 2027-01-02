@@ -61,7 +61,7 @@ export interface ExtSpawnLimits {
 }
 const MAX_CHILDREN = 128
 const SPAWN_LIMITS: ExtSpawnLimits = { argBytes: 65536, args: 1024, envBytes: 65536, children: MAX_CHILDREN }
-/** A `posix-processes-v1` run's: Linux's `ARG_MAX` by default, for a link line or a `configure` with long lists. */
+/** A one-shot run's: Linux's `ARG_MAX` by default, for a link line or a `configure` with long lists. */
 export const POSIX_SPAWN_LIMITS: ExtSpawnLimits = { argBytes: 2 * 1024 * 1024, args: 65536, envBytes: 2 * 1024 * 1024, children: 4096 }
 /**
  * The PID past the last one a namespace gives (Linux's `PID_MAX_LIMIT`). A job's process tree

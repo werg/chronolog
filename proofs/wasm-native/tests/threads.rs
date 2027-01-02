@@ -98,7 +98,6 @@ fn a_thread_begins_with_the_globals_of_the_one_that_started_it() {
         intent_id: "42".repeat(32),
         max_fuel: 1 << 20,
         max_memory_bytes: 1 << 20,
-        processes: Some("posix-processes-v1".into()),
         ..Default::default()
     };
     let theirs = chronolog_wasi_proof_core::reference::run(asked(), &module).unwrap();

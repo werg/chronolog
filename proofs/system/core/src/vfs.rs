@@ -163,7 +163,7 @@ pub struct OverlayNode {
     pub base: bool,
     pub target: Option<String>,
     pub updated_at_ms: i64,
-    /// Nanosecond modification time under `posix-processes-v1`.
+    /// Nanosecond modification time.
     pub mtime_ns: Option<u64>,
     /// Nobody has said which mode the file has (`modeOf`).
     pub unset: bool,
@@ -185,6 +185,8 @@ pub struct Stat {
     pub mtime_ns: Option<u64>,
     pub target: Option<String>,
     pub read_only: bool,
+    /// The number of its file system: 2 in `/proc`, else 1.
+    pub dev: u64,
     /// A committed file with content: the page file to open (`openCommitted`).
     pub committed: bool,
 }
@@ -382,7 +384,7 @@ pub struct Vfs {
     pub packages: Packages,
     /// What the run asks of the log, which it sees as files too where it may ask (`log_files`).
     pub log: Log,
-    /// `posix-processes-v1` profile: `/bin`, `/usr`, `/nix`, symlinks, nanosecond mtimes, modes.
+    /// `/bin`, `/usr`, `/nix`, symlinks, nanosecond mtimes, modes: what a whole run has, and a job that is proved in slices not yet (`Shared::as_slices_prove`).
     pub posix: bool,
     pub time_ms: i64,
     /// Monotonic nanoseconds elapsed since the run began (synced from `Shared::clock(1)`).
@@ -434,7 +436,7 @@ pub struct Vfs {
 
 impl Default for Vfs {
     fn default() -> Self {
-        Vfs::new(DriveWitness::default(), Vec::new(), false, 0)
+        Vfs::new(DriveWitness::default(), Vec::new(), 0)
     }
 }
 
@@ -482,8 +484,8 @@ impl Vfs {
     }
 
     /// `packages` are names with references.
-    pub fn new(mut drive: DriveWitness, packages: Vec<(String, String)>, path_inodes: bool, time_ms: i64) -> Vfs {
-        let packages = Packages::new(Rc::new(core::mem::take(&mut drive.nodes)), packages, path_inodes);
+    pub fn new(mut drive: DriveWitness, packages: Vec<(String, String)>, time_ms: i64) -> Vfs {
+        let packages = Packages::new(Rc::new(core::mem::take(&mut drive.nodes)), packages);
         let mut tmp_nodes = BTreeMap::new();
         tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Content::default(), base: false, target: None, updated_at_ms: time_ms, mtime_ns: None, unset: false, program: false, phase: None });
         Vfs {
@@ -525,7 +527,7 @@ impl Vfs {
         }
     }
 
-    /// Enable `posix-processes-v1` filesystem features (`/bin`, `/usr`, `/nix`, symlinks, mtimes, modes).
+    /// Enable the file system of a whole run (`/bin`, `/usr`, `/nix`, symlinks, mtimes, modes).
     pub fn enable_posix(&mut self) {
         self.posix = true;
         self.nix_nodes.entry(String::from("/")).or_insert_with(|| OverlayNode {
@@ -648,7 +650,7 @@ impl Vfs {
         Ok(ERRNO_SUCCESS)
     }
 
-    /// Make a symbolic link in `/tmp`, `/nix`, or on the drive (`posix-processes-v1`).
+    /// Make a symbolic link in `/tmp`, `/nix`, or on the drive.
     pub fn symlink(&mut self, target: &str, raw: &str) -> Result<u32, Stop> {
         let Some((ns, sub)) = self.place(raw) else { return Ok(ERRNO_ROFS) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
@@ -695,7 +697,7 @@ impl Vfs {
         Ok(ERRNO_SUCCESS)
     }
 
-    /// Where `path` leads through symbolic links (`posix-processes-v1`), the last name's own only
+    /// Where `path` leads through symbolic links, the last name's own only
     /// with `follow`. An errno: a link that leads in a circle, or a file where a directory should be.
     pub fn resolve(&mut self, path: &str, follow: bool) -> Result<Result<String, u32>, Stop> {
         const MAX_LINKS: usize = 40;
@@ -836,10 +838,12 @@ impl Vfs {
 
     pub fn stat(&mut self, raw: &str) -> Result<Option<Stat>, Stop> {
         let Some((ns, sub)) = self.place(raw) else { return Ok(None) };
-        let dir = |ino: i64, mode: i64| Stat { kind: NodeKind::Dir, ino, size: 0, mode, updated_at_ms: 0, mtime_ns: None, target: None, read_only: true, committed: false };
+        let dir = |ino: i64, mode: i64| Stat { kind: NodeKind::Dir, ino, size: 0, mode, updated_at_ms: 0, mtime_ns: None, target: None, read_only: true, dev: 1, committed: false };
         Ok(match ns {
             Ns::Root => Some(dir(1, 0o555)),
-            // What a run looks at there is not in its statement
+            // The directory itself is the same in every run (`Place::Top` of `rust/kernel-parts`)
+            Ns::Proc if sub == "/" => Some(Stat { dev: 2, ..dir(1, 0o555) }),
+            // What a run looks at in there is not in its statement
             Ns::Proc => return Err(Stop::Unsupported(String::from("/proc"))),
             Ns::Log => self.log_tree().stat(&sub)?.map(|found| found.stat),
             Ns::Dev => {
@@ -855,6 +859,7 @@ impl Vfs {
                         mtime_ns: None,
                         target: None,
                         read_only: false,
+                        dev: 1,
                         committed: false,
                     })
                 }
@@ -872,6 +877,7 @@ impl Vfs {
                     mtime_ns: None,
                     target: None,
                     read_only: true,
+                    dev: 1,
                     committed: false,
                 },
             }),
@@ -933,7 +939,7 @@ impl Vfs {
     pub fn job_device(&self, path: &str) -> Option<Stat> {
         let &(name, ino) = JOB_DEVICES.iter().find(|(name, _)| self.posix && path.strip_prefix("/dev/") == Some(name))?;
         let (kind, mode) = if name == "pts" { (NodeKind::Dir, 0o755) } else { (NodeKind::Device, 0o666) };
-        Some(Stat { kind, ino, size: 0, mode, updated_at_ms: 0, mtime_ns: None, target: None, read_only: false, committed: false })
+        Some(Stat { kind, ino, size: 0, mode, updated_at_ms: 0, mtime_ns: None, target: None, read_only: false, dev: 1, committed: false })
     }
 
     /// What is at `path` for who looks at it: such a device, else what `stat` says, with the inode that the program sees
@@ -1561,7 +1567,7 @@ fn is_program(file: &[u8]) -> bool {
 }
 
 fn overlay_stat(n: &OverlayNode) -> Stat {
-    Stat { kind: n.kind, ino: n.ino, size: n.bytes.len() as i64, mode: mode_of(n), updated_at_ms: n.updated_at_ms, mtime_ns: n.mtime_ns, target: n.target.clone(), read_only: false, committed: false }
+    Stat { kind: n.kind, ino: n.ino, size: n.bytes.len() as i64, mode: mode_of(n), updated_at_ms: n.updated_at_ms, mtime_ns: n.mtime_ns, target: n.target.clone(), read_only: false, dev: 1, committed: false }
 }
 
 fn entry_stat(e: &VfsEntry) -> Stat {
@@ -1574,6 +1580,7 @@ fn entry_stat(e: &VfsEntry) -> Stat {
         mtime_ns: e.time(),
         target: e.target.clone(),
         read_only: false,
+        dev: 1,
         committed: e.kind == "file",
     }
 }

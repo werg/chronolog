@@ -50,8 +50,6 @@ interface ImportWatch {
   /** Host calls in progress: a child instance is created inside its parent's call. */
   active: number
   violations: string[]
-  /** The run has POSIX processes: how deep the jobs it starts inside its own calls nest depends on frames that no prover has. */
-  posix?: boolean
   /** The other proofs that the run found to hold, once each, in the order of first use. */
   readonly given: Map<string, GivenProof>
 }
@@ -64,7 +62,7 @@ function guardImports(imports: WebAssembly.Imports, watch: ImportWatch): WebAsse
     for (const [field, value] of Object.entries(fields)) {
       if (typeof value !== 'function') { out[module][field] = value; continue }
       const fn = value as (...args: unknown[]) => unknown
-      const refused = UNPROVABLE_IMPORTS[module]?.has(field) === true || watch.posix === true && module === 'chronolog_proc' && field === 'spawn'
+      const refused = UNPROVABLE_IMPORTS[module]?.has(field) === true
       out[module][field] = (...args: unknown[]) => {
         if (refused) watch.violations.push(`${module}.${field}`)
         watch.active++
@@ -92,7 +90,6 @@ export interface WasiProcessProofInput {
   readonly saltHex: string
   /** What the run is for: the bytes of `place`. */
   readonly placeHex: string
-  readonly packageInodes: boolean
   readonly queriesLog: boolean
   readonly packages: Readonly<Record<string, string>>
   readonly executables: readonly {
@@ -100,7 +97,6 @@ export interface WasiProcessProofInput {
     readonly limits?: ChronologProgramLimits
   }[]
   readonly programLimits?: ChronologProgramLimits
-  readonly processes?: string
   readonly writes: readonly string[]
   readonly drive: {
     readonly mounted: boolean
@@ -273,12 +269,11 @@ export async function runWasiProcessForProof(
 ): Promise<WasiProcessRun> {
   const { descriptor, inputs, cas, context } = options
   const partition: CasPartition = options.partition
-  if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   const place = options.place ?? new Uint8Array()
   const name = options.moduleName ?? ((_ref: string, bytes: Uint8Array) => `base64:${bytesToBase64(bytes)}`)
   const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined; fuelRemaining: number | undefined } & ImportWatch = {
     bytes: undefined, fuel: undefined, fuelRemaining: undefined, active: 0, violations: [],
-    posix: descriptor.processes !== undefined, given: new Map(),
+    given: new Map(),
   }
   const programs = new Map<string, {
     ref: string; bin: string; wasmHash: string; bytes: Uint8Array; toolEnv: Readonly<Record<string, string>>; limits?: ChronologProgramLimits
@@ -418,13 +413,12 @@ export async function runWasiProcessForProof(
     module: name(moduleRef, rootModule?.bytes ?? new Uint8Array(0)),
     args: invocation.args, env: invocation.env, stdinBase64: bytesToBase64(invocation.stdin),
     timeMs: invocation.timeMs, intentId: invocation.intentId, maxFuel: invocation.maxFuel, maxMemoryBytes: invocation.maxMemoryBytes,
-    saltHex: bytesToHex(invocation.salt), placeHex: bytesToHex(place), packageInodes: invocation.packageInodes, queriesLog: invocation.queriesLog,
+    saltHex: bytesToHex(invocation.salt), placeHex: bytesToHex(place), queriesLog: invocation.queriesLog,
     packages: invocation.packages,
     executables: [...programs].map(([key, p]) => ({
       package: p.ref, bin: p.bin, module: name(modules.get(key)!.ref, modules.get(key)!.bytes), env: p.toolEnv, ...(limitsDoc(p.limits) === undefined ? {} : { limits: limitsDoc(p.limits)! }),
     })),
     ...(invocation.programLimits === undefined ? {} : { programLimits: invocation.programLimits }),
-    ...(invocation.processes === undefined ? {} : { processes: invocation.processes }),
     writes: invocation.writes,
     drive,
     answers: observedAnswers.map(([key, answer]) => ({ key, answerJson: JSON.stringify(answer) })),

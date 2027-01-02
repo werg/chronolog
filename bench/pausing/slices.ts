@@ -50,7 +50,7 @@ async function job(name: string, module: Uint8Array, stdin: string, quantumFuel:
     const header = JSON.parse(new TextDecoder().decode(await read(at))) as { commitment: string; memoryRoot: string; memoryBytes: number; stackRoot: string; globalsBase64: string }
     const state = await readJobState(cas, {
       module: descriptor.program, commitment: header.commitment,
-      of: { args: ['job'], env: {}, stdin: utf8(stdin), maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
+      of: { args: ['job'], env: {}, stdin: utf8(stdin), maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), queriesLog: false, packages: {}, executables: [], writes: [] },
     }, at)
     if (state === null) throw new Error('a checkpoint that is no state of such a job')
     open = openFiles(state)

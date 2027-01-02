@@ -14,7 +14,6 @@ fn base_posix_invocation(arg0: &str) -> Invocation {
         max_fuel: 100_000_000,
         max_memory_bytes: 16 * 1024 * 1024,
         salt: [0x11; 32],
-        processes: Some("posix-processes-v1".to_string()),
         ..Default::default()
     }
 }

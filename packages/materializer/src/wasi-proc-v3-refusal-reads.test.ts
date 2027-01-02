@@ -10,6 +10,7 @@ import { device, wat } from './wasi-proc-v3-test-fixture.js'
 const IMPORTS = `(import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
   (import "chronolog_proc" "log_query" (func $query (param i32 i32 i32 i32 i32 i32) (result i32)))`
 const program = (body: string, data = ''): Uint8Array => wat(`(module ${IMPORTS} (memory (export "memory") 2 64)
   (data (i32.const 64) "/mnt/ok") (data (i32.const 96) "/pkg/child") (data (i32.const 128) "child\\00")
@@ -18,6 +19,9 @@ const program = (body: string, data = ''): Uint8Array => wat(`(module ${IMPORTS}
   (func $deep (call $deep)) (func (export "_start") ${body}))`)
 const spawn = (path: number, length: number): string =>
   `(call $spawn (i32.const ${path}) (i32.const ${length}) (i32.const 128) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 1024))`
+/** Starts the program, and crashes if it cannot or if that does not end well. */
+const relies = (path: number, length: number): string => `(if ${spawn(path, length)} (then (unreachable)))
+  (drop (call $wait (i32.load (i32.const 1024)) (i32.const 1028) (i32.const 0))) (if (i32.load (i32.const 1028)) (then (unreachable)))`
 
 const CRASH_IF_MISSING = program('(if (call $missing) (then (unreachable)))')
 const EXIT = program('')
@@ -26,7 +30,7 @@ const REFUSED = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 0xff)
 describe('what a refused one-shot run read', () => {
   it.each([
     ['a crash', 'wasi:trapped', CRASH_IF_MISSING, EXIT, 0],
-    ['a crash of a child', 'wasi:trapped', program(`(drop ${spawn(96, 10)})`), CRASH_IF_MISSING, 0],
+    ['a crash over that of a child', 'wasi:trapped', program(relies(96, 10)), CRASH_IF_MISSING, 0],
     ['fuel', 'wasi:fuel_exhausted', program('(if (call $missing) (then (loop $l (br $l))))'), EXIT, 0],
     ['output past the limit', 'wasi:output_too_large', program(`(local $i i32) (if (call $missing) (then
       (i32.store (i32.const 0) (i32.const 0)) (i32.store (i32.const 4) (i32.const 131072))
@@ -51,13 +55,13 @@ describe('what a refused one-shot run read', () => {
     expect(await d.table(fn, claims)(alsoWithout)).toMatchObject({ outcome: code, ran: false, known: { basis: 'claimed' } })
   })
 
-  it('a refused module read from the drive holds only where the drive has that module', async () => {
+  it('a crash over a module on the drive that cannot start holds only where the drive has that module', async () => {
     const d = await device()
-    const fn = await d.describeProgram(program(`(drop ${spawn(224, 9)})`))
+    const fn = await d.describeProgram(program(relies(224, 9)))
     const [bad, good] = [await d.drive({ '/tool': REFUSED }), await d.drive({ '/tool': EXIT })]
     const warm = d.table(fn)
     const refused = await warm(bad)
-    expect(refused).toMatchObject({ outcome: 'wasi:module_rejected', ran: true })
+    expect(refused).toMatchObject({ outcome: 'wasi:trapped', ran: true })
     expect(await warm(good)).toMatchObject({ outcome: 0, ran: true })
     expect(await d.table(fn, [await d.claim(refused.known.output, refused.known.reads)])(good)).toMatchObject({ outcome: 0, ran: true })
   })

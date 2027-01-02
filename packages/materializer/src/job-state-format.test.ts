@@ -219,7 +219,7 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
       of: {
         args: cp.wasiState!.args, env: cp.wasiState!.env, stdin: utf8('abXtsq'),
         maxFuel: cp.maxFuel!, maxMemoryBytes: 4 * 1024 * 1024, salt: new Uint8Array(32),
-        packageInodes: false, queriesLog: false, packages: { lib: libPkg }, executables: [], writes: [],
+        queriesLog: false, packages: { lib: libPkg }, executables: [], writes: [],
       },
     }
     const readBack = await readJobState(cas, job, cpRef, 'public')
@@ -506,7 +506,7 @@ describe('fixed binary ProcessState format (TS <-> Rust parity & strict refusals
     const roPkg = (await putTreeDag(casP, { 'info.txt': roBytes }, 'public')).ref
     const compiledP = await compileWasmContinuation(posixWasm, { maxMemoryBytes: 1 << 20, allowWasi: true, polls: 'io+fuel', residency: true })
     const progP = await putWasmContinuationProgram(casP, compiledP, 'public')
-    const descP = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: 'posix-processes-v1' as const, packages: { ro: roPkg }, program: progP, maxFuel: 1_000_000, maxMemoryBytes: 1 << 20 }
+    const descP = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { ro: roPkg }, program: progP, maxFuel: 1_000_000, maxMemoryBytes: 1 << 20 }
     const tsPosix: typeof rustPosix = []
     for (let at: string | undefined, idx = 0; ; idx++) {
       const out = (await executeWasiProcV3({

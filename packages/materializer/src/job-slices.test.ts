@@ -70,7 +70,7 @@ async function ran(times: number, stdin: string, bytes = program(times), on?: Aw
     at = out.checkpointRoot
     job ??= {
       module: casRef((await putBlobDag(cas, bytes, 'public')).hash), commitment: (await json(at ?? '')).commitment,
-      of: { args: ['job', 'x'], env: {}, stdin: utf8(stdin), maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
+      of: { args: ['job', 'x'], env: {}, stdin: utf8(stdin), maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), queriesLog: false, packages: {}, executables: [], writes: [] },
     }
     const after: JobState | null = at === undefined ? null : await readJobState(cas, job, at)
     const wrote = (name: 'stdout' | 'stderr'): Uint8Array => {

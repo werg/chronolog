@@ -263,7 +263,11 @@ it('a one-shot run moves as a resident step does: the same answers, the same com
   expect([...utf8(codes!)]).toEqual(CODES)
   expect(moved).toBe('A')
   expect(direntNames(utf8(listing!))).toEqual(['a', 'g'])
-  expect(output.commands).toEqual(STAGED.map(c => c.command === 'mkdir' ? { ...c, arguments: { ...c.arguments, mode: 0o755 } } : c))
+  // A one-shot run says besides when it changed what it leaves behind, on its own clock
+  expect(output.commands).toEqual([
+    ...STAGED.map(c => c.command === 'mkdir' ? { ...c, arguments: { ...c.arguments, mode: 0o755 } } : c),
+    { command: 'utimes', arguments: { times: { '/note/d': '151', '/note/d/a': '0', '/note/d/g': '158' } } },
+  ])
   expect(once.reads.entries).toEqual(resident.reads.entries)
   expect(once.reads.dirs).toEqual(resident.reads.dirs)
   // A restored replica runs it alike
@@ -284,7 +288,7 @@ function runVectorCase(c: VectorCase) {
     const empty = createEmptyProllyTreeSync(cas, { partition: 'public', keyMode: 'order-keyed' })
     treeRoot = mutateProllyTreeSync(cas, empty, c.drive.map(entry => ({ type: 'set' as const, key: utf8(entry.path as string), value: utf8(JSON.stringify(entry)) })), { partition: 'public' })
   }
-  const vfs = new DemandVfs({ cas, partition: 'public', treeRoot, packages: {}, pathInodes: false, timeMs: 0, onMissing })
+  const vfs = new DemandVfs({ cas, partition: 'public', treeRoot, packages: {}, timeMs: 0, onMissing })
   // A fault is an answer too: the proof host stops where this runtime throws
   const answer = (op: string, a?: string, b?: string): JsonValue => {
     try {
@@ -371,6 +375,7 @@ it('a one-shot descriptor goes with what a rename moves, and stays where it was 
     { command: 'writeFile', arguments: { path: '/note/d/f', base64: 'WA==', mode: 0o644 } },
     { command: 'move', arguments: { from: '/note/d', to: '/note/e' } },
     { command: 'writeFile', arguments: { path: '/note/e/f', base64: 'WFk=', mode: 0o644 } },
+    { command: 'utimes', arguments: { times: { '/note/e': '42' } } },
   ])
 })
 

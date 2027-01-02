@@ -1,4 +1,4 @@
-;; proves `waitpid` of a process group, and with WUNTRACED, under posix-processes-v1: what a shell's job control asks of it.
+;; proves `waitpid` of a process group, and with WUNTRACED: what a shell's job control asks of it.
 ;; Ends 0, or with the number of the step that answered otherwise
 (module
   (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))

@@ -137,7 +137,6 @@ class FakeObjectStore {
 class FakeDatabase {
   onversionchange: (() => void) | null = null
   constructor(readonly data: DbData) {}
-  get objectStoreNames() { return { contains: (name: string) => this.data.stores.has(name) } }
   createObjectStore(name: string, options?: { autoIncrement?: boolean }) { this.data.stores.set(name, { rows: new Map(), ...(options?.autoIncrement === true ? { next: 1 } : {}) }) }
   transaction(names: string | readonly string[]) {
     const list = typeof names === 'string' ? [names] : [...names]
@@ -150,7 +149,7 @@ class FakeDatabase {
 const fakeIndexedDb = {
   open(name: string, version: number) {
     const request = Object.assign(new FakeRequest(), {
-      onupgradeneeded: null as ((event: { oldVersion: number }) => void) | null,
+      onupgradeneeded: null as (() => void) | null,
       onblocked: null as (() => void) | null,
       transaction: null as { abort(): void } | null,
     })
@@ -161,7 +160,7 @@ const fakeIndexedDb = {
       if (version > data.version) {
         let aborted = false
         request.transaction = { abort: () => { aborted = true } }
-        request.onupgradeneeded?.({ oldVersion: data.version })
+        request.onupgradeneeded?.()
         if (aborted) { request.error = new DOMException('aborted', 'AbortError'); request.onerror?.(); return }
         data.version = version
         databases.set(name, data)

@@ -10,7 +10,7 @@
 //! through [`Spawner`], exactly as the runtime runs it.
 //!
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
-//! different program): `/proc`, `/sys/procs` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
+//! different program): what is in `/proc`, `/sys/procs` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
 //! safe integers.
 
 use crate::content::{Content, Hash, Stored};
@@ -35,8 +35,11 @@ pub const HOST_CALL_FUEL: u64 = 1;
 const ZK_VERIFY_FUEL: u64 = 20_000_000;
 pub const HOST_BYTES_PER_FUEL: u64 = 32 * 1024;
 pub const MAX_STDIO_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SPAWN_DEPTH: u32 = 16;
-const MAX_SPAWN_COUNT: u32 = 128;
+/// The jobs that a run may have inside one another (`chronolog_proc.spawn`), what those that wait for one may have on the host's
+/// stack in units of call depth, and what the host itself has there for each.
+const MAX_SPAWN_DEPTH: u32 = 64;
+const MAX_STACKED_UNITS: u64 = 1024;
+const HOST_FRAME_UNITS: u64 = 8;
 const MAX_FDS: i32 = 1024;
 const MAX_ENDPOINTS: usize = 8192;
 
@@ -97,10 +100,20 @@ pub trait Instance {
     }
     /// The thread `tid` begins, with a copy of the globals: `wasi_thread_start(tid, arg)`.
     fn start_thread(&mut self, _tid: u32, _arg: u32) {}
+    /// How deep the program's calls are where it makes this one of the host, in the units that bound them (`frameUnits`). Not
+    /// known of code that the host has called, a library's constructor.
+    fn call_depth(&mut self) -> Result<u64, Stop>;
+}
+
+/// What [`Instance::call_depth`] says where the host has called what runs.
+pub fn depth_inside<T>() -> Result<T, Stop> {
+    unsupported("chronolog_proc.spawn in a library's constructor")
 }
 
 /// Runs a job inside a call (`chronolog_proc.spawn`) on the same engine.
 pub trait Spawner {
+    /// Whether `executables[exe]` is a program that can start.
+    fn starts(&mut self, sh: &Shared, exe: usize) -> Result<bool, Stop>;
     /// Run `executables[exe]` as `child` and what it starts, with the running budget: how it ended. `caller`: the
     /// budget of the process that asked.
     fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process, caller: Option<usize>) -> Result<ProcessEnd, Stop>;
@@ -378,6 +391,17 @@ fn host_fuel(bytes: u64, items: u64) -> u64 {
 
 // --- The run ------------------------------------------------------------------------------
 
+/// What [`Shared`] has of one job, whose processes are numbered from 1.
+#[derive(Default)]
+pub(crate) struct OfJob {
+    schedule: ProcessSchedule,
+    signals: BTreeMap<i32, Signals>,
+    all_maps: BTreeMap<i32, ProcessMaps>,
+    killed_pids: Vec<u32>,
+    turn_end: i64,
+    mid_turn: bool,
+}
+
 /// Everything one run shares across its process tree.
 #[derive(Default)]
 pub struct Shared {
@@ -404,10 +428,11 @@ pub struct Shared {
     /// The descriptor's package map (`name → ref`).
     pub packages: Vec<(String, String)>,
     pub executables: Vec<Executable>,
-    pub(crate) spawn_count: u32,
+    /// How deep the calls are of each process that waits for a job of its own, the outermost first.
+    pub(crate) stacked: Vec<u64>,
     /// The run's first process was started with `UID=0`: it writes files whatever their mode.
     pub superuser: bool,
-    /// `descriptor.processes === 'posix-processes-v1'`: POSIX descriptor allocation, signals, modes and spawn limits.
+    /// POSIX descriptor allocation, signals, modes and spawn limits, as every whole run has them. Not a job that is proved in slices (`as_slices_prove`).
     pub posix_processes: bool,
     /// Anonymous `MAP_SHARED` backing buffers shared across `fork`.
     pub(crate) anon_buffers: Vec<Vec<u8>>,
@@ -441,6 +466,22 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// Another job goes on from here: what the one has that ran until now.
+    pub(crate) fn change_job(&mut self, to: OfJob) -> OfJob {
+        let OfJob { schedule, signals, all_maps, killed_pids, turn_end, mid_turn } = to;
+        OfJob {
+            schedule: core::mem::replace(&mut self.schedule, schedule),
+            signals: core::mem::replace(&mut self.signals, signals),
+            all_maps: core::mem::replace(&mut self.all_maps, all_maps),
+            killed_pids: core::mem::replace(&mut self.killed_pids, killed_pids),
+            turn_end: core::mem::replace(&mut self.turn_end, turn_end),
+            mid_turn: core::mem::replace(&mut self.mid_turn, mid_turn),
+        }
+    }
+    /// `stackFull`: whether one more job, or a process that cannot stop, would take more of the host's stack than there may be.
+    fn stack_full(&self) -> bool {
+        self.stacked.iter().fold(HOST_FRAME_UNITS, |units, depth| units + HOST_FRAME_UNITS + depth) > MAX_STACKED_UNITS
+    }
     /// Notes that the run was told that a proof holds. A guest does so only where it made sure, and the statement names each once.
     pub fn take_proof(&mut self, image: [u8; 32], journal: &[u8]) {
         let taken = (image, crate::statement::sha256(&[journal]));
@@ -530,6 +571,13 @@ impl Shared {
             1 => nanoseconds(self.now()),
             _ => nanoseconds(self.used()),
         }
+    }
+    /// For a job that is proved in slices. A program's signals arrive between instructions, which no slice does. Without POSIX
+    /// processes nothing queues one, so what the runtime runs to raise them does nothing: the calls that would are `NOSYS` here.
+    pub fn as_slices_prove(&mut self) {
+        self.posix_processes = false;
+        self.vfs.posix = false;
+        self.vfs.nix_nodes.clear();
     }
     /// Keep `vfs.passed_ns` in sync with the run's monotonic clock before any VFS mutation.
     fn sync_vfs_clock(&mut self) {
@@ -1252,15 +1300,17 @@ impl Shared {
         self.vfs.log.ask(topic, query)
     }
 
-    /// The program that a process starts (`startable`), whose start is paid here. Under `posix-processes-v1` it hears of one
-    /// that cannot start, and goes on: that is not proved.
-    pub fn started<T>(&mut self, program: Result<T, Stop>, can: impl FnOnce(&T) -> bool) -> Result<T, Stop> {
+    /// The program that a process starts (`startable`), whose start is paid here. It hears of one that cannot start, or that cannot
+    /// stop where the host's stack is full, and goes on: that is not proved. `about`: whether it can start, and whether it cannot stop.
+    pub fn started<T>(&mut self, program: Result<T, Stop>, about: impl FnOnce(&T) -> (bool, bool)) -> Result<T, Stop> {
         if !self.posix_processes {
             return program;
         }
+        let about = program.as_ref().ok().map(about);
         match program {
             Err(Stop::ModuleRejected) => unsupported("the start of a program that cannot start"),
-            Ok(program) if !can(&program) => unsupported("the start of a program that cannot start"),
+            Ok(_) if about.is_some_and(|(can, _)| !can) => unsupported("the start of a program that cannot start"),
+            Ok(_) if about.is_some_and(|(_, whole)| whole) && self.stack_full() => unsupported("the start of a program that cannot stop so deep inside other jobs"),
             Err(stop) => Err(stop),
             Ok(program) => self.charge_work(1_000_000).map(|()| program),
         }
@@ -1530,7 +1580,7 @@ fn filetype(kind: NodeKind, fifo: bool) -> u8 {
 fn write_filestat(mem: &mut Mem, ptr: u64, st: &Stat) -> Result<(), Stop> {
     // The runtime clears all 64 bytes, also those between the fields
     set_bytes(mem, &[0; 64], ptr)?;
-    set_u64(mem, ptr, 1)?;
+    set_u64(mem, ptr, st.dev)?;
     set_u64(mem, ptr + 8, st.ino as u64)?;
     set_u8(mem, ptr + 16, filetype(st.kind, vfs::is_fifo(st.kind, st.mode)))?;
     set_u64(mem, ptr + 24, 1)?;
@@ -1560,7 +1610,7 @@ fn named_descriptor(path: &str) -> Option<i32> {
     }
 }
 
-/// Resolve `..` components through existing directories (and symlinks under `posix-processes-v1`).
+/// Resolve `..` components through existing directories (and symlinks).
 fn resolve_path(sh: &mut Shared, path: &str, follow: bool) -> Result<Result<String, u32>, Stop> {
     let mut parts: Vec<String> = path.split('/').map(String::from).collect();
     while let Some(up) = parts.iter().position(|p| p == "..").filter(|&up| up > 0) {
@@ -2779,7 +2829,7 @@ impl Process {
     /// What is known of the directory or device that the description `i` is of.
     fn stat_open(sh: &mut Shared, i: usize) -> Result<Option<Stat>, Stop> {
         if sh.descs[i].detached {
-            return Ok(Some(Stat { kind: NodeKind::Dir, ino: 10, size: 0, mode: 0o755, updated_at_ms: 0, mtime_ns: None, target: None, read_only: false, committed: false }));
+            return Ok(Some(Stat { kind: NodeKind::Dir, ino: 10, size: 0, mode: 0o755, updated_at_ms: 0, mtime_ns: None, target: None, read_only: false, dev: 1, committed: false }));
         }
         let path = sh.descs[i].path.clone();
         sh.vfs.shown(&path)
@@ -3061,6 +3111,7 @@ impl Process {
                         mtime_ns: None,
                         target: None,
                         read_only: !sh.descs[i].writable,
+                        dev: 1,
                         committed: false,
                     });
                     let size = sh.descs[i].size();
@@ -3254,6 +3305,7 @@ impl Process {
                                 mtime_ns: None,
                                 target: None,
                                 read_only: !sh.descs[i].writable,
+                                dev: 1,
                                 committed: false,
                             });
                             let size = sh.descs[i].size();
@@ -4519,6 +4571,7 @@ impl Process {
                 mtime_ns: None,
                 target: None,
                 read_only: !sh.descs[i].writable,
+                dev: 1,
                 committed: false,
             });
             let size = sh.descs[i].size();
@@ -5919,11 +5972,14 @@ impl Process {
 
     #[allow(clippy::too_many_arguments)]
     fn proc_spawn(&mut self, sh: &mut Shared, sp: &mut dyn Spawner, inst: &mut dyn Instance, req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) -> HostResult {
-        if sh.posix_processes {
-            // How deep such jobs nest there depends on the frames that each has on the host's stack
-            return unsupported("chronolog_proc.spawn with POSIX processes");
+        if !sh.posix_processes {
+            // In a job in slices: no step could be stopped in it
+            parse_object(&read_str(&inst.memory(), req_ptr, req_len)?)?;
+            sh.charge_host(inst, u64::from(req_len))?;
+            return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:spawn_unavailable\"}".to_vec(), out_ptr, out_cap);
         }
-        if self.depth >= MAX_SPAWN_DEPTH || sh.spawn_count >= MAX_SPAWN_COUNT {
+        let depth = inst.call_depth()?;
+        if self.depth >= MAX_SPAWN_DEPTH || depth + HOST_FRAME_UNITS > MAX_STACKED_UNITS || sh.stack_full() {
             return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:spawn_limit\"}".to_vec(), out_ptr, out_cap);
         }
         let text = read_str(&inst.memory(), req_ptr, req_len)?;
@@ -5953,7 +6009,10 @@ impl Process {
         let Some(target) = target else {
             return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:unknown_package\"}".to_vec(), out_ptr, out_cap);
         };
-        sh.spawn_count += 1;
+        // Its start is paid whether it can start or not
+        sh.sync_from(inst)?;
+        sh.charge_work(1_000_000)?;
+        sh.sync_to(inst);
         let args: Vec<String> = match req.get("args") {
             Some(Json::Array(items)) => items.iter().map(js_string).collect::<Result<_, _>>()?,
             _ => alloc::vec![package.clone().unwrap_or_else(|| String::from("child"))],
@@ -5966,6 +6025,9 @@ impl Process {
             }
             (exe, _) => exe?,
         };
+        if !sp.starts(sh, exe)? {
+            return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:not_executable\"}".to_vec(), out_ptr, out_cap);
+        }
         let stdin = match (req.get("stdinBase64"), req.get("stdin")) {
             (Some(Json::Str(b)), _) => base64_decode(b).ok_or(Stop::Refused { errno: ERRNO_ILSEQ, read: 0 })?,
             (_, Some(Json::Str(t))) => t.as_bytes().to_vec(),
@@ -5982,7 +6044,11 @@ impl Process {
         let caller = sh.budget;
         let own = sh.within(caller, sh.executables[exe].limits.max_fuel.into_iter().chain(max_fuel).min());
         sh.run_for(own);
+        sh.stacked.push(depth);
+        let above = sh.change_job(OfJob::default());
         let ended = sp.spawn(sh, exe, child, caller);
+        sh.change_job(above);
+        sh.stacked.pop();
         sh.run_for(caller);
         // The parent's counter holds what is left however the child ended.
         sh.sync_to(inst);
@@ -5993,11 +6059,14 @@ impl Process {
             Some(signal) => (128 + signal, alloc::format!(",\"signal\":{signal}")),
         };
         let (out, err) = sh.sink_output(sink);
+        // A stream's buffers up to the last, each at least twice as large as the one before (`CapturedOutput`)
+        let buffers = 4 * (out.len() + err.len()) as u64;
         let payload = alloc::format!(
             "{{\"ok\":true,\"exitCode\":{code}{signal},\"stdoutBase64\":\"{}\",\"stderrBase64\":\"{}\"}}",
             crate::json::base64(out),
             crate::json::base64(err)
         );
+        sh.vfs.held += buffers;
         self.write_out(inst, payload.into_bytes(), out_ptr, out_cap)
     }
 }
@@ -6243,7 +6312,7 @@ saved!(Sink { stdout, stdout_total, stderr, stderr_total });
 saved!(Table { files, handles, nonblock, cloexec, cwd, umask, begins, net, pid, ppid, first });
 saved!(Process { args, env_bytes, env, rng_counter, last_out, table, next_fd, sink, depth, sent });
 saved_in_place!(Shared {
-    remaining, slept, exhausted, wasm_ops, budgets, budget, budget_from, floor, descs, nets, sinks, spawn_count, superuser, anon_buffers,
+    remaining, slept, exhausted, wasm_ops, budgets, budget, budget_from, floor, descs, nets, sinks, stacked, superuser, anon_buffers,
     all_maps, signals, last, killed_pids, root_signal, user_reads, schedule, given, turn_end, mid_turn,
 } inner { vfs } kept {
     limit, time_ms, elapsed_ms, intent_id, max_memory_bytes, packages, executables, posix_processes, proven, quantum_floor, slice_stopped,

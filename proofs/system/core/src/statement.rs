@@ -4,7 +4,7 @@
 //! What the fields hold for a process, where the form leaves that open:
 //!
 //! - `environment`: the variables as the program gets them.
-//! - `grants`: stable JSON of what is not as it is without: `executables`, `packages`, `packageInodes`, `processes`, `programLimits`, `queriesLog`, `writes`. Empty if nothing is.
+//! - `grants`: stable JSON of what is not as it is without: `executables`, `packages`, `programLimits`, `queriesLog`, `writes`. Empty if nothing is.
 //!   `executables` are the programs of `packages`, so a run that may start nothing has the same name whoever proves it.
 //! - `effects`: stable JSON of `commands`, `writes` and `cwd`, empty if the run left none of them.
 //! - `reads`: stable JSON of the read set that the run observed (`entries`, `dirs`, `log`, `users`), for every outcome. Empty if it read nothing.
@@ -56,14 +56,11 @@ pub struct Invocation {
     pub by: [u8; 32],
     /// How this guest or host makes sure of another proof: of the receipt, the journal and the image. None: it can't.
     pub proven: Option<Proven>,
-    pub package_inodes: bool,
     pub queries_log: bool,
     pub packages: Vec<(String, String)>,
     pub executables: Vec<Executable>,
     /// The limits of the run's first program (its package's `tool.limits`).
     pub program_limits: Limits,
-    /// Optional POSIX process profile (`"posix-processes-v1"`).
-    pub processes: Option<String>,
     pub writes: Vec<String>,
     pub drive: DriveWitness,
     /// Recorded answers by `canonicalJson([topic, query])`.
@@ -168,12 +165,6 @@ impl Invocation {
                 executables => entries.push(("executables", Grant::Other(executables))),
             }
         }
-        if self.package_inodes {
-            entries.push(("packageInodes", Grant::Other(Json::Bool(true))));
-        }
-        if let Some(p) = &self.processes {
-            entries.push(("processes", Grant::Other(Json::Str(p.clone()))));
-        }
         if let Some(l) = limits_json(&self.program_limits) {
             entries.push(("programLimits", Grant::Other(l)));
         }
@@ -194,10 +185,10 @@ impl Invocation {
         out.into_bytes()
     }
 
-    /// Wire encoding of the private guest input: `CWPI7`, then length-prefixed fields.
+    /// Wire encoding of the private guest input: `CWPI8`, then length-prefixed fields.
     pub fn encode(&self, module: &[u8]) -> Vec<u8> {
         let mut w = Wire(Vec::with_capacity(256 + module.len() + self.stdin.len()));
-        w.raw(b"CWPI7");
+        w.raw(b"CWPI8");
         w.bytes(module);
         w.strs(&self.args);
         w.pairs(&self.env);
@@ -209,7 +200,7 @@ impl Invocation {
         w.raw(&self.salt);
         w.bytes(&self.place);
         w.raw(&self.by);
-        w.raw(&[u8::from(self.package_inodes), u8::from(self.queries_log)]);
+        w.raw(&[u8::from(self.queries_log)]);
         w.pairs(&self.packages);
         w.u32(self.executables.len() as u32);
         for e in &self.executables {
@@ -284,7 +275,6 @@ impl Invocation {
                 w.raw(&id.to_le_bytes());
             }
         }
-        w.opt_str(&self.processes);
         w.0
     }
 
@@ -297,7 +287,7 @@ impl Invocation {
     /// The same of bytes that an invocation begins, with those that follow it.
     pub fn decode_first(bytes: &[u8]) -> Option<(Invocation, Vec<u8>, &[u8])> {
         let mut r = WireReader { b: bytes, p: 0 };
-        if r.take(5)? != b"CWPI7" {
+        if r.take(5)? != b"CWPI8" {
             return None;
         }
         let module = r.bytes()?.to_vec();
@@ -309,7 +299,6 @@ impl Invocation {
         inv.salt = r.take(32)?.try_into().ok()?;
         inv.place = r.bytes()?.to_vec();
         inv.by = r.take(32)?.try_into().ok()?;
-        inv.package_inodes = r.flag()?;
         inv.queries_log = r.flag()?;
         inv.packages = r.pairs()?;
         for _ in 0..r.u32()? {
@@ -377,7 +366,6 @@ impl Invocation {
             };
             inv.users.push((key, answer));
         }
-        inv.processes = r.opt_str()?;
         if inv.salt != [0; 32] && inv.by == [0; 32] {
             return None;
         }

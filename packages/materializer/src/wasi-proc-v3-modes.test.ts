@@ -6,7 +6,7 @@ import { casRef, ContentAddressedStore, contentListText, MemoryBytesStore, parse
 import type { JsonValue } from '@chronolog/protocol'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 // A file without its owner's write bit (docs/WASI_PROCESSES.md): it is not opened to be written, but by a job of `UID=0`.
 
@@ -60,12 +60,12 @@ async function drive(cas: ContentAddressedStore): Promise<JsonValue> {
   return { drive: { treeRoot: casRef(mutateProllyTreeSync(cas, empty, entries.map(entry => ({ type: 'set' as const, key: utf8(entry.path as string), value: utf8(JSON.stringify({ version: 1, updatedAtMs: 0, ...entry })) })), { partition: 'public' })) } }
 }
 
-async function oneShot(wasm: Uint8Array, env: Record<string, string>, posix: boolean) {
+async function oneShot(wasm: Uint8Array, env: Record<string, string>) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const result = await executeWasiProcV3({
     cas, partition: 'public', context: await drive(cas), inputs: { args: ['t'], env },
     descriptor: {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(posix ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}),
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
       program: casRef((await putBlobDag(cas, wasm, 'public')).hash), maxMemoryBytes: 1 << 20, maxFuel: 100_000_000,
     },
   })
@@ -83,11 +83,11 @@ async function resident(wasm: Uint8Array, env: Record<string, string>) {
 }
 
 it('opens a file without its owner\'s write bit to read, and to write only in a job of UID=0', async () => {
-  for (const run of [(env: Record<string, string>) => oneShot(DRIVE, env, true), (env: Record<string, string>) => oneShot(DRIVE, env, false), (env: Record<string, string>) => resident(DRIVE, env)]) {
+  for (const run of [oneShot, resident]) {
     // Read; a write through that descriptor is refused; EACCES to write, to cut and to open for a new one; another file is written
-    for (const env of [{}, { UID: '1000' }]) expect(await run(env)).toBe('082220')
+    for (const env of [{}, { UID: '1000' }]) expect(await run(DRIVE, env)).toBe('082220')
     // Also of UID=0, a descriptor opened to read doesn't write
-    expect(await run({ UID: '0' })).toBe('080000')
+    expect(await run(DRIVE, { UID: '0' })).toBe('080000')
   }
 })
 
@@ -96,7 +96,7 @@ it('keeps the descriptor that was there before the mode changed, and the one tha
   const wasm = assemble(`${code(open(120, 5, CREAT, WRITE))}
     ${code('(call $chmod (i32.const 3) (i32.const 120) (i32.const 5) (i32.const 292))')}
     ${code('(call $put)')} ${code(open(120, 5, 0, WRITE))} ${code(open(120, 5, 0, READ))}`, 'chmod')
-  expect(await oneShot(wasm, {}, true)).toBe('00020')
+  expect(await oneShot(wasm, {})).toBe('00020')
 })
 
 /** What a one-shot run and a long-running job of the program put on the drive, each with what it printed. `stores` receives the store of each, `step` is what the job's step gets. */
@@ -109,7 +109,7 @@ async function bothKinds(wasm: Uint8Array, stores: ContentAddressedStore[] = [],
       : casRef((await putBlobDag(cas, wasm, 'public')).hash)
     const { output } = await executeWasiProcV3({
       cas, partition: 'public', context: { ...await drive(cas) as object, clockMs: 5000 }, inputs: quantum ? { timeMs: 5000, quantum: { entry: '_start', ...step } } : { args: ['t'], timeMs: 5000 },
-      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(quantum ? {} : { processes: WASI_PROC_V3_PROCESSES_V1 }), program, ...limits },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, ...limits },
     })
     expect(output).toMatchObject({ exitCode: 0 })
     stores.push(cas)

@@ -2,9 +2,9 @@ import { readFile } from 'node:fs/promises'
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
-// `kill` between the processes of a run with `posix-processes-v1` (docs/WASI_PROCESSES.md#signals).
+// `kill` between the processes of a run (docs/WASI_PROCESSES.md#signals).
 
 /** A program whose `_start` is `body`. `$num` prints a number of up to two digits and a space, `$wait` how child `pid` ended. */
 function program(body: string): Uint8Array {
@@ -58,12 +58,12 @@ function program(body: string): Uint8Array {
   } finally { module.dispose() }
 }
 
-async function run(body: string | Uint8Array, posix = true, maxFuel = 1_000_000_000) {
+async function run(body: string | Uint8Array, maxFuel = 1_000_000_000) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const result = await executeWasiProcV3({
     cas, partition: 'public', context: {}, inputs: { args: ['t'] },
     descriptor: {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(posix ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}),
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
       program: casRef((await putBlobDag(cas, typeof body === 'string' ? program(body) : body, 'public')).hash), maxMemoryBytes: 1 << 20, maxFuel,
     },
   })
@@ -106,23 +106,12 @@ it('ends a process that signals itself, as a death by that signal', async () => 
   expect(await run(`(call $num (i32.const 1)) ${kill('(i32.const 1)', 15)} (call $num (i32.const 2))`)).toMatchObject({ stdout: '01 ', exitCode: 143, signal: 15 })
 })
 
-it('has neither without the profile', async () => {
-  expect((await run(`${kill('(i32.const 1)', 15)} (call $num (call $catch (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)))`, false)).stdout).toBe('52 52 ')
-})
-
 it('lets a time limit run out while another process computes, after the work of that much time', async () => {
-  for (const posix of [true, false]) {
-    // A second is 1,500,000,000 fuel. Without `posix-processes-v1` there is no kill: the child ends by its budget's end
-    const body = posix
-      ? `${child('(call $busy)')} (call $sleep (i32.const 1000)) ${kill(PID, 9)} (call $wait ${PID})`
-      : `${child('(local.set $pid (i32.const 0)) (loop $l (br_if $l (i32.lt_u (local.tee $pid (i32.add (local.get $pid) (i32.const 1))) (i32.const 40000000))))')}
-         (call $sleep (i32.const 100)) (call $num (i32.const 1)) (call $wait ${PID})`
-    const out = await run(body, posix, 3_000_000_000)
-    expect(out.stdout).toBe(posix ? '00 00 09 ' : '01 00 03 ')
-    if (!posix) continue
-    expect(out.usage.wasmOps).toBeGreaterThan(1_500_000_000)
-    expect(out.usage.wasmOps).toBeLessThan(1_800_000_000)
-  }
+  // A second is 1,500,000,000 fuel
+  const out = await run(`${child('(call $busy)')} (call $sleep (i32.const 1000)) ${kill(PID, 9)} (call $wait ${PID})`, 3_000_000_000)
+  expect(out.stdout).toBe('00 00 09 ')
+  expect(out.usage.wasmOps).toBeGreaterThan(1_500_000_000)
+  expect(out.usage.wasmOps).toBeLessThan(1_800_000_000)
 })
 
 it('lets time limits run out in the order in which they are due, beside one that computes and among themselves', async () => {

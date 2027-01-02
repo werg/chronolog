@@ -17,7 +17,7 @@ async function mounted(cas: ContentAddressedStore, name: string, dirs: number, p
   const { ref } = await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { 'bin/tool': '{}' }, tool: { libRoot } }, partition)
   return { [name]: ref }
 }
-const mounts = (cas: ContentAddressedStore, packages: Record<string, string>) => new PackageMounts({ cas, partition: 'public', packages, pathInodes: true })
+const mounts = (cas: ContentAddressedStore, packages: Record<string, string>) => new PackageMounts({ cas, partition: 'public', packages })
 
 it('a listing looks at the entries of its directory, however many files the package has', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

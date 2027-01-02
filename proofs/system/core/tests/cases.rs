@@ -12,7 +12,7 @@ fn compare(case: &serde_json::Value, dir: &std::path::Path, failures: &mut Vec<S
         let s = &case["scenario"];
         serde_json::json!({
             "format": "chronolog-wasi-proof-input/v4", "module": s["module"], "args": s["args"], "env": {},
-            "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
+            "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"],
             "saltHex": "0".repeat(64), "placeHex": "",
         })
     };
@@ -66,7 +66,8 @@ fn reference_names_runs_as_the_runtime() {
             }
             failures
         };
-        let all: Vec<_> = (0..4).map(|_| scope.spawn(some)).collect();
+        // A job that `chronolog_proc.spawn` runs is a call within the engine, and there may be 64 inside one another
+        let all: Vec<_> = (0..4).map(|_| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, some).unwrap()).collect();
         all.into_iter().flat_map(|of| of.join().unwrap()).collect()
     });
     assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));

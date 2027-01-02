@@ -103,14 +103,10 @@ import {
 export { WASI_PROC_V3_DESCRIPTOR_FORMAT }
 export const WASI_PROC_V3_PROFILE = 'wasi-proc-v3' as const
 /**
- * The `processes` profile of a run that builds software: a `configure` script starts thousands of
- * processes, so nothing counts them. Each start (`posix_spawn`, `chronolog_proc.spawn`, `fork`)
- * costs `WASI_PROC_V3_PROCESS_START_FUEL` instead, so the run's fuel alone bounds a program that
- * keeps starting others. It also allows 64 levels of children, argument lists up to 2 MiB and
- * `wasi_ext.fork`. A run without it may start 128 processes, 16 levels deep.
+ * What each start of a process (`posix_spawn`, `chronolog_proc.spawn`, `fork`) costs: about what an instance costs a host to
+ * make (a few milliseconds), in the fuel of the work it could do meanwhile. A `configure` script starts thousands of
+ * processes, so nothing counts them, and the run's fuel alone bounds a program that keeps starting others.
  */
-export const WASI_PROC_V3_PROCESSES_V1 = 'posix-processes-v1' as const
-/** About what an instance costs a host to make (a few milliseconds), in the fuel of the work it could do meanwhile. */
 export const WASI_PROC_V3_PROCESS_START_FUEL = PROCESS_START_FUEL
 /**
  * Drive files a run writes are recorded in its output inline (`writeFile { base64 }`), in path
@@ -143,7 +139,6 @@ export interface WasiProcV3Descriptor {
   readonly image?: string
   /** Whether `chronolog_proc.{log_query,sql_*,source_*}` are enabled for this descriptor. */
   readonly queriesLog?: boolean
-  readonly processes?: typeof WASI_PROC_V3_PROCESSES_V1
   readonly maxMemoryBytes: number
   readonly maxFuel: number
 }
@@ -195,12 +190,10 @@ export type WasiProcV3Instantiate = (
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 const HEX64_RE = /^[0-9a-f]{64}$/u
 const PKG_NAME_RE = WASI_PACKAGE_NAME_RE
-/** The jobs a run may have inside one another (`chronolog_proc.spawn`), and how many it may start that way. */
-const MAX_SPAWN_DEPTH = 16
-const MAX_SPAWN_COUNT = 128
-const MAX_POSIX_SPAWN_DEPTH = 64
-/** What a `posix-processes-v1` run's files, pipes and output may hold in memory besides its descriptor's memory cap (`HeldMemory`). */
-const POSIX_HELD_MEMORY_BYTES = 1024 * 1024 * 1024
+/** The jobs a run may have inside one another (`chronolog_proc.spawn`). */
+const MAX_SPAWN_DEPTH = 64
+/** What a run's files, pipes and output may hold in memory besides its descriptor's memory cap (`HeldMemory`). */
+const HELD_MEMORY_BYTES = 1024 * 1024 * 1024
 /**
  * A process that cannot stop keeps its frames on the host's stack while others run, and so does one that runs a job of its own
  * (`chronolog_proc.spawn`). Below a new one may be 1024 units of call depth, and 8 of them stand for the host's own frames of
@@ -273,9 +266,6 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
   if (value.queriesLog !== undefined && typeof value.queriesLog !== 'boolean') {
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
-  if (value.processes !== undefined && value.processes !== WASI_PROC_V3_PROCESSES_V1) {
-    throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
-  }
   let packages: Record<string, string> | undefined
   if (value.packages !== undefined) {
     if (!isRecord(value.packages)) throw new Error('WASI_PROC_V3_DESCRIPTOR_PACKAGES_INVALID')
@@ -296,7 +286,6 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
     ...(packages !== undefined ? { packages } : {}),
     ...(value.image !== undefined ? { image: value.image } : {}),
     ...(value.queriesLog !== undefined ? { queriesLog: value.queriesLog } : {}),
-    ...(value.processes !== undefined ? { processes: value.processes } : {}),
     maxMemoryBytes: value.maxMemoryBytes as number,
     maxFuel: value.maxFuel as number,
   }
@@ -671,7 +660,7 @@ const callsProcesses = (bytes: Uint8Array): boolean => importsFunction(bytes, (m
 type ProgramUse = 'root' | 'child'
 
 /**
- * Up to this size a program is compiled where it is started (`posix-processes-v1`). Stopping to
+ * Up to this size a program is compiled where it is started. Stopping to
  * compile it would do everything the run did so far again, for each program it starts first.
  */
 const COMPILE_IN_PLACE_BYTES = 16 * 1024 * 1024
@@ -748,8 +737,6 @@ function libraryBytes(file: PagedFile): Uint8Array {
 interface RunPrograms {
   /** Those it has stopped for to compile them. */
   readonly awaited: Set<string>
-  /** Compile up to `COMPILE_IN_PLACE_BYTES` where the program is started. */
-  readonly inPlace: boolean
 }
 
 /**
@@ -758,10 +745,10 @@ interface RunPrograms {
  * cache let go of since the run stopped for it is compiled here, so a run that starts more
  * programs than a cache holds still gets to its end.
  */
-function v3Module(mod: CompiledV3Module, { awaited, inPlace }: RunPrograms): WebAssembly.Module {
+function v3Module(mod: CompiledV3Module, { awaited }: RunPrograms): WebAssembly.Module {
   if (mod.module !== undefined) return mod.module
   if (compileAsyncFirst(mod.bytes)) {
-    if (awaited.has(mod.key) || inPlace && mod.bytes.byteLength <= COMPILE_IN_PLACE_BYTES) {
+    if (awaited.has(mod.key) || mod.bytes.byteLength <= COMPILE_IN_PLACE_BYTES) {
       try { return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3-in-place') } catch (error) {
         if (!(error instanceof RangeError)) throw error // a page's main thread refuses large ones
       }
@@ -1329,11 +1316,15 @@ function scriptCommand(
     },
     read(command) {
       if (startsAsWasm(cas, packages[command]!, partition, command)) return { program: { command } }
-      const path = `/bin/${command}`, st = files.stat(path)
-      if (st?.kind !== 'file') return ERRNO_NOEXEC
-      const head = new Uint8Array(Math.min(SCRIPT_HEAD, st.size))
-      files.open(path).readInto(0, head)
-      return startsAnother(head) ? { head, path } : ERRNO_NOEXEC
+      const path = `/bin/${command}`, head = readable(() => {
+        const st = files.stat(path)
+        if (st?.kind !== 'file') return ERRNO_NOEXEC
+        const bytes = new Uint8Array(Math.min(SCRIPT_HEAD, st.size))
+        files.open(path).readInto(0, bytes)
+        return bytes
+      })
+      // Content that contradicts itself is no script either
+      return typeof head !== 'number' && startsAnother(head) ? { head, path } : ERRNO_NOEXEC
     },
   })
   return typeof found === 'number' ? null : { ref: packages[found.program.command]!, bin: found.program.command, args: found.args }
@@ -1347,7 +1338,7 @@ export async function wasiRunCommand(
   const packages: Record<string, string> = { ...await wasiProcV3Packages(cas, descriptor, partition) }
   for (const [name, at] of Object.entries(isRecord(given.packages) ? given.packages : {})) if (PKG_NAME_RE.test(name) && typeof at === 'string' && CAS_REF_RE.test(at)) setOwn(packages, name, at)
   const files = new DemandVfs({
-    cas, partition, treeRoot: null, packages, posix: true, pathInodes: false, timeMs: 0, onMissing: (hash: string) => { throw new MissingDependencyError(hash, 'cas') },
+    cas, partition, treeRoot: null, packages, timeMs: 0, onMissing: (hash: string) => { throw new MissingDependencyError(hash, 'cas') },
   })
   const hydrated = new Set<string>(), itself = { ref, bin: args[0], args }
   for (let last = '', again = 0; ;) {
@@ -1381,7 +1372,7 @@ interface OverlayNode {
   /** Its mode was never set: a linked program there is executable (`modeOf`). */
   readonly unset?: boolean
   readonly updatedAtMs: number
-  /** When it was changed, on the run's own clock (`posix-processes-v1`): nanoseconds. */
+  /** When it was changed, on the run's own clock: nanoseconds. */
   readonly mtimeNs?: bigint
   /** The run's phase that wrote it on the drive (`DemandVfs.rename`): only the current phase's nodes are staged with it. */
   readonly phase?: number
@@ -1389,7 +1380,7 @@ interface OverlayNode {
 
 /**
  * A file's mode. WASI has no mode for a file it creates, so a linker cannot mark its output
- * executable: under `posix-processes-v1` a linked program is, until a `chmod` says otherwise.
+ * executable: a linked program is, until a `chmod` says otherwise.
  */
 const modeOf = (node: OverlayNode): number => node.unset === true && node.file?.isProgram === true ? 0o755 : node.mode
 
@@ -1414,13 +1405,12 @@ export class DemandVfs {
   readonly #partition: CasPartition | 'any'
   readonly #treeRoot: string | null
   readonly #pkg: PackageMounts
-  readonly #posix: boolean
   readonly #onMissing: (hash: string) => never
   readonly #timeMs: number
   readonly #passed: () => bigint
   #chronologFs: ChronologFs | null = null
 
-  /** Set under `posix-processes-v1`: what the run may hold. */
+  /** What the run may hold. */
   #held: HeldMemory | null = null
   readonly mntOverlay = new Map<string, OverlayNode>()
   readonly mntDeleted = new Set<string>()
@@ -1439,8 +1429,7 @@ export class DemandVfs {
   // what a later delete stages.
   readonly #moves: DriveMove[] = []
   #phase = 0
-  /** Changes the run made to files (`posix-processes-v1`): each takes a nanosecond of its clock. */
-  /** The latest time shown. */
+  /** The latest time shown. Each change the run makes to a file takes a nanosecond of its clock. */
   #shown = 0n
   /** Drive files the run read. */
   readonly #read = new Set<string>()
@@ -1467,9 +1456,6 @@ export class DemandVfs {
     readonly partition: CasPartition | 'any'
     readonly treeRoot: string | null
     readonly packages: Readonly<Record<string, string>>
-    readonly pathInodes: boolean
-    /** The run has the `posix-processes-v1` profile: `/bin` holds its commands, and files have modes. */
-    readonly posix?: boolean
     readonly timeMs: number
     /** The nanoseconds since the run began. */
     readonly passed?: () => bigint
@@ -1477,7 +1463,6 @@ export class DemandVfs {
     readonly initialTmp?: ProcTmp | null
     readonly onMissing: (hash: string) => never
   }) {
-    this.#posix = options.posix === true
     this.#cas = options.cas
     this.#partition = options.partition
     this.#treeRoot = options.treeRoot
@@ -1487,7 +1472,7 @@ export class DemandVfs {
     this.#onMissing = options.onMissing
     this.#store = { cas: options.cas, partition: options.partition, onMissingCas: options.onMissing }
     this.tmpNodes.set('/tmp', { kind: 'dir', ino: 2, mode: 0o777, updatedAtMs: options.timeMs })
-    if (this.#posix) this.tmpNodes.set('/nix', { kind: 'dir', ino: 23, mode: 0o755, updatedAtMs: options.timeMs })
+    this.tmpNodes.set('/nix', { kind: 'dir', ino: 23, mode: 0o755, updatedAtMs: options.timeMs })
     if (options.initialTmp) {
       this.#nextIno = Math.max(this.#nextIno, options.initialTmp.nextIno)
       for (const [sub, dir] of options.initialTmp.dirs) {
@@ -1616,8 +1601,7 @@ export class DemandVfs {
     return now > before ? now : this.#shown = before + 1n
   }
 
-  #touched(ns: 'tmp' | 'mnt', sub: string): { readonly mtimeNs?: bigint } {
-    if (!this.#posix) return {}
+  #touched(ns: 'tmp' | 'mnt', sub: string): { readonly mtimeNs: bigint } {
     const mtimeNs = this.#changedNs()
     if (ns === 'mnt') {
       if (this.#read.has(sub)) this.#times.set(sub, mtimeNs)
@@ -1628,7 +1612,7 @@ export class DemandVfs {
 
   /** A program opened the file to read it. */
   noteRead(rawPath: string): void {
-    const s = this.#posix ? this.#split(rawPath) : null
+    const s = this.#split(rawPath)
     if (s?.ns === 'mnt') this.#read.add(s.sub)
   }
 
@@ -1696,12 +1680,12 @@ export class DemandVfs {
     if (p === '/') return { ns: 'root', sub: '/' }
     if (p === '/mnt') return { ns: 'mnt', sub: '/' }
     if (p.startsWith('/mnt/')) return { ns: 'mnt', sub: p.slice(4) }
-    if (this.#posix ? inPackages(p) : p === '/pkg' || p.startsWith('/pkg/')) return { ns: 'pkg', sub: p }
+    if (inPackages(p)) return { ns: 'pkg', sub: p }
     if (p === '/dev') return { ns: 'dev', sub: '/' }
     if (p.startsWith('/dev/')) return { ns: 'dev', sub: p.slice(4) }
     if (p === '/tmp' || p.startsWith('/tmp/')) return { ns: 'tmp', sub: p }
-    if (this.#posix && (p === '/nix' || p.startsWith('/nix/'))) return { ns: 'tmp', sub: p }
-    if (this.#posix && isProc(p)) return { ns: 'proc', sub: p }
+    if (p === '/nix' || p.startsWith('/nix/')) return { ns: 'tmp', sub: p }
+    if (isProc(p)) return { ns: 'proc', sub: p }
     if (this.#chronologFs !== null && ChronologFs.split(p) !== null) return { ns: 'chronolog', sub: p }
     return null
   }
@@ -1767,14 +1751,12 @@ export class DemandVfs {
       const base: { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly mode?: number }[] = [
         { name: 'dev', kind: 'dir', ino: 20 },
         { name: 'mnt', kind: 'dir', ino: 1 },
-        ...(this.#posix ? [{ name: 'nix', kind: 'dir' as const, ino: 23 }, { name: 'proc', kind: 'dir' as const, ino: 1 }] : []),
+        { name: 'nix', kind: 'dir', ino: 23 },
+        { name: 'proc', kind: 'dir', ino: 1 },
         { name: 'pkg', kind: 'dir', ino: 3 },
         { name: 'tmp', kind: 'dir', ino: 2 },
       ]
-      if (this.#posix || this.#chronologFs !== null) {
-        return [...base, ...(this.#posix ? SYSTEM_DIRS.map(dir => ({ ...dir, kind: 'dir' as const })) : []), ...this.#chronologFs?.rootEntries() ?? []].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-      }
-      return base
+      return [...base, ...SYSTEM_DIRS.map(dir => ({ ...dir, kind: 'dir' as const })), ...this.#chronologFs?.rootEntries() ?? []].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     }
     if (s.ns === 'dev') {
       return s.sub === '/' ? DEVICE_NAMES.map(name => ({ name, kind: 'device' as const, ino: DEVICE_INODES[name]! })) : null
@@ -1832,7 +1814,7 @@ export class DemandVfs {
     if (cur !== null && cur.kind === 'dir') return ERRNO_ISDIR
     if (!this.room(cur === null ? NODE_BYTES + 2 * s.sub.length : 0)) return ERRNO_NOSPC
     const map = s.ns === 'tmp' ? this.tmpNodes : this.mntOverlay
-    const unset = this.#posix && (cur === null ? setMode === undefined : map.get(s.sub)?.unset === true)
+    const unset = cur === null ? setMode === undefined : map.get(s.sub)?.unset === true
     map.set(s.sub, { kind: 'file', ino: cur?.ino ?? this.#nextIno++, mode: unset ? mode : cur?.mode ?? mode, ...(unset ? { unset } : {}), file, updatedAtMs: this.#timeMs, ...this.#touched(s.ns, s.sub), ...(s.ns === 'mnt' ? { phase: this.#phase } : {}) })
     if (s.ns === 'mnt') {
       this.mntDeleted.delete(s.sub)
@@ -1865,7 +1847,7 @@ export class DemandVfs {
     return ERRNO_SUCCESS
   }
 
-  /** Make a symbolic link in `/tmp`, `/nix` or on the drive (`posix-processes-v1`). */
+  /** Make a symbolic link in `/tmp`, `/nix` or on the drive. */
   symlink(target: string, rawPath: string): number {
     this.#listed = undefined
     const s = this.#split(rawPath)
@@ -1883,7 +1865,7 @@ export class DemandVfs {
   }
 
   /**
-   * Where `path` leads through symbolic links (`posix-processes-v1`), the last name's own only with
+   * Where `path` leads through symbolic links, the last name's own only with
    * `follow`. An entry that is there has no link above it, so only a missing one has its folders
    * looked at. A number is the errno: a link that leads in a circle, or a file where a directory should be.
    */
@@ -1892,7 +1874,7 @@ export class DemandVfs {
     for (let links = 0; links <= MAX_LINKS; links++) {
       let link = at
       let st = this.stat(link)
-      if (st !== null && (st.kind !== 'symlink' || !follow || !this.#posix)) return at
+      if (st !== null && (st.kind !== 'symlink' || !follow)) return at
       while (st === null && link !== '/') {
         link = parentOf(link)
         // The drive's own root is a directory: no need to read it, nor for the run to depend on it
@@ -1900,7 +1882,7 @@ export class DemandVfs {
         st = this.stat(link)
       }
       if (st !== null && st.kind !== 'symlink') return st.kind === 'dir' ? at : ERRNO_NOTDIR
-      if (st === null || !this.#posix) return at
+      if (st === null) return at
       const target = st.target ?? ''
       const next = normPath(`${target.startsWith('/') ? '' : parentOf(link)}/${target}${at.slice(link.length)}`)
       if (next === null) return ERRNO_NOENT
@@ -1963,7 +1945,7 @@ export class DemandVfs {
       if (dst !== null && dst.kind !== 'dir') return ERRNO_NOTDIR
       if (to.sub.startsWith(from.sub + '/')) return ERRNO_INVAL
       if (dst !== null && (this.#list(toRaw)?.length ?? 0) > 0) return ERRNO_NOTEMPTY
-    } else if (st.kind !== 'file' && !(this.#posix && st.kind === 'symlink')) {
+    } else if (st.kind !== 'file' && st.kind !== 'symlink') {
       return ERRNO_NOSYS
     } else if (dst?.kind === 'dir') {
       return ERRNO_ISDIR
@@ -1991,22 +1973,20 @@ export class DemandVfs {
       this.#sealedByReference.push(move)
       this.#moves.push({ from: from.sub, to: to.sub })
       for (const keys of [this.mntOverlay, this.mntDeleted, this.#sealedPresent, this.#sealedGone, this.#times, this.#modes] as (Map<string, unknown> | Set<string>)[]) moveKeys(keys, from.sub, to.sub)
-      if (this.#posix) this.#times.set(to.sub, st.mtimeNs ?? BigInt(st.updatedAtMs) * 1_000_000n)
+      this.#times.set(to.sub, st.mtimeNs ?? BigInt(st.updatedAtMs) * 1_000_000n)
       return ERRNO_SUCCESS
     }
     const rc = this.writeFile(toRaw, this.open(fromRaw), st.mode)
     if (rc !== ERRNO_SUCCESS) return rc
-    if (this.#posix) {
-      this.chmod(toRaw, st.mode)
-      const kept = to.ns === 'mnt' && (this.#times.has(to.sub) || this.#times.has(from.sub))
-      if (st.mtimeNs !== undefined) this.setTime(toRaw, st.mtimeNs)
-      if (to.ns === 'mnt' && !kept) this.#times.delete(to.sub)
-    }
+    this.chmod(toRaw, st.mode)
+    const kept = to.ns === 'mnt' && (this.#times.has(to.sub) || this.#times.has(from.sub))
+    if (st.mtimeNs !== undefined) this.setTime(toRaw, st.mtimeNs)
+    if (to.ns === 'mnt' && !kept) this.#times.delete(to.sub)
     return this.unlink(fromRaw, false)
   }
 
   /**
-   * Set the permission bits of a file or directory (`posix-processes-v1`). Of what the run did not write only the mode is
+   * Set the permission bits of a file or directory. Of what the run did not write only the mode is
    * staged, so who changes the file meanwhile and this run do not undo each other.
    */
   chmod(rawPath: string, bits: number): number {
@@ -2471,19 +2451,17 @@ export interface ExecuteWasiProcV3Options {
   readonly fetchMissing?: FetchMissing
 }
 
-/** Stage a write to a topic for the run's outcome. False when the run holds no more (`posix-processes-v1`). */
+/** Stage a write to a topic for the run's outcome. False when the run holds no more. */
 function stage(shared: SharedProcState, topic: string, command: string, args: JsonValue): boolean {
   return stageAll(shared, topic, [{ command, arguments: args }])
 }
 
 /** Stage all of `writes` or none. A program that has `ended` cannot be told, so its writes are taken whatever their size. */
 function stageAll(shared: SharedProcState, topic: string, writes: readonly TopicWrite[], ended = false): boolean {
-  if (shared.held !== undefined) {
-    const sizes = writes.map(write => jsonBytes(write.arguments) + 2 * (write.command.length + topic.length)), size = sizes.reduce((sum, bytes) => sum + bytes, 0)
-    if (ended) shared.held.note(size)
-    else if (!shared.held.take(size)) return false
-    shared.stagedSizes.push(...sizes)
-  }
+  const sizes = writes.map(write => jsonBytes(write.arguments) + 2 * (write.command.length + topic.length)), size = sizes.reduce((sum, bytes) => sum + bytes, 0)
+  if (ended) shared.held.note(size)
+  else if (!shared.held.take(size)) return false
+  shared.stagedSizes.push(...sizes)
   ;(shared.stagedWrites[topic] ??= []).push(...writes)
   return true
 }
@@ -2510,8 +2488,8 @@ interface ResolvedProgram {
 }
 
 interface SharedProcState {
-  /** What the run may hold, under `posix-processes-v1`. */
-  held?: HeldMemory
+  /** What the run may hold. */
+  readonly held: HeldMemory
   readonly compiling: RunPrograms
   /** Where its processes may compute while others run. */
   readonly workers: ProcessWorkers | undefined
@@ -2541,7 +2519,7 @@ interface SharedProcState {
   /** The run's first process was started with `UID=0`: it writes files whatever their mode. */
   superuser: boolean
   readonly stagedWrites: Record<string, { command: string; arguments: JsonValue }[]>
-  /** What each write staged takes, in the order they were staged (`posix-processes-v1`). */
+  /** What each write staged takes, in the order they were staged. */
   readonly stagedSizes: number[]
   readonly lookupUser: ReturnType<typeof wasiProcUsers>
   readonly userReads: Map<string, string>
@@ -2572,7 +2550,6 @@ interface SharedProcState {
   readonly timeMs: number
   readonly time: RunTime
   readonly intentId: string
-  spawnCount: number
   /** The blob roots of the files it started as programs: it has read each whole. */
   readonly startedFiles: Set<string>
   readonly onMissing: (hash: string) => never
@@ -2827,7 +2804,7 @@ function buildProcessHost(
   const resize = (entry: OpenFd, size: number): number =>
     changeFile(entry, size, size, 0, Math.max(0, size - fdSize(entry)), file => { file.truncate(size) })
   /** Whether a file with this mode may be run. */
-  const mayRun = (mode: number): boolean => !posixProcesses || (mode & (shared.superuser ? 0o111 : 0o100)) !== 0
+  const mayRun = (mode: number): boolean => (mode & (shared.superuser ? 0o111 : 0o100)) !== 0
   /** The first bytes of the file at `path`. */
   const headOf = (path: string, size: number): Uint8Array => {
     const head = new Uint8Array(Math.min(SCRIPT_HEAD, size))
@@ -2840,7 +2817,7 @@ function buildProcessHost(
     find(called, interpreter) {
       const path = readable(() => resolveFrom(base, called))
       if (typeof path === 'number') return path
-      const command = packageCommand(posixProcesses ? path.replace(/^(?:\/usr)?\/bin\//u, '/pkg/') : path)
+      const command = packageCommand(path.replace(/^(?:\/usr)?\/bin\//u, '/pkg/'))
       if (command !== null) return Object.hasOwn(shared.packages, command) ? { path, called, command } : ERRNO_NOENT
       const st = readable(() => shared.vfs.stat(path))
       if (typeof st === 'number') return st
@@ -2884,23 +2861,19 @@ function buildProcessHost(
     const source = root
     // A file has no manifest: it runs with the descriptor's cap and its parent's budget.
     return startable(() => ({
-      mod: compiledFor(source, program, shared.descriptor.maxMemoryBytes, 'child', shared.builds, posixProcesses && shared.vfs.wrote(path)),
+      mod: compiledFor(source, program, shared.descriptor.maxMemoryBytes, 'child', shared.builds, shared.vfs.wrote(path)),
       defaults: {},
       memory: shared.descriptor.maxMemoryBytes,
     })) ?? ERRNO_NOEXEC
   }
 
-  const posixProcesses = shared.descriptor.processes === WASI_PROC_V3_PROCESSES_V1
-  /**
-   * The program `load` gives, null when it cannot start: an answer to the process that starts it.
-   * Without the profile, one that is a program and cannot be loaded ends the run.
-   */
+  /** The program `load` gives, null when it cannot start: an answer to the process that starts it. */
   const startable = (load: () => ResolvedProgram): ResolvedProgram | null => {
     try {
       const program = load()
-      return posixProcesses && !(program.mod.segmentsFit && program.mod.starts) ? null : program
+      return program.mod.segmentsFit && program.mod.starts ? program : null
     } catch (error) {
-      if (error instanceof NotAProgramError || posixProcesses && error instanceof WasmModuleRejectedError) return null
+      if (error instanceof NotAProgramError || error instanceof WasmModuleRejectedError) return null
       throw error
     }
   }
@@ -2909,22 +2882,20 @@ function buildProcessHost(
   /** The units of call depth its frames take on the host's stack. */
   const frameUnits = (): number => runtime.depthGlobal!.value as number
   /** Whether it may run a job of its own inside the call it makes. */
-  const mayNest = (): boolean => posixProcesses ? level < MAX_POSIX_SPAWN_DEPTH && frameUnits() + HOST_FRAME_UNITS <= MAX_STACKED_UNITS && !stackFull(shared)
-    : level < MAX_SPAWN_DEPTH && shared.spawnCount < MAX_SPAWN_COUNT
+  const mayNest = (): boolean => level < MAX_SPAWN_DEPTH && frameUnits() + HOST_FRAME_UNITS <= MAX_STACKED_UNITS && !stackFull(shared)
   const started = (): void => {
-    if (!posixProcesses) return
     syncFuelFromWasm()
     chargeOps(WASI_PROC_V3_PROCESS_START_FUEL)
     syncFuelToWasm()
   }
-  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. */
+  /** What is at `full` where that is of terminals or `/dev/http`, if any. */
   const deviceAt = (full: string) => {
-    const { schedule, signals } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
+    const { schedule } = turn.scheduler, node = !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
     return node === undefined ? null : { ...node, size: 0, mode: node.kind === 'dir' ? 0o755 : 0o666, updatedAtMs: 0, readOnly: false }
   }
   const ext = new WasiExt(table, {
     memory: u8, dataView: dv, charge: chargeHost,
-    scheduler: turn.scheduler, ...(posixProcesses ? { spawnLimits: POSIX_SPAWN_LIMITS } : {}), ...(shared.outside === undefined ? {} : { exchanges: shared.outside }),
+    scheduler: turn.scheduler, spawnLimits: POSIX_SPAWN_LIMITS, ...(shared.outside === undefined ? {} : { exchanges: shared.outside }),
     nextSignal() {
       const { signals } = table, signal = turn.leaves ? 0 : signals.next(turn.scheduler.schedule.thread ?? table.pid)
       if (signal !== 0) signals.pending.splice(signals.pending.indexOf(signal), 1)
@@ -2963,8 +2934,8 @@ function buildProcessHost(
 
   /** What the directory at `path` has. */
   const directory = (path: string): ReturnType<DemandVfs['readdir']> => {
-    const { schedule, signals } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
-    if (signals === undefined || items === null || (path !== '/dev' && path !== '/dev/pts')) return items
+    const { schedule } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
+    if (items === null || (path !== '/dev' && path !== '/dev/pts')) return items
     return [...items, ...table.net.devicesIn(path, schedule.placeOf(table.pid)!.session)].sort((a, b) => (a.name < b.name ? -1 : 1))
   }
 
@@ -2996,7 +2967,7 @@ function buildProcessHost(
     chargeHost(pathLen >>> 0)
     const full = resolveRel(dirFd, pathPtr, pathLen, (flags & 1) !== 0)
     if (typeof full === 'number') return full
-    const own = posixProcesses ? namedDescriptor(full) : undefined
+    const own = namedDescriptor(full)
     if (own !== undefined) return fds.has(own) || table.handles.has(own) ? fdStat(own, outPtr, extended) : ERRNO_NOENT
     const st = deviceAt(full) ?? shared.vfs.stat(full)
     if (st === null) return ERRNO_NOENT
@@ -3008,20 +2979,18 @@ function buildProcessHost(
   const setTime = (path: string, mtim: bigint, flags: number): number =>
     (flags & 3) === 3 || (flags & 12) === 12 ? ERRNO_INVAL : (flags & 12) === 0 ? ERRNO_SUCCESS : shared.vfs.setTime(path, flags & 4 ? mtim : undefined)
   // With modes and times, no file is newer than the clock says
-  const realtime = (): bigint => posixProcesses ? shared.vfs.nowNs() : BigInt(shared.timeMs) * 1_000_000n + shared.time.ns
+  const realtime = (): bigint => shared.vfs.nowNs()
   const clock = (id: number): bigint => id === 0 ? realtime() : id === 1 ? shared.time.ns : shared.time.workNs
   const posixStat = {
     ...posixStatImports(u8, fdStat, pathStat),
     path_chmod: (dirFd: number, pathPtr: number, pathLen: number, mode: number) => {
       chargeHost(pathLen >>> 0)
-      if (!posixProcesses) return ERRNO_NOSYS
       if ((mode >>> 0) > 0o777) return ERRNO_INVAL
       const full = resolveRel(dirFd, pathPtr, pathLen)
       return typeof full === 'number' ? full : shared.vfs.chmod(full, mode)
     },
     path_mkfifo: (dirFd: number, pathPtr: number, pathLen: number, mode: number) => {
       chargeHost(pathLen >>> 0)
-      if (!posixProcesses) return ERRNO_NOSYS
       if ((mode >>> 0) > 0o777) return ERRNO_INVAL
       const full = resolveRel(dirFd, pathPtr, pathLen, false, full => notMade(full, ERRNO_EXIST))
       if (typeof full === 'number') return full
@@ -3030,7 +2999,6 @@ function buildProcessHost(
     },
     fd_chmod: (fd: number, mode: number) => {
       chargeHost()
-      if (!posixProcesses) return ERRNO_NOSYS
       if ((mode >>> 0) > 0o777) return ERRNO_INVAL
       const entry = fds.get(fd), fifo = ext.fifoPath(fd)
       if (fifo !== undefined) return shared.vfs.chmod(fifo, mode)
@@ -3042,7 +3010,7 @@ function buildProcessHost(
   const syncFd = (fd: number): number => !fds.has(fd) && !table.handles.has(fd) ? ERRNO_BADF : flushControl(fds.get(fd))
   /** Opens `full` as `fd`: an errno. */
   const opens = (full: string, fd: number, oflags: number, rightsBase: bigint, fdflags: number): number => {
-    const own = posixProcesses ? namedDescriptor(full) : undefined
+    const own = namedDescriptor(full)
     if (own !== undefined) {
       const held = heldPath(fds.get(own))
       if (held !== undefined) return typeof held === 'number' ? held : opens(held, fd, oflags, rightsBase, fdflags)
@@ -3064,7 +3032,7 @@ function buildProcessHost(
     const excl = (oflags & 4) !== 0
     const trunc = (oflags & 8) !== 0
     const append = (fdflags & 1) !== 0
-    if (posixProcesses && isProc(full)) {
+    if (isProc(full)) {
       const st = shared.vfs.stat(full)
       if (st === null) return ERRNO_NOENT
       if (creat && excl) return ERRNO_EXIST
@@ -3101,7 +3069,7 @@ function buildProcessHost(
       st = shared.vfs.stat(full)
     }
     if (st === null) return ERRNO_NOENT
-    if (posixProcesses && st.kind === 'symlink') return ERRNO_LOOP
+    if (st.kind === 'symlink') return ERRNO_LOOP
     if (wantDir && st.kind !== 'dir') return ERRNO_NOTDIR
     if (st.kind === 'dir') {
       if (creat || trunc) return ERRNO_ISDIR
@@ -3121,7 +3089,7 @@ function buildProcessHost(
     // A file without its owner's write bit is opened to read. One made here is written through this descriptor, whatever mode it gets
     const sealed = !isNew && !st.readOnly && (st.mode & 0o200) === 0 && !shared.superuser
     if (sealed && (trunc || (rightsBase & 64n) !== 0n)) return ERRNO_ACCES
-    if (posixProcesses && isFifo(st)) {
+    if (isFifo(st)) {
       return ext.openFifo(full, fd, opensToRead(rightsBase), !sealed && opensToWrite(rightsBase), (fdflags & 4) !== 0)
     }
     if (!trunc && opensToRead(rightsBase)) shared.vfs.noteRead(full)
@@ -3463,7 +3431,7 @@ function buildProcessHost(
       const st = shared.vfs.stat(full)
       if (st === null) return ERRNO_NOENT
       if (st.kind !== 'symlink' || st.target === undefined) return ERRNO_INVAL
-      const tb = utf8(posixProcesses && isProc(full) ? shared.vfs.proc?.says(full) ?? '' : st.target)
+      const tb = utf8(isProc(full) ? shared.vfs.proc?.says(full) ?? '' : st.target)
       const n = Math.min(tb.byteLength, bufLen >>> 0)
       u8().set(tb.subarray(0, n), bufPtr >>> 0)
       dv().setUint32(outPtr >>> 0, n, true)
@@ -3471,7 +3439,6 @@ function buildProcessHost(
     },
     path_symlink: (targetPtr: number, targetLen: number, dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost((targetLen >>> 0) + (pathLen >>> 0))
-      if (!posixProcesses) return ERRNO_NOSYS
       const target = readStr(targetPtr, targetLen)
       if (target === '' || target.length > MAX_LINK_TARGET) return target === '' ? ERRNO_NOENT : ERRNO_NAMETOOLONG
       const full = resolveRel(dirFd, pathPtr, pathLen, false, full => notMade(full, ERRNO_EXIST))
@@ -3480,15 +3447,12 @@ function buildProcessHost(
     // A file is its path, on the drive as in /tmp: two names for one file would be two files, and a
     // write to one would not show in the other. EPERM, as of a file system that has no hard links
     path_link: () => ERRNO_PERM,
-    // Without `posix-processes-v1` these change nothing, and always answered success.
     path_filestat_set_times: (dirFd: number, lookup: number, pathPtr: number, pathLen: number, _atim: bigint, mtim: bigint, flags: number) => {
-      if (!posixProcesses) return ERRNO_SUCCESS
       chargeHost(pathLen >>> 0)
       const full = resolveRel(dirFd, pathPtr, pathLen, (lookup & 1) !== 0)
       return typeof full === 'number' ? full : setTime(full, mtim, flags)
     },
     fd_filestat_set_times: (fd: number, _atim: bigint, mtim: bigint, flags: number) => {
-      if (!posixProcesses) return ERRNO_SUCCESS
       chargeHost()
       const entry = fds.get(fd)
       return entry === undefined ? ERRNO_BADF : entry.detached ? ERRNO_SUCCESS : setTime(entry.path, mtim, flags)
@@ -3567,7 +3531,6 @@ function buildProcessHost(
       if (targetRef === undefined) {
         return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:unknown_package' })), outPtr, outCap)
       }
-      shared.spawnCount++
       started()
       const named = typeof req.package === 'string' ? req.package : undefined
       const childArgs = Array.isArray(req.args) ? req.args.map(guestString) : [named ?? 'child']
@@ -3683,7 +3646,7 @@ interface JobThread { readonly entry: ThreadEntry; readonly frames: Uint8Array |
 
 /** One process of a job (`runJob`). */
 interface JobProcess {
-  readonly tree: ProcTree | null
+  readonly tree: ProcTree
   readonly pid: number
   readonly program: ResolvedProgram
   readonly launch: ProcessLaunch
@@ -3751,7 +3714,6 @@ const WAITING_CALLS: Readonly<Record<string, readonly string[]>> = {
 function* runJob(
   shared: SharedProcState, program: ResolvedProgram, launch: ProcessLaunch & { readonly stdin: Uint8Array }, level: number, caller: FuelBudget, maxFuel: number | undefined,
 ): Generator<JobWait, JobEnd> {
-  const posixProcesses = shared.descriptor.processes === WASI_PROC_V3_PROCESSES_V1
   const schedule = new ProcessSchedule(), procs = new Map<number, JobProcess>(), net = new LocalNetwork()
   const output = new CapturedOutput(MAX_STDIO_BYTES)
   /** Those that have an instance. */
@@ -3765,7 +3727,7 @@ function* runJob(
   /** The proof guest stops every program where it waits: a job where one goes on instead has another order there. */
   const unprovable = (call: string): void => { if (shared.exactTraps) throw notProvable(`${call} of a program that cannot stop`) }
   const halts = shared.exactTraps ? (what: string): never => { throw notProvable(what) } : undefined
-  const signals = !posixProcesses ? undefined : new JobSignals(schedule, {
+  const signals = new JobSignals(schedule, {
     of: pid => procs.get(pid)!.state.table.signals,
     ends: (pid, signal) => { finish(procs.get(pid)!, { exitCode: 0, signal }) },
     leaves(pid, signal) {
@@ -3851,16 +3813,16 @@ function* runJob(
         if (turn.inside > 0 || typeof proc.live?.exports.wasi_thread_start !== 'function') return -ERRNO_AGAIN
         const tid = schedule.startThread(pid)
         if (typeof tid === 'string') return -ERRNO_AGAIN
-        signals?.begins(pid, tid)
+        signals.begins(pid, tid)
         proc.threads.set(tid, { entry: { name: 'wasi_thread_start', args: [tid, arg] }, frames: null, globals: readGlobals(own.mod.stoppable!.code, proc.live.exports) })
         return tid
       },
     })
-    if (posixProcesses) Object.assign(turn.scheduler, {
+    Object.assign(turn.scheduler, {
       signals, ...(halts === undefined ? {} : { halts }),
     })
     const host = buildProcessHost(shared, own, given, level, budget, state, turn)
-    const tree: ProcTree | null = !posixProcesses ? null : new ProcFs({
+    const tree: ProcTree = new ProcFs({
       table, schedule, parts: net.parts, halts, isTerminal: () => false, mounts: () => ALL_MOUNTS,
       tables: () => [...procs.values()].map(p => p.state.table), launchOf: at => procs.get(at)?.launch, isCommand: name => Object.hasOwn(shared.packages, name),
       memory: () => host.runtime.memory?.buffer.byteLength ?? 0, memoryLimit: own.memory,
@@ -3887,15 +3849,15 @@ function* runJob(
     table.schedule = schedule
     procs.set(pid, make(pid, its, launch, budget, table, undefined, proc.state))
     for (const file of new Set(proc.state.table.files.values())) if (!kept.has(file)) net.dropped(file)
-    signals?.look(pid)
-    signals?.hangUps()
+    signals.look(pid)
+    signals.hangUps()
   }
 
   /** `proc` ended. */
   const finish = (proc: JobProcess, end: ProcessEnd): void => {
     if (!schedule.live(proc.pid)) return
     const parent = schedule.parentOf(proc.pid), { session } = schedule.placeOf(proc.pid)!, orphans = schedule.end(proc.pid, end)
-    signals?.child(proc.pid, parent)
+    signals.child(proc.pid, parent)
     const { cwd } = proc.state.table
     if (proc.pid === 1 && cwd.detached !== true) last = cwd.path
     proc.state.table.closeHandles()
@@ -3904,7 +3866,7 @@ function* runJob(
     live.delete(proc)
     proc.away?.end()
     proc.live = proc.frames = proc.image = proc.away = proc.asked = null
-    signals?.ended(proc.pid, session, orphans)
+    signals.ended(proc.pid, session, orphans)
   }
 
   /** A program may export no memory, or another thing by that name: it has none that a call could use. */
@@ -4011,8 +3973,8 @@ function* runJob(
       },
       loaded: () => loading!,
       mark: () => {
-        const counter = proc.host.runtime.fuelGlobal!, left = counter.value as bigint, fuel = shared.fuel.mark(), held = shared.held?.mark()
-        return () => { counter.value = left; fuel(); held?.() }
+        const counter = proc.host.runtime.fuelGlobal!, left = counter.value as bigint, fuel = shared.fuel.mark(), held = shared.held.mark()
+        return () => { counter.value = left; fuel(); held() }
       },
     }
   }
@@ -4182,7 +4144,7 @@ function* runJob(
   /** The thread of `proc` that ran is no more, and others are. */
   const threadEnded = (proc: JobProcess): void => {
     schedule.endThread(proc.pid)
-    signals?.leaves(proc.pid, proc.tid)
+    signals.leaves(proc.pid, proc.tid)
     Object.assign(proc, { tid: 0, frames: null })
     measure(proc)
   }
@@ -4261,8 +4223,8 @@ function* runJob(
       spent(proc, out)
       return null
     }
-    // Under `posix-processes-v1` a fault ends the process that made it, as a signal does, not the run.
-    const child = posixProcesses && (level > 0 || proc.pid > 1)
+    // A fault ends the process that made it, as a signal does, not the run.
+    const child = level > 0 || proc.pid > 1
     const { mod } = proc.program, depth = host.runtime.depthGlobal!.value as number
     if (mod.stoppable === undefined && depth > WASM_MAX_CALL_DEPTH) {
       if (mod.runsWhole !== true) throw new OtherFormError(deepPrograms, mod.key)
@@ -4328,7 +4290,7 @@ function* runJob(
       if (proc === until) return
       yield* turn(proc, next.tid)
       // What ended while it ran, but in no call of its own, may have hung it up
-      const signal = signals?.owes(proc.pid) ?? 0
+      const signal = signals.owes(proc.pid)
       if (signal !== 0 && schedule.live(proc.pid)) finish(procs.get(proc.pid)!, { exitCode: 0, signal })
       // Neither waits for an answer, so what it computes next it may compute while others have their turns
       if ((proc.turn.stop === 'over' || proc.turn.stop === 'yields') && proc.away === null && schedule.live(proc.pid)) yield* sendAway(proc)
@@ -4363,7 +4325,7 @@ function* runJob(
     [1, { kind: 'stdout', path: '/dev/stdout', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [2, { kind: 'stderr', path: '/dev/stderr', writable: true, append: true, offset: 0, data: new Uint8Array(0) }],
     [3, root()],
-  ]), net, 1, 0, posixProcesses ? 0 : undefined)
+  ]), net, 1, 0, 0)
   first.schedule = schedule
   procs.set(1, make(1, program, launch, within(caller, maxFuel), first))
   shared.jobs.push((visit, file) => {
@@ -4637,7 +4599,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // The per-invocation cache does not confer any cross-log or cross-partition grants.
     const programs = new Map<string, ResolvedProgram | NotAProgramError>()
     let { workers } = options
-    const compiling: RunPrograms = { awaited: new Set(), inPlace: descriptor.processes === WASI_PROC_V3_PROCESSES_V1 }
+    const compiling: RunPrograms = { awaited: new Set() }
     const onMissing = (hash: string, parent?: string): never => { throw new MissingDependencyError(hash, 'cas', parent) }
     const program = (ref: string, bin: string | undefined, use: ProgramUse): ResolvedProgram => {
       const key = `${ref}\0${bin ?? ''}\0${use}`
@@ -4650,7 +4612,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       try {
         const exec = resolveExecutable(cas, ref, readPart, bin)
         // A process that starts what is no program hears that, or it is a script. A proof shows it by the file
-        if (options.observer?.program !== undefined && posix && use === 'child' && !isWasmMagic(exec.program.read())) throw new NotAProgramError('PKG_NODE_INVALID')
+        if (options.observer?.program !== undefined && use === 'child' && !isWasmMagic(exec.program.read())) throw new NotAProgramError('PKG_NODE_INVALID')
         options.observer?.program?.({
           ref, bin: bin ?? '', wasmHash: exec.wasmHash, bytes: exec.program.read(), toolEnv: exec.toolEnv ?? {},
           ...(exec.limits === undefined ? {} : { limits: exec.limits }),
@@ -4669,13 +4631,12 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         }
         throw error
       }
-      if (posix || programs.size < MAX_COMPILED_CACHE) programs.set(key, resolved)
+      programs.set(key, resolved)
       return resolved
     }
-    // Under `posix-processes-v1` a run may start any number of programs, and to stop for each does all
+    // A run may start any number of programs, and to stop for each does all
     // the work so far again. A stop prepares its program whole, and the second one for a child all
     // small programs of the run's packages: loaded from this device's store, their builds asked for.
-    const posix = descriptor.processes === WASI_PROC_V3_PROCESSES_V1
     let started = false, childStops = 0
     const loadPrograms = async (): Promise<void> => {
       const roots = [...new Set(Object.values(effectivePackages).map(ref => tryParseCasRef(ref) ?? ref))].filter(hash => HEX64_RE.test(hash))
@@ -4717,7 +4678,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         started = true
         return resolved
       } catch (error) {
-        if (posix && (error instanceof PendingWasmCompileError || error instanceof MissingDependencyError)) {
+        if (error instanceof PendingWasmCompileError || error instanceof MissingDependencyError) {
           const pending = error instanceof PendingWasmCompileError
           throw new PendingWasmCompileError(() => prepare(error, ref, bin, use), pending ? error.compileSync : () => { throw error })
         }
@@ -4751,14 +4712,13 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           partition: readPart,
           treeRoot,
           packages: effectivePackages,
-          pathInodes: inputs.packageInodes === 'path-v1',
-          posix: descriptor.processes === WASI_PROC_V3_PROCESSES_V1,
           timeMs,
           passed: () => time.ns,
           initialTmp,
           onMissing,
         })
         const shared: SharedProcState = {
+          held: new HeldMemory(descriptor.maxMemoryBytes + HELD_MEMORY_BYTES, visit => { walkRun(shared, visit) }, bytes => { shared.charge(bytes) }),
           time,
           instantiate,
           resolveProgram,
@@ -4788,7 +4748,6 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           packages: effectivePackages,
           timeMs,
           intentId,
-          spawnCount: 0,
           startedFiles: new Set(),
           onMissing,
           builds,
@@ -4821,10 +4780,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             })
           },
         }
-        if (descriptor.processes === WASI_PROC_V3_PROCESSES_V1) {
-          shared.held = new HeldMemory(descriptor.maxMemoryBytes + POSIX_HELD_MEMORY_BYTES, visit => { walkRun(shared, visit) }, bytes => { shared.charge(bytes) })
-          vfs.hold(shared.held)
-        }
+        vfs.hold(shared.held)
         if (descriptor.queriesLog === true) {
           const cfsHints = isRecord(inputs.chronologFs) ? inputs.chronologFs : {}
           vfs.setChronologFs(new ChronologFs({

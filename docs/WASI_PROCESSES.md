@@ -353,7 +353,7 @@ The v3 process host and its WASI continuations provide `wasi_ext` by default. Ea
 - `tty_get(fd, record)` and `tty_set(fd, action, record)` read and set the mode of the process's terminal as a 52-byte `chronolog-tty/v1` record: `iflag`, `oflag`, `cflag`, `lflag` (u32), `cc[32]`, then `cols` and `rows` (u16), with Linux flag and `V*` numbering. The size is the terminal's and `tty_set` ignores it. Actions are 0 (now), 1 (after output drains, which it always has) and 2 (also discard unread input). A descriptor that is not a terminal answers `NOTTY` (59), a closed one `BADF`. A terminal is that of a proc-tree process with a `tty` (its standard descriptors and `/dev/tty`), or a [pseudo-terminal](#pseudo-terminals), which behaves the same. A process with a `tty` has `TERM=xterm-256color` and `COLORTERM=truecolor` in its environment unless its own says otherwise. The host applies the mode to input as it arrives: canonical lines with `VERASE`, `VWERASE`, `VKILL`, `VEOF`, `VLNEXT` (^V: the next character stands for itself) and `VREPRINT` (^R: shows the line again), `ICRNL`/`INLCR`/`IGNCR`/`ISTRIP`, echo with `ECHOCTL`/`ECHOE`/`ECHOK`/`ECHOKE`, and `ISIG` characters that discard unread input (unless `NOFLSH`) and queue `SIGINT`, `SIGQUIT` or `SIGTSTP`. Output gets `OPOST`/`ONLCR`/`OCRNL`. Descriptors 1 and 2 both write to the terminal, as on a POSIX tty: a process with a `tty` records what it writes to stderr in `stdout`, in the order of the writes, and so does a child's stderr delivered to it (`stderr` stays empty). CPython's banner, prompts and tracebacks therefore show in the terminal. A process without a terminal keeps the two streams apart. `VTIME`, `VDISCARD`, flow control and baud rates have no effect. Terminal descriptors lack the seek and tell rights, which is how Preview 1 libcs recognize a tty. A read with nothing readable answers `AGAIN` and suspends the process at its next poll point (unless `O_NONBLOCK` is set, or raw mode has `VMIN` 0); retrying after the resume makes the read block. A proc-tree process starts in raw mode when spawned with `tty.raw`, otherwise cooked, and its record shows the mode as `tty.raw` (no `ICANON`) and `tty.echo`.
 - `proc_group(pid, out)` writes the process group and the session of a process (0: the caller; `SRCH` where there is none). `setpgid(pid, group)` puts the caller (0) or a child of it into a group of its session, or into one that begins there (0): `SRCH` for another process, `PERM` for one that leads a session or is in another, and for a group that its session does not have. `setsid(out)` begins a session, and answers one that leads its session already with that. Children are born into the group and session of their parent. `tty_group(fd, out)` and `tty_set_group(fd, group)` read and set the group at the terminal, which takes its signals; a process of another session than the first hears `NOTTY`. On a pseudo-terminal's master `tty_group` gives the group at its other side (0: none). Who may read and set a terminal from the background is under [job control](#job-control).
 - `proc_chdir`, `proc_getcwd`, `proc_umask`, `sig_mask`, `sig_state` and `fd_flags` read and set [what a process has of its own](#what-a-process-has-of-its-own).
-- `proc_kill(pid, signal)` and `sig_catch(low, high, ignoredLow, ignoredHigh)` send signals between the processes of a one-shot run with `posix-processes-v1` and of a long-running job ([signals](#signals-between-processes)); in other one-shot runs they are `ENOSYS`. A proof does what the run it proves does.
+- `proc_kill(pid, signal)` and `sig_catch(low, high, ignoredLow, ignoredHigh)` send signals between the processes of a one-shot run and of a long-running job ([signals](#signals-between-processes)). A proof does what the run it proves does.
 - `thread_start(arg)` starts a thread ([threads](THREADS.md)) and answers its ID, or an errno below zero: `-AGAIN` for a program that
   does not export `wasi_thread_start` or beyond 4,096 threads and processes. `futex_wait(at, nanoseconds)` waits at a word of the memory until
   `futex_wake(at, count)` wakes the thread or a signal comes (0), or until the time is over (2); below zero it has no limit. It does not
@@ -431,7 +431,7 @@ directory for a WASI libc). Whoever wants a run to work elsewhere starts a progr
 
 `chronolog_proc.spawn` starts a job of its own, which begins as every run does.
 
-`proc_umask`, `sig_mask` and `sig_state` need `posix-processes-v1` in a one-shot run, as signals do, and are `NOSYS` without. A path costs its bytes, as in other calls, `proc_getcwd` the bytes that it
+A path costs its bytes, as in other calls, `proc_getcwd` the bytes that it
 writes, and the others the price of a call.
 
 ### Scripts
@@ -454,7 +454,7 @@ A file that begins with `#!` starts the program that its first line names, by Li
 
 ### /proc
 
-With `posix-processes-v1`, and in every long-running job, `/proc` shows a process its own job, in Linux's format (`proc-fs.ts`; the names and texts are in `rust/kernel-parts`).
+`/proc` shows a process its own job, in Linux's format (`proc-fs.ts`; the names and texts are in `rust/kernel-parts`).
 
 - **Of each process** `/proc/<pid>` has `account` ([whose writes it sends](#whose-writes-a-step-sends), which Linux has not), `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd`, `fdinfo`, `maps`, `mountinfo`, `mounts`, `stat`, `statm`, `status`, `task` and what containers ask for (`cgroup`, `gid_map`, `ns`, `setgroups`,
   `uid_map`). `self` and `thread-self` lead to who looks. One that has ended and that nobody has waited for is a zombie without arguments, descriptors or a directory.
@@ -463,7 +463,7 @@ With `posix-processes-v1`, and in every long-running job, `/proc` shows a proces
 - **A link in `fd`** says what Linux's does (`pipe:[3]`, `socket:[4]`, `anon_inode:[eventfd]`). To open one's own is a new description of a file by its path, and for all that has none the same description, as `/dev/fd/<n>` is.
 - **A text is made when its file is opened**, and that open reads the same from then on. Nobody writes here (`ACCES`). What a process has used is not kept for each, and reads as 0.
 - **What is looked at counts as seen**: `uptime` and `stat` tell the time, and `boot_id` the operation, so a start that everybody shares does not read them. The others tell nothing that is not in the job.
-- No run that looks at `/proc` is proved yet (`WASI_PROCESS_NOT_PROVABLE`).
+- No run that looks inside `/proc` is proved yet (`WASI_PROCESS_NOT_PROVABLE`).
 
 The processes of the OS, each of which is a job of its own, are in `/sys/procs/<number>`, with `status.json`, `cmdline` and `stdout`.
 
@@ -479,10 +479,8 @@ So a process sees everything that was written before its turn, and atomic instru
 
 ## Processes as POSIX programs expect
 
-A one-shot descriptor with `processes: 'posix-processes-v1'` runs shells, `make` and `configure`
-scripts. A run without the field has the same processes, `fork` and pipes, but no modes or times, a start costs nothing, and a trap in any process ends the run. The field is part of the descriptor, so every replica runs the same rules. A run
-can be proved with the field and without it ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)). Long-running programs have the same processes ([a long-running job](#a-long-running-job)),
-and files with modes and times.
+A one-shot run runs shells, `make` and `configure` scripts, with `fork`, pipes, modes and times as long-running programs have them
+([a long-running job](#a-long-running-job)). Every replica runs the same rules. A run can be proved ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)).
 
 - **Who runs.** One process at a time, in an order that every replica finds the same way (`process-schedule.ts`;
   `specs/tla/ProcessSchedule.tla`). A child runs first and its parent next. A process runs until it waits, ends, calls
@@ -502,7 +500,7 @@ and files with modes and times.
   charges 1,000,000 fuel (`WASI_PROC_V3_PROCESS_START_FUEL`) as `wasmOps`, so `maxFuel` ends a program that never stops
   starting them. A `fork` also charges one per byte of the program's memory. A start takes up to 2 MiB of
   arguments (65,536) and 2 MiB of environment. `chronolog_proc.spawn`, which answers with all that its program wrote, runs a
-  job inside the call: 64 levels of these, 16 and 128 in all without the field.
+  job inside the call: up to 64 inside one another.
 - **What a run holds at one time.** The host's memory is bounded by the run's own state, so every replica does the same:
   - 4,096 processes that live; a start past them is `EAGAIN`.
   - 4 GiB for the memories of the processes of a job. A `fork` past it gets `ENOMEM`; when processes grow past it, the youngest
@@ -559,7 +557,7 @@ and files with modes and times.
   When a process's end leaves a group orphaned in which one is stopped, the group gets SIGHUP and SIGCONT. When the leader of a session ends, the
   foreground group of its terminal gets SIGHUP, and the terminal is nobody's. A one-shot run in which only stopped processes are left ends with
   `wasi:deadlock`; a long-running job waits, since a signal may still come.
-- <a id="pseudo-terminals"></a>**Pseudo-terminals.** One-shot runs with `posix-processes-v1` and long-running jobs have them. `path_open` of `/dev/ptmx` makes a terminal and
+- <a id="pseudo-terminals"></a>**Pseudo-terminals.** One-shot runs and long-running jobs have them. `path_open` of `/dev/ptmx` makes a terminal and
   answers its master, and `/dev/pts/<n>` (the lowest number that is free; `/dev/pts` lists them) opens its other side, the slave. `tty_info(fd, out)`
   writes the number (0xffffffff for the terminal that the job itself is at) and 1 for a master, else 0 (two u32): so `ptsname`. What is
   written to the master is typed at the terminal: it goes through its mode, and its echo and what is written to the slave are read from the master.
@@ -651,13 +649,13 @@ and files with modes and times.
   the `symlink` command. Every call follows them on the way to a name, and at the name itself unless
   it asks not to; `..` after a link is what is above where it leads. More than 40 for one path are
   `ELOOP`. A resident process has links in `/tmp` and on the drive by the same rules. A link never widens what it may reach
-  (`vfsAllow`): that is asked of where the link leads. (A one-shot run without the field has `ENOSYS` for `path_symlink`, and does not follow a drive's link.)
+  (`vfsAllow`): that is asked of where the link leads.
 - **`/dev/fd/<n>`**, `/dev/stdin`, `/dev/stdout` and `/dev/stderr` open the process's own descriptor again,
   pipes included, as a shell's `<(command)` needs.
 - **`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random` and `/dev/urandom`** are in every run, also a long-running one, which
   adds `/dev/tty`. The random ones draw from the run's own bytes, as `random_get` does.
 - **Descriptor numbers.** A new descriptor gets the lowest number that is free, as POSIX has it, also in a long-running job. 3 stays the
-  root directory's, also when a program closed it. In a one-shot run without the field `path_open` counts upwards.
+  root directory's, also when a program closed it.
 - **Hard links.** There are none, on the drive or in `/tmp`, in any run: `path_link` is `EPERM`, as on a file system
   without them. A drive keeps a file under its path, so a second name would be a second file, and a write to one would
   not show in the other. A program falls back on a rename or a copy.

@@ -87,6 +87,9 @@ impl Instance for LiveInstance {
     fn stays(&mut self) -> bool {
         self.module.header.whole
     }
+    fn call_depth(&mut self) -> Result<u64, Stop> {
+        Ok(self.depth as u64)
+    }
 }
 
 fn eval_const(c: &ConstExpr, globals: &[Val]) -> Val {

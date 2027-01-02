@@ -62,7 +62,7 @@ fn reference_slices_match_whole_run_with_files_and_tmp() {
     let whole = reference::run(inv(), &wasm).expect("whole run");
     assert!(matches!(whole.result.outcome, Outcome::Exit(0)));
 
-    let slices = reference::run_slices(inv(), &wasm, 20_000).expect("sliced run");
+    let slices = reference::run_slices(inv(), &wasm, 20_000, false).expect("sliced run");
     assert!(slices.len() >= 3, "expected >= 3 slices, got {}", slices.len());
 
     // Concatenated stdout, total fuel, and final outcome match whole run identically

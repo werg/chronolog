@@ -1,4 +1,4 @@
-;; proves child Wasm trap -> SIGILL (4) and child stack exhaustion -> SIGSEGV (11) under posix-processes-v1
+;; proves child Wasm trap -> SIGILL (4) and child stack exhaustion -> SIGSEGV (11)
 (module
   (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
   (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))

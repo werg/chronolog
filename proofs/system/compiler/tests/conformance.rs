@@ -67,6 +67,11 @@ fn compiler_matches_rules_corpus_exact() {
 
 #[test]
 fn compiler_names_all_shared_cases_as_the_runtime() {
+    // A job that `chronolog_proc.spawn` runs is a call within the engine, and there may be 64 inside one another
+    std::thread::Builder::new().stack_size(64 << 20).spawn(name_all_shared_cases).unwrap().join().unwrap();
+}
+
+fn name_all_shared_cases() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
     let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("../cases.json")).unwrap()).unwrap();
     let cases = cases.as_array().unwrap();
@@ -81,7 +86,7 @@ fn compiler_names_all_shared_cases_as_the_runtime() {
             let s = &case["scenario"];
             serde_json::json!({
                 "format": request::REQUEST_FORMAT, "module": s["module"], "args": s["args"], "env": {},
-                "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
+                "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"],
                 "saltHex": "0".repeat(64), "placeHex": "",
             })
         };
@@ -308,7 +313,6 @@ fn a_program_that_loads_no_library_runs_like_with_the_linker() {
             max_fuel: 100_000_000,
             max_memory_bytes: 16 * 1024 * 1024,
             salt: [0x11; 32],
-            processes: Some("posix-processes-v1".into()),
             ..Default::default()
         };
         let theirs = chronolog_wasi_proof_core::reference::run(of(), &module);

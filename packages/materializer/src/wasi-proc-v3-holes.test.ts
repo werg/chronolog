@@ -105,13 +105,13 @@ it('changes a file on the drive in place, its own page size kept, and copies it 
   old.writeFrom(100 * MiB, new Uint8Array(1000).fill(7))
   const context = await d.drive({ '/old.img': { kind: 'file', mode: 0o644, size: 256 * MiB, pageRoot: casRef(old.commit()), pageSize: 4096 } })
   const outputs = await both(d, [open('/mnt/old.img', 0), open('/mnt/copy.img', 1, 9), copy(0, 1), fill(0, 100 * MiB + 1000, 24), close(0), close(1)], context)
-  for (const [i, output] of outputs.entries()) {
+  for (const output of outputs) {
     expect(output.exitCode).toBe(0)
     expect(output.commands).toEqual([
       { command: 'writeFile', arguments: { path: '/copy.img', pageRoot: expectedRoot(256 * MiB, 100 * MiB, 1000), mode: 0o644 } },
       { command: 'writeFile', arguments: { path: '/old.img', pageRoot: expectedRoot(256 * MiB, 100 * MiB, 1024, 4096), mode: 0o644 } },
-      // Read first, and changed after the copy was begun: a long-running job, which has times, says so
-      ...(i === 0 ? [] : [{ command: 'utimes', arguments: { times: { '/old.img': expect.any(String) } } }]),
+      // Read first, and changed after the copy was begun
+      { command: 'utimes', arguments: { times: { '/old.img': expect.any(String) } } },
     ])
   }
 })
@@ -217,7 +217,8 @@ describe('a file written before a move and again after it, through the same desc
     const bytes = program([open('/mnt/disk.img', 0, 9), write(0, 1, length), move, write(0, 2, length), close(0), ...more])
     const { output } = await executeWasiProcV3({ cas: d.cas, partition: 'public', context, inputs: {}, descriptor: { ...LIMITS, program: casRef(await d.cas.put(bytes, [], 'public')) } })
     const commands = (output as Output).commands!
-    expect(commands.map(c => c.command)).toEqual(['writeFile', 'move', ...more.length > 0 ? Array.from({ length: 18 }, () => ['writeTree', 'move', 'move']).flat() : ['writeFile']])
+    // The last is the time of what was moved
+    expect(commands.map(c => c.command)).toEqual(['writeFile', 'move', ...more.length > 0 ? Array.from({ length: 18 }, () => ['writeTree', 'move', 'move']).flat() : ['writeFile'], 'utimes'])
     const stored = (ref: unknown) => readBlobDag(d.cas, parseCasRef(ref as string), 'public')
     expect(await stored(commands[0]!.arguments.casRef)).toEqual(new Uint8Array(length).fill(1))
     const last = commands[2]!.arguments

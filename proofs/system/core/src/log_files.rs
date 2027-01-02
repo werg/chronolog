@@ -248,7 +248,7 @@ impl Tree<'_> {
 
     fn found(&self, path: &str, kind: NodeKind, mode: i64, read_only: bool, content: Content) -> Option<Found> {
         let size = content.len() as i64;
-        let stat = Stat { kind, ino: inode(path), size, mode, updated_at_ms: self.time_ms, mtime_ns: None, target: None, read_only, committed: false };
+        let stat = Stat { kind, ino: inode(path), size, mode, updated_at_ms: self.time_ms, mtime_ns: None, target: None, read_only, dev: 1, committed: false };
         Some(Found { stat, content, control: false })
     }
     fn dir(&self, path: &str) -> Option<Found> {

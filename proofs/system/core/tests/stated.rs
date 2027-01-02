@@ -92,9 +92,9 @@ fn salt_place_and_image_reach_the_guest() {
     let (back, module) = Invocation::decode(&inv.encode(b"m")).unwrap();
     assert_eq!((back.salt, back.place.as_slice(), back.by, module.as_slice()), ([3; 32], b"a place".as_slice(), [6; 32], b"m".as_slice()));
     // The end is where the wire says, whatever follows
-    let wire = Invocation { max_fuel: 1, processes: Some("posix-processes-v1".into()), ..Default::default() }.encode(b"m");
+    let wire = Invocation { max_fuel: 1, queries_log: true, ..Default::default() }.encode(b"m");
     let (first, _, rest) = Invocation::decode_first(&[wire.as_slice(), &[0, 1, 2]].concat()).map(|(i, m, r)| (i, m, r.to_vec())).unwrap();
-    assert_eq!((first.processes.as_deref(), rest), (Some("posix-processes-v1"), vec![0, 1, 2]));
+    assert_eq!((first.queries_log, rest), (true, vec![0, 1, 2]));
     assert!(Invocation::decode(&[wire.as_slice(), &[0]].concat()).is_none() && Invocation::decode(&wire[..wire.len() - 1]).is_none());
     // A hidden run without an image would show that it takes no proofs
     assert!(Invocation::decode(&Invocation { max_fuel: 1, salt: [3; 32], ..Default::default() }.encode(b"m")).is_none());

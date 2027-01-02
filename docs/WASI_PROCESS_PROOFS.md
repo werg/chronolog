@@ -22,7 +22,7 @@ A run is stated by 16 fields, and a proof shows one hash over them: the run's na
 | `rules` | `wasi-proc-v3.2 chronolog-wasm-rules/v3`: what is refused, its fuel, its call depth, its NaNs, its outcomes ([WASM_RULES.md](WASM_RULES.md)). No proof names the bytes that an engine makes of a module |
 | `args`, `input` | the arguments, and standard input as it is |
 | `environment` | the time, the intent id, and the variables that the program sees, each once, after the root package's tool defaults. Every run begins in `/`, so there is no directory to name |
-| `grants` | JSON of what it may do besides: `packages`, `executables`, `packageInodes`, `processes`, `programLimits`, `queriesLog`, `writes`. Empty: nothing |
+| `grants` | JSON of what it may do besides: `packages`, `executables`, `programLimits`, `queriesLog`, `writes`. Empty: nothing |
 | `limits` | the most fuel and memory |
 | `place` | what the run is for. Empty for a derivation |
 | `outcome` | how it ended, the exit code and the signal |
@@ -92,12 +92,14 @@ topic answer.
   runtime records them.
 - **`wasi_ext`:** `pipe`, `dup2`, `posix_spawn` (all file actions), [scripts](WASI_PROCESSES.md#scripts) whose interpreter is a package's program, the directory, umask, blocked and ignored signals and close-on-exec of a process, `fork`, `waitpid`,
   `proc_ids`, process groups and sessions, `sig_next`, `tty_get` and `tty_set`, FIFOs, sockets with the descriptors that go over them, shared maps, `fd_stat`,
-  `path_stat`, `path_chmod` and `fd_chmod`, file locks and, where the descriptor sets `processes`, signals between processes.
+  `path_stat`, `path_chmod` and `fd_chmod`, file locks, and signals between processes.
+  A job that `chronolog_proc.spawn` runs inside its call may have others inside it in turn, up to the runtime's bounds:
+  64, and 1,024 units of call depth for all that wait, 8 more for each. Both sides count the same units (`Instance::call_depth`, `frameUnits`).
   The processes of a job take turns as in the runtime: `schedule.rs` is `process-schedule.ts`, and `sockets.rs` the sockets
   of `wasi-ext.ts`, call for call ([WASI_PROCESSES.md](WASI_PROCESSES.md), "Who runs").
 
 Host fuel charges, the fuel global synchronization, the order of range faults and the trap
-classification follow `wasi-proc-v3.ts`. A child's trap ends the whole run (with `processes` only the child, by a signal), classified with
+classification follow `wasi-proc-v3.ts`. A child's trap ends only the child, by a signal. That of the first process ends the run, classified with
 its own globals: `fuel_exhausted` when the fuel global is at or below zero,
 then `stack_exhausted` above the weighted depth 65,536, else `trapped`. A call the profile does not
 cover ends the proof (`UNSUPPORTED_IMPORT`): nothing is proved rather than something different.
@@ -234,10 +236,10 @@ Such a run is refused by name, and never proved differently. What the prover its
   signal stops a process or drops one that is queued.
 - **Exchanges with the outside.** A run that opens `/dev/http`. One that only looks at it or at a terminal's device, or lists `/dev`, has a proof.
 - **Watching files, waiting for many descriptors, and holding a place.** A run that calls `watch_open`, `event_open`, `sig_open`, `epoll_open` or `path_hold`.
-- **With `processes`:** `chronolog_proc.spawn`, a start
-  of a program that cannot start, a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. Each page that
+- **Bounds of the runtime that a proof doesn't follow.** A `posix_spawn` or exec
+  of a program that cannot start (or, in jobs that `chronolog_proc.spawn` runs inside one another to the limit, of one that cannot stop), a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. Each page that
   is written counts as a new one, so 16,000 writes to one file may be too many.
-- **`/proc`**, and of [the log as files](../proofs/system/README.md#the-log-as-files) `/sys/procs` and `/sys/info.json`.
+- **What is in `/proc`**: its listing, and every path below it. The directory itself (its stat, and its name in the listing of `/`) is the same in every run, and has a proof. And of [the log as files](../proofs/system/README.md#the-log-as-files) `/sys/procs` and `/sys/info.json`.
 - **Libraries.** A run in which a library is refused for what it holds, but for one that waits or wakes by itself
   (`refused (WASM_MODULE_REJECTED:side_atomic_wait)`), or in which one takes a function for one of another type: the runtime may load such a library, or say something else in `dlerror`. Nor
   one in which a constructor waits or starts a process, asks for its children while another process or thread could run, or calls deeper than 504 units,

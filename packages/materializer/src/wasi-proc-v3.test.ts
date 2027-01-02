@@ -17,7 +17,6 @@ import {
   validateWasiProcV3Descriptor,
   wasiProcV3Needs,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
-  WASI_PROC_V3_PROCESSES_V1,
   WASI_PROC_V3_PROFILE,
   type WasiProcV3Descriptor,
   type WasiProcV3Output,
@@ -427,7 +426,9 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       cas, descriptor: { ...desc, packages: { ...desc.packages, child } },
       inputs: {}, context: { drive: drive1 }, partition: 'public', queryTopic,
     })
-    expect(trapped.output).toEqual({ rejected: 'wasi:trapped' })
+    // The parent hears of a signal, and goes on
+    expect(trapped.output).toMatchObject({ exitCode: 0 })
+    expect(JSON.parse((trapped.output as unknown as WasiProcV3Output).stdout.trim().split('\n')[4]!)).toEqual({ ok: true, exitCode: 132, signal: 4, stdoutBase64: '', stderrBase64: '' })
 
     // The alternate engine shares the host on every synchronous restart and
     // every child. A byte-for-byte audit also checks the full UsageVector.
@@ -521,7 +522,7 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     // Every field: a new one has to be added here, and what it holds is then asked for below
     const descriptor: Required<WasiProcV3Descriptor> = {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: { own, again: program }, image,
-      queriesLog: true, processes: WASI_PROC_V3_PROCESSES_V1, maxMemoryBytes: 65_536, maxFuel: 1,
+      queriesLog: true, maxMemoryBytes: 65_536, maxFuel: 1,
     }
     const needs = wasiProcV3Needs(descriptor)
     expect(needs).toEqual({ linked: [program, own].map(parseCasRef).sort(), named: [parseCasRef(image)] })
@@ -784,8 +785,8 @@ it('bounds pipe slots and refuses bad pointers and invalid dup2 without leaking 
   expect((await runEhWasi(module, 16)).output).toEqual({ rejected: 'wasi:fuel_exhausted' })
 })
 
-describe('wasi-proc-v3: a large module compiles asynchronously, never synchronously mid-run', () => {
-  it('a large /pkg child stops the run to compile asynchronously, then runs; output, fuel and reads match the sync-only path', async () => {
+describe('wasi-proc-v3: a large module compiles without starting the run again', () => {
+  it('the program compiles asynchronously before it runs, a large /pkg child where it is started; output, fuel and reads match the sync-only path', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const childWasm = buildHelloWasm('hello-from-a-large-child', false, 70_000)
     expect(childWasm.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
@@ -822,14 +823,11 @@ describe('wasi-proc-v3: a large module compiles asynchronously, never synchronou
       return { output: res.output, reads: res.reads, counters: { ...wasmCompileCounters }, restarts: perfCounters()['wasi-proc-v3.compile-restart'] ?? 0 }
     }
     const prepared = await run()
-    // The root compiled before the run, the child by one restart
-    expect(prepared.restarts).toBe(1)
+    expect(prepared.restarts).toBe(0)
     const out = prepared.output as unknown as WasiProcV3Output
     const spawned = JSON.parse(out.stdout.trim().split('\n')[4]!) as { ok: boolean; stdoutBase64: string }
     expect(Buffer.from(spawned.stdoutBase64, 'base64').toString('utf8')).toBe('hello-from-a-large-child')
-    // The small main program and the large child, both compiled asynchronously
-    expect(prepared.counters).toMatchObject({ sync: 0, syncLarge: 0 })
-    expect(prepared.counters.async).toBe(2)
+    expect(prepared.counters).toMatchObject({ async: 1, sync: 1, syncLarge: 1 })
     setSyncWasmCompiles(true)
     let syncOnly: Awaited<ReturnType<typeof run>>
     try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }

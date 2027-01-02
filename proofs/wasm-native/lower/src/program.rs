@@ -75,8 +75,9 @@ impl Ended {
         5 + 3 * (self as u32 - 1)
     }
 }
-/// Frames of the module that closes a run come first.
-pub const OWN_FRAMES: u64 = 1024;
+/// Frames of the module that closes a run come first, and those of the system. It has up to 64 jobs inside one another (`MAX_SPAWN_DEPTH` of the host), each of which is a dozen calls or so within it, where a
+/// function with many locals counts as several frames: this is 512 for each.
+pub const OWN_FRAMES: u64 = 1 << 15;
 /// How deep the rules let calls go. A call of the system has a frame of its own here, so at that depth it has no proof.
 pub const FRAMES: u64 = 65_536 + 1;
 /// The frames of such a program, which end with a bit that no slot's place has. The first ones are those of the closing module.

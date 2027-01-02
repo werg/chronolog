@@ -368,7 +368,6 @@ function adoptedRun(open: OpenFields): AdoptedWasiProcess {
 async function askedPrograms(
   cas: ContentAddressedStore, partition: CasPartition | 'any', descriptor: WasiProcV3Descriptor, inputs: JsonValue, run: HandedRun, open: OpenFields,
 ): Promise<readonly WasiProcessExecutable[] | undefined> {
-  if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
   const command = await wasiRunCommand(cas, descriptor, inputs, partition), asked = isRecord(inputs) ? { ...inputs, args: [...command.args] } : inputs
   const mounted = { ...descriptor, packages: await wasiProcV3Packages(cas, descriptor, partition) }
   const stdin = await wasiProcV3Stdin(cas, isRecord(inputs) ? inputs : {}, partition)

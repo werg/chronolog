@@ -82,7 +82,7 @@ async function recordedJob(name: string, { files, mounted }: { readonly files?: 
   const packages: Record<string, string> = files === undefined ? {} : { data: (await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { ...files } })).ref }
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: MAX_FUEL, program: await putWasmContinuationProgram(cas, compiled, 'public'), packages }
   const checkpoints: string[] = [], steps: { quantumFuel: number; at: StepAt; drive?: ReturnType<typeof content.drive> }[] = [], roots: string[] = []
-  const of = { args: ['job'], env: {}, stdin: utf8(''), maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages, executables: [], writes: [] }
+  const of = { args: ['job'], env: {}, stdin: utf8(''), maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), queriesLog: false, packages, executables: [], writes: [] }
   let job: SlicedJob | undefined, open: string[] = []
   for (let at: string | undefined; ;) {
     const quantum = { entry: '_start', quantumFuel: QUANTUM, save: true, ...(at === undefined ? { argv: ['job'], stdin: '' } : { checkpointRoot: at }) }

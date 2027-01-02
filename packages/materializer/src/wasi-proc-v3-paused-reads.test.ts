@@ -12,7 +12,7 @@ import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
 import { HostFaultError } from './sandbox-errors.js'
 import { compileWasmContinuation, compileWasmContinuationSide } from './wasm-continuation-compiler.js'
 import { sideBuildKey } from './program-builds.js'
-import { clearPureWasiProcV3Memo, executeWasiProcV3, type ExecuteWasiProcV3Options, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { clearPureWasiProcV3Memo, executeWasiProcV3, type ExecuteWasiProcV3Options, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
 
@@ -82,7 +82,7 @@ async function stepOf(d: Device, paths: readonly string[], context: JsonValue, m
     clearPureWasiProcV3Memo()
     resetPerfCounters()
     const result = await executeWasiProcV3({ cas, partition: 'public', context, inputs: oneShot ? {} : { quantum: { entry: '_start' } }, ...(fetchMissing === undefined ? {} : { fetchMissing }), ...(queryTopic === undefined ? {} : { queryTopic }),
-      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(oneShot ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}), packages, program, ...(queryTopic === undefined ? {} : { queriesLog: true }), maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 500_000_000 } })
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages, program, ...(queryTopic === undefined ? {} : { queriesLog: true }), maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 500_000_000 } })
     return { result, pauses: perfCounters()['wasi-proc-v3.fault-pause'] ?? 0, restarts: perfCounters()['wasi-proc-v3.fault-restart'] ?? 0 }
   }
   return {

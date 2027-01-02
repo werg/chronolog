@@ -64,7 +64,7 @@ try {
   context = await launch()
   await command(context, 'resume', name)
   assert.equal(initial.backend, 'indexeddb')
-  console.log('Browser record stores, backend pin, legacy protection and browser restart passed:', engine.name(), initial.backend)
+  console.log('Browser record stores, backend pin and browser restart passed:', engine.name(), initial.backend)
 } finally {
   try { await context?.close() } finally {
     server.closeAllConnections()

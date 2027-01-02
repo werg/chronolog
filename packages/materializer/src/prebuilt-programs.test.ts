@@ -22,13 +22,13 @@ async function fresh() {
 type Library = Awaited<ReturnType<typeof fresh>>
 
 /** `pinned`: a build of the program that its package names. */
-async function run({ ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE }: Library, bytes: Uint8Array, pinned?: { readonly key: string; readonly build: Uint8Array }) {
+async function run({ ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE }: Library, bytes: Uint8Array, pinned?: { readonly key: string; readonly build: Uint8Array }) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const build = pinned && (await putBlobDag(cas, pinned.build, 'public')).hash
   return executeWasiProcV3({
     ...(pinned && { programBuilds: { find: (key: string) => (key === pinned.key ? build : undefined), built: () => {} } }),
     cas, partition: 'public', context: {}, inputs: { args: ['t'] },
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, program: casRef((await putBlobDag(cas, bytes, 'public')).hash), ...LIMITS },
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, bytes, 'public')).hash), ...LIMITS },
   })
 }
 /** The library on a host that has only what was made for `programs`. */

@@ -7,7 +7,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { PROCESS_MAX_CALL_DEPTH, WASM_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
 import {
-  clearCompiledWasiProcV3Modules, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
+  clearCompiledWasiProcV3Modules, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 
 function wasm(wat: string): Uint8Array {
@@ -26,7 +26,7 @@ async function run(parent: string, child?: string, exact = false) {
     name: 'child', runtime: 'wasi-proc-v3', tool: { bin: { child: 'bin/child.wasm' } }, files: { 'bin/child.wasm': wasm(child) },
   }, 'public')).ref }
   const descriptor: WasiProcV3Descriptor = {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, packages,
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages,
     program: casRef((await putBlobDag(cas, wasm(parent), 'public')).hash), maxMemoryBytes: 64 * 65_536, maxFuel: 1_000_000_000_000,
   }
   const { output } = await executeWasiProcV3({

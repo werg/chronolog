@@ -72,7 +72,7 @@ export default {
 };
 `
 
-it('gives package headers stable distinct inodes matching readdir only when the request opts in', async () => {
+it('gives package headers stable distinct inodes matching readdir', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const headers = await putTreeDag(cas, { 'a.h': 'same bytes', 'b.h': 'same bytes' }, 'public')
   const program = wasmFromWat(`(module
@@ -99,15 +99,14 @@ it('gives package headers stable distinct inodes matching readdir only when the 
       (if (i64.ne (local.get $b) (i64.load (i32.const 291))) (then (unreachable)))
       (if (i64.ne (local.get $a) (call $ino (i32.const 64))) (then (unreachable)))))`)
   const hash = await cas.put(program, [], 'public')
-  const run = (enable: boolean) => executeWasiProcV3({
-    cas, partition: 'public', context: {}, inputs: enable ? { packageInodes: 'path-v1' } : {},
+  const run = () => executeWasiProcV3({
+    cas, partition: 'public', context: {}, inputs: {},
     descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
       program: casRef(hash), packages: { cc: headers.ref }, maxFuel: 100_000, maxMemoryBytes: 256 * 1024 },
   })
-  expect((await run(false)).output).toMatchObject({ exitCode: 5 })
-  const first = await run(true)
+  const first = await run()
   expect(first.output).toMatchObject({ exitCode: 0 })
-  expect(await run(true)).toEqual(first)
+  expect(await run()).toEqual(first)
 })
 
 /** Multi-step stateful loop suitable for Asyncify quantum suspension and O(1) CoW fork. */

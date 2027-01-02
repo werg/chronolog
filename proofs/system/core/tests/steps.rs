@@ -1,5 +1,5 @@
 //! Where a step of a job ends: once the job has used so much, whoever ran meanwhile.
-use chronolog_wasi_proof_core::host::{Instance, Shared};
+use chronolog_wasi_proof_core::host::{Instance, Shared, Stop};
 use chronolog_wasi_proof_core::memory::Mem;
 
 /// A program of which only its fuel counter matters here: it counts what is left to it.
@@ -17,6 +17,9 @@ impl Instance for Counter {
     }
     fn stays(&mut self) -> bool {
         false
+    }
+    fn call_depth(&mut self) -> Result<u64, Stop> {
+        Ok(0)
     }
 }
 

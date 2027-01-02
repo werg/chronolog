@@ -232,7 +232,6 @@ fn a_short_run_can_know_many_modules() {
         intent_id: "42".repeat(32),
         max_fuel: 20_000_000,
         max_memory_bytes: 1 << 24,
-        processes: Some("posix-processes-v1".into()),
         ..Default::default()
     };
     let program = stated::process(&main, &others).unwrap();

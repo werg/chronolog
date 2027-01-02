@@ -4,7 +4,7 @@ import { utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
 import {
-  executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
+  executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import type { JsonValue } from '@chronolog/protocol'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
@@ -15,7 +15,7 @@ import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { seedStandardModules } from './std-modules.js'
 import { PackageMounts } from './wasi-proc-v3-vfs.js'
 
-// Symbolic links and `/nix` in a one-shot run with `posix-processes-v1`.
+// Symbolic links and `/nix` in a one-shot run.
 
 type Entry = { path: string; kind: 'file' | 'dir' | 'symlink'; target?: string; text?: string }
 /** One call of the program: what it prints is its errno, and for `cat` and `readlink` the text after it. */
@@ -97,9 +97,9 @@ function program(steps: readonly Step[]): Uint8Array {
   } finally { module.dispose() }
 }
 
-async function run(steps: readonly Step[], { entries = [], over = {}, posix = true, cas = new ContentAddressedStore({ store: new MemoryBytesStore() }) }: { entries?: readonly Entry[]; over?: Partial<WasiProcV3Descriptor>; posix?: boolean; cas?: ContentAddressedStore } = {}) {
+async function run(steps: readonly Step[], { entries = [], over = {}, cas = new ContentAddressedStore({ store: new MemoryBytesStore() }) }: { entries?: readonly Entry[]; over?: Partial<WasiProcV3Descriptor>; cas?: ContentAddressedStore } = {}) {
   const descriptor: WasiProcV3Descriptor = {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(posix ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}),
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: casRef((await putBlobDag(cas, program(steps), 'public')).hash), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000_000, ...over,
   }
   const { output } = await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'] }, context: { drive: { treeRoot: await driveOf(cas, entries) } }, partition: 'public' })
@@ -299,10 +299,6 @@ for (const fuel of [2_500, 1_000_000]) it(`gives what a job makes on the drive i
   }
 })
 
-it('has neither without the profile', async () => {
-  expect((await run([['symlink', 'f', 'tmp/l'], ['mkdir', 'nix/store'], ['lstat', 'tmp/l']], { posix: false })).stdout).toBe('52 69 44 00 ')
-})
-
 it('opens a descriptor again by its name below /dev/fd, and has none for a number that is not open', async () => {
   // The first file opened is descriptor 4: what was read of it is read
   expect((await run([['make', 'tmp/f'], ['cat', 'tmp/f'], ['cat', 'dev/fd/5'], ['stat', 'dev/fd/5'], ['cat', 'dev/fd/9']])).stdout)
@@ -312,8 +308,6 @@ it('opens a descriptor again by its name below /dev/fd, and has none for a numbe
 it('gives a descriptor the lowest number that is free', async () => {
   const steps: Step[] = [['number', 'tmp/a'], ['number', 'tmp/b'], ['close', '4'], ['number', 'tmp/c'], ['close', '0'], ['number', 'tmp/d'], ['number', 'tmp/e']]
   expect((await run(steps)).stdout).toBe('04 05 00 04 00 00 06 ')
-  // Without the profile the numbers go up, and only then start again
-  expect((await run(steps, { posix: false })).stdout).toBe('04 05 00 06 00 07 08 ')
 })
 
 it('reads a command\'s program in /bin and /usr/bin, and finds none where there is no command', async () => {
@@ -357,7 +351,7 @@ it('shows in /usr/include, /usr/lib and /usr/share what the packages have there 
   // Without packages the directories are there and empty
   expect((await run([['stat', 'usr/include'], ['cat', 'usr/include/a.h']])).stdout).toBe('00 03 44  ')
 
-  const mounts = new PackageMounts({ cas, partition: 'public', packages, pathInodes: true })
+  const mounts = new PackageMounts({ cas, partition: 'public', packages })
   expect(mounts.sharedEntries('/include')!.map(({ name, kind }) => [name, kind])).toEqual([['a.h', 'file'], ['b', 'dir'], ['same.h', 'file']])
   expect(mounts.sharedEntries('/lib')!.map(entry => entry.name)).toEqual(['libb.a', 'pkgconfig'])
   for (const none of ['/include/none', '/include/a.h', '/bin']) expect(mounts.sharedEntries(none), none).toBeNull()
@@ -371,7 +365,7 @@ it('deletes first what is replaced by something of another kind, which the drive
     { path: '/d', kind: 'dir' }, { path: '/d/x', kind: 'file', text: 'x' },
     { path: '/l', kind: 'symlink', target: 'f' },
   ]
-  const did = async (...steps: Step[]) => (await run(steps, { entries, posix: false })).commands!.map(c => `${c.command} ${(c.arguments as { path: string }).path}`)
+  const did = async (...steps: Step[]) => (await run(steps, { entries })).commands!.map(c => `${c.command} ${(c.arguments as { path: string }).path}`)
   const gone: Step[] = [['unlink', 'mnt/d/x'], ['rmdir', 'mnt/d']]
   expect(await did(['unlink', 'mnt/f'], ['mkdir', 'mnt/f'], ['make', 'mnt/f/n'])).toEqual(['delete /f', 'mkdir /f', 'writeFile /f/n'])
   expect(await did(...gone, ['make', 'mnt/d'])).toEqual(['delete /d/x', 'delete /d', 'writeFile /d'])
@@ -386,17 +380,15 @@ it('deletes first what is replaced by something of another kind, which the drive
 })
 
 it('makes no file of a name written as a directory, and steps out only of a directory that is there', async () => {
-  for (const posix of [true, false]) {
-    expect((await run([
-      ['mkdir', 'tmp/d'], ['make', 'tmp/f'],
-      // EISDIR, and nothing is made; a parent that is missing or a file says so
-      ['make', 'tmp/new/'], ['open', 'tmp/new'], ['make', 'tmp/no/new/'], ['make', 'tmp/f/new/'], ['make', 'tmp/f/'],
-      // ENOTDIR, and the file stays
-      ['open', 'tmp/f/'], ['open', 'tmp/f/.'], ['unlink', 'tmp/f/'], ['rename', 'tmp/f', 'tmp/g/'], ['rename', 'tmp/f/', 'tmp/g'], ['open', 'tmp/f'],
-      ['open', 'tmp/f/..'], ['open', 'tmp/no/..'], ['open', 'tmp/no/../f'], ['open', 'tmp/d/../f'], ['open', ''],
-      ['unlink', 'tmp/d/'], ['mkdir', 'tmp/m/'], ['rename', 'tmp/m', 'tmp/e/'], ['open', 'tmp/e/'], ['rmdir', 'tmp/e/'],
-    ], { posix })).stdout).toBe('00 00 31 44 44 54 31 54 54 54 54 54 00 54 44 44 00 44 31 00 00 00 00 ')
-  }
+  expect((await run([
+    ['mkdir', 'tmp/d'], ['make', 'tmp/f'],
+    // EISDIR, and nothing is made; a parent that is missing or a file says so
+    ['make', 'tmp/new/'], ['open', 'tmp/new'], ['make', 'tmp/no/new/'], ['make', 'tmp/f/new/'], ['make', 'tmp/f/'],
+    // ENOTDIR, and the file stays
+    ['open', 'tmp/f/'], ['open', 'tmp/f/.'], ['unlink', 'tmp/f/'], ['rename', 'tmp/f', 'tmp/g/'], ['rename', 'tmp/f/', 'tmp/g'], ['open', 'tmp/f'],
+    ['open', 'tmp/f/..'], ['open', 'tmp/no/..'], ['open', 'tmp/no/../f'], ['open', 'tmp/d/../f'], ['open', ''],
+    ['unlink', 'tmp/d/'], ['mkdir', 'tmp/m/'], ['rename', 'tmp/m', 'tmp/e/'], ['open', 'tmp/e/'], ['rmdir', 'tmp/e/'],
+  ])).stdout).toBe('00 00 31 44 44 54 31 54 54 54 54 54 00 54 44 44 00 44 31 00 00 00 00 ')
   // A link written as a directory is followed where the call looks, and not where it takes the name
   expect((await run([
     ['mkdir', 'tmp/d'], ['symlink', 'd', 'tmp/l'], ['open', 'tmp/l/'], ['unlink', 'tmp/l/'], ['symlink', 'x', 'tmp/s/'], ['symlink', 'x', 'tmp/d/'],
@@ -404,10 +396,8 @@ it('makes no file of a name written as a directory, and steps out only of a dire
 })
 
 it('syncs what is open, and answers EBADF for what is not', async () => {
-  for (const posix of [true, false]) {
-    expect((await run([['make', 'tmp/f'], ['sync', '4'], ['datasync', '1'], ['close', '4'], ['sync', '4'], ['datasync', '4'], ['sync', '999']], { posix })).stdout)
-      .toBe('00 00 00 00 08 08 08 ')
-  }
+  expect((await run([['make', 'tmp/f'], ['sync', '4'], ['datasync', '1'], ['close', '4'], ['sync', '4'], ['datasync', '4'], ['sync', '999']])).stdout)
+    .toBe('00 00 00 00 08 08 08 ')
 })
 
 it('answers for /sys/procs where the OS and its process table are topics nothing was written to', async () => {
@@ -425,9 +415,7 @@ it('answers for /sys/procs where the OS and its process table are topics nothing
 })
 
 it('makes no second name of a file, and says so as a file system without hard links does', async () => {
-  for (const posix of [true, false]) {
-    // EPERM, and the name is not there: a program renames or copies instead
-    expect((await run([['make', 'tmp/f'], ['link', 'tmp/f', 'tmp/g'], ['open', 'tmp/g'], ['make', 'mnt/f'], ['link', 'mnt/f', 'mnt/g'], ['open', 'mnt/g']], { posix, entries: [{ path: '/', kind: 'dir' }] })).stdout)
-      .toBe('00 63 44 00 63 44 ')
-  }
+  // EPERM, and the name is not there: a program renames or copies instead
+  expect((await run([['make', 'tmp/f'], ['link', 'tmp/f', 'tmp/g'], ['open', 'tmp/g'], ['make', 'mnt/f'], ['link', 'mnt/f', 'mnt/g'], ['open', 'mnt/g']], { entries: [{ path: '/', kind: 'dir' }] })).stdout)
+    .toBe('00 63 44 00 63 44 ')
 })

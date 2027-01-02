@@ -52,7 +52,8 @@
           {"command": "delete", "arguments": {"path": "/note/e/sub/b"}},
           {"command": "delete", "arguments": {"path": "/note/e/sub"}},
           {"command": "writeFile", "arguments": {"path": "/note/e/h", "base64": "WQ==", "mode": 420}},
-          {"command": "move", "arguments": {"from": "/note/e/f", "to": "/note/full/x", "overwrite": true}}
+          {"command": "move", "arguments": {"from": "/note/e/f", "to": "/note/full/x", "overwrite": true}},
+          {"command": "utimes", "arguments": {"times": {"/note/e": "1", "/note/e/a": "0", "/note/full/x": "2"}}}
         ],
         "reads": {
           "entries": {
@@ -293,7 +294,8 @@
               "base64": "Vw==",
               "mode": 420
             }
-          }
+          },
+          {"command": "utimes", "arguments": {"times": {"/h/m": "0"}}}
         ],
         "reads": {
           "entries": {

@@ -30,7 +30,6 @@ fn asked(files: &[(&str, &[u8])]) -> Invocation {
         intent_id: "42".repeat(32),
         max_fuel: 20_000_000,
         max_memory_bytes: 1 << 24,
-        processes: Some("posix-processes-v1".into()),
         ..Default::default()
     };
     of.drive.mounted = true;

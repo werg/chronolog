@@ -40,7 +40,8 @@ fn asked() -> Invocation {
         args: ["prog", "one"].map(String::from).to_vec(),
         time_ms: 1_765_584_000_000,
         intent_id: "42".repeat(32),
-        max_fuel: 1 << 20,
+        // A program that starts or a process that forks costs 1,000,000, and a fork the bytes of its memory as well
+        max_fuel: 1 << 24,
         max_memory_bytes: 1 << 20,
         ..Default::default()
     }
@@ -156,13 +157,19 @@ fn a_call_is_answered_by_the_system() {
         assert!(!std::panic::catch_unwind(wrong).unwrap_or(false));
     }
     // Nor is it by a system that hears another call, or that has other facts
-    let landing = honest.first.system.unwrap() as usize;
+    let begins = honest.first.system.unwrap() as usize;
+    // A program comes back to the lines before the one where the system begins. There it reads which call it was, from the cell where the import has put that
+    let said = &lines[at + 1];
+    assert_eq!(said.class, Class::Put);
+    let hears = |i: &lower::program::Inst| i.class == Class::Get && i.c == said.c;
+    let why = honest.first.lines[..begins].iter().position(hears).unwrap();
     let mut deaf = honest.clone();
-    let why = (landing..).find(|i| deaf.first.lines[*i].class == Class::Get).unwrap();
     let line = &mut deaf.first.lines[why];
     (line.class, line.c) = (Class::Li, [CALL + 2, 0, 0]);
-    let run = deaf.run(&asked, MOST).unwrap();
-    assert!(!fits(&honest, &run));
+    let other = deaf.run(&asked, MOST).unwrap();
+    // It hears `proc_exit` at the first call, so the run is another one: the changed line was among those that it went through
+    assert_ne!(other.shown, run.shown);
+    assert!(!fits(&honest, &other));
     let mut facts = honest.clone();
     // The frame that the program begins in. The system adds the numbers of the owner to it
     let frame = honest.guest.as_ref().unwrap().first_frame() & !(OWNER_MASK | MEMORY_MASK);
@@ -373,6 +380,8 @@ fn sound(program: &Program, run: &Run) -> bool {
 fn a_child_begins_as_its_parent_was() {
     let (module, of) = forks();
     let theirs = exec::run(forks().1, &module).unwrap();
+    // Both got to their ends, so there is a child to lie about
+    assert_eq!(theirs.result.outcome, Outcome::Exit(4 * (5 + 7 + 10) + 6));
     let program = program(&module, &of);
     let asked = request_of(&module, of);
     let honest = program.run(&asked, MOST).unwrap();
@@ -506,6 +515,7 @@ fn a_turn_ends_where_it_is_over() {
     )
     .unwrap();
     let theirs = exec::run(asked(), &module).unwrap();
+    assert_eq!(theirs.result.outcome, Outcome::Exit(0));
     let program = program(&module, &asked());
     let request = request_of(&module, asked());
     let honest = program.run(&request, MOST).unwrap();
@@ -600,12 +610,11 @@ fn calls_at_the_greatest_depth() {
         ))
         .unwrap()
     };
-    let of = || Invocation { max_fuel: 1 << 24, ..asked() };
     let mut none = vec![];
     for n in 65_532..=65_537 {
         let module = deep(n);
-        let theirs = exec::run(of(), &module).unwrap();
-        match stated::run_process(&program(&module, &of()), &module, of(), MOST) {
+        let theirs = exec::run(asked(), &module).unwrap();
+        match stated::run_process(&program(&module, &asked()), &module, asked(), MOST) {
             Ok((_, name)) => assert_eq!(name, theirs.stated.names.run, "{n}"),
             Err(_) => none.push((n, format!("{:?}", theirs.result.outcome))),
         }

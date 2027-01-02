@@ -1,5 +1,5 @@
 // What a one-shot run keeps in its host's memory besides its programs' own
-// (`posix-processes-v1`, docs/WASI_PROCESSES.md, "Processes as POSIX programs expect").
+// (docs/WASI_PROCESSES.md, "Processes as POSIX programs expect").
 
 /** What a visited holder reports: a buffer it alone or with others keeps (counted once), or bytes of its own. */
 export interface HeldVisitor {

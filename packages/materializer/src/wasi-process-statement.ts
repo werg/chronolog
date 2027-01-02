@@ -40,15 +40,12 @@ export interface WasiProcessInvocation {
   readonly maxMemoryBytes: number
   /** Zero for a public run. Any other 32 bytes hide all fields; whoever knows them can open all of them. */
   readonly salt: Uint8Array
-  readonly packageInodes: boolean
   readonly queriesLog: boolean
   /** The descriptor's package map with valid `inputs.packages` overrides. */
   readonly packages: Readonly<Record<string, string>>
   readonly executables: readonly WasiProcessExecutable[]
   /** The limits of the run's first program (its package's `tool.limits`). */
   readonly programLimits?: ChronologProgramLimits
-  /** Optional POSIX process profile (`"posix-processes-v1"`). Omitted when unset. */
-  readonly processes?: string
   readonly writes: readonly string[]
 }
 
@@ -72,7 +69,7 @@ export const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** Mirror `executeWasiProcV3`'s input normalization for a run (not a quantum). `stdin` is what `wasiProcV3Stdin` reads for it. */
 export function normalizeWasiProcessInvocation(
-  descriptor: Pick<WasiProcV3Descriptor, 'maxFuel' | 'maxMemoryBytes' | 'packages' | 'queriesLog' | 'processes'>,
+  descriptor: Pick<WasiProcV3Descriptor, 'maxFuel' | 'maxMemoryBytes' | 'packages' | 'queriesLog'>,
   inputs: JsonValue,
   stdin: Uint8Array | null,
   options: {
@@ -108,12 +105,10 @@ export function normalizeWasiProcessInvocation(
       : descriptor.maxFuel,
     maxMemoryBytes: descriptor.maxMemoryBytes,
     salt,
-    packageInodes: inputs.packageInodes === 'path-v1',
     queriesLog: descriptor.queriesLog === true,
     packages,
     executables: options.executables ?? [],
     ...(limitsDoc(options.programLimits) === undefined ? {} : { programLimits: limitsDoc(options.programLimits)! }),
-    ...(descriptor.processes === undefined ? {} : { processes: descriptor.processes }),
     writes: Array.isArray(inputs.writes) ? [...new Set(inputs.writes.filter((w): w is string => typeof w === 'string'))] : [],
   }
 }
@@ -143,8 +138,6 @@ function grants(inv: WasiProcessInvocation): Uint8Array {
   return some({
     ...(executables.length === 0 ? {} : { executables }),
     ...(packages.size === 0 ? {} : { packages: { ...inv.packages } }),
-    ...(inv.packageInodes ? { packageInodes: true } : {}),
-    ...(inv.processes === undefined ? {} : { processes: inv.processes }),
     ...(programLimits === undefined ? {} : { programLimits: { ...programLimits } }),
     ...(inv.queriesLog ? { queriesLog: true } : {}),
     ...(inv.writes.length === 0 ? {} : { writes: [...new Set(inv.writes)].sort(jsCompare) }),

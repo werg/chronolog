@@ -11,7 +11,7 @@ async function run(wasm: Uint8Array, quantum: number): Promise<number> {
   const common = { profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: 20_000_000 }
   const once = casRef(await cas.put(wasm, [], 'public'))
   const { output } = await executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: {},
-    descriptor: { format: 'chronolog-wasi-process-descriptor/v4', ...common, program: once, processes: 'posix-processes-v1' } })
+    descriptor: { format: 'chronolog-wasi-process-descriptor/v4', ...common, program: once } })
   const stoppable = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm, { maxMemoryBytes: MEMORY, stackMemoryBytes: 65_536, allowWasi: true }), 'public')
   const inSteps = async (quantumFuel: number) => {
     let checkpointRoot: string | null = null, fuel = 0

@@ -5,14 +5,13 @@ import { perfCounters, wasmCompileCounters } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag, readBlobDag } from '@chronolog/records'
 import {
-  clearCompiledWasiProcV3Modules, executeWasiProcV3, putWasiProcV3Descriptor, readWasiProcV3Descriptor, wasiProcV3Build, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL,
-  WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
+  clearCompiledWasiProcV3Modules, executeWasiProcV3, wasiProcV3Build, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL,
+  WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { wasiProcV3BuildKey, type WasiProgramBuilds } from './program-builds.js'
 import { HostFaultError } from './sandbox-errors.js'
-import { runWasiProcessForProof } from './wasi-process-proof.js'
 
-// The `posix-processes-v1` profile: `fork`, and processes bounded by the run's fuel alone.
+// `fork`, and processes bounded by the run's fuel alone.
 
 function wasm(wat: string): Uint8Array {
   // Imports come first in a module, wherever a test adds one
@@ -93,7 +92,7 @@ const repeat = (count: number | null): string => `(module ${PRELUDE}
 
 async function descriptorOf(cas: ContentAddressedStore, program: Uint8Array, over: Partial<WasiProcV3Descriptor> = {}): Promise<WasiProcV3Descriptor> {
   return {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1,
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: casRef((await putBlobDag(cas, program, 'public')).hash), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000_000, ...over,
   }
 }
@@ -255,10 +254,8 @@ describe('fork', () => {
     expect(await run(other, await descriptorOf(other, wasm(FORKS)))).toEqual(first)
   })
 
-  it('answers ENOSYS without the profile, and to a program whose table or segments change, which a copy would lack', async () => {
+  it('answers ENOSYS to a program whose table or segments change, which a copy would lack', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const { processes: _, ...plain } = await descriptorOf(cas, wasm(repeat(1)))
-    expect((await run(cas, plain)).stdout).toBe('00 ')
     // A fork that returned -1 leaves the loop at once: no process was counted
     for (const [state, change] of [['(table 1 1 funcref)', '(table.set (i32.const 0) (table.get (i32.const 0)))'], ['(data $later "abc")', '(memory.init $later (i32.const 0) (i32.const 0) (i32.const 1))']] as const) {
       const changes = repeat(1).replace('(func (export "_start")', `${state} (func (export "change") ${change}) (func (export "_start")`)
@@ -387,8 +384,6 @@ describe('the processes profile', () => {
     const descriptor = await descriptorOf(cas, parent, { packages: { bad: child.ref } })
     // Found, r-x for its owner (5); ENOENT; started; ended by SIGILL (4)
     expect((await run(cas, descriptor)).stdout).toBe('00 05 44 00 04 ')
-    const { processes: _, ...plain } = descriptor
-    expect((await run(cas, plain)).stdout).toMatch(/^44 /u)
   })
 
   it('sets modes and modification times, and stages both for the drive', async () => {
@@ -410,9 +405,6 @@ describe('the processes profile', () => {
       { command: 'writeFile', arguments: { path: '/a', base64: '', mode: 0o755 } },
       { command: 'utimes', arguments: { times: { '/a': '5000000007' } } },
     ])
-    // Without the profile a mode cannot be set, and says so
-    const { processes: _, ...plain } = descriptor
-    expect((await run(cas, plain)).stdout).toBe('52 00 52 00 ')
   })
 
   it('has no second name for a file, and says so (EPERM)', async () => {
@@ -427,11 +419,9 @@ describe('the processes profile', () => {
         ;; Nothing was made
         (call $num (call $open (i32.const 3) (i32.const 0) (i32.const 104) (i32.const 6) (i32.const 0) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 40)))))`))
     expect((await run(cas, descriptor)).stdout).toBe('63 44 ')
-    const { processes: _, ...plain } = descriptor
-    expect((await run(cas, plain)).stdout).toBe('63 44 ')
   })
 
-  it('starts more than 128 children, with it or without', async () => {
+  it('starts more than 128 children', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const child = await putPackageDag(cas, { name: 'nop', runtime: 'wasi-proc-v3', tool: { bin: { nop: 'bin/nop.wasm' } },
       files: { 'bin/nop.wasm': wasm('(module (memory (export "memory") 1) (func (export "_start")))') } }, 'public')
@@ -448,8 +438,6 @@ describe('the processes profile', () => {
           (br_if $again (i32.lt_u (local.get $i) (i32.const 200))))))`)
     const descriptor = await descriptorOf(cas, parent, { packages: { nop: child.ref } })
     expect((await run(cas, descriptor)).exitCode).toBe(0)
-    const { processes: _, ...plain } = descriptor
-    expect((await run(cas, plain)).exitCode).toBe(0)
   })
 
   it('keeps output that is not UTF-8 as a blob', async () => {
@@ -458,18 +446,6 @@ describe('the processes profile', () => {
       (func (export "_start") (call $put (i32.const 1) (i32.const 96) (i32.const 4)) (call $put (i32.const 2) (i32.const 80) (i32.const 6))))`))
     const latin1 = casRef((await putBlobDag(cas, new Uint8Array([0x63, 0x61, 0x66, 0xe9]), 'public')).hash)
     expect(await run(cas, descriptor)).toMatchObject({ exitCode: 0, stdout: '', stdoutRef: latin1, stderr: 'parent' })
-  })
-
-  it('is part of the descriptor and of what a proof says, and refuses another value', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const descriptor = await descriptorOf(cas, wasm('(module (memory (export "memory") 1) (func (export "_start")))'))
-    expect((await readWasiProcV3Descriptor(cas, await putWasiProcV3Descriptor(cas, descriptor))).processes).toBe(WASI_PROC_V3_PROCESSES_V1)
-    await expect(putWasiProcV3Descriptor(cas, { ...descriptor, processes: 'unbounded' as never })).rejects.toThrow('WASI_PROC_V3_DESCRIPTOR_INVALID')
-    const { processes: _, ...plain } = descriptor
-    const [posix, other] = await Promise.all([descriptor, plain].map(d => runWasiProcessForProof({ cas, descriptor: d, inputs: {}, context: null, partition: 'public' })))
-    expect(posix!.input.processes).toBe(WASI_PROC_V3_PROCESSES_V1)
-    expect(posix!.fields.grants).not.toEqual(other!.fields.grants)
-    await expect(runWasiProcessForProof({ cas, descriptor: { ...descriptor, processes: 'unbounded' as never }, inputs: {}, context: null, partition: 'public' })).rejects.toThrow('NOT_PROVABLE:processes')
   })
 })
 
