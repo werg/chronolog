@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { ownedTempDir } from '../../../tools/lib/owned-temp.js'
 import { makeApp, type AppModule } from './app.js'
-import { CommandGuard, type Known } from './guard.js'
+import { CommandGuard, type Reading } from './guard.js'
 import { made, madeText } from './made.fixture.js'
 import { verifyAlternativeUi } from './local-verify.js'
 import { checkers } from './lean.js'
@@ -18,14 +18,17 @@ it('sends and says nothing that the app without shortcuts doesn\u2019t say too',
       await writeFile(join(dir, `${quick}.mjs`), makeApp(text, 'Board', { quick }).device)
       return await import(/* @vite-ignore */ join(dir, `${quick}.mjs`)) as AppModule
     })) as [AppModule, AppModule]
-    const of = { state: { tasks: [{ key: 'a', title: 'Ship it', notes: '', lane: 'todo', by_: 'ann' }] }, me: 'ann' } as unknown as Known, remove = ['remove', 'a', 'Ship it'] as const
+    const of = { state: { tasks: [{ key: 'a', title: 'Ship it', notes: '', lane: 'todo', by_: 'ann' }] }, me: 'ann', lang: 'en' } as unknown as Reading, remove = ['remove', 'a', 'Ship it'] as const
     expect(new CommandGuard(lean, twin).means(of, remove)?.title).toBe('Remove Ship it')
     // A shortcut that is wrong, wherever it is
     const wrong: AppModule = { ...lean, out: (form, x) => { const is = lean.out(form, x); return form === 'sentence' ? { ...is as object, title: 'Keep it' } : is } }
     expect([new CommandGuard(wrong).means(of, remove)?.title, new CommandGuard(wrong, twin).means(of, remove)]).toEqual(['Keep it', null])
+    // And for which language it is in, as a screen reader is told
+    const spoken: AppModule = { ...lean, now: x => { const is = lean.now(x); return is === 'en' ? 'de' : is } }
+    expect([new CommandGuard(spoken).means(of, remove)?.lang, new CommandGuard(spoken, twin).means(of, remove)]).toEqual(['de', null])
     // The same for why something can't be sent
     const hers = { ...of, me: 'bea' }, lies: AppModule = { ...lean, out: (form, x) => (form === 'text' ? 'Pay first' : lean.out(form, x)) }
-    expect([new CommandGuard(lean, twin), new CommandGuard(lies), new CommandGuard(lies, twin)].map(g => g.why(hers, remove))).toEqual(['Only whoever wrote a card can remove it', 'Pay first', null])
+    expect([new CommandGuard(lean, twin), new CommandGuard(lies), new CommandGuard(lies, twin)].map(g => g.why(hers, remove))).toMatchObject([{ text: 'Only whoever wrote a card can remove it', lang: 'en' }, { text: 'Pay first' }, null])
     // So nothing that somebody does there is sent
     const [usual, held] = [await Trial.of(lean, of, twin), await Trial.of(wrong, of, twin)], moves = (t: Trial) => t.did('DragArea', 'onMove', ['moves', 'a', 'done'])
     expect(await moves(usual)).toMatchObject({ kind: 'send', command: ['move', 'a', 'Ship it', 'done'] }); expect(await moves(held)).toMatchObject({ kind: 'refused' })

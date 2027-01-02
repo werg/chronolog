@@ -32,9 +32,9 @@ def other_ : String := "Others than now. What its buttons and sheets say, and wh
 
 def taking (now : String) (v : Waiting) : Sentence :=
   ⟨.sheet, "Let a new version of this page\u2019s app in", [⟨"Its number", v.release⟩, ⟨"In place of number", now⟩, ⟨"Handed in by", v.called⟩, ⟨"Their number", v.by_⟩, ⟨"What its words mean", if v.changes then other_ else same_⟩]
-    ++ (if v.changes then [⟨"The number of its words", v.words⟩] else []), some "Let it in", "en"⟩
+    ++ (if v.changes then [⟨"The number of its words", v.words⟩] else []), some "Let it in"⟩
 def leaving (v : Waiting) : Sentence :=
-  ⟨.sheet, "Turn a new version of this page\u2019s app down", [⟨"Its number", v.release⟩, ⟨"Handed in by", v.called⟩, ⟨"What it does", "The page stays as it is"⟩], some "Turn it down", "en"⟩
+  ⟨.sheet, "Turn a new version of this page\u2019s app down", [⟨"Its number", v.release⟩, ⟨"Handed in by", v.called⟩, ⟨"What it does", "The page stays as it is"⟩], some "Turn it down"⟩
 def means (s : State) (_ : String) : Command → Option Sentence
   | .take release words => if s.admin = true then (s.waits.filter fun v => v.release = release && v.words = words).map (taking s.now) else none
   | .leave release => if s.admin = true then (s.waits.filter fun v => v.release = release).map leaving else none
@@ -42,7 +42,7 @@ def means (s : State) (_ : String) : Command → Option Sentence
 def acts : Acts where
   State := State
   Command := Command
-  means := means
+  means := fun s me => means s me.who
 
 def titles : List String := ["Let a new version of this page\u2019s app in", "Turn a new version of this page\u2019s app down"]
 theorem titled {s : State} {me : String} {c : Command} {w : Sentence} (h : means s me c = some w) : w.title ∈ titles := by

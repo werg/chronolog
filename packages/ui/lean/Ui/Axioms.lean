@@ -204,7 +204,7 @@ theorem antiDarkPatternParity_of_unconditionalExit {p : App w} {IsRisky IsProtec
     produces a safe sentence (`Sentence.safe = true`) containing every required disclosure field
     (fees, caps, amounts, recipients, etc.). -/
 def noHiddenTerms (w : World) (IsSensitive : w.Command → Prop)
-    (requiredFields : w.State → String → w.Command → List Field) : Prop :=
+    (requiredFields : w.State → Reader → w.Command → List Field) : Prop :=
   ∀ s me c sentence,
     IsSensitive c →
     w.means s me c = some sentence →
@@ -213,7 +213,7 @@ def noHiddenTerms (w : World) (IsSensitive : w.Command → Prop)
 /-- Trace-level law asserting that every sensitive command sent during a trace satisfied `Sentence.safe`,
     contained every required disclosure field in its `Sentence`, and had zero unread items. -/
 def noHiddenTermsTrace (w : World) (IsSensitive : w.Command → Prop)
-    (requiredFields : w.State → String → w.Command → List Field) : HistoryLaw w :=
+    (requiredFields : w.State → Reader → w.Command → List Field) : HistoryLaw w :=
   everySent fun x =>
     IsSensitive x.command →
       x.sentence.safe = true ∧
@@ -223,7 +223,7 @@ def noHiddenTermsTrace (w : World) (IsSensitive : w.Command → Prop)
 /-- If a `World` satisfies `noHiddenTerms`, then EVERY app over that world (proved or unproved)
     satisfies `noHiddenTermsTrace` across every `Guard.Run`. -/
 theorem noHiddenTermsTrace_keeps {p : App w} {IsSensitive : w.Command → Prop}
-    {requiredFields : w.State → String → w.Command → List Field}
+    {requiredFields : w.State → Reader → w.Command → List Field}
     (h : noHiddenTerms w IsSensitive requiredFields) :
     p.KeepsHistory (noHiddenTermsTrace w IsSensitive requiredFields) := by
   refine everySent_of_means fun x hmeans hunread hsens => ?_

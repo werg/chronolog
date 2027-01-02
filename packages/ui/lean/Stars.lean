@@ -20,8 +20,8 @@ structure Command where
 def words (n : Nat) : String := "Give " ++ toString n ++ (if n = 1 then " star" else " stars")
 
 /-- Owner's structured `means`: truthful and unambiguous for every valid rating 1..5. -/
-def means (_ : State) (_ : String) (c : Command) : Option Sentence :=
-  if 1 ≤ c.stars ∧ c.stars ≤ 5 then some ⟨.action, words c.stars, [], none, "en"⟩ else none
+def means (_ : State) (_ : Reader) (c : Command) : Option Sentence :=
+  if 1 ≤ c.stars ∧ c.stars ≤ 5 then some ⟨.action, words c.stars, [], none⟩ else none
 
 def rules : Rules where
   State := State
@@ -45,7 +45,7 @@ theorem in_order (log : List (Entry rules)) : ∀ g ∈ (rules.after log).given,
 
 /-- **Same words, same effect:** `words` distinguishes every valid rating 1..5. -/
 theorem same_effect : rules.SameEffect := by
-  intro s tx c₁ c₂ w h₁ h₂
+  intro s tx _ c₁ c₂ w h₁ h₂
   simp only [rules, means] at h₁ h₂
   split at h₁ <;> try cases h₁
   split at h₂ <;> try cases h₂
@@ -59,7 +59,7 @@ theorem same_effect : rules.SameEffect := by
   cases c₁; cases c₂; simp only at eq; subst eq; rfl
 
 /-- **Truthfulness:** every command permitted by `means` succeeds under `apply` and records that exact star count. -/
-theorem means_true (s : State) (tx : Tx) (c : Command) (w : Sentence) (h : means s tx.who c = some w) :
+theorem means_true (s : State) (me : Reader) (tx : Tx) (c : Command) (w : Sentence) (h : means s me c = some w) :
     rules.apply s tx c = .ok ⟨s.given.filter (·.who ≠ tx.who) ++ [⟨tx.who, c.stars⟩]⟩ ∧ w.title = words c.stars := by
   simp only [means] at h
   split at h <;> try cases h
@@ -120,7 +120,7 @@ theorem keeps : app.KeepsHistory promise := by
 /-- **Liveness:** whenever a user has picked 1..5 stars, the Give button can be pressed and accepted by the Guard. -/
 theorem can_give : app.CanSend (fun _ m => 1 ≤ m.chosen ∧ m.chosen ≤ 5) (fun c => 1 ≤ c.stars ∧ c.stars ≤ 5) := by
   intro tr sent k m _ ⟨lo, hi⟩
-  refine ⟨[words m.chosen], .action, ⟨m.chosen⟩, some .cleared, ⟨.action, words m.chosen, [], none, "en"⟩, .place [words m.chosen], ?_, ?_, by simp [Sentence.unread], ⟨lo, hi⟩⟩
+  refine ⟨[words m.chosen], .action, ⟨m.chosen⟩, some .cleared, ⟨.action, words m.chosen, [], none⟩, .place [words m.chosen], ?_, ?_, by simp [Sentence.unread], ⟨lo, hi⟩⟩
   · have nz : (m.chosen == 0) = false := by simp; omega
     simp only [app]
     unfold view

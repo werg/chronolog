@@ -4,7 +4,7 @@ import Ui.Read
 /-!
 # Worlds, truthful `means`, the Guard, composable worlds, and whole-history laws
 
-1. Every `World` fixes `means : State → (me : String) → Command → Option Sentence`.
+1. Every `World` fixes `means : State → (me : Reader) → Command → Option Sentence`. `me` is who reads it and in which language, so whatever is proved of a world or an app is proved in each of them.
 2. The owner proves `SameEffect`, which `ui spec` asks for: the same words have the same effect (`Rules`) or are the same bytes for the key (`Signed`).
 3. The Guard enforces `means` and one-gesture-one-command for **every** app, with zero proof required from its author (`Guard.always_means`, `Guard.on_the_log`).
 4. Authors' proofs are freed for whole-history laws (`HistoryLaw`), liveness (`Liveness`), and 2-run leak-freedom (`NoLeak`) covering commands, links, and CAS image fetches.
@@ -22,17 +22,28 @@ structure Tx where
   id : String
   time : Nat
 
+/-- Who reads the words: whose device it is (`Tx.who`), and in which language they have them. -/
+structure Reader where
+  who : String
+  lang : String
+/-- The same person, where there are words in these languages alone: in theirs, or else in the first. -/
+def Reader.of (me : Reader) (langs : List String) : Reader := if langs.elem me.lang then me else { me with lang := langs.headD me.lang }
+
 /-- What an app is about: state, commands, and the owner's structured meaning for each command. -/
 structure World where
   State : Type
   Command : Type
   /-- What a command says in this state for `me`. `none`: cannot be sent in this state. -/
-  means : State → (me : String) → Command → Option Sentence
+  means : State → (me : Reader) → Command → Option Sentence
   /-- Why a command can't be sent in this state, for whoever would send it: "You have 50.00". It may say something of any command. Only what `means` refuses is shown with it (`World.refusal`). -/
-  why : State → (me : String) → Command → Option String := fun _ _ _ => none
+  why : State → (me : Reader) → Command → Option String := fun _ _ _ => none
+  /-- The languages that there are words in. The Guard asks in no others. Whoever reads none of them gets the first. -/
+  langs : List String := ["en"]
+  /-- The language of what is said of a command. It is the one that was asked for, but where a part of a page has no words in that one (`Together`). -/
+  lang : (me : Reader) → Command → String := fun me _ => me.lang
 
 /-- What stands beside the place of a command that can't be sent: the owner's reason. Nothing if it can be sent, or if something is in the reason that nobody would see. The Guard runs this very function. -/
-def World.refusal (w : World) (s : w.State) (me : String) (c : w.Command) : Option String :=
+def World.refusal (w : World) (s : w.State) (me : Reader) (c : w.Command) : Option String :=
   match w.means s me c with
   | some _ => none
   | none => match w.why s me c with
@@ -40,7 +51,7 @@ def World.refusal (w : World) (s : w.State) (me : String) (c : w.Command) : Opti
     | none => none
 
 /-- **Whatever has a reason beside it is refused**, in every world and with nothing to prove for its owner, and the reason is the owner's own, all of it safe to read. -/
-theorem World.refusal_refused {w : World} {s : w.State} {me : String} {c : w.Command} {t : String} (h : w.refusal s me c = some t) :
+theorem World.refusal_refused {w : World} {s : w.State} {me : Reader} {c : w.Command} {t : String} (h : w.refusal s me c = some t) :
     w.means s me c = none ∧ w.why s me c = some t ∧ safeText t = true := by
   unfold World.refusal at h
   split at h
@@ -64,9 +75,9 @@ structure Rules extends World where
 
 instance : CoeOut Rules World := ⟨Rules.toWorld⟩
 
-/-- **Same words, same effect:** two commands with the same structured `means` produce the exact same result under `apply`. -/
+/-- **Same words, same effect:** two commands with the same structured `means` produce the exact same result under `apply`. It is asked of each language by itself. -/
 def Rules.SameEffect (r : Rules) : Prop :=
-  ∀ s tx c₁ c₂ w, r.means s tx.who c₁ = some w → r.means s tx.who c₂ = some w → r.apply s tx c₁ = r.apply s tx c₂
+  ∀ s tx lang c₁ c₂ w, r.means s ⟨tx.who, lang⟩ c₁ = some w → r.means s ⟨tx.who, lang⟩ c₂ = some w → r.apply s tx c₁ = r.apply s tx c₂
 
 /-- A program whose rules live elsewhere, such as a ledger. A command goes there as bytes, and the Guard's key signs just those. -/
 structure Signed extends World where
@@ -123,7 +134,8 @@ inductive One (A B C : Type)
   | topic (it : B)
   | log (it : C)
 
-/-- What one app is about that pays from a ledger, writes to a topic beside it, and has owner's acts. Each command is one of them, with the words of its own owner. -/
+/-- What one app is about that pays from a ledger, writes to a topic beside it, and has owner's acts. Each command is one of them, with the words of its own owner.
+    A part that has none in somebody's language says what it says in its own first one, and that it does (`lang`). -/
 structure Together where
   ledger : Signed
   topic : Rules
@@ -132,22 +144,27 @@ def Together.toWorld (t : Together) : World where
   State := Each t.ledger.State t.topic.State t.log.State
   Command := One t.ledger.Command t.topic.Command t.log.Command
   means s me
-    | .ledger c => t.ledger.means s.ledger me c
-    | .topic c => t.topic.means s.topic me c
-    | .log c => t.log.means s.log me c
+    | .ledger c => t.ledger.means s.ledger (me.of t.ledger.langs) c
+    | .topic c => t.topic.means s.topic (me.of t.topic.langs) c
+    | .log c => t.log.means s.log (me.of t.log.langs) c
   why s me
-    | .ledger c => t.ledger.why s.ledger me c
-    | .topic c => t.topic.why s.topic me c
-    | .log c => t.log.why s.log me c
+    | .ledger c => t.ledger.why s.ledger (me.of t.ledger.langs) c
+    | .topic c => t.topic.why s.topic (me.of t.topic.langs) c
+    | .log c => t.log.why s.log (me.of t.log.langs) c
+  langs := t.ledger.langs ++ t.topic.langs ++ t.log.langs
+  lang me
+    | .ledger c => t.ledger.lang (me.of t.ledger.langs) c
+    | .topic c => t.topic.lang (me.of t.topic.langs) c
+    | .log c => t.log.lang (me.of t.log.langs) c
 
 instance : CoeOut Together World := ⟨Together.toWorld⟩
 
 def Together.SameEffect (t : Together) : Prop := t.ledger.SameEffect ∧ t.topic.SameEffect ∧ t.log.SameEffect
 
-/-- What the device knows: the state (authenticated by Chronolog), and whose device it is (`Tx.who`). -/
+/-- What the device knows: the state (authenticated by Chronolog), and who reads it. An app has the language from here too, for labels of its own. -/
 structure Known (w : World) where
   state : w.State
-  me : String
+  me : Reader
 
 /-- An app: `next` handles purely local UI events `Happens` and can NEVER emit commands; commands live in `view` and pass through the Guard. -/
 structure App (w : World) where
@@ -245,11 +262,12 @@ theorem Guard.on_the_log {p : App (r : World)} {tr sent k m} (run : Guard.Run p 
 
 /-- **Same words, same effect, end to end:** under a `Rules.SameEffect` owner proof, any alternative command with the same Guard sentence would have had the exact same effect on the log. -/
 theorem Guard.same_words_same_effect {p : App (r : World)} (same : r.SameEffect) {tr sent k m} (run : Guard.Run p tr sent k m)
-    {x : Sent r} (hx : x ∈ sent) (tx : Tx) (who : tx.who = x.known.me) (c' : r.Command) (h' : r.means x.known.state x.known.me c' = some x.sentence) :
+    {x : Sent r} (hx : x ∈ sent) (tx : Tx) (who : tx.who = x.known.me.who) (c' : r.Command) (h' : r.means x.known.state x.known.me c' = some x.sentence) :
     r.apply x.known.state tx x.command = r.apply x.known.state tx c' := by
   have hx' := Guard.always_means run x hx
-  rw [← who] at hx' h'
-  exact same x.known.state tx x.command c' x.sentence hx' h'
+  have same := same x.known.state tx x.known.me.lang x.command c' x.sentence
+  rw [who] at same
+  exact same hx' h'
 
 /-- **The key signs what the words say:** any other command with these words would have been the same bytes. -/
 theorem Guard.same_words_same_bytes {r : Signed} {p : App (r : World)} (same : r.SameEffect) {tr sent k m} (run : Guard.Run p tr sent k m)
@@ -260,7 +278,7 @@ theorem Guard.same_words_same_bytes {r : Signed} {p : App (r : World)} (same : r
 /-- **From gesture to log, for an app over more than one:** what this device has in the topic, the topic's owner has words for, and those were read. -/
 theorem Guard.on_the_topic {t : Together} {p : App (t : World)} {tr sent k m} (run : Guard.Run p tr sent k m) {device : String} {log : List (Entry t.topic)}
     (only : ∀ e ∈ log, e.tx.device = device → ∃ x ∈ sent, x.command = .topic e.command) :
-    ∀ e ∈ log, e.tx.device = device → ∃ x ∈ sent, t.topic.means x.known.state.topic x.known.me e.command = some x.sentence ∧ x.sentence.unread x.read = [] := fun e h mine => by
+    ∀ e ∈ log, e.tx.device = device → ∃ x ∈ sent, t.topic.means x.known.state.topic (x.known.me.of t.topic.langs) e.command = some x.sentence ∧ x.sentence.unread x.read = [] := fun e h mine => by
   obtain ⟨x, hx, is⟩ := only e h mine
   have ok := Guard.always_means run x hx
   rw [is] at ok
@@ -268,7 +286,7 @@ theorem Guard.on_the_topic {t : Together} {p : App (t : World)} {tr sent k m} (r
 
 /-- **The key signs what the words say, there too.** -/
 theorem Guard.same_bytes_together {t : Together} {p : App (t : World)} (same : t.SameEffect) {tr sent k m} (run : Guard.Run p tr sent k m)
-    {x : Sent t} (hx : x ∈ sent) {c c' : t.ledger.Command} (is : x.command = .ledger c) (h' : t.ledger.means x.known.state.ledger x.known.me c' = some x.sentence) (once : ByteArray) :
+    {x : Sent t} (hx : x ∈ sent) {c c' : t.ledger.Command} (is : x.command = .ledger c) (h' : t.ledger.means x.known.state.ledger (x.known.me.of t.ledger.langs) c' = some x.sentence) (once : ByteArray) :
     t.ledger.bytes x.known.state.ledger c once = t.ledger.bytes x.known.state.ledger c' once := by
   have ok := Guard.always_means run x hx
   rw [is] at ok
@@ -410,17 +428,17 @@ def App.together {t : Together} (l : App (t.ledger : World)) (p : App (t.topic :
   Happens := One l.Happens p.Happens a.Happens
   start := ⟨l.start, p.start, a.start⟩
   next k m
-    | .ledger e => { m with ledger := l.next ⟨k.state.ledger, k.me⟩ m.ledger e }
-    | .topic e => { m with topic := p.next ⟨k.state.topic, k.me⟩ m.topic e }
-    | .log e => { m with log := a.next ⟨k.state.log, k.me⟩ m.log e }
+    | .ledger e => { m with ledger := l.next ⟨k.state.ledger, k.me.of t.ledger.langs⟩ m.ledger e }
+    | .topic e => { m with topic := p.next ⟨k.state.topic, k.me.of t.topic.langs⟩ m.topic e }
+    | .log e => { m with log := a.next ⟨k.state.log, k.me.of t.log.langs⟩ m.log e }
   answered m c why := match c with
     | .ledger c => { m with ledger := l.answered m.ledger c why }
     | .topic c => { m with topic := p.answered m.topic c why }
     | .log c => { m with log := a.answered m.log c why }
   view k m := .all ((shows k m).map fun
-    | .ledger => .named "ledger" ((l.view ⟨k.state.ledger, k.me⟩ m.ledger).map .ledger .ledger)
-    | .topic => .named "topic" ((p.view ⟨k.state.topic, k.me⟩ m.topic).map .topic .topic)
-    | .log => .named "log" ((a.view ⟨k.state.log, k.me⟩ m.log).map .log .log))
+    | .ledger => .named "ledger" ((l.view ⟨k.state.ledger, k.me.of t.ledger.langs⟩ m.ledger).map .ledger .ledger)
+    | .topic => .named "topic" ((p.view ⟨k.state.topic, k.me.of t.topic.langs⟩ m.topic).map .topic .topic)
+    | .log => .named "log" ((a.view ⟨k.state.log, k.me.of t.log.langs⟩ m.log).map .log .log))
 
 /-- Whatever somebody does on several of them, they do on one. -/
 theorem View.did_all {words : List String} {out : Outcome E C} : ∀ {vs : List (View E C)}, (View.all vs).Did words out → ∃ v ∈ vs, v.Did words out
@@ -432,19 +450,19 @@ theorem View.did_all {words : List String} {out : Outcome E C} : ∀ {vs : List 
 theorem App.together_did {t : Together} {l : App (t.ledger : World)} {p : App (t.topic : World)} {a : App (t.log : World)} {shows}
     {k : Known (t : World)} {m : (App.together l p a shows).Model} {words : List String} {kind : PlaceKind} {c : (t : World).Command} {after}
     (did : ((App.together l p a shows).view k m).Did words (.send kind c after)) : match c with
-      | .ledger c => .ledger ∈ shows k m ∧ ∃ after, (l.view ⟨k.state.ledger, k.me⟩ m.ledger).Did words (.send kind c after)
-      | .topic c => .topic ∈ shows k m ∧ ∃ after, (p.view ⟨k.state.topic, k.me⟩ m.topic).Did words (.send kind c after)
-      | .log c => .log ∈ shows k m ∧ ∃ after, (a.view ⟨k.state.log, k.me⟩ m.log).Did words (.send kind c after) := by
+      | .ledger c => .ledger ∈ shows k m ∧ ∃ after, (l.view ⟨k.state.ledger, k.me.of t.ledger.langs⟩ m.ledger).Did words (.send kind c after)
+      | .topic c => .topic ∈ shows k m ∧ ∃ after, (p.view ⟨k.state.topic, k.me.of t.topic.langs⟩ m.topic).Did words (.send kind c after)
+      | .log c => .log ∈ shows k m ∧ ∃ after, (a.view ⟨k.state.log, k.me.of t.log.langs⟩ m.log).Did words (.send kind c after) := by
   obtain ⟨_, hv, did⟩ := View.did_all did
   obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hv
   cases x
-  · obtain ⟨was, d, e⟩ := View.map_did (v := l.view ⟨k.state.ledger, k.me⟩ m.ledger) did
+  · obtain ⟨was, d, e⟩ := View.map_did (v := l.view ⟨k.state.ledger, k.me.of t.ledger.langs⟩ m.ledger) did
     cases was <;> cases e
     exact ⟨hx, _, d⟩
-  · obtain ⟨was, d, e⟩ := View.map_did (v := p.view ⟨k.state.topic, k.me⟩ m.topic) did
+  · obtain ⟨was, d, e⟩ := View.map_did (v := p.view ⟨k.state.topic, k.me.of t.topic.langs⟩ m.topic) did
     cases was <;> cases e
     exact ⟨hx, _, d⟩
-  · obtain ⟨was, d, e⟩ := View.map_did (v := a.view ⟨k.state.log, k.me⟩ m.log) did
+  · obtain ⟨was, d, e⟩ := View.map_did (v := a.view ⟨k.state.log, k.me.of t.log.langs⟩ m.log) did
     cases was <;> cases e
     exact ⟨hx, _, d⟩
 

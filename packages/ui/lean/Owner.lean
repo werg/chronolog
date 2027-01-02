@@ -24,7 +24,7 @@ def means (also : List Field) (s : State) (me : String) : Command → Option Sen
 def acts (also : List Field) : Acts where
   State := State
   Command := Command
-  means := means also
+  means := fun s me => means also s me.who
 
 def titles : List String := Members.titles ++ Invites.titles ++ Releases.titles
 theorem titled {also : List Field} {s : State} {me : String} {c : Command} {w : Sentence} (h : means also s me c = some w) : w.title ∈ titles := by
@@ -39,13 +39,13 @@ theorem same_effect (also : List Field) : (acts also).SameEffect := by
   intro s me c₁ c₂ w h₁ h₂
   cases c₁ <;> cases c₂
   · exact congrArg _ (Members.same_effect also s.people me _ _ w h₁ h₂)
-  · exact (apart (by decide) (Members.titled h₁) (Invites.titled (me := me) h₂)).elim
-  · exact (apart (by decide) (Members.titled h₁) (Releases.titled (me := me) h₂)).elim
-  · exact (apart (by decide) (Members.titled h₂) (Invites.titled (me := me) h₁)).elim
+  · exact (apart (by decide) (Members.titled h₁) (Invites.titled (me := me.who) h₂)).elim
+  · exact (apart (by decide) (Members.titled h₁) (Releases.titled (me := me.who) h₂)).elim
+  · exact (apart (by decide) (Members.titled h₂) (Invites.titled (me := me.who) h₁)).elim
   · exact congrArg _ (Invites.same_effect s.invites me _ _ w h₁ h₂)
-  · exact (apart (by decide) (Invites.titled (me := me) h₁) (Releases.titled (me := me) h₂)).elim
-  · exact (apart (by decide) (Members.titled h₂) (Releases.titled (me := me) h₁)).elim
-  · exact (apart (by decide) (Invites.titled (me := me) h₂) (Releases.titled (me := me) h₁)).elim
+  · exact (apart (by decide) (Invites.titled (me := me.who) h₁) (Releases.titled (me := me.who) h₂)).elim
+  · exact (apart (by decide) (Members.titled h₂) (Releases.titled (me := me.who) h₁)).elim
+  · exact (apart (by decide) (Invites.titled (me := me.who) h₂) (Releases.titled (me := me.who) h₁)).elim
   · exact congrArg _ (Releases.same_effect s.release me _ _ w h₁ h₂)
 
 /-- **Nobody does any of it who may not.** -/
@@ -98,6 +98,7 @@ def none : Signed where
   State := Nothing
   Command := Never
   means _ _ c := nomatch c
+  langs := []
   bytes _ c _ := nomatch c
 def silence : App (none : World) where
   Model := Nothing
@@ -116,7 +117,7 @@ theorem under_silent {r : Rules} {p : App (r : World)} (quiet : p.Quiet) : (unde
   App.Quiet.together (t := beside r) (l := silence) (fun _ _ => ⟨rfl, rfl⟩) quiet (silent [])
 /-- **What anybody has the app write is still what the app itself has for it:** nothing of the owner's part ever writes to the topic. -/
 theorem under_did {r : Rules} {p : App (r : World)} {k : Known (beside r : World)} {m : (under p).Model} {words : List String} {kind : PlaceKind} {c : r.Command} {after}
-    (did : ((under p).view k m).Did words (.send kind (.topic c) after)) : ∃ after, (p.view ⟨k.state.topic, k.me⟩ m.topic).Did words (.send kind c after) :=
+    (did : ((under p).view k m).Did words (.send kind (.topic c) after)) : ∃ after, (p.view ⟨k.state.topic, k.me.of r.langs⟩ m.topic).Did words (.send kind c after) :=
   (App.together_did (t := beside r) did).2
 
 end Owner

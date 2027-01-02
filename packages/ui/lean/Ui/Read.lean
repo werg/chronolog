@@ -115,7 +115,7 @@ def safeLines (s : String) : Bool := safe true s
 
 /-- The Guard sends nothing that isn't safe to read, also where an owner's `means` forgot to look. -/
 def Sentence.safe (s : Sentence) : Bool :=
-  safeText s.title && safeText s.lang && s.confirm.toList.all safeText && s.fields.all fun f => safeText f.label && safeLines f.value
+  safeText s.title && s.confirm.toList.all safeText && s.fields.all fun f => safeText f.label && safeLines f.value
 
 /-- The owner's sentence as a sheet, for a command that no place on the page stands for. -/
 def Sentence.asSheet (s : Sentence) : Sentence := { s with kind := .sheet }

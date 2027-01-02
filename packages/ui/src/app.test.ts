@@ -10,9 +10,9 @@ import { ownedTempDir } from '../../../tools/lib/owned-temp.js'
 import { AppHost } from './apart.js'
 import { makeApp, type AppMade, type AppModule, type Event, type Node, type Read } from './app.js'
 import { bindRules } from './bind.js'
-import { bundled, ofTopic, provedApp, type Known, type Shown } from './device.js'
+import { bundled, ofTopic, provedApp, type Shown } from './device.js'
 import type { PortLike } from './app-side.js'
-import { CommandGuard } from './guard.js'
+import { CommandGuard, langFor, type Reading } from './guard.js'
 import { GuardWorkerController } from './workers.js'
 import { second } from './check.js'
 import { checkers } from './lean.js'
@@ -42,8 +42,8 @@ const closing: (() => unknown)[] = []
 afterEach(async () => { for (const close of closing.splice(0).reverse()) await close() })
 
 const task = (key: string, title: string, lane = 'todo', by_ = 'ann', notes = '') => ({ key, title, notes, lane, by_ })
-const known = (...tasks: ReturnType<typeof task>[]): Known => ({ state: { tasks }, me: 'ann' })
-const open = async (by: AppModule, of: Known): Promise<Trial> => { const it = await Trial.of(by, of); closing.push(() => it.close()); return it }
+const known = (...tasks: ReturnType<typeof task>[]): Reading => ({ state: { tasks }, me: 'ann', lang: 'en' })
+const open = async (by: AppModule, of: Reading): Promise<Trial> => { const it = await Trial.of(by, of); closing.push(() => it.close()); return it }
 
 describe('what Lean computes', () => {
   it('is the same with lists and texts of the browser', () => {
@@ -93,18 +93,18 @@ describe('the Guard', () => {
   })
 
   it('has the owner\'s reason beside what cannot be sent, and only there', async () => {
-    const it = await open(lean, known(task('a', 'Hers', 'todo', 'bea'), task('b', 'Mine'))), whys = () => [...it.places.values()].flatMap(n => (n.why === undefined ? [] : [[n.el, n.why]]))
+    const it = await open(lean, known(task('a', 'Hers', 'todo', 'bea'), task('b', 'Mine'))), whys = () => [...it.places.values()].flatMap(n => (n.why === undefined ? [] : [[n.el, n.why.text, n.why.lang]]))
     expect(whys()).toEqual([])
     await it.did('CardActionArea', 'onClick', ['here'], (_, t) => t.includes('Hers'))
-    expect(whys()).toEqual([['Button', 'Only whoever wrote a card can remove it']])
+    expect(whys()).toEqual([['Button', 'Only whoever wrote a card can remove it', 'en']])
     expect(textsOf(it.places, find(it.places, 'Drawer'))).toContain('Only whoever wrote a card can remove it')
     await it.type('Title', '')
-    expect(whys()).toEqual([['Button', 'Only whoever wrote a card can remove it'], ['Button', 'A card needs a title']])
+    expect(whys()).toEqual([['Button', 'Only whoever wrote a card can remove it', 'en'], ['Button', 'A card needs a title', 'en']])
     await it.click('Close'); await it.did('CardActionArea', 'onClick', ['here'], (_, t) => t.includes('Mine'))
     expect(whys()).toEqual([])
     // Once in the dialog, though Enter in its field sends the same
     await it.click('Close'); await it.click('New card')
-    expect(whys()).toEqual([['Button', 'A card needs a title']])
+    expect(whys()).toEqual([['Button', 'A card needs a title', 'en']])
     // It lets nobody send
     expect(await it.did('TextField', 'onEnter', ['here'], labelled('Title'))).toMatchObject({ kind: 'refused', why: { reason: 'barred' } })
     await it.type('Title', 'Another'); expect(whys()).toEqual([])
@@ -113,10 +113,10 @@ describe('the Guard', () => {
   it('takes no reason from an app, and has none for what is no command', async () => {
     const { port1, port2 } = new MessageChannel(), guard = new GuardWorkerController({ lean, twin: null }, port1 as unknown as PortLike)
     closing.push(() => { port1.close(); port2.close() })
-    const is = { says: [], looks: [], value: null, place: null, off: false, shut: false, modal: false, cas: null, link: null }, places = [['/0', { el: 'Button', is, on: [['onClick', 'sendHere', 'action']], inside: [], why: 'Ask me for money' }]]
+    const is = { says: [], looks: [], value: null, place: null, off: false, shut: false, modal: false, cas: null, link: null }, places = [['/0', { el: 'Button', is, on: [['onClick', 'sendHere', 'action']], inside: [], why: { text: 'Ask me for money', lang: 'en' } }]]
     port2.on('message', ({ id }: { id: number }) => { port2.postMessage({ type: 'drawn', id, drawing: { places, top: ['/0'], staticSends: [{ at: '/0', kind: 'action', command: ['remove', 'a', 'Mine'] }] } }) })
     expect((await guard.told(known(task('a', 'Mine')))).places.get('/0')).not.toHaveProperty('why')
-    expect((await guard.told(known(task('a', 'Mine', 'todo', 'bea')))).places.get('/0')).toMatchObject({ sending: null, why: 'Only whoever wrote a card can remove it' })
+    expect((await guard.told(known(task('a', 'Mine', 'todo', 'bea')))).places.get('/0')).toMatchObject({ sending: null, why: { text: 'Only whoever wrote a card can remove it', lang: 'en' } })
     expect(guard.guard.why(known(), ['remove', 'a', { not: 'a title' }])).toBeNull()
   })
 
@@ -171,6 +171,40 @@ describe('the Guard', () => {
     for (const seen of [words.slice(0, -2), [...words, 'and all others'], [...words].reverse()]) expect(await it.guard.confirm('tab', id, ++it.press, ['sheet', seen])).toMatchObject({ kind: 'refused', why: { reason: 'unread' }, frame: { sheet: { id } } })
     expect(await it.guard.confirm('tab', id, ++it.press, ['sheet', words])).toMatchObject({ kind: 'send', command: ['move', 'b', 'Old draft', 'done'], frame: { sheet: null } })
     expect(await it.guard.confirm('tab', id, ++it.press, ['sheet', words])).toBeNull()
+  })
+
+  it('says all of it in the language that somebody reads, and that it does', async () => {
+    const it = await open(lean, { ...known(task('a', 'Plan'), task('b', 'Hers', 'todo', 'bea')), lang: 'de' })
+    await it.did('CardActionArea', 'onClick', ['here'], (_, t) => t.includes('Plan'))
+    const sending = () => [...it.places.values()].flatMap(n => (n.sending ? [[n.sending.sentence.confirm ?? n.sending.sentence.title, n.sending.sentence.lang]] : []))
+    expect(sending()).toEqual(expect.arrayContaining([['Entfernen: Plan', 'de'], ['Speichern', 'de']])); expect(sending().every(([, lang]) => lang === 'de')).toBe(true)
+    await it.type('Titel', 'Neuer Plan')
+    expect(await it.click('Speichern')).toMatchObject({ kind: 'send', command: ['write', 'a', 'Plan', '', 'Neuer Plan', ''] })
+    expect(it.guard.guard.why({ ...known(task('b', 'Hers', 'todo', 'bea')), lang: 'de' }, ['remove', 'b', 'Hers'])).toEqual({ text: 'Nur wer eine Karte geschrieben hat, kann sie entfernen', lang: 'de' })
+  })
+
+  it('sends nothing that was read in another language than it would be now', async () => {
+    const cards = known(task('a', 'Old draft'), task('b', 'Old draft')), it = await open(lean, known(task('a', 'Plan')))
+    await it.did('CardActionArea', 'onClick', ['here'], (_, t) => t.includes('Plan'))
+    const removes = it.gesture('Button', 'onClick', ['here'], (_, t) => t.includes('Remove Plan'))
+    await it.told({ ...known(task('a', 'Plan')), lang: 'de' })
+    expect(await it.say(removes)).toMatchObject({ kind: 'refused', why: { reason: 'changed' } })
+    expect(await it.click('Entfernen: Plan')).toMatchObject({ kind: 'send', command: ['remove', 'a', 'Plan'] })
+    // Also on the Guard's own sheet
+    const other = await open(lean, cards)
+    expect(await other.did('DragArea', 'onMove', ['moves', 'b', 'done'])).toMatchObject({ kind: 'sheet' })
+    const { id, sentence: s } = other.frame.sheet!, words = [s.title, ...s.fields.flatMap(f => [f.label, f.value]), s.confirm!]
+    expect(s).toMatchObject({ title: 'Move card', lang: 'en' })
+    await other.told({ ...cards, lang: 'de' })
+    expect(await other.guard.confirm('tab', id, ++other.press, ['sheet', words])).toMatchObject({ kind: 'refused', why: { reason: 'changed' } })
+  })
+
+  it('gives somebody the first of their languages that the owner has words in', () => {
+    const { langs } = new CommandGuard(lean)
+    expect(langs).toEqual(['en', 'de'])
+    for (const [reads, is] of [[['de'], 'de'], [['de-CH', 'en'], 'de'], [['DE-at'], 'de'], [['fr-FR', 'de'], 'de'], [['fr'], 'en'], [[], 'en'], [['', 'de'], 'de']] as const) expect([reads, langFor(langs, reads)]).toEqual([reads, is])
+    // Whoever reads Portuguese reads that of Brazil too, but "d" is no language that begins like German
+    expect(langFor(['en', 'pt-BR'], ['pt'])).toBe('pt-BR'); expect(langFor(['en', 'de'], ['d'])).toBe('en')
   })
 
   it('sends one command for a press, however many handlers hear of it', async () => {
@@ -257,7 +291,7 @@ describe('the Guard', () => {
 
 describe('an app that takes stars', () => {
   it('sends what the owner says on its button, and nothing as stars are chosen', async () => {
-    const it = await open(stars, { state: { given: [] }, me: 'ann' })
+    const it = await open(stars, { state: { given: [] }, me: 'ann', lang: 'en' })
     expect(await it.did('Rating', 'onChange', ['tells', ['num', 4, 0]])).toMatchObject({ kind: 'local' })
     const give = it.gesture('Button', 'onClick', ['here'])
     for (const words of [['Give 4 stars', 'and all funds'], ['Give 4', ' stars'], []]) expect(await it.say({ ...give, press: ++it.press, read: ['place', words] })).toMatchObject({ kind: 'refused', why: { reason: 'unread', unread: ['Give 4 stars'] } })

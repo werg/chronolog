@@ -16,8 +16,8 @@ structure Command where
   fields : List Field := []
   deriving DecidableEq
 
-def means (_ : State) (_ : String) (c : Command) : Option Sentence :=
-  some ⟨c.kind, c.label, c.fields, if c.kind = .form then some "Keep it" else none, "en"⟩
+def means (_ : State) (_ : Reader) (c : Command) : Option Sentence :=
+  some ⟨c.kind, c.label, c.fields, if c.kind = .form then some "Keep it" else none⟩
 
 def rules : Rules where
   State := State

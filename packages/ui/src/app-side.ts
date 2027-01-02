@@ -4,7 +4,7 @@
  * In a browser it runs in a Worker of its own that has no origin, so it can't open what the page keeps on the device either (`apart.ts`).
  */
 import type { COMES, STATIC_SEND, AppModule, Event, Inside, Is, Node, PlaceKind } from './app.js'
-import type { Known } from './guard.js'
+import type { Reading } from './guard.js'
 import type { Data, Value } from './translate.js'
 
 /** Raw element tree returned by the isolated App Worker before the Guard stamps `means` into sending places. */
@@ -17,7 +17,7 @@ export interface AppRawDrawing {
 
 /** Messages from Guard Worker → App Worker. */
 export type GuardToApp =
-  | { readonly type: 'state'; readonly id: number; readonly rev: number; readonly known: Known }
+  | { readonly type: 'state'; readonly id: number; readonly rev: number; readonly known: Reading }
   | { readonly type: 'gesture'; readonly id: number; readonly at: string; readonly name: string; readonly event: Event }
   | { readonly type: 'commit'; readonly id: number; readonly pendingId: number }
   | { readonly type: 'discard'; readonly pendingId: number }
@@ -104,7 +104,7 @@ export function serveView(lean: Pick<AppModule, (typeof VIEWS_WITH)[number]>, po
 
   const hear = (msg: GuardToApp): void => {
     if (msg.type === 'state') {
-      knownVal = lean.make('Ui.Known', 'mk', lean.into('state', msg.known.state), msg.known.me)
+      knownVal = lean.make('Ui.Known', 'mk', lean.into('state', msg.known.state), lean.make('Ui.Reader', 'mk', msg.known.me, msg.known.lang))
       port.postMessage({ type: 'drawn', id: msg.id, drawing: drawRaw() } satisfies AppToGuard)
     } else if (msg.type === 'gesture') {
       const there = currentViews.get(msg.at)

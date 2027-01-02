@@ -266,6 +266,8 @@ export function RxOption({ value, disabled = false, children, ...rest }: RxOptio
 }
 
 export interface RxSelectProps {
+  /** Of its list too, which lies beside the page. */
+  lang?: string
   label?: ReactNode
   value?: string
   placeholder?: string
@@ -273,11 +275,11 @@ export interface RxSelectProps {
   children?: ReactNode
   onChange?: (event: unknown, value: string) => void
 }
-export function RxSelect({ label, value = '', placeholder = 'Choose…', disabled = false, children, onChange, ...rest }: RxSelectProps) {
+export function RxSelect({ label, value = '', placeholder = 'Choose…', disabled = false, children, onChange, lang, ...rest }: RxSelectProps) {
   const id = useId()
   const items = Children.toArray(children).filter((c): c is ReactElement<RxOptionProps> => isValidElement(c))
   return (
-    <div {...rest} className="ui-rx-field">
+    <div {...rest} lang={lang} className="ui-rx-field">
       {label !== undefined && <label htmlFor={id} className="ui-rx-label">{label}</label>}
       <RxSelectPrim.Root value={value} disabled={disabled} onValueChange={v => onChange?.(null, v)}>
         <RxSelectPrim.Trigger id={id} className="ui-rx-select-trigger" aria-label={typeof label === 'string' ? label : undefined}>
@@ -285,7 +287,7 @@ export function RxSelect({ label, value = '', placeholder = 'Choose…', disable
           <RxSelectPrim.Icon>▾</RxSelectPrim.Icon>
         </RxSelectPrim.Trigger>
         <RxSelectPrim.Portal>
-          <RxSelectPrim.Content className="ui-rx-select-content" position="popper">
+          <RxSelectPrim.Content lang={lang} className="ui-rx-select-content" position="popper">
             <RxSelectPrim.Viewport>{items}</RxSelectPrim.Viewport>
           </RxSelectPrim.Content>
         </RxSelectPrim.Portal>

@@ -2,9 +2,9 @@
  * The Guard's side of an app that runs apart. It has the state that the owner's rules go by, what was drawn of it, the owner's sentences on what sends, and the sheets. All that
  * comes from the app (`app-side.ts`) is a drawing or a wish: an app that is broken can draw nonsense and stop, but it can't send, nor say what a command means.
  */
-import type { AppModule, Event, Node, Read, Sentence } from './app.js'
+import type { AppModule, Event, Node, Read, Reason, Sentence } from './app.js'
 import type { AppRawDrawing, AppToGuard, GuardToApp, PortLike } from './app-side.js'
-import { CommandGuard, type Decision, type Known, type PendingSheet, type Refusal, type Sign } from './guard.js'
+import { CommandGuard, type Decision, type PendingSheet, type Reading, type Refusal, type Sign } from './guard.js'
 import type { Data } from './translate.js'
 
 const SEEN = 256
@@ -16,6 +16,8 @@ export interface GuardFrame {
   readonly places: ReadonlyMap<string, Node>
   readonly top: readonly string[]
   readonly sheet: PendingSheet | null
+  /** What it was drawn in. */
+  readonly lang: string
 }
 
 export type GuardStepResult =
@@ -41,9 +43,9 @@ export class GuardWorkerController {
   #reqId = 0
   #rev = 0
   #drawn = 0
-  #currentKnown: Known | null = null
-  #lastFrame: GuardFrame = { drawn: 0, places: new Map(), top: [], sheet: null }
-  readonly #history = new Map<number, { readonly known: Known; readonly rendered: ReadonlyMap<string, Sentence> }>()
+  #currentKnown: Reading | null = null
+  #lastFrame: GuardFrame = { drawn: 0, places: new Map(), top: [], sheet: null, lang: '' }
+  readonly #history = new Map<number, { readonly known: Reading; readonly rendered: ReadonlyMap<string, Sentence> }>()
   readonly #waiting = new Map<number, { readonly answer: (msg: AppToGuard) => void; readonly fail: (error: Error) => void }>()
   #gone: string | null = null
   #pendingSheet: { readonly sheet: PendingSheet; readonly pendingId: number | null } | null = null
@@ -91,7 +93,7 @@ export class GuardWorkerController {
   /** Stamp an untrusted App Worker drawing with Guard-computed `means` sentences and record authoritative history. */
   #stamp(raw: AppRawDrawing): GuardFrame {
     const known = this.#currentKnown!
-    const sends = new Map<string, Node['sending']>(), rendered = new Map<string, Sentence>(), whys = new Map<string, string>()
+    const sends = new Map<string, Node['sending']>(), rendered = new Map<string, Sentence>(), whys = new Map<string, Reason>()
     for (const { at, kind, command } of raw.staticSends) {
       const sentence = this.guard.means(known, command)
       // The Guard asks for a sheet by itself, whatever place the app has for the command
@@ -110,11 +112,11 @@ export class GuardWorkerController {
     const drawn = ++this.#drawn
     this.#history.set(drawn, { known, rendered })
     this.#history.delete(drawn - SEEN)
-    this.#lastFrame = { drawn, places, top: raw.top, sheet: this.pendingSheet }
+    this.#lastFrame = { drawn, places, top: raw.top, sheet: this.pendingSheet, lang: known.lang }
     return this.#lastFrame
   }
 
-  told(known: Known): Promise<GuardFrame> {
+  told(known: Reading): Promise<GuardFrame> {
     return this.#enqueue(async () => {
       this.#currentKnown = known
       const id = ++this.#reqId, rev = ++this.#rev

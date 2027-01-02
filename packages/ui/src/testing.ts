@@ -4,7 +4,7 @@
  */
 import { MessageChannel } from 'node:worker_threads'
 import type { AppModule, Event, Inside, Node, Read, SentenceField } from './app.js'
-import type { Known } from './guard.js'
+import type { Reading } from './guard.js'
 import { serveView, type PortLike } from './app-side.js'
 import { GuardWorkerController, type Did, type GuardFrame, type GuardStepResult } from './workers.js'
 
@@ -17,7 +17,7 @@ const under = (xs: readonly Inside[]): string[] => xs.flatMap(x => (typeof x ===
 export function textsOf(places: Places, at: string): string[] {
   const node = places.get(at)
   if (!node) return []
-  const { sending } = node, lies = (xs: readonly Inside[]): string[] => xs.flatMap(x => (typeof x === 'string' ? [...textsOf(places, x), places.get(x)?.why ?? ''] : 'text' in x ? [x.text] : lies(x.inside)))
+  const { sending } = node, lies = (xs: readonly Inside[]): string[] => xs.flatMap(x => (typeof x === 'string' ? [...textsOf(places, x), places.get(x)?.why?.text ?? ''] : 'text' in x ? [x.text] : lies(x.inside)))
   if (sending && sending.kind !== 'sheet' && node.on.some(([name, how]) => how === 'sendHere' && name === 'onClick')) return [sending.kind === 'form' ? sending.sentence.confirm ?? sending.sentence.title : sending.sentence.title]
   return [...node.is.says.map(([, text]) => text), ...lies(node.inside)].filter(text => text !== '')
 }
@@ -48,7 +48,7 @@ export class Trial {
   press = 0
   readonly #ports: { close(): void }[]
   private constructor(readonly guard: GuardWorkerController, first: GuardFrame, ports: { close(): void }[]) { this.frame = first; this.#ports = ports }
-  static async of(lean: AppModule, known: Known, twin: AppModule | null = null): Promise<Trial> {
+  static async of(lean: AppModule, known: Reading, twin: AppModule | null = null): Promise<Trial> {
     const { port1, port2 } = new MessageChannel(), guard = new GuardWorkerController({ lean, twin }, port1 as unknown as PortLike)
     serveView(lean, port2 as unknown as PortLike)
     return new Trial(guard, await guard.told(known), [port1, port2])
@@ -63,6 +63,6 @@ export class Trial {
   did(el: string, name: string, event: Event, which?: Which): Promise<GuardStepResult> { return this.say(this.gesture(el, name, event, which)) }
   click(text: string): Promise<GuardStepResult> { return this.did('Button', 'onClick', ['here'], (_, texts) => texts.includes(text)) }
   type(label: string, text: string): Promise<GuardStepResult> { return this.did('TextField', 'onChange', ['tells', ['text', text]], labelled(label)) }
-  async told(known: Known): Promise<void> { this.frame = await this.guard.told(known) }
+  async told(known: Reading): Promise<void> { this.frame = await this.guard.told(known) }
   close(): void { for (const port of this.#ports) port.close() }
 }

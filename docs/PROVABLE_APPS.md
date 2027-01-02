@@ -12,9 +12,11 @@ That the right words stood *somewhere* on the screen says little: a misleading a
 4. **A command has in it what somebody saw** (`remove (key) (title)`), and `apply` refuses it if that is no longer so. The Guard sees the state up to the click. What changes afterwards, only the rules can catch.
 
 So a command means what stood there with every app, also with one that proves nothing. What authors prove is what no look at a single press can show: that a way out is always there, that nothing goes out by
+itself, that links and pictures give nothing away.
 
 **Why not.** The owner may also write `why`: the reason a command can't be sent, such as "You have 50.00". It is shown, as plain text, only beside a place whose command `means` refuses, so it never lets anything be sent (`World.refusal_refused`). It comes from the same proved program as the sentences, not from the app or its library, and no decision reads it.
-itself, that links and pictures give nothing away.
+
+**In somebody's language.** The owner may have words in several (`langs`). Which one somebody reads is part of what the Guard knows (`Known.me`, a `Reader`), beside the state. So `SameEffect` is proved for each language, a release's proof holds in all of them, and a spec pins them all with the rules. The page says what its person reads, from the browser or as they picked it, and the Guard picks among the owner's. Neither the app nor its library adds words by that: the page's code could at most ask for another of the owner's languages, and then everything is drawn and stamped anew, and what was read before sends nothing. The Guard says beside each sentence which language it is in, for screen readers. That a translation means the same as the original is not proved: what is proved is that no two effects share the same words in it. An app's own labels are its own in any language, and carry nothing out.
 
 | Part | Has | Held to it by |
 |---|---|---|

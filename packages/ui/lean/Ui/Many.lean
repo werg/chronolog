@@ -78,20 +78,20 @@ variable {t : Together} {l : App (t.ledger : World)} {p : App (t.topic : World)}
 
 private theorem App.together_acts {k : Known (t : World)} {m : (App.together l p a shows).Model} {words : List String} {out : Outcome (App.together l p a shows).Happens (t : World).Command}
     (did : ((App.together l p a shows).view k m).Did words out) :
-    (∃ was, (l.view ⟨k.state.ledger, k.me⟩ m.ledger).Did words was ∧ out = was.map .ledger .ledger) ∨ (∃ was, (p.view ⟨k.state.topic, k.me⟩ m.topic).Did words was ∧ out = was.map .topic .topic) ∨
-    ∃ was, (a.view ⟨k.state.log, k.me⟩ m.log).Did words was ∧ out = was.map .log .log := by
+    (∃ was, (l.view ⟨k.state.ledger, k.me.of t.ledger.langs⟩ m.ledger).Did words was ∧ out = was.map .ledger .ledger) ∨ (∃ was, (p.view ⟨k.state.topic, k.me.of t.topic.langs⟩ m.topic).Did words was ∧ out = was.map .topic .topic) ∨
+    ∃ was, (a.view ⟨k.state.log, k.me.of t.log.langs⟩ m.log).Did words was ∧ out = was.map .log .log := by
   obtain ⟨_, hv, did⟩ := View.did_all did
   obtain ⟨x, _, rfl⟩ := List.mem_map.mp hv
   cases x
-  · exact .inl (View.map_did (v := l.view ⟨k.state.ledger, k.me⟩ m.ledger) did)
-  · exact .inr (.inl (View.map_did (v := p.view ⟨k.state.topic, k.me⟩ m.topic) did))
-  · exact .inr (.inr (View.map_did (v := a.view ⟨k.state.log, k.me⟩ m.log) did))
+  · exact .inl (View.map_did (v := l.view ⟨k.state.ledger, k.me.of t.ledger.langs⟩ m.ledger) did)
+  · exact .inr (.inl (View.map_did (v := p.view ⟨k.state.topic, k.me.of t.topic.langs⟩ m.topic) did))
+  · exact .inr (.inr (View.map_did (v := a.view ⟨k.state.log, k.me.of t.log.langs⟩ m.log) did))
 
 /-- **What goes to the ledger is what that app sends there by itself**, so what is proved of it from the press to the ledger holds on a page with more on it. -/
 def App.together_ledger : App.Part (App.together l p a shows) l where
   model m := m.ledger
   sent x := match x.command with
-    | .ledger c => some ⟨⟨x.known.state.ledger, x.known.me⟩, x.sentence, c, x.read⟩
+    | .ledger c => some ⟨⟨x.known.state.ledger, x.known.me.of t.ledger.langs⟩, x.sentence, c, x.read⟩
     | _ => none
   start := rfl
   answered m c why := by cases c <;> first | exact .inl rfl | exact .inr ⟨_, rfl⟩
@@ -163,14 +163,16 @@ theorem Sentence.on_inj {a b : String} {s t : Sentence} (ha : plainName a) (hb :
 def Signed.many (r : Signed) : Signed where
   State := List (At r.State)
   Command := To r.Command
-  means s _ c := if plainName c.name then (At.find s c.name).bind fun x => (r.means x.state x.me c.it).map (·.on c.name) else none
+  means s me c := if plainName c.name then (At.find s c.name).bind fun x => (r.means x.state ⟨x.me, me.lang⟩ c.it).map (·.on c.name) else none
   -- It stands under the name already. Where nothing can go out because of the name itself, no reason of that one's is the true one
-  why s _ c := if plainName c.name then (At.find s c.name).bind fun x => r.why x.state x.me c.it else none
+  why s me c := if plainName c.name then (At.find s c.name).bind fun x => r.why x.state ⟨x.me, me.lang⟩ c.it else none
+  langs := r.langs
+  lang me c := r.lang me c.it
   bytes s c once := (At.find s c.name).bind fun x => r.bytes x.state c.it once
 
 /-- **What is said is said of the one that it goes to**, in the words of its own owner, and just that one's state makes the bytes. -/
-theorem Signed.many_sound {r : Signed} {s : r.many.State} {me : String} {c : r.many.Command} {w : Sentence} (h : r.many.means s me c = some w) :
-    plainName c.name ∧ ∃ x, At.find s c.name = some x ∧ ∃ v, r.means x.state x.me c.it = some v ∧ w = v.on c.name ∧ ∀ once, r.many.bytes s c once = r.bytes x.state c.it once := by
+theorem Signed.many_sound {r : Signed} {s : r.many.State} {me : Reader} {c : r.many.Command} {w : Sentence} (h : r.many.means s me c = some w) :
+    plainName c.name ∧ ∃ x, At.find s c.name = some x ∧ ∃ v, r.means x.state ⟨x.me, me.lang⟩ c.it = some v ∧ w = v.on c.name ∧ ∀ once, r.many.bytes s c once = r.bytes x.state c.it once := by
   simp only [many] at h; split at h
   · obtain ⟨x, hx, h⟩ := Option.bind_eq_some_iff.mp h
     obtain ⟨v, hv, rfl⟩ := Option.map_eq_some_iff.mp h
@@ -213,21 +215,21 @@ def App.many {r : Signed} (p : App (r : World)) : App (r.many : World) where
   Happens := To p.Happens
   start := []
   next k m e := match At.find k.state e.name with
-    | some x => To.put m e.name (p.next ⟨x.state, x.me⟩ (To.of p.start m e.name) e.it)
+    | some x => To.put m e.name (p.next ⟨x.state, ⟨x.me, k.me.lang⟩⟩ (To.of p.start m e.name) e.it)
     | none => m
   answered m c why := To.put m c.name (p.answered (To.of p.start m c.name) c.it why)
   view k m := .all (k.state.map fun x => .named x.name (.both (.el "Typography" { looks := [("variant", "h6")] } [] (.text x.name))
-    ((p.view ⟨x.state, x.me⟩ (To.of p.start m x.name)).map (To.mk x.name) (To.mk x.name))))
+    ((p.view ⟨x.state, ⟨x.me, k.me.lang⟩⟩ (To.of p.start m x.name)).map (To.mk x.name) (To.mk x.name))))
 
 private theorem App.many_next {r : Signed} {p : App (r : World)} {k : Known (r.many : World)} {m : p.many.Model} {n name : String} {e : p.Happens} {x : At r.State} (found : At.find (S := r.State) k.state n = some x) :
-    To.of p.start (p.many.next k m ⟨n, e⟩) name = if n = name then p.next ⟨x.state, x.me⟩ (To.of p.start m n) e else To.of p.start m name := by
-  have is : p.many.next k m ⟨n, e⟩ = To.put m n (p.next ⟨x.state, x.me⟩ (To.of p.start m n) e) := by simp only [App.many, found]
+    To.of p.start (p.many.next k m ⟨n, e⟩) name = if n = name then p.next ⟨x.state, ⟨x.me, k.me.lang⟩⟩ (To.of p.start m n) e else To.of p.start m name := by
+  have is : p.many.next k m ⟨n, e⟩ = To.put m n (p.next ⟨x.state, ⟨x.me, k.me.lang⟩⟩ (To.of p.start m n) e) := by simp only [App.many, found]
   rw [is]; exact To.of_put
 
 /-- **Each command comes of what is under its own name.** -/
 theorem App.many_did {r : Signed} {p : App (r : World)} {k : Known (r.many : World)} {m : p.many.Model} {words : List String} {out : Outcome p.many.Happens (r.many : World).Command}
     (did : (p.many.view k m).Did words out) : let all : List (At r.State) := k.state
-    ∃ x ∈ all, ∃ was, (p.view ⟨x.state, x.me⟩ (To.of p.start m x.name)).Did words was ∧ out = was.map (To.mk x.name) (To.mk x.name) := by
+    ∃ x ∈ all, ∃ was, (p.view ⟨x.state, ⟨x.me, k.me.lang⟩⟩ (To.of p.start m x.name)).Did words was ∧ out = was.map (To.mk x.name) (To.mk x.name) := by
   obtain ⟨_, hv, did⟩ := View.did_all did
   obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hv
   simp only [View.Did, and_false, or_false] at did
@@ -249,7 +251,7 @@ def Sentence.all (s : Sentence) : Read := match s.kind with
   | _ => .sheet s.sheet
 /-- What a command is for the one of this name. -/
 def App.manySent {r : Signed} (name : String) (x : Sent (r.many : World)) : Option (Sent (r : World)) :=
-  if x.command.name = name then (At.find x.known.state name).bind fun a => (r.means a.state a.me x.command.it).map fun v => ⟨⟨a.state, a.me⟩, v, x.command.it, v.all⟩ else none
+  if x.command.name = name then (At.find x.known.state name).bind fun a => (r.means a.state ⟨a.me, x.known.me.lang⟩ x.command.it).map fun v => ⟨⟨a.state, ⟨a.me, x.known.me.lang⟩⟩, v, x.command.it, v.all⟩ else none
 
 /-- **The app over one of them is a part of the app over all.** -/
 def App.many_part {r : Signed} (plain : r.Plain) (p : App (r : World)) (name : String) : App.Part p.many p where
@@ -289,7 +291,7 @@ def App.many_part {r : Signed} (plain : r.Plain) (p : App (r : World)) (name : S
       cases (At.found found).2.2 x hx rfl
       by_cases h : x.name = name
       · subst h
-        refine .inr ⟨⟨⟨x.state, x.me⟩, v, it, v.all⟩, words, kind, after, ?_, act, means, ?_, ?_⟩
+        refine .inr ⟨⟨⟨x.state, ⟨x.me, k.me.lang⟩⟩, v, it, v.all⟩, words, kind, after, ?_, act, means, ?_, ?_⟩
         · simp [manySent, found, means]
         · rcases plain _ _ _ _ means with is | ⟨is, none_⟩ <;> simp [Sentence.all, Sentence.unread, *]
         · cases after with

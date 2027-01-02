@@ -91,7 +91,7 @@
 .ui-trouble-bar { position: fixed; left: 16px; bottom: 16px; max-width: 480px; padding: 12px 16px; border-radius: 8px; background: #b71c1c; color: #fff; font: 500 14px/1.4 system-ui, sans-serif; z-index: 1600; box-shadow: 0 4px 16px rgb(0 0 0 / 28%); }
 .ui-newer-bar { position: fixed; right: 16px; bottom: 16px; padding: 10px 14px; border-radius: 8px; background: var(--ink); color: var(--surface); font: 500 14px/1.4 system-ui, sans-serif; z-index: 1600; }
 }
-.ui-other-apps, .ui-proofs { max-width: 420px; margin: 24px 16px; color: var(--ink); font: 400 14px/1.5 system-ui, sans-serif; }
+.ui-languages { display: block; } .ui-languages, .ui-other-apps, .ui-proofs { max-width: 420px; margin: 24px 16px; color: var(--ink); font: 400 14px/1.5 system-ui, sans-serif; }
 .ui-other-apps summary, .ui-proofs summary { cursor: pointer; }
 .ui-other-apps ul { list-style: none; margin: 8px 0; padding: 0; }
 

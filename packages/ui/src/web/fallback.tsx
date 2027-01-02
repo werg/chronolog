@@ -137,6 +137,7 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
           <button
             type="button"
             data-ui={uiKey}
+            lang={sending && sending.kind !== 'sheet' ? sending.sentence.lang : undefined}
             data-sending={sending && sending.kind !== 'sheet' ? sending.kind : undefined}
             disabled={disabled}
             aria-describedby={node.why === undefined ? undefined : `${uiKey}-why`}
@@ -145,7 +146,7 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
           >
             {typeof label === 'string' && label !== '' ? label : textOfNode(places, at) || 'Continue'}
           </button>
-          {node.why !== undefined && <span id={`${uiKey}-why`} className="ui-why">{node.why}</span>}
+          {node.why !== undefined && <span id={`${uiKey}-why`} lang={node.why.lang} className="ui-why">{node.why.text}</span>}
         </Fragment>
       )
     }
@@ -297,7 +298,7 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
             <div className="ui-fb-moves">
               {items.map(it => (
                 <div key={it.at} className="ui-fb-row">
-                  <span>Move <strong>{it.label}</strong> to:</span>
+                  <span><span lang="en">Move</span> <strong>{it.label}</strong> <span lang="en">to:</span></span>
                   {lanes.map(ln => (
                     <button key={ln.at} type="button" className="ui-fb-btn" onClick={() => onSay(at, 'onMove', ['moves', it.key, ln.key], sending, moveHandler[2])}>
                       {ln.label}
@@ -324,7 +325,7 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
         >
           {closeHandler && (
             <div className="ui-fb-modal-bar">
-              <button type="button" className="ui-fb-btn" onClick={() => onSay(at, 'onClose', ['here'], false)}>Close</button>
+              <button type="button" lang="en" className="ui-fb-btn" onClick={() => onSay(at, 'onClose', ['here'], false)}>Close</button>
             </div>
           )}
           {renderInside(node.inside)}
@@ -345,7 +346,7 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
         {extraSays.map(([k, v], i) => <span key={`${k}-${i}`} className="ui-fb-chip">{v}</span>)}
         {renderInside(node.inside)}
         {closeHandler && (
-          <button type="button" className="ui-fb-btn" aria-label="Close" onClick={() => onSay(at, 'onClose', ['here'], false)}>Close</button>
+          <button type="button" lang="en" className="ui-fb-btn" aria-label="Close" onClick={() => onSay(at, 'onClose', ['here'], false)}>Close</button>
         )}
       </div>
     )
@@ -353,7 +354,7 @@ export function FallbackView(ctx: FallbackContext): ReactNode {
 
   return (
     <main className="ui-fb-root" data-fallback="true">
-      <div role="status" className="ui-fb-banner">
+      <div role="status" lang="en" className="ui-fb-banner">
         <strong>Plain fallback display</strong>
         <span>{reason ? ` — ${reason}. All Guard checks remain active.` : ' — zero-library mode active; all Guard checks remain enforced.'}</span>
         {onResumeLibrary && (

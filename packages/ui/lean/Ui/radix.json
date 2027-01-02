@@ -14,7 +14,7 @@
 "RxSwitch": {"from":"./radix.js","looks":{"aria-label":"text","checked":"flag"},"slots":["label"],"on":{"onChange":"flag"},"off":true},
 "RxSlider": {"from":"./radix.js","looks":{"aria-label":"text","max":"num","min":"num","step":"num","value":"num"},"slots":["label"],"on":{"onChange":"num"},"off":true},
 "RxOption": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":[],"on":{},"off":true,"known":"value"},
-"RxSelect": {"from":"./radix.js","looks":{"aria-label":"text","placeholder":"text","value":"text"},"slots":["label"],"on":{"onChange":"picks"},"off":true,"closed":true},
+"RxSelect": {"from":"./radix.js","looks":{"aria-label":"text","lang":"text","placeholder":"text","value":"text"},"slots":["label"],"on":{"onChange":"picks"},"off":true,"closed":true},
 "RxAlert": {"from":"./radix.js","looks":{"aria-label":"text","severity":{"one":["error","info","success","warning"]}},"slots":["title"],"on":{"onClose":"here"}},
 "RxSeparator": {"from":"./radix.js","looks":{"aria-label":"text","orientation":{"one":["horizontal","vertical"]}},"slots":[],"on":{}},
 "RxLink": {"from":"./radix.js","looks":{"aria-label":"text","href":"text"},"slots":[],"on":{}},

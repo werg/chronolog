@@ -59,13 +59,13 @@ inductive PlaceKind
   | sheet    -- Guard-rendered Top-Layer confirmation sheet
   deriving DecidableEq, BEq
 
-/-- A structured sentence for a command, with owner-approved wording and optional accessible icon label. -/
+/-- A structured sentence for a command, with owner-approved wording and optional accessible icon label.
+    Which language it is in is no part of it: the Guard says that beside it (`World.lang`), so no sentence can claim another one. -/
 structure Sentence where
   kind : PlaceKind := .action
   title : String
   fields : List Field := []
   confirm : Option String := none
-  lang : String := "en"
   deriving DecidableEq, BEq
 
 end Ui

@@ -50,9 +50,9 @@ def Person.called (p : Person) : String := if p.name ≠ "" ∧ safeText p.name 
 
 /-- `also`: what else they lose on this page. -/
 def removing (also : List Field) (p : Person) (who : String) : Sentence :=
-  ⟨.sheet, "Remove somebody from this page", ⟨"Who", p.called⟩ :: ⟨"Their number", who⟩ :: ⟨"What it does", "Their devices are out at once, and stay out until somebody lets them back in"⟩ :: also, some "Remove them", "en"⟩
+  ⟨.sheet, "Remove somebody from this page", ⟨"Who", p.called⟩ :: ⟨"Their number", who⟩ :: ⟨"What it does", "Their devices are out at once, and stay out until somebody lets them back in"⟩ :: also, some "Remove them"⟩
 def changing (p : Person) (who : String) (to : Role) : Sentence :=
-  ⟨.sheet, "Change what somebody may do here", [⟨"Who", p.called⟩, ⟨"Their number", who⟩, ⟨"So far", p.role.may⟩, ⟨"From now on", to.may⟩], some "Change it", "en"⟩
+  ⟨.sheet, "Change what somebody may do here", [⟨"Who", p.called⟩, ⟨"Their number", who⟩, ⟨"So far", p.role.may⟩, ⟨"From now on", to.may⟩], some "Change it"⟩
 def means (also : List Field) (s : State) (me : String) : Command → Option Sentence
   | .remove who => if s.admin = true ∧ who ≠ me then (s.people.find? (·.who = who)).map (removing also · who) else none
   | .role who to => if s.admin = true ∧ who ≠ me then (s.people.find? fun p => p.who = who && p.role ≠ to).map (changing · who to) else none
@@ -60,7 +60,7 @@ def means (also : List Field) (s : State) (me : String) : Command → Option Sen
 def acts (also : List Field) : Acts where
   State := State
   Command := Command
-  means := means also
+  means := fun s me => means also s me.who
 
 /-- What the sheets of this part are called. No other part of a page has one of these. -/
 def titles : List String := ["Remove somebody from this page", "Change what somebody may do here"]
@@ -130,11 +130,11 @@ inductive Happens
 /-- Nobody does this to themselves. -/
 def State.others (s : State) (me : String) : List Person := s.people.filter (·.who ≠ me)
 def view (also : List Field) (k : Known (acts also)) (m : Model) : View Happens Command :=
-  .when (k.state.admin && !(k.state.others k.me).isEmpty) <Container maxWidth="sm" sx={{py: 3}}>
+  .when (k.state.admin && !(k.state.others k.me.who).isEmpty) <Container maxWidth="sm" sx={{py: 3}}>
     <Card variant="outlined">
       <CardHeader title="Who is here" subheader="Whoever you remove is out at once"/>
       {.when m.trouble.isSome <CardContent><Alert severity="error"><AlertTitle>Not done</AlertTitle>{m.trouble.getD ""}</Alert></CardContent>}
-      <List>{.each (k.state.others k.me) (·.who) fun p =>
+      <List>{.each (k.state.others k.me.who) (·.who) fun p =>
         <ListItem><ListItemText primary={p.called}/>
           <Select size="small" aria-label={"What " ++ p.called ++ " may do"} value={p.role.called} sendChange={fun to => (Role.named to).map (Command.role p.who)} afterChange={fun _ => .sending}>{.each Role.all (·.called) fun r => <MenuItem value={r.called}>{r.called}</MenuItem>}</Select>
           <Button size="small" sendSheet={Command.remove p.who} after={.sending}>Remove</Button></ListItem>}</List>
@@ -152,7 +152,7 @@ def app (also : List Field) : App (acts also) where
 theorem silent (also : List Field) : (app also).Quiet := fun k m => by
   show (view also k m).links = [] ∧ (view also k m).fetches = []
   unfold view
-  cases k.state.admin && !(k.state.others k.me).isEmpty <;> cases m.trouble <;> simp [ui, View.when, View.each]
+  cases k.state.admin && !(k.state.others k.me.who).isEmpty <;> cases m.trouble <;> simp [ui, View.when, View.each]
 
 /-! It says something: an owner can remove somebody, whatever they are called, and give them another role, and each kind that doesn't fit is refused. -/
 section

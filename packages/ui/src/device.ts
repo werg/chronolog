@@ -5,7 +5,7 @@ import type { Lacks, LogApplicationSession } from '@chronolog/peer-session/log-s
 import type { AppModule, Node, Read } from './app.js'
 import { AppHost, type Apart, type Loaded } from './apart.js'
 import { isBound } from './bind.js'
-import { sameData, type Known, type PendingSheet, type Refusal, type Sign } from './guard.js'
+import { langFor, sameData, type Known, type PendingSheet, type Refusal, type Sign } from './guard.js'
 import { appParts, type Part } from './proofs.js'
 import type { Data } from './translate.js'
 import { GuardWorkerController, type Did, type GuardFrame, type GuardStepResult } from './workers.js'
@@ -40,6 +40,9 @@ export interface Shown {
   readonly changed: Readonly<Record<string, Node>>
   readonly gone: readonly string[]
   readonly sheet: PendingSheet | null
+  /** The language of this drawing, and all that the owner has words in. */
+  readonly lang: string
+  readonly langs: readonly string[]
   readonly trouble: string | null
   /** There is a newer release than what this tab shows. It has it once it opens the app again. */
   readonly newer: boolean
@@ -51,11 +54,15 @@ interface Tab {
   readonly apart: Apart
   readonly controller: GuardWorkerController
   answered: number
+  /** What languages its person reads, best first, as the page's own part of the tab says. An app has no say in it. */
+  reads: readonly string[]
   places: ReadonlyMap<string, Node>
   top: readonly string[]
   trouble: string | null
 }
 const TABS = 32, SENT = 256, PICTURE = 8 * 2 ** 20
+/** What a tab says that its person reads. */
+const readsOf = (x: unknown): readonly string[] => (Array.isArray(x) ? x.filter(l => typeof l === 'string').slice(0, 32) : [])
 const stopped = (error: unknown): string => `This app stopped, and what you did last may not have been sent. Load the page again to go on. ${error instanceof Error ? error.message : String(error)}`
 const REFUSED = 'app:refused: '
 const toHex = (b: Uint8Array) => Array.from(b, x => x.toString(16).padStart(2, '0')).join('')
@@ -201,11 +208,11 @@ export const bundled = (lean: AppModule, code: string | null = null, twin: AppMo
 export function provedApp<C extends WorkerContext>(source: Source, makeWorld: MakeWorld<C>) {
   return async (context: C) => {
     const { app } = context
-    const tabs = new Map<string, Tab>(), waiting = new Set<string>(), hear = new Set<(message: Shown | Asked) => void>(), asked = new Map<string, { readonly tab: string; readonly gives: (answer: unknown) => void; readonly refuses: (why: Error) => void }>()
+    const tabs = new Map<string, Tab>(), waiting = new Map<string, readonly string[]>(), hear = new Set<(message: Shown | Asked) => void>(), asked = new Map<string, { readonly tab: string; readonly gives: (answer: unknown) => void; readonly refuses: (why: Error) => void }>()
     let host: AppHost | null = null
 
     const emitFrame = (id: string, tab: Tab, frame: GuardFrame): void => {
-      const { drawn, places, top, sheet } = frame, changed: Record<string, Node> = {}, kept = new Map<string, Node>()
+      const { drawn, places, top, sheet, lang } = frame, changed: Record<string, Node> = {}, kept = new Map<string, Node>()
       for (const [at, node] of places) {
         const was = tab.places.get(at)
         if (was && same(was, node)) kept.set(at, was)
@@ -213,7 +220,7 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       }
       const gone = [...tab.places.keys()].filter(at => !places.has(at))
       tab.places = kept; tab.top = top
-      for (const tell of hear) tell({ tab: id, drawn, answered: tab.answered, top, changed, gone, sheet, trouble: tab.trouble, newer: tab.host !== host })
+      for (const tell of hear) tell({ tab: id, drawn, answered: tab.answered, top, changed, gone, sheet, lang, langs: tab.controller.guard.langs, trouble: tab.trouble, newer: tab.host !== host })
     }
 
     /** Shows what comes of it. If the app stopped, then that is what the tab hears, and the others go on. */
@@ -231,7 +238,7 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
           while (changed && !over) {
             changed = false
             const known = await world.known()
-            if (known && !over) await Promise.all([...tabs].filter(([, tab]) => tab.controller.gone === null).map(([id, tab]) => shows(id, tab, tab.controller.told(known))))
+            if (known && !over) await Promise.all([...tabs].filter(([, tab]) => tab.controller.gone === null).map(([id, tab]) => shows(id, tab, tab.controller.told({ ...known, lang: langFor(tab.controller.guard.langs, tab.reads) }))))
           }
         } finally { looking = null }
       })()
@@ -242,7 +249,7 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       tabs.delete(id)
       for (const [ask, { tab, refuses }] of asked) if (tab === id) { asked.delete(ask); refuses(new Error('The page was closed before.')) }
     }
-    const tab = (id: string, host: AppHost): void => {
+    const tab = (id: string, host: AppHost, reads: readonly string[]): void => {
       const apart = host.open(why => {
         controller.stopped(why)
         // Nobody may wait for an answer just now. The tab hears it all the same
@@ -250,19 +257,19 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
         if (it?.controller === controller) { it.trouble = stopped(new Error(why)); emitFrame(id, it, controller.frame) }
       }), controller = new GuardWorkerController(host.loaded, apart.port, () => { host.stop('It does not answer any more.') })
       dropTab(id)
-      tabs.set(id, { host, apart, controller, answered: 0, places: new Map(), top: [], trouble: null })
+      tabs.set(id, { host, apart, controller, answered: 0, reads, places: new Map(), top: [], trouble: null })
       for (const old of [...tabs.keys()].slice(0, -TABS)) dropTab(old)
     }
     const look = async (): Promise<void> => {
       let is: Loaded | null
       try { is = await source.get(app) } catch (error) {
         const trouble = `This device can't load the app. ${error instanceof Error ? error.message : String(error)}`
-        for (const id of waiting) for (const tell of hear) tell({ tab: id, drawn: 0, answered: 0, top: [], changed: {}, gone: [], sheet: null, trouble, newer: false })
+        for (const id of waiting.keys()) for (const tell of hear) tell({ tab: id, drawn: 0, answered: 0, top: [], changed: {}, gone: [], sheet: null, lang: '', langs: [], trouble, newer: false })
         return
       }
       if (is === null || is === host?.loaded) return
       host = new AppHost(is)
-      for (const id of waiting) tab(id, host)
+      for (const [id, reads] of waiting) tab(id, host, reads)
       waiting.clear()
       if (tabs.size > 0) await refresh()
     }
@@ -325,9 +332,16 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       return bytes && bytes.length <= PICTURE ? bytes : null
     }
     const methods = {
-      open: async (id: string): Promise<void> => {
-        if (!host) { waiting.add(id); return await look() }
-        tab(id, host)
+      /** `reads`: the languages that somebody reads, best first. Which of the owner's they get is worked out here. */
+      open: async (id: string, reads?: unknown): Promise<void> => {
+        if (!host) { waiting.set(id, readsOf(reads)); return await look() }
+        tab(id, host, readsOf(reads))
+        await refresh()
+      },
+      /** From here on they read these. All of the tab is drawn anew, and what stood there before sends nothing any more. */
+      speak: async (id: string, reads: unknown): Promise<void> => {
+        if (waiting.has(id)) { waiting.set(id, readsOf(reads)); return }
+        open(id).reads = readsOf(reads)
         await refresh()
       },
       did: async (id: string, count: number, did: Did): Promise<boolean> => { const tab = open(id); return await done(id, tab, count, tab.controller.did(id, did)) },
@@ -373,8 +387,8 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       },
     }
     return {
-      methods: { 'app.open': methods.open, 'app.did': methods.did, 'app.confirm': methods.confirm, 'app.cancel': methods.cancel, 'app.propose': methods.propose, 'app.answer': methods.answer, 'app.passkey': methods.passkey, 'app.usePasskey': methods.usePasskey, 'app.picture': picture, 'app.close': methods.close, 'app.proofs': methods.proofs, 'app.others': methods.others, 'app.choose': methods.choose, 'app.ask': methods.ask },
-      access: { 'app.open': 'read', 'app.did': 'write', 'app.confirm': 'write', 'app.cancel': 'write', 'app.propose': 'write', 'app.answer': 'write', 'app.passkey': 'read', 'app.usePasskey': 'write', 'app.picture': 'read', 'app.close': 'read', 'app.proofs': 'read', 'app.others': 'read', 'app.choose': 'read', 'app.ask': 'read' } as const,
+      methods: { 'app.open': methods.open, 'app.speak': methods.speak, 'app.did': methods.did, 'app.confirm': methods.confirm, 'app.cancel': methods.cancel, 'app.propose': methods.propose, 'app.answer': methods.answer, 'app.passkey': methods.passkey, 'app.usePasskey': methods.usePasskey, 'app.picture': picture, 'app.close': methods.close, 'app.proofs': methods.proofs, 'app.others': methods.others, 'app.choose': methods.choose, 'app.ask': methods.ask },
+      access: { 'app.open': 'read', 'app.speak': 'read', 'app.did': 'write', 'app.confirm': 'write', 'app.cancel': 'write', 'app.propose': 'write', 'app.answer': 'write', 'app.passkey': 'read', 'app.usePasskey': 'write', 'app.picture': 'read', 'app.close': 'read', 'app.proofs': 'read', 'app.others': 'read', 'app.choose': 'read', 'app.ask': 'read' } as const,
       subscribe(tell: (shown: unknown) => void) { hear.add(tell); return () => { hear.delete(tell) } },
       close() { over = true; stop(); elsewhere?.(); world.close(); for (const id of [...tabs.keys()]) dropTab(id) },
     }

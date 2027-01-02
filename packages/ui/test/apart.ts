@@ -20,7 +20,7 @@ const worker = (await build({ stdin: { resolveDir: fileURLToPath(new URL('../src
     const { port } = host.open(why => resolve({ stopped: why }))
     port.addEventListener('message', (e: MessageEvent) => resolve(e.data)); port.start?.()
     const late = setTimeout(() => host.stop('It does not answer any more.'), 1500)
-    void late; port.postMessage({ type: 'state', id: 1, rev: 1, known: { state: null, me: '' } })
+    void late; port.postMessage({ type: 'state', id: 1, rev: 1, known: { state: null, me: '', lang: 'en' } })
   })
   onmessage = async () => {
     await new Promise<void>((resolve, reject) => { const q = indexedDB.open('keys', 1); q.onupgradeneeded = () => q.result.createObjectStore('k').put('secret', 'key'); q.onsuccess = () => resolve(); q.onerror = () => reject(q.error) })

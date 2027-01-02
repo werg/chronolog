@@ -98,7 +98,7 @@ theorem keeps : app.KeepsHistory promise := by
 /-- **Liveness on Radix UI:** whenever 1..5 stars are selected, the Radix `RxButton` sends via the Guard. -/
 theorem can_give : app.CanSend (fun _ m => 1 ≤ m.chosen ∧ m.chosen ≤ 5) (fun c => 1 ≤ c.stars ∧ c.stars ≤ 5) := by
   intro tr sent k m _ ⟨lo, hi⟩
-  refine ⟨[Stars.words m.chosen], .action, ⟨m.chosen⟩, some .cleared, ⟨.action, Stars.words m.chosen, [], none, "en"⟩, .place [Stars.words m.chosen], ?_, ?_, by simp [Sentence.unread], ⟨lo, hi⟩⟩
+  refine ⟨[Stars.words m.chosen], .action, ⟨m.chosen⟩, some .cleared, ⟨.action, Stars.words m.chosen, [], none⟩, .place [Stars.words m.chosen], ?_, ?_, by simp [Sentence.unread], ⟨lo, hi⟩⟩
   · have nz : (m.chosen == 0) = false := by simp; omega
     simp only [app]; unfold view
     by_cases hmode : (m.mode == "select") = true

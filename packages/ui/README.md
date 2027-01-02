@@ -47,7 +47,7 @@ A module `Board` has these names:
 
 | Name | What it is | Whose it is |
 |---|---|---|
-| `Board.rules` | `Rules`: the state, the commands, what they do (`apply`), what they mean (`means`) and, if wanted, why one can't be sent (`why`). Or `Signed`: `means`, and which bytes a command is, for a program of another kind. Or `Together`: one of each, and `Acts`, what an owner does to the log itself | the log's owner's |
+| `Board.rules` | `Rules`: the state, the commands, what they do (`apply`), what they mean (`means`) and, if wanted, why one can't be sent (`why`), and in which languages (`langs`). Or `Signed`: `means`, and which bytes a command is, for a program of another kind. Or `Together`: one of each, and `Acts`, what an owner does to the log itself | the log's owner's |
 | `Board.same_effect` | The proof of `rules.SameEffect`: the same words always do the same. `spec` doesn't go on without it | the log's owner's |
 | `Board.promise` | A law over everything that an app sends, links to and shows pictures of, from its start on (`HistoryLaw`) | the log's owner's |
 | `Board.app` | The model, the view, and what comes of each event | the author's, new in each release |
@@ -91,12 +91,34 @@ State and commands are plain data: structures, inductive types, lists, options, 
 Where `means` has nothing, `why` may say the reason, such as "You have 50.00":
 
 ```lean
-  why s me c := if s.balance me < c.amount then some ("You have " ++ shown (s.balance me)) else none
+  why s me c := if s.balance me.who < c.amount then some ("You have " ++ shown (s.balance me.who)) else none
 ```
 
 The Guard works it out as it does a sentence, and the page puts it beside the button that can't be pressed, as plain text that is also the button's description for screen readers. Without `why` nothing is said.
 A reason lets nobody send: it is shown only for a command that `means` refuses (`World.refusal_refused`, which holds for all rules). That the log refuses such a command too is for the owner to prove, as `Board.why_refused` does.
 It is for what is pressed (`send`, `sendForm`, `sendSheet`). What somebody sets, types or drags there is no command for beforehand.
+
+### In several languages
+
+`me` is a `Reader`: who reads it (`me.who`) and in which language (`me.lang`). An owner who has words in several says which ones, the first for whoever reads none of them, and picks the words by `me.lang`:
+
+```lean
+def words (lang : String) : Words := if lang = "de" then german else english
+def rules : Rules where
+  means s me := means (words me.lang) s me.who
+  why s me := why (words me.lang) s me.who
+  langs := ["en", "de"]
+  …
+```
+
+`SameEffect` asks of each language by itself that the same words do the same, so one proof holds for all of them. `Board.lean` proves it for any words, and needs of a language only that no two lanes are called the same.
+Without `langs` all is in English, and an owner whose words are in another language alone names that one. Use the tags that browsers use, such as `de` or `pt-BR`.
+
+- **Who picks.** The page sends what the browser says that somebody reads, or what they picked below the app (there is a field if there are several). The Guard takes the best that the owner has (`langFor`). An app is only told, in `k.me.lang`.
+- **What is read is what is sent.** The language is part of what the Guard knew as it drew. Once it is another one, a press on what stood there before sends nothing (`changed`), on the Guard's own sheet too.
+- **Screen readers.** The Guard marks each sentence and reason with its language (`World.lang`). A sentence can't say of itself which one it is in, so that can't be wrong but by `langs`.
+- **Apps.** An app has its own labels by `k.me.lang`, and it should take what its fields and places are called from the owner's words, as `Board.app` does: a form is sent only if its fields are called what the sentence calls them.
+- **`Together`.** Each part has its own languages. One that lacks somebody's says what it says in its own first one, and is marked so: under a German board the owner's acts are in English. The page's own few texts (Cancel, the folds below) are in English too.
 
 A name in a sentence says who gave it (`NameSource`), since anybody can call themselves "Ada". A command also has in it what somebody saw (`remove (key) (title)`), and `apply` refuses it if that is no longer so.
 

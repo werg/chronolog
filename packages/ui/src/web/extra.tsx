@@ -40,7 +40,7 @@ export function Draggable({ value, disabled = false, children, ...rest }: Dragga
   return (
     <div {...rest} {...dragProps} onFocus={focusProps.onFocus} onBlur={focusProps.onBlur} className="ui-draggable" data-dragging={isDragging || undefined} data-focus={isFocusVisible || undefined}>
       {children}
-      {!disabled && <button type="button" ref={btn} className="ui-handle" {...buttonProps}><svg aria-hidden viewBox="0 0 8 14"><path d="M2 2h.01M6 2h.01M2 7h.01M6 7h.01M2 12h.01M6 12h.01" /></svg></button>}
+      {!disabled && <button type="button" ref={btn} lang="en" className="ui-handle" {...buttonProps}><svg aria-hidden viewBox="0 0 8 14"><path d="M2 2h.01M6 2h.01M2 7h.01M6 7h.01M2 12h.01M6 12h.01" /></svg></button>}
     </div>
   )
 }

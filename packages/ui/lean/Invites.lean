@@ -55,9 +55,9 @@ inductive Command
 
 def inviting (role : Role) (uses : Uses) (days : Days) : Sentence :=
   ⟨.sheet, "Invite to this page", [⟨"Who can join with it", uses.words⟩, ⟨"What they may do here", role.may⟩, ⟨"For how long", days.called⟩,
-    ⟨"The link", "Only you are shown it, and whoever you give it to can pass it on"⟩], some "Make the link", "en"⟩
+    ⟨"The link", "Only you are shown it, and whoever you give it to can pass it on"⟩], some "Make the link"⟩
 def withdrawing (i : Invitation) (id : String) : Sentence :=
-  ⟨.sheet, "Take back an invitation", [⟨"Its number", id⟩, ⟨"What people may do who join with it", i.role.may⟩, ⟨"What it does", "Nobody can join with it any more. Whoever has already, stays"⟩], some "Take it back", "en"⟩
+  ⟨.sheet, "Take back an invitation", [⟨"Its number", id⟩, ⟨"What people may do who join with it", i.role.may⟩, ⟨"What it does", "Nobody can join with it any more. Whoever has already, stays"⟩], some "Take it back"⟩
 def means (s : State) (_ : String) : Command → Option Sentence
   | .invite role uses days => if s.admin = true then some (inviting role uses days) else none
   | .withdraw id => if s.admin = true then (s.there.find? (·.id = id)).map (withdrawing · id) else none
@@ -65,7 +65,7 @@ def means (s : State) (_ : String) : Command → Option Sentence
 def acts : Acts where
   State := State
   Command := Command
-  means := means
+  means := fun s me => means s me.who
 
 def titles : List String := ["Invite to this page", "Take back an invitation"]
 theorem titled {s : State} {me : String} {c : Command} {w : Sentence} (h : means s me c = some w) : w.title ∈ titles := by

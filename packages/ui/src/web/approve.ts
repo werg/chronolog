@@ -97,7 +97,7 @@ export function ApprovalSheet({ approvals }: { readonly approvals: Approvals }):
   const it = useSyncExternalStore(approvals.on, approvals.waits), trouble = useSyncExternalStore(approvals.on, approvals.trouble), ref = useRef<HTMLDialogElement | null>(null)
   useEffect(() => { if (it && ref.current && !ref.current.open) ref.current.showModal() }, [it])
   if (!it) return null
-  return createElement('dialog', { ref, className: 'ui-guard-sheet', 'data-approval': '', 'aria-labelledby': 'ui-approval-title', onCancel: (e: Event) => { e.preventDefault(); it.no?.() } },
+  return createElement('dialog', { ref, lang: 'en', className: 'ui-guard-sheet', 'data-approval': '', 'aria-labelledby': 'ui-approval-title', onCancel: (e: Event) => { e.preventDefault(); it.no?.() } },
     createElement('div', { className: 'ui-guard-said' }, createElement('h2', { className: 'ui-guard-title', id: 'ui-approval-title' }, it.title), createElement('p', null, it.says), trouble !== null && createElement('p', { role: 'alert' }, trouble)),
     createElement('div', { className: 'ui-guard-actions' },
       it.no && createElement('button', { type: 'button', className: 'ui-guard-cancel', onClick: it.no }, 'Cancel'),

@@ -47,7 +47,9 @@ async function page() {
     })
     const did = (el: string, name: string, event: Event, which?: Which) => { const at = find(places, el, which); return tab.extensions.call('app.did', ['tab', ++count, { at, name, event, drawn, press: count, read: readOf(places, at, event) }]) }
     const texts = () => [...places.keys()].flatMap(p => textsOf(places, p)).join('\n') + trouble
-    return { app, identity, tab, did, texts, sees: (what: string) => expect.poll(texts, { timeout: 15_000 }).toContain(what),
+    /** Of all that sends. */
+    const langs = () => [...new Set([...places.values()].flatMap(n => (n.sending ? [n.sending.sentence.lang] : [])))]
+    return { app, identity, tab, did, texts, langs, sees: (what: string) => expect.poll(texts, { timeout: 15_000 }).toContain(what),
       click: (words: string) => did('Button', 'onClick', ['here'], (_, t) => t.includes(words)), type: (label: string, text: string) => did('TextField', 'onChange', ['tells', ['text', text]], labelled(label)),
       /** All that stands on the sheet, and then its button. */
       async yes(): Promise<readonly string[]> {
@@ -72,6 +74,16 @@ it('has a board that everybody writes to, and under it what only its owner sees'
   expect(await b.tab.extensions.call('app.propose', ['tab', ['log', ['people', ['remove', a.identity.id]]]])).toBeNull()
   await b.click('New card'); await b.sees('Title'); await b.type('Title', 'Buy milk'); await b.click('Add to To do')
   await b.sees('Buy milk'); await sync(); await a.sees('Buy milk')
+}, 60_000)
+
+it('gives each part in the best language that its owner has, and marks which one that is', async () => {
+  const { a } = await page()
+  await a.sees('Who is here'); await a.tab.extensions.call('app.speak', ['tab', ['de-CH', 'en']])
+  await a.sees('Neue Karte'); await a.sees('Who is here')
+  await a.click('Neue Karte'); await a.sees('Titel'); await a.type('Titel', 'Blumen gießen'); await a.click('Anlegen unter Zu tun'); await a.sees('Blumen gießen')
+  await expect.poll(a.langs, { timeout: 15_000 }).toEqual(expect.arrayContaining(['en']))
+  await a.did('CardActionArea', 'onClick', ['here'], (_, t) => t.includes('Blumen gießen')); await a.sees('Entfernen: Blumen gießen')
+  expect(a.langs()).toEqual(expect.arrayContaining(['de', 'en']))
 }, 60_000)
 
 it('takes somebody off the page on a sheet, and the cards stay', async () => {

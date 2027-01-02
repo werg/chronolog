@@ -84,6 +84,19 @@ try {
     await a.getByRole('button', { name: 'New card' }).click(); await a.getByRole('button', { name: 'Add to To do', description: 'A card needs a title' }).waitFor()
     await a.getByRole('button', { name: 'Cancel' }).click(); await fold.getByRole('button', { name: 'usual components' }).click(); await fold.getByText('What is proved here').click()
   })
+  await step('Ada reads it in German, while Bea has hers in English', async () => {
+    const pick = a.getByLabel('Language'), langOf = (el: typeof a) => el.evaluate(x => x.closest('[lang]')?.getAttribute('lang'))
+    await pick.selectOption('de'); await a.getByRole('button', { name: 'Neue Karte' }).click()
+    const why = dialog.locator('.ui-why'); await why.getByText('Eine Karte braucht einen Titel', { exact: true }).waitFor()
+    assert.deepEqual([await langOf(why), await langOf(dialog.getByLabel('Titel'))], ['de', 'de'])
+    await dialog.getByLabel('Titel').pressSequentially('Blumen'); const add = dialog.getByRole('button', { name: 'Anlegen unter Zu tun' }); await page.waitForTimeout(260)
+    assert.equal(await add.getAttribute('lang'), 'de'); await shot('german'); await add.click(); await gone()
+    await lane(a, 'Zu tun').getByText('Blumen').waitFor(); await lane(b, 'To do').getByText('Blumen').click()
+    assert.equal(await langOf(dialog.locator('.ui-why')), 'en'); await dialog.getByRole('button', { name: 'Close' }).click(); await gone()
+    await lane(a, 'Zu tun').getByText('Blumen').click(); await dialog.waitFor(); await page.waitForTimeout(260)
+    await dialog.getByRole('button', { name: 'Entfernen: Blumen' }).click(); await gone(); await lane(b, 'To do').getByText('Blumen').waitFor({ state: 'detached' })
+    await pick.selectOption('en'); await a.getByRole('button', { name: 'New card' }).waitFor()
+  })
   await step('what cannot be read is not sent (hostile browser suite)', async () => {
     await a.getByRole('button', { name: 'New card' }).click(); await dialog.getByLabel('Title').fill('Never')
     const add = dialog.getByRole('button', { name: /Add|Cancel it/u }).last(), text = 'Add to To do'

@@ -12,7 +12,7 @@ export type Val = readonly ['flag', boolean] | readonly ['num', n: number | stri
 export type PlaceKind = 'action' | 'input' | 'form' | 'sheet'
 /** `Ui.Field` as plain data. */
 export interface SentenceField { readonly label: string; readonly value: string }
-/** `Ui.Sentence` as plain data: structured, localized owner wording for a command. */
+/** `Ui.Sentence` as plain data, with its language. `lang` is the Guard's (`Ui.World.lang`): a sentence in Lean can't say it of itself. */
 export interface Sentence {
   readonly kind: PlaceKind
   readonly title: string
@@ -20,6 +20,8 @@ export interface Sentence {
   readonly confirm: string | null
   readonly lang: string
 }
+/** Why nobody can send something, in the owner's words, and the language of those. */
+export interface Reason { readonly text: string; readonly lang: string }
 /** `Ui.Is` as plain data: what an element is given. */
 export interface Is {
   readonly says: readonly (readonly [name: string, text: string])[]
@@ -44,7 +46,7 @@ export interface Node {
   /** From the Guard, for an element that sends one command (`sendHere`): what the owner says of it. Null: the owner lets nobody send that now. */
   readonly sending?: { readonly kind: PlaceKind; readonly sentence: Sentence } | null
   /** From the Guard, only where the owner lets nobody send: why, in the owner's words (`Ui.World.refusal`). It stands beside what would be pressed. */
-  readonly why?: string
+  readonly why?: Reason
 }
 /** `Ui.Read` as plain data: what stood where somebody acted. */
 export type Read = readonly ['place', words: readonly string[]] | readonly ['control', name: string, value: string]
@@ -63,7 +65,7 @@ export interface AppMade {
   readonly forms: Forms
 }
 
-const TYPES = ['Ui.App', 'Ui.World', 'Ui.Rules', 'Ui.Signed', 'Ui.Together', 'Ui.Each', 'Ui.One', 'Ui.Known', 'Ui.View', 'Ui.On', 'Ui.Outcome', 'Ui.PlaceKind', 'Ui.Sentence', 'Ui.Field', 'Ui.Tx', 'Option', 'Prod', 'Except']
+const TYPES = ['Ui.App', 'Ui.World', 'Ui.Rules', 'Ui.Signed', 'Ui.Together', 'Ui.Each', 'Ui.One', 'Ui.Known', 'Ui.Reader', 'Ui.View', 'Ui.On', 'Ui.Outcome', 'Ui.PlaceKind', 'Ui.Sentence', 'Ui.Field', 'Ui.Tx', 'Option', 'Prod', 'Except']
 /** What says of a gesture whether it counts, and what comes of it (`Ui.View.comes`). */
 export const COMES = 'Ui.View.comes'
 /** Extracts a static `sendHere` command from a view element so the Guard can pre-render `means`. */
