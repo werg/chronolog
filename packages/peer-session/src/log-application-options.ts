@@ -26,6 +26,8 @@ const PEERS_RETRY_OPTIONS = optionKeys<NonNullable<LogPeersOptions['retry']>>()(
 
 const PRESENCE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['presence']>>()(['ttlMs', 'siblings'])
 
+const HOSTS_OPTIONS = optionKeys<LogHostsOptions>()(['also', 'patienceMs', 'checkAfterMs'])
+
 /** Refuse `LogApplicationSession.open` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 export function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): void {
   const where = 'LogApplicationSession.open'
@@ -35,6 +37,7 @@ export function assertOpenLogApplicationOptions(options: OpenLogApplicationOptio
   assertKnownOptions(options.peers, PEERS_OPTIONS, `${where} peers`)
   assertKnownOptions(options.peers?.retry, PEERS_RETRY_OPTIONS, `${where} peers.retry`)
   assertKnownOptions(options.presence, PRESENCE_OPTIONS, `${where} presence`)
+  assertKnownOptions(options.hosts, HOSTS_OPTIONS, `${where} hosts`)
 }
 
 export interface OpenLogApplicationOptions {

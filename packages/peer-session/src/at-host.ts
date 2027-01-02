@@ -10,8 +10,18 @@ const LEFT = 'HOST_LEFT: this device goes no further with this host'
 export interface HostWatch {
   /** How long a call may wait before the others are asked. */
   readonly patienceMs: number
-  /** A call has waited that long. */
-  silent(): void
+  /** A call has waited that long. `stalled`: it stayed silent past repeated checks even if `info()` still answers. */
+  silent(stalled?: boolean): void
+  /** Whether another listed host that has not refused `factId` exists (`publishOutbox`). */
+  hasOtherForWrite?(factId: string): boolean
+  /** The active host refused a write (`publishOutbox`). */
+  writeRefused?(domain: string, factId: string, code: string, reason?: string): void
+  /** The active host accepted a write (`publishOutbox`): catches an earlier host that falsely refused it. */
+  writeAccepted?(domain: string, factId: string): void
+  /** Every known host refused `factId`: forget its per-host refusal tracking. */
+  writeFinalizedRefused?(factId: string): void
+  /** A host-level failure occurred while submitting writes, fetching content, or verifying an acknowledged write. */
+  hostProblem?(kind: 'submit' | 'content' | 'dropped', domain: string, detail: unknown): void
 }
 
 /**
@@ -58,11 +68,12 @@ export class AtHost {
           if (!(answer instanceof Promise)) return answer
           return new Promise((resolve, reject) => {
             let timer: ReturnType<typeof setTimeout> | undefined
+            let ticks = 0
             const begin = (): void => {
               const watching = watch()
-              // A stream of signals stays open, and says nothing for hours
-              if (watching === null || timer !== undefined || prop === 'watchSignals') return
-              const again = (ms: number) => { timer = setTimeout(() => { again(2 * ms); watching.silent() }, ms); (timer as { unref?: () => void }).unref?.() }
+              // A stream of signals stays open, and says nothing for hours; `info` has its own patience bound
+              if (watching === null || timer !== undefined || prop === 'watchSignals' || prop === 'info') return
+              const again = (ms: number) => { timer = setTimeout(() => { ticks += 1; again(2 * ms); watching.silent(ticks >= 3) }, ms); (timer as { unref?: () => void }).unref?.() }
               again(watching.patienceMs)
             }
             this.#calls.set(reject, begin)
@@ -95,6 +106,10 @@ export class AtHost {
   readonly keys = new Set<string>()
   /** What this device handed to it and didn't get back yet, by the domain it goes with, then by copy: a pull leaves out its bytes. */
   readonly handedIn = new Map<string, Map<string, Uint8Array>>()
+  /** Copies this host just acknowledged on `submitEntries` and has not yet echoed back on a pull (`WRITE_DROPPED` check). */
+  readonly awaitingEcho = new Map<string, Set<string>>()
+  /** A host-level error encountered during `publishOutbox` or pull verification that requires failover rather than `served()`. */
+  submitError: unknown = null
   /** Domains whose certificates it was asked for. */
   readonly certificates = new Set<string>()
   /** Where each domain's certificates end there, as it last said (`CertificatePage.tip`). */

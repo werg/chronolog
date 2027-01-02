@@ -5,6 +5,7 @@ import type { LogCheckpointStarts } from './log-application-checkpoint-starts.js
 import type { LogContentStore } from './log-application-content.js'
 import type { LogDevices } from './log-application-devices.js'
 import type { LogGroupKeys } from './log-application-group-keys.js'
+import type { LogHostDesk } from './log-application-hosts.js'
 import type { LogKeyDelivery } from './log-application-key-delivery.js'
 import type { LogLife } from './log-application-life.js'
 import type { LogOperations } from './log-application-operations.js'
@@ -14,6 +15,7 @@ import type { LogSignalStream } from './log-application-signal-stream.js'
 import type { LogLiveSignals } from './log-application-signals.js'
 import type { LogSync } from './log-application-sync.js'
 import type { LogApplicationSession } from './log-application.js'
+import type { HostFault } from './log-hosts.js'
 import type { LogPrincipalIdentity, LogSession } from './log-session.js'
 import { hasPendingOutbox } from './outbox-pending.js'
 import type { WrongRoot } from './signed-root.js'
@@ -136,6 +138,10 @@ export interface LogApplicationStatus {
   readonly hostGone: boolean
   /** This device can give the log back to the service (`LogSession.canRestoreHost`). */
   readonly canRestoreHost: boolean
+  /** Address of the host this session currently talks to, or null without a host. */
+  readonly activeHost: string | null
+  /** Verified faults observed from hosts of this log (wrong roots, withholding, invalid responses, stalling). */
+  readonly hostFaults: readonly HostFault[]
 }
 
 /** What `LogStatusFeed` works with. */
@@ -148,6 +154,7 @@ export interface LogStatusFeedParts {
   readonly delivery: Pick<LogKeyDelivery, 'owed_'>
   readonly devices: Pick<LogDevices, 'confirmNeeds_'>
   readonly groups: Pick<LogGroupKeys, 'missingKeys_'>
+  readonly hosts: Pick<LogHostDesk, 'activeHost_' | 'hostFaults_'>
   readonly operations: Pick<LogOperations, 'wakeFolded_'>
   readonly outbox: Pick<LogOutbox, 'lastError_'>
   readonly peers: Pick<LogPeers, 'authorityChanged_' | 'linkCount_'>
@@ -204,6 +211,8 @@ export class LogStatusFeed {
       ownChanges: this.#session.ownChanges().length,
       hostGone: this.#parts.sync.hostGone_,
       canRestoreHost: this.#session.canRestoreHost,
+      activeHost: this.#parts.hosts.activeHost_,
+      hostFaults: [...this.#parts.hosts.hostFaults_],
     }
   }
 

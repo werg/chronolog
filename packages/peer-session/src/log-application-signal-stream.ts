@@ -1,6 +1,7 @@
 import type { DueWork } from './due-work.js'
 import type { LogBoot } from './log-application-boot.js'
 import type { LogChangeNotices } from './log-application-change-notices.js'
+import type { LogHostDesk } from './log-application-hosts.js'
 import type { LogLife } from './log-application-life.js'
 import type { LogLiveSignals } from './log-application-signals.js'
 import type { LogStatusFeed } from './log-application-status.js'
@@ -38,6 +39,7 @@ export interface LogSignalStreamParts {
   readonly life: LogLife
   readonly due: DueWork
   readonly boot: Pick<LogBoot, 'needed_'>
+  readonly hosts: Pick<LogHostDesk, 'wentOn_'>
   readonly notices: Pick<LogChangeNotices, 'heard_'>
   readonly signals: Pick<LogLiveSignals, 'engine_' | 'tagRelay_'>
   readonly status: Pick<LogStatusFeed, 'emit_' | 'onStatus'>
@@ -186,6 +188,7 @@ export class LogSignalStream {
       }
       const authorityCount = this.#session.authority?.size ?? 0
       const requestedAt = Date.now()
+      const streamHost = this.#session.host
       // Pushed by the service until the stream ends; then another, from the cursor
       const stop = new AbortController()
       this.#signalWatchStop = stop
@@ -212,8 +215,10 @@ export class LogSignalStream {
           deliver(batch.signals)
         }, stop.signal)
       } catch (err) {
-        if (/^LOG_GONE\b/u.test((err as Error | null)?.message ?? '')) this.#parts.sync.failed_(err)
-        else this.#parts.sync.noteRetryAfter_(err, requestedAt)
+        if (/^LOG_GONE\b/u.test((err as Error | null)?.message ?? '')) {
+          if (await this.#parts.hosts.wentOn_(streamHost, err)) continue
+          this.#parts.sync.failed_(err)
+        } else this.#parts.sync.noteRetryAfter_(err, requestedAt)
         refused = (err as Error | null)?.message === 'SIGNAL_UNAUTHORIZED'
         if ((err as { readonly code?: unknown } | null)?.code === 'PROTOCOL_MISMATCH') { this.#parts.sync.noteError_((err as Error).message); this.#parts.status.emit_() }
       } finally {

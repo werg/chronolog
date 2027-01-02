@@ -34,7 +34,7 @@ import type { ServiceCursor } from './log-session-store.js'
 import { type LogSessionSyncAccess, syncWithHostOnce } from './log-session-sync.js'
 import type { BootResponse, DomainReached, LogCheckpoint, PullAfterResponse, SessionSyncResult, StoredLogEntry } from './log-session-types.js'
 import type { SessionVoting } from './log-session-voting.js'
-import { PULL_HAVE_MAX, PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
+import { errorMessage, PULL_HAVE_MAX, PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { SessionWriting } from './log-session-writing.js'
 import { rootNamed } from './signed-root.js'
 import { VoteBook } from './vote-book.js'
@@ -44,7 +44,7 @@ const OWN_READING_ENTRIES = 256
 
 /** What `SessionSyncing` uses of the session. */
 export interface SessionSyncingParts extends Pick<SessionBase, 'entries' | 'keyOf' | 'logId' | 'now' | 'piece' | 'store' | 'votes'> {
-  readonly host: Pick<SessionHost, 'at_' | 'host' | 'online' | 'otherHost_' | 'readRequest_' | 'reader' | 'withHostClock_'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'noteHostFault_' | 'online' | 'otherHost_' | 'readRequest_' | 'reader' | 'watch_' | 'withHostClock_'>
   readonly standing: Pick<SessionStanding, 'authorityAllowsMe_' | 'outside' | 'refreshAuthority_'>
   readonly guests: Pick<SessionGuests, 'mayWriteIn_'>
   readonly claims: Pick<SessionClaims, 'claimsDue_' | 'resolveDuePending_'>
@@ -91,6 +91,7 @@ export class SessionSyncing {
    */
   async syncWithHost(afterBoot?: BootResponse, { told = false, keepBoxless = false }: { readonly told?: boolean; readonly keepBoxless?: boolean } = {}): Promise<SessionSyncResult> {
     this.#parts.life.assertOpen_()
+    this.#parts.host.at_.submitError = null
     if (afterBoot === undefined && !keepBoxless) this.#parts.keyring.forgetBoxes_()
     return this.#parts.idle.requested_(async () => {
       const first = await this.#syncWithHostOnce(afterBoot === this.#parts.host.at_.lastBoot ? afterBoot : undefined, told)
@@ -141,6 +142,12 @@ export class SessionSyncing {
 
   /** `page` with the bytes of the entries this device handed in. `asked`: the pull went to the end with these, so whatever of them didn't come lies before it. */
   withOwn_(domain: string, page: PullAfterResponse, asked: readonly string[]): PullAfterResponse {
+    const echo = this.#parts.host.at_.awaitingEcho.get(domain)
+    if (echo !== undefined) {
+      for (const row of page.entries) echo.delete(row.copy)
+      for (const row of page.votes) echo.delete(row.copy)
+      if (echo.size === 0) this.#parts.host.at_.awaitingEcho.delete(domain)
+    }
     const own = this.#parts.host.at_.handedIn.get(domain)
     if (own === undefined) return page
     const whole = (rows: readonly StoredLogEntry[]) => rows.map(row => {
@@ -200,7 +207,9 @@ export class SessionSyncing {
     const asks = !told || !this.#parts.host.at_.atEnd.has(domain)
     // What is said of it from here on counts, the answer may be older
     this.#parts.host.at_.atEnd.add(domain)
-    if (asks) try { for (;;) {
+    if (asks) try {
+      const checkEcho = [...this.#parts.host.at_.awaitingEcho.get(domain) ?? []]
+      for (;;) {
       const response = initialPage ?? await this.pull_(domain, { entries: cursor, votes: votesAfter })
       initialPage = undefined
       checkPullProgress(response, cursor, votesAfter)
@@ -219,7 +228,24 @@ export class SessionSyncing {
       this.#parts.host.at_.cursors.set(domain, cursor)
       this.#parts.store?.putServiceCursor(domain, { entries: cursor, votes: votesAfter, ...this.#parts.host.otherHost_ })
       if (response.wants !== undefined) await this.#parts.lanes.giveWanted_(domain, response.wants)
-      if (!response.more) { atEnd = true; break }
+      if (!response.more) {
+        const echo = this.#parts.host.at_.awaitingEcho.get(domain)
+        const missing = echo === undefined ? [] : checkEcho.filter(c => echo.has(c))
+        if (missing.length > 0 && this.#parts.host.host !== null) {
+          const checked = await entriesNamed(this.#reconcileAccess, domain, missing)
+          const found = new Set(checked.entries.map(e => e.copy))
+          for (const copy of missing) {
+            echo!.delete(copy)
+            if (!found.has(copy)) {
+              this.#parts.host.watch_?.hostProblem?.('dropped', domain, copy)
+              this.#parts.host.noteHostFault_('withholding', `WRITE_DROPPED:${copy}`, { domain })
+              this.#parts.host.at_.submitError ??= new Error(`WRITE_DROPPED:${copy}`)
+            }
+          }
+          if (echo!.size === 0) this.#parts.host.at_.awaitingEcho.delete(domain)
+        }
+        atEnd = true; break
+      }
       if (this.#parts.piece !== null) {
         // The own reading goes on from here next time
         await this.#parts.folding.rebuildDomainEngine_(domain)
@@ -285,7 +311,13 @@ export class SessionSyncing {
       if (base === undefined || base.stateRoot !== rootNamed(from.votes)?.stateRoot || from.throughMs > base.throughMs) return
     }
     const cursor = response.cursors[domain], votes = response.votes[domain], nextVotes = response.voteCursors[domain]
-    const page = await this.#parts.judging.takeEntries_(domain, response.deltaEntries[domain] ?? [], 'service', { keys: response.keys })
+    const delta = response.deltaEntries[domain] ?? []
+    const echo = this.#parts.host.at_.awaitingEcho.get(domain)
+    if (echo !== undefined) {
+      for (const row of delta) echo.delete(row.copy)
+      if (echo.size === 0) this.#parts.host.at_.awaitingEcho.delete(domain)
+    }
+    const page = await this.#parts.judging.takeEntries_(domain, delta, 'service', { keys: response.keys })
     // None where the answer went on from this device's cursor: the pull brings them
     if (from !== 'cursor' && votes !== undefined && typeof nextVotes === 'string') {
       await this.#parts.judging.takeVotes_(domain, votes, 'service', { keys: response.keys })
@@ -363,6 +395,19 @@ export class SessionSyncing {
       set rewrappedTotal(value) { rewrap(value) },
 
       rebuildDomainEngine: (...args) => parts.folding.rebuildDomainEngine_(...args),
+      hasOtherForWrite: factId => parts.host.watch_?.hasOtherForWrite?.(factId) === true,
+      noteWriteRefused: (domain, factId, code, reason) => {
+        parts.host.watch_?.writeRefused?.(domain, factId, code, reason)
+        parts.host.at_.submitError ??= new Error(`WRITE_REFUSED:${domain}:${code}${reason === undefined ? '' : `: ${reason}`}`)
+      },
+      noteWriteAccepted: (domain, factId) => { parts.host.watch_?.writeAccepted?.(domain, factId) },
+      noteWriteFinalizedRefused: factId => { parts.host.watch_?.writeFinalizedRefused?.(factId) },
+      noteSubmitError: (domain, err) => {
+        parts.host.watch_?.hostProblem?.('submit', domain, err)
+        const msg = errorMessage(err)
+        if (/^(?:SUBMIT_ACK_MISMATCH|LOG_ENTRY_INVALID|LOG_PULL_INVALID)\b/u.test(msg)) parts.host.noteHostFault_('invalid-response', msg, { domain })
+        parts.host.at_.submitError ??= err
+      },
     }
   }
 

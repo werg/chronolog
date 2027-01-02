@@ -3,6 +3,7 @@ import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { type HostRequestAction, type SignedHostRequest, signHostRequest } from './authority-fold.js'
 import { domainLabel } from './domain-records.js'
 import { meteredHost } from './log-costs.js'
+import type { HostFault, HostFaultKind } from './log-hosts.js'
 import { wholeKeys } from './log-keys.js'
 import type { LogReader, LogServiceApi } from './log-service-runtime.js'
 import type { SessionAuthority } from './log-session-authority-state.js'
@@ -76,11 +77,45 @@ export class SessionHost {
   leaveHost(): void { this.at_.leave() }
 
   #hostWatch: HostWatch | null = null
+  get watch_(): HostWatch | null { return this.#hostWatch }
+  alsoHosts_: readonly string[] = []
+  #faultListener: ((fault: HostFault) => void) | null = null
+
   /** Tell `watch` of calls that wait long. What takes this device's copy to another host is loaded now: the one that keeps silent then may be the one it comes from. */
-  watchHost(watch: HostWatch): void {
+  watchHost(watch: HostWatch, also?: readonly string[]): void {
     this.#hostWatch = watch
+    if (also !== undefined) this.alsoHosts_ = also
     this.at_.watched()
     void recovery()
+  }
+
+  /** Register a listener notified when this session detects a verified fault from the active host. */
+  setHostFaultListener(listener: ((fault: HostFault) => void) | null): void {
+    this.#faultListener = listener
+  }
+
+  /** Report a verified fault observed from the active host (works on single-host and multi-host logs alike). */
+  noteHostFault_(kind: HostFaultKind, reason: string, extra?: { readonly domain?: string; readonly stateRoot?: string; readonly throughMs?: number }): void {
+    const address = this.host?.url ?? this.host?.address
+    if (address === undefined) return
+    this.#faultListener?.({
+      address, kind, reason, atMs: this.#parts.now(),
+      ...(extra?.domain !== undefined ? { domain: extra.domain } : {}),
+      ...(extra?.stateRoot !== undefined ? { stateRoot: extra.stateRoot } : {}),
+      ...(extra?.throughMs !== undefined ? { throughMs: extra.throughMs } : {}),
+    })
+  }
+
+  /** Active host's current pull cursors for `domain`. */
+  hostCursor(domain: string): { readonly entries: string; readonly votes: string } {
+    return { entries: this.at_.cursors.get(domain) ?? '', votes: this.at_.voteCursors.get(domain) ?? '' }
+  }
+
+  /** Return and clear any host-level submit/echo error recorded on the active host. */
+  takeHostSubmitError(): unknown {
+    const err = this.at_.submitError
+    this.at_.submitError = null
+    return err
   }
 
   /** `ServiceCursor.host` of what is read now. */
@@ -178,4 +213,4 @@ export class SessionHost {
 }
 
 /** What `LogSession` hands on to `SessionHost`. */
-export type SessionHostCalls = Pick<SessionHost, 'host' | 'hosts' | 'useHost' | 'leaveHost' | 'watchHost' | 'online' | 'setOnline' | 'lastBootResponse' | 'relaySignalFrame' | 'canWatchSignals' | 'watchSignals' | 'nowMs' | 'reader'>
+export type SessionHostCalls = Pick<SessionHost, 'host' | 'hosts' | 'useHost' | 'leaveHost' | 'watchHost' | 'online' | 'setOnline' | 'lastBootResponse' | 'relaySignalFrame' | 'canWatchSignals' | 'watchSignals' | 'nowMs' | 'reader' | 'hostCursor' | 'takeHostSubmitError' | 'setHostFaultListener'>

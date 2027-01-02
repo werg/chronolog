@@ -85,6 +85,11 @@ export interface LogSessionSyncAccess {
   mayWriteIn(domain?: string): boolean
   rewrappedTotal: number
   rebuildDomainEngine(domain: string): Promise<void>
+  hasOtherForWrite?(factId: string): boolean
+  noteWriteRefused?(domain: string, factId: string, code: string, reason?: string): void
+  noteWriteAccepted?(domain: string, factId: string): void
+  noteWriteFinalizedRefused?(factId: string): void
+  noteSubmitError?(domain: string, err: unknown): void
 }
 /**
  * Send the outbox. `checkedAt`: when the writes past their window were last settled; one that came
@@ -118,6 +123,12 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     rejected.push({ factId: item.factId, code, ...(reason !== undefined ? { reason } : {}) })
     if (RETRYABLE_SUBMIT_CODES.has(code)) return
     if (session.isOrdered(domain, item.factId)) { ordered = true; return }
+    // Another listed host has not judged this write yet: keep it in the outbox and try that host before trusting a refusal
+    if (session.hasOtherForWrite?.(item.factId) === true) {
+      session.noteWriteRefused?.(domain, item.factId, code, reason)
+      return
+    }
+    session.noteWriteFinalizedRefused?.(item.factId)
     // Refused for good: the write leaves the outbox and this device's state (no ghost write that
     // only this device sees); its outcome stays readable by fact id
     done.add(item)
@@ -129,6 +140,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
   let authorityRefreshed = false
   const settle = async (domain: string, item: PendingOutboxItem, res: SubmitEntryResult & { ok: true }) => {
     if (res.entry.copy !== item.row.copy) throw new Error('SUBMIT_ACK_MISMATCH')
+    session.noteWriteAccepted?.(domain, item.factId)
     await session.ingestEntries(domain, [item.row])
     pushedCount += 1
     done.add(item)
@@ -242,6 +254,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
         // A service-wide rate limit applies to the pull and other domains too. The finally below
         // keeps every unfinished item queued for the session's retry.
         if ((err as { status?: unknown } | null)?.status === 429) throw err
+        session.noteSubmitError?.(domain, err)
         // A failed request leaves this domain's remaining items queued, in order; other domains
         // and the pull below still run (a write that cannot go out never stops reading)
         rejected.push({ factId: `domain:${domain}`, code: submitErrorCode(err), reason: errorMessage(err) })

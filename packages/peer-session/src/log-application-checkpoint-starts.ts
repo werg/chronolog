@@ -4,12 +4,15 @@ import type { DueWork } from './due-work.js'
 import type { LogBoot } from './log-application-boot.js'
 import type { LogCheckpointPublishing } from './log-application-checkpoint-publishing.js'
 import type { LogContentStore } from './log-application-content.js'
+import type { LogHostDesk } from './log-application-hosts.js'
 import type { LogLife } from './log-application-life.js'
 import type { OpenLogApplicationOptions } from './log-application-options.js'
 import type { LogPeers } from './log-application-peers.js'
 import type { LogStatusFeed } from './log-application-status.js'
 import type { LogSync } from './log-application-sync.js'
 import type { LogVoting } from './log-application-voting.js'
+import { isHostCheckpointFault } from './log-hosts.js'
+import { errorMessage } from './log-session-wire-limits.js'
 import type { BootCheckpoint, BootResponse, DomainLogGenesis, LogSession } from './log-session.js'
 import { signedPicture } from './published-picture.js'
 import { rootNamed } from './signed-root.js'
@@ -42,7 +45,8 @@ export interface LogCheckpointStartsParts {
   readonly due: DueWork
   readonly boot: Pick<LogBoot, 'again_' | 'answered_' | 'failed_'>
   readonly content: Pick<LogContentStore, 'api_' | 'store_'>
-  readonly peers: Pick<LogPeers, 'reconcileDomain_'>
+  readonly hosts: Pick<LogHostDesk, 'choose_' | 'hasOther_' | 'noteCheckpointServed_' | 'noteFault_' | 'wentOn_'>
+  readonly peers: Pick<LogPeers, 'enabled_' | 'reconcileDomain_'>
   readonly publishing: Pick<LogCheckpointPublishing, 'noteCheckpoint_' | 'scheduleDue_'>
   readonly status: Pick<LogStatusFeed, 'emit_'>
   readonly sync: Pick<LogSync, 'cycle_' | 'failed_' | 'hostGone_' | 'noteRetryAfter_' | 'poll_' | 'wantsMore_'>
@@ -78,6 +82,12 @@ export class LogCheckpointStarts {
 
   /** Checkpoints peers offered, by domain, kept for a retry once the authority reaches their cuts (their nodes are in the CAS). */
   readonly #peerOffers = new Map<string, BootCheckpoint[]>()
+
+  /** Peers already asked for `domain` so newly attached peers are still queried instead of being shadowed by an earlier lying peer. */
+  readonly #askedPeers = new Map<string, WeakSet<object>>()
+
+  /** Domains falling back to peers after a host served a forged or withheld checkpoint. */
+  readonly #peerFallbackDomains = new Set<string>()
 
   /** A peer's checkpoint waits for the authority's final prefix to reach its cut: try again when the authority moves. */
   #peerWaitsForAuthority = false
@@ -117,18 +127,25 @@ export class LogCheckpointStarts {
   }
 
   startFromPeers_(): void {
-    if (this.#parts.life.closed || this.#checkpointTrust === 'none' || !this.#serviceOut() || this.#heldReadable().length === 0) return
+    if (this.#parts.life.closed || this.#checkpointTrust === 'none' || (!this.#serviceOut() && this.#peerFallbackDomains.size === 0) || this.#heldReadable().length === 0) return
     if (this.#peerRun !== null) { this.#peerAgain = true; return }
-    this.#peerRun = this.#startFromPeersNow().catch(() => undefined).finally(() => {
+    this.#peerRun = this.#startFromPeersNow().then(() => undefined, () => undefined).finally(() => {
       this.#peerRun = null
       if (this.#peerAgain) { this.#peerAgain = false; this.startFromPeers_() }
     })
   }
 
-  async #startFromPeersNow(): Promise<void> {
+  /** Try installing checkpoints from linked peers for pruned domains (`historyLost_`). */
+  async rebaseFromPeers_(domains: ReadonlySet<string>): Promise<boolean> {
+    if (this.#parts.life.closed || this.#checkpointTrust === 'none' || domains.size === 0) return false
+    return (await this.#startFromPeersNow(domains, true)).size > 0
+  }
+
+  async #startFromPeersNow(onlyDomains?: ReadonlySet<string>, force = false): Promise<ReadonlySet<string>> {
+    const installedDomains = new Set<string>()
     const sources = this.#session.checkpointPeers()
     // No link: nothing can arrive, so the domains stay held until a link or the service comes
-    if (sources.length === 0) return
+    if (sources.length === 0) return installedDomains
     // The authority first: a checkpoint is checked against the authority's final prefix at its cut
     let settleTimer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([
@@ -138,50 +155,68 @@ export class LogCheckpointStarts {
     clearTimeout(settleTimer)
     this.#peerWaitsForAuthority = false
     // What it only votes on, it needs no state for
-    const released = this.#session.peerDomains().map(spec => spec.domain).filter(d => this.#session.heldForCheckpoint(d) && !this.readable_(d) && this.takes_(d))
-    await Promise.all(this.#heldReadable().map(async domain => {
-      let offers = this.#peerOffers.get(domain)
-      if (offers === undefined) {
-        const answers = await Promise.all(sources.map(source => source.fetchCheckpoint(domain, { signal: this.#parts.life.signal }).catch(() => null)))
-        // Newest first; one checkpoint offered by several peers is tried once
-        const byRoot = new Map<string, BootCheckpoint>()
-        for (const cp of answers) {
-          const root = cp === null ? null : rootNamed(cp.votes), key = root === null ? '' : `${root.cut.throughMs}:${root.cut.authorityMs}:${root.stateRoot}`
-          if (root !== null && !byRoot.has(key)) byRoot.set(key, cp!)
+    const released = onlyDomains !== undefined ? [] : this.#session.peerDomains().map(spec => spec.domain).filter(d => this.#session.heldForCheckpoint(d) && !this.readable_(d) && this.takes_(d))
+    const targets = onlyDomains !== undefined
+      ? [...onlyDomains].filter(d => this.readable_(d))
+      : this.#heldReadable().filter(d => force || this.#serviceOut() || this.#peerFallbackDomains.has(d))
+    await Promise.all(targets.map(async domain => {
+      let asked = this.#askedPeers.get(domain)
+      if (asked === undefined) this.#askedPeers.set(domain, asked = new WeakSet())
+      const freshSources = sources.filter(s => !asked.has(s))
+      for (const s of freshSources) asked.add(s)
+      let offers = this.#peerOffers.get(domain) ?? []
+      if (freshSources.length > 0) {
+        const answers = await Promise.all(freshSources.map(source => source.fetchCheckpoint(domain, { signal: this.#parts.life.signal }).catch(() => null)))
+        // Key by root AND bundle roots so a lying peer offering a genuine root with a forged bundle cannot shadow an honest peer
+        const offerKey = (cp: BootCheckpoint): string | null => {
+          const root = rootNamed(cp.votes)
+          return root === null ? null : `${root.cut.throughMs}:${root.cut.authorityMs}:${root.stateRoot}:${(cp.bundle?.roots ?? []).join(',')}`
         }
-        offers = [...byRoot.values()].sort((a, b) => b.throughMs - a.throughMs)
+        const byOffer = new Map<string, BootCheckpoint>()
+        for (const existing of offers) { const k = offerKey(existing); if (k !== null) byOffer.set(k, existing) }
+        for (const cp of answers) {
+          if (cp === null) continue
+          const k = offerKey(cp)
+          if (k !== null && !byOffer.has(k)) byOffer.set(k, cp)
+        }
+        offers = [...byOffer.values()].sort((a, b) => b.throughMs - a.throughMs)
         if (offers.length > 0) this.#peerOffers.set(domain, offers)
       }
+      const rebasing = onlyDomains !== undefined && !this.#session.heldForCheckpoint(domain)
       let installed = false
       let waits = false
       for (const checkpoint of offers) {
-        if (this.#parts.life.closed || !this.#session.heldForCheckpoint(domain) || this.#session.checkpointBaseOf(domain) !== undefined) break
+        if (this.#parts.life.closed || (!rebasing && (!this.#session.heldForCheckpoint(domain) || this.#session.checkpointBaseOf(domain) !== undefined))) break
         // The bundle from this device's own store: its nodes came with the offer, checked against their hashes
         const bundle = await this.readBundle_(checkpoint, true)
         if (bundle === null) { this.notes_.set(domain, 'CHECKPOINT_BUNDLE_UNAVAILABLE'); continue }
-        const res = await this.install_([{ checkpoint, bundle }])
-        if (res.installed.includes(domain)) { installed = true; break }
+        const res = await this.install_([{ checkpoint, bundle }], rebasing ? { rebase: new Set([domain]) } : undefined)
+        if (res.installed.includes(domain)) { installed = true; installedDomains.add(domain); break }
         if (res.refused.some(r => r.reason === 'CHECKPOINT_AUTHORITY_AHEAD')) waits = true
       }
       if (installed) {
-        // The service is asked by a boot where to go on from there: a pull would read the domain from its first entry
-        this.#parts.boot.again_()
+        // When the service was out, boot once it returns so pulls start after the peer checkpoint rather than genesis
+        if (this.#serviceOut()) this.#parts.boot.again_()
         this.#peerOffers.delete(domain)
-        released.push(domain)
+        this.#askedPeers.delete(domain)
+        this.#peerFallbackDomains.delete(domain)
+        if (this.#session.heldForCheckpoint(domain)) released.push(domain)
       } else if (waits) {
         // The authority has not reached the cut yet: held, tried again as it moves
         this.#peerWaitsForAuthority = true
-      } else if (this.#serviceWaitOver || this.#session.host === null) {
+      } else if (force || this.#serviceWaitOver || this.#session.host === null) {
         // Nothing to start from here, and the service did not answer in time: read the domain from the peers
         this.#peerOffers.delete(domain)
-        released.push(domain)
+        this.#peerFallbackDomains.delete(domain)
+        if (this.#session.heldForCheckpoint(domain)) released.push(domain)
       }
     }))
     for (const domain of released) {
       this.#session.holdForCheckpoint(domain, false)
-      this.#parts.peers.reconcileDomain_(domain)
+      this.#released(domain)
     }
-    if (released.length > 0) this.#parts.status.emit_()
+    if (released.length > 0 || installedDomains.size > 0) this.#parts.status.emit_()
+    return installedDomains
   }
 
   /**
@@ -218,7 +253,7 @@ export class LogCheckpointStarts {
   }
 
   /** Install checkpoint candidates (`LogSession.installCheckpoints`) and note what came of each domain. */
-  async install_(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], over?: { readonly rebase: ReadonlySet<string>; readonly response: BootResponse }) {
+  async install_(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], over?: { readonly rebase: ReadonlySet<string>; readonly response?: BootResponse }) {
     const res = await this.#session.installCheckpoints(candidates, over)
     for (const r of res.refused) {
       // Another round had installed this one, or a later one, meanwhile: the domain starts from it
@@ -330,29 +365,44 @@ export class LogCheckpointStarts {
     void this.#showPictures(response)
     const reads = Object.entries(response.bestCheckpoints).some(([domain, cp]) => cp !== null && cp.bundle !== undefined &&
       this.#session.heldForCheckpoint(domain) && this.#session.checkpointBaseOf(domain) === undefined)
+    const peerFallback = this.#session.checkpointPeers().length > 0 && Object.entries(response.bestCheckpoints).some(([domain, cp]) =>
+      cp === null && response.firstPages[domain]?.more === true && this.#session.heldForCheckpoint(domain) && this.readable_(domain) && this.#session.checkpointBaseOf(domain) === undefined)
     // What it shows stays until all of the newer state is here, and then goes over to it at once
     const ahead = new Set(this.#session.signedAhead(response).filter(domain => this.readable_(domain)))
     if (ahead.size > 0) await this.#startFromCheckpointsNow(response, ahead)
-    if (!reads) return this.startFrom_(response)
+    if (!reads && !peerFallback) return this.startFrom_(response)
     // One read at a time: a held domain it leaves readable is due again once it ends
     if (this.#checkpointRun !== null) return { installing: this.#checkpointRun }
     const held = this.#session.peerDomains().map(spec => spec.domain).filter(domain => this.#session.heldForCheckpoint(domain))
+    const bootHost = this.#session.host
     let caughtUpCleanly = true
     const run = (async () => {
       const release = new Set<string>()
+      const peerInstalled = new Set<string>()
       try {
-        await this.startFrom_(response, undefined, release)
+        await this.startFrom_(response, undefined, release, peerInstalled)
       } catch (err) {
         caughtUpCleanly = false
         if (this.#parts.life.closed) return
-        this.#parts.sync.failed_(err)
+        if (!await this.#parts.hosts.wentOn_(bootHost, err)) this.#parts.sync.failed_(err)
       }
       await Promise.all(held.map(async domain => {
         if (this.#parts.life.closed) return
+        if (peerInstalled.has(domain)) {
+          const base = this.#session.checkpointBaseOf(domain)
+          if (base !== undefined && response.bestCheckpoints[domain]?.throughMs === base.throughMs) {
+            try { await this.#session.catchUpFromBoot(response, domain) } catch (err) {
+              caughtUpCleanly = false
+              if (!this.#parts.life.closed && !await this.#parts.hosts.wentOn_(bootHost, err)) this.#parts.sync.failed_(err)
+            }
+          }
+          if (!this.#parts.life.closed) this.#released(domain)
+          return
+        }
         if (!release.has(domain)) { caughtUpCleanly = false; return }
         try { await this.#session.catchUpFromBoot(response, domain) } catch (err) {
           caughtUpCleanly = false
-          if (!this.#parts.life.closed) this.#parts.sync.failed_(err)
+          if (!this.#parts.life.closed && !await this.#parts.hosts.wentOn_(bootHost, err)) this.#parts.sync.failed_(err)
         }
         if (!this.#parts.life.closed) this.#released(domain)
       }))
@@ -400,19 +450,40 @@ export class LogCheckpointStarts {
    * claimer's role. A refused or missing checkpoint leaves the domain to replay from the genesis.
    * `release`: takes the domains whose hold can end now, and leaves that to the caller (`LogSession.catchUpFromBoot`).
    */
-  async startFrom_(response: BootResponse, rebase?: ReadonlySet<string>, release?: Set<string>): Promise<void> {
+  async startFrom_(response: BootResponse, rebase?: ReadonlySet<string>, release?: Set<string>, peerInstalled?: Set<string>): Promise<void> {
     if (this.#checkpointTrust === 'none') return
+    const bootHost = this.#session.host
     this.#readingCheckpoints += 1
     let sealed: ReadonlyMap<string, BootCheckpoint> = new Map()
+    let deferDomains: ReadonlySet<string> = new Set()
     try {
-      sealed = await this.#startFromCheckpointsNow(response, rebase)
+      const res = await this.#startFromCheckpointsNow(response, rebase)
+      sealed = res.sealed
+      if (res.badHost.size > 0) {
+        await this.#parts.hosts.choose_()
+        if (this.#parts.hosts.hasOther_()) {
+          const firstReason = res.badHost.values().next().value!
+          if (await this.#parts.hosts.wentOn_(bootHost, new Error(firstReason))) deferDomains = new Set(res.badHost.keys())
+        } else if (this.#session.checkpointPeers().length > 0) {
+          const badSet = new Set(res.badHost.keys())
+          for (const d of badSet) this.#peerFallbackDomains.add(d)
+          for (const d of await this.#startFromPeersNow(badSet, true)) peerInstalled?.add(d)
+        }
+      } else if (rebase === undefined && this.#session.checkpointPeers().length > 0) {
+        const withheld = this.#heldReadable().filter(d => response.bestCheckpoints[d] === null && response.firstPages[d]?.more === true)
+        if (withheld.length > 0) {
+          const withheldSet = new Set(withheld)
+          for (const d of withheldSet) this.#peerFallbackDomains.add(d)
+          for (const d of await this.#startFromPeersNow(withheldSet, true)) peerInstalled?.add(d)
+        }
+      }
     } finally {
       this.#readingCheckpoints -= 1
       // Tried with the domain readable (installed, refused or none offered): the domain reads on
       // from here, and from the linked peers too. One this device cannot read yet stays held until its key arrives,
       // unless it votes on it: then it starts from no state, and takes the sealed entries.
       for (const spec of this.#session.peerDomains()) {
-        if (!this.takes_(spec.domain) || !this.#session.heldForCheckpoint(spec.domain)) continue
+        if (deferDomains.has(spec.domain) || !this.takes_(spec.domain) || !this.#session.heldForCheckpoint(spec.domain)) continue
         // Its key came only after the bundle had been read without it: held for the next round, which opens it
         const unread = sealed.get(spec.domain)
         if (unread !== undefined && this.#opens(unread)) continue
@@ -428,7 +499,10 @@ export class LogCheckpointStarts {
   /** `domain` is held for no checkpoint any more: the linked peers bring what it lacks, too. */
   #released(domain: string): void {
     this.#peerOffers.delete(domain)
-    this.#parts.peers.reconcileDomain_(domain)
+    this.#askedPeers.delete(domain)
+    this.#peerFallbackDomains.delete(domain)
+    if (this.#parts.peers.enabled_) this.#parts.peers.reconcileDomain_(domain)
+    else for (const peer of this.#session.checkpointPeers()) peer.reconcile?.(domain)
   }
 
   /**
@@ -460,9 +534,11 @@ export class LogCheckpointStarts {
     return (checkpoint.bundle?.refs ?? []).every(ref => !isPrivateContentReference(ref) || ref.group === undefined || this.#session.getGroupKey(ref.group, ref.epoch)?.epoch === ref.epoch)
   }
 
-  /** Returns the checkpoints it could not read and had no key for when it began to. */
-  async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<ReadonlyMap<string, BootCheckpoint>> {
+  /** Returns the checkpoints it could not read for lack of keys, and any domains where the host served an objectively invalid/forged checkpoint. */
+  async #startFromCheckpointsNow(response: BootResponse, rebase?: ReadonlySet<string>): Promise<{ readonly sealed: ReadonlyMap<string, BootCheckpoint>; readonly badHost: ReadonlyMap<string, string> }> {
     const sealed = new Map<string, BootCheckpoint>()
+    const badHost = new Map<string, string>()
+    const hostAddr = this.#session.host?.url ?? this.#session.host?.address ?? ''
     const results = await Promise.all(Object.entries(response.bestCheckpoints).map(async ([domain, cp]) => {
       if (cp === null || cp.bundle === undefined) return
       // A held domain starts from it though it holds what this device wrote while it waited
@@ -476,10 +552,20 @@ export class LogCheckpointStarts {
         return { checkpoint: cp, bundle }
       } catch (err) {
         // Why a checkpoint went unread, for diagnostics (its domain replays once released)
-        perfCount(`session.checkpoint.unreadable:${err instanceof Error ? err.message.split(':')[0] : 'error'}`)
+        const msg = errorMessage(err)
+        perfCount(`session.checkpoint.unreadable:${msg.split(':')[0]}`)
         this.#parts.sync.noteRetryAfter_(err)
         if (!opened) sealed.set(domain, cp)
-        return { domain, error: err instanceof Error ? err.message : String(err) }
+        else if (!this.#parts.life.closed && (err as { status?: unknown } | null)?.status !== 429 && isHostCheckpointFault(msg)) {
+          const named = rootNamed(cp.votes)
+          this.#parts.hosts.noteFault_({
+            address: hostAddr, kind: 'wrong-root', domain, reason: msg,
+            ...(named === null ? {} : { stateRoot: named.stateRoot, throughMs: named.cut.throughMs }),
+            atMs: this.#session.nowMs(),
+          })
+          badHost.set(domain, msg)
+        }
+        return { domain, error: msg }
       }
     }))
     const candidates: { checkpoint: BootCheckpoint; bundle: Uint8Array }[] = []
@@ -491,8 +577,26 @@ export class LogCheckpointStarts {
       const { domain, throughMs } = result.checkpoint
       if (rebase === undefined || domain === AUTHORITY_DOMAIN || await this.#session.settleOwnWrites(domain, throughMs)) candidates.push(result)
     }
-    if (candidates.length > 0) await perfTimeAsync('session.checkpoint.install', () => this.install_(candidates, rebase === undefined ? undefined : { rebase, response }))
-    return sealed
+    if (candidates.length > 0) {
+      const res = await perfTimeAsync('session.checkpoint.install', () => this.install_(candidates, rebase === undefined ? undefined : { rebase, response }))
+      for (const domain of res.installed) {
+        const cp = candidates.find(c => c.checkpoint.domain === domain)?.checkpoint
+        const named = cp === undefined ? null : rootNamed(cp.votes)
+        if (named !== null) this.#parts.hosts.noteCheckpointServed_(domain, named.cut.throughMs, named.cut.authorityMs, named.stateRoot, hostAddr)
+      }
+      for (const r of res.refused) {
+        if (!isHostCheckpointFault(r.reason)) continue
+        const cp = candidates.find(c => c.checkpoint.domain === r.domain)?.checkpoint
+        const named = cp === undefined ? null : rootNamed(cp.votes)
+        this.#parts.hosts.noteFault_({
+          address: hostAddr, kind: 'wrong-root', domain: r.domain, reason: r.reason,
+          ...(named === null ? {} : { stateRoot: named.stateRoot, throughMs: named.cut.throughMs }),
+          atMs: this.#session.nowMs(),
+        })
+        badHost.set(r.domain, r.reason)
+      }
+    }
+    return { sealed, badHost }
   }
 
   /** Whether a checkpoint is being read: private content opens then by the key alone. */

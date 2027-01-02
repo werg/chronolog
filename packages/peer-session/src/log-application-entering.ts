@@ -19,7 +19,7 @@ export interface LogEnteringParts {
   readonly identity: LogPrincipalIdentity
   readonly options: Pick<OpenLogApplicationOptions, 'onPictures'>
   readonly boot: Pick<LogBoot, 'keepBoxless_' | 'needed_' | 'once_' | 'take_'>
-  readonly hosts: Pick<LogHostDesk, 'atSome_'>
+  readonly hosts: Pick<LogHostDesk, 'atSome_' | 'clearShutOut_'>
   readonly rights: Pick<LogRights, 'authorityGenesis_' | 'can'>
   readonly starts: Pick<LogCheckpointStarts, 'trust_'>
   readonly status: Pick<LogStatusFeed, 'emit_'>
@@ -83,6 +83,7 @@ export class LogEntering {
    */
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> {
     const { applied, standing } = await this.#parts.hosts.atSome_(async () => (await this.#session.entrance()).approveJoinWith(keyring))
+    this.#parts.hosts.clearShutOut_()
     await this.hear_(standing)
     return { applied }
   }
@@ -135,6 +136,7 @@ export class LogEntering {
       // The sync brings the rights; keys the service sealed in its answer wait for them
       await this.#session.ingestPeerLockboxes(lockboxes)
       this.#session.takeStanding(standing)
+      this.#parts.hosts.clearShutOut_()
       entered = id
     } finally { this.#joinsUnderWay-- }
     await this.hear_(undefined, () => this.#session.authority?.has(entered) === true)

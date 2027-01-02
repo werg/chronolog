@@ -77,7 +77,8 @@ export {
   type SettledCommand,
 } from './log-session.js'
 export type { ShownWithKeys } from './log-session-types.js'
-export type { LogHost } from './log-hosts.js'
+export type { HostCheckResult, HostFault, HostFaultKind, LogHost } from './log-hosts.js'
+export type { LogHostsOptions } from './log-host-choice.js'
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, startPrograms, type ModuleProgram, type NamedProgram } from './log-programs.js'
 export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason, decodeAnyEntry, decodeEntry, readEntry } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'

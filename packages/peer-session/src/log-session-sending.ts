@@ -32,6 +32,7 @@ export class SessionSending {
   handIn_(domain: string, copy: string, entry: Uint8Array): void {
     const on = votedOn(domain) ?? domain, own = this.#parts.host.at_.handedIn.get(on) ?? new Map<string, Uint8Array>()
     this.#parts.host.at_.handedIn.set(on, own.set(copy, entry))
+    this.#parts.host.at_.atEnd.delete(on)
   }
 
   /**
@@ -86,6 +87,11 @@ export class SessionSending {
     })
     for (const [i, res] of results.entries()) if (res.ok) {
       this.handIn_(domain, res.entry.copy, items[i]!.entry)
+      if (res.deduplicated !== true && votedOn(domain) === null) {
+        let awaiting = this.#parts.host.at_.awaitingEcho.get(domain)
+        if (awaiting === undefined) this.#parts.host.at_.awaitingEcho.set(domain, awaiting = new Set())
+        awaiting.add(res.entry.copy)
+      }
       if (res.entry.wants !== undefined) wants.push(...res.entry.wants)
       this.askNowThere_(domain, res.entry.copy)
       this.#parts.times.noteSent([res.entry.copy], sentMs)

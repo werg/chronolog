@@ -64,7 +64,7 @@ export interface LogSyncParts {
   readonly devices: Pick<LogDevices, 'askToSign_' | 'deviceActsComing_' | 'loadNeeds_' | 'tendSigners_'>
   readonly entering: Pick<LogEntering, 'joinsUnderWay_'>
   readonly groups: Pick<LogGroupKeys, 'missingKeys_' | 'rotateStale_'>
-  readonly hosts: Pick<LogHostDesk, 'addToRestored_' | 'settle_' | 'wentOn_'>
+  readonly hosts: Pick<LogHostDesk, 'addToRestored_' | 'checkSoon_' | 'settle_' | 'wentOn_'>
   readonly operations: Pick<LogOperations, 'awaitedDomains_' | 'awaitingFinality_' | 'wakeFinal_'>
   readonly outbox: Pick<LogOutbox, 'schedule_'>
   readonly peers: Pick<LogPeers, 'pause_' | 'resume_'>
@@ -72,7 +72,7 @@ export interface LogSyncParts {
   readonly removals: Pick<LogRemovals, 'renewChanges_'>
   readonly rights: Pick<LogRights, 'can' | 'isMember'>
   readonly signals: Pick<LogLiveSignals, 'engine_'>
-  readonly starts: Pick<LogCheckpointStarts, 'due_' | 'finishedElsewhere_' | 'historyLost_' | 'installing_' | 'readable_' | 'startFrom_' | 'startFromBoot_' | 'takes_' | 'trust_'>
+  readonly starts: Pick<LogCheckpointStarts, 'due_' | 'finishedElsewhere_' | 'historyLost_' | 'installing_' | 'readable_' | 'rebaseFromPeers_' | 'startFrom_' | 'startFromBoot_' | 'takes_' | 'trust_'>
   readonly status: Pick<LogStatusFeed, 'emit_'>
   readonly stream: Pick<LogSignalStream, 'drop_' | 'expectOwnNotice_' | 'pushed_' | 'retryNow_' | 'start_' | 'wanted_'>
   readonly voting: Pick<LogVoting, 'noteAnswer_' | 'noteSilent_' | 'onLinks_' | 'quietMs_' | 'scheduleDue_'>
@@ -446,11 +446,14 @@ export class LogSync {
       this.#pushAgain = true
       return
     }
-    this.#foregroundPush = this.#session.publishPending().then(result => {
+    const { host } = this.#session
+    this.#foregroundPush = this.#session.publishPending().then(async result => {
+      const submitErr = this.#session.takeHostSubmitError()
+      if (submitErr !== null && await this.#parts.hosts.wentOn_(host, submitErr)) return
       const first = result.rejected[0]
       if (first) this.#syncError = first.code
-    }).catch((err: unknown) => {
-      this.failed_(err)
+    }).catch(async (err: unknown) => {
+      if (!await this.#parts.hosts.wentOn_(host, err)) this.failed_(err)
     }).finally(() => {
       this.#foregroundPush = null
       if (this.#pushAgain) {
@@ -489,6 +492,7 @@ export class LogSync {
 
   /** Give the log its interpreter and heavy builtins if it lacks them (`LogSession.carryInterpreter`, `LogSession.carryBuiltins`), and check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
   #checkSoon(): void {
+    this.#parts.hosts.checkSoon_()
     const checkAfterMs = this.#parts.options.checkpoints?.checkAfterMs ?? CHECK_AFTER_MS
     if (this.#checking || this.#parts.life.closed || (this.#roomMade && this.#session.entriesUnchecked() === 0 && !this.#session.owesInterpreter && !this.#session.owesBuiltins)) return
     const check = async (): Promise<void> => {
@@ -532,7 +536,11 @@ export class LogSync {
         adding = this.#session.owesRestored
         if (adding) await this.#parts.hosts.addToRestored_()
         adding = false
-        if (!(await this.#session.standing()).reads) { this.#syncError = null; return }
+        if (!(await this.#session.standing()).reads) {
+          if (await this.#parts.hosts.wentOn_(host, new Error('LOG_PRIVATE'))) return
+          this.#syncError = null
+          return
+        }
       }
       // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
       // explicit syncs and timer polls must still discover writes without a notice.
@@ -563,7 +571,13 @@ export class LogSync {
       // The notice of a box can be lost like any other: while a key is missing the timer asks for it again
       const boxless = this.#parts.boot.takeBoxless_(), keepBoxless = reusedBoot || boxless || (this.#parts.stream.pushed_ && !asked && this.#parts.groups.missingKeys_().length === 0)
       let res = await this.#session.syncWithHost(afterBoot, { told: true, keepBoxless })
-      if (this.#session.outside !== null) { this.#heardOutside(known); return }
+      const submitErr = this.#session.takeHostSubmitError()
+      if (submitErr !== null && await this.#parts.hosts.wentOn_(host, submitErr)) return
+      if (this.#session.outside !== null) {
+        if (await this.#parts.hosts.wentOn_(host, new Error('LOG_PRIVATE'))) return
+        this.#heardOutside(known)
+        return
+      }
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there. So with those that lack content,
       // and those at a step this device can't finish that others did
@@ -571,7 +585,12 @@ export class LogSync {
       if (behind.length > 0 && this.#parts.starts.trust_ !== 'none') {
         const { response } = await this.#session.bootFromHost({ beforeCatchUp: answer => this.#parts.starts.startFrom_(answer, new Set(behind)) })
         res = await this.#session.syncWithHost(response, { told: true })
+        if (this.#parts.starts.historyLost_() !== null && this.#session.checkpointPeers().length > 0) {
+          await this.#parts.starts.rebaseFromPeers_(new Set(this.#session.prunedBehind()))
+        }
       }
+      const lost = this.#parts.starts.historyLost_()
+      if (lost !== null && await this.#parts.hosts.wentOn_(host, new Error(lost))) return
       this.#session.settlingOnly(new Set(behind))
       this.#reading?.end()
       this.#reading = null
@@ -611,12 +630,14 @@ export class LogSync {
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
       answered = true
       await this.#parts.hosts.settle_()
-      this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : this.#parts.starts.historyLost_()
+      this.#syncError = res.rejected.length > 0
+        ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}`
+        : (this.#parts.starts.historyLost_() ?? (submitErr === null ? null : (submitErr instanceof Error ? submitErr.message : String(submitErr))))
       // A loop that ended because the log was gone, or the service spoke another protocol
       if (this.#parts.stream.wanted_()) this.#parts.stream.start_()
       if (undelivered !== null) this.failed_(undelivered)
     } catch (err) {
-      if (this.#session.outside === null && await this.#parts.hosts.wentOn_(host, err)) return
+      if (await this.#parts.hosts.wentOn_(host, err)) return
       // Refused because it does not read the log is no fault: `status.standing` says it
       if (this.#session.outside === null || adding) { this.failed_(err); this.#parts.voting.noteSilent_(); await this.#parts.voting.onLinks_(!asked) }
       else this.#heardOutside(known)

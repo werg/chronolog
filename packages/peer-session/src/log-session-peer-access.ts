@@ -41,6 +41,8 @@ export interface BodyPeer {
   settled?(): Promise<void>
   /** Ask the peer for public content nodes (`PeerFactLink.fetchNodes`): those it gives, each checked against its hash. */
   fetchNodes?(hashes: readonly string[], options?: { readonly signal?: AbortSignal }): Promise<readonly { readonly hash: string; readonly encoded: Uint8Array }[]>
+  /** Reconcile `domain` over this link once a domain is released from its checkpoint hold (`PeerFactLink.reconcile`). */
+  reconcile?(domain: string): void
 }
 
 /** What a device gives a peer from its store alone (`LogSession.peerEarlier`): entries of a public domain, or the envelopes they came in. */
@@ -98,7 +100,7 @@ export class SessionPeerAccess {
   }
 
   /** Linked peers that can be asked for checkpoints (`BodyPeer.fetchCheckpoint`). */
-  checkpointPeers(): readonly Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>>[] {
+  checkpointPeers(): readonly (Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>> & Pick<BodyPeer, 'reconcile'>)[] {
     return [...this.bodyPeers_].filter((p): p is BodyPeer & Required<Pick<BodyPeer, 'fetchCheckpoint' | 'settled'>> => p.fetchCheckpoint !== undefined && p.settled !== undefined)
   }
 

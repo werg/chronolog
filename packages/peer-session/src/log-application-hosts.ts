@@ -1,14 +1,20 @@
+import type { DueWork } from './due-work.js'
 import type { LogBoot } from './log-application-boot.js'
 import type { LogKeyDelivery } from './log-application-key-delivery.js'
 import type { LogLife } from './log-application-life.js'
 import type { OpenLogApplicationOptions } from './log-application-options.js'
 import type { LogProposalResult, LogRules } from './log-application-rules.js'
+import type { LogStatusFeed } from './log-application-status.js'
 import type { LogSync } from './log-application-sync.js'
 import type { HostChoice } from './log-host-choice.js'
 import type { HostState } from './log-host-list.js'
-import type { LogHost } from './log-hosts.js'
+import type { HostCheckResult, HostFault, LogHost } from './log-hosts.js'
 import type { CopySize } from './log-service-runtime.js'
 import type { DomainLogGenesis, LogServiceApi, LogSession } from './log-session.js'
+import type { WrongRoot } from './signed-root.js'
+
+/** Default delay before a multi-host session cross-checks other listed hosts (`HOST_CHECK_AFTER_MS`, kept local so `log-host-choice.ts` stays lazy). */
+const DEFAULT_HOST_CHECK_AFTER_MS = 30_000
 
 /** What `LogHostDesk` works with. */
 export interface LogHostDeskParts {
@@ -16,9 +22,11 @@ export interface LogHostDeskParts {
   readonly genesis: DomainLogGenesis
   readonly options: Pick<OpenLogApplicationOptions, 'host' | 'hosts'>
   readonly life: LogLife
+  readonly due: DueWork
   readonly boot: Pick<LogBoot, 'again_'>
   readonly delivery: Pick<LogKeyDelivery, 'askAnew_' | 'lostByService_'>
   readonly rules: Pick<LogRules, 'say_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
   readonly sync: Pick<LogSync, 'kick_' | 'sync'>
 }
 
@@ -49,6 +57,76 @@ export class LogHostDesk {
   }
 
   #hosts: HostChoice | null = null
+  readonly #faults: HostFault[] = []
+  readonly #faultKeys = new Set<string>()
+  readonly #faultedAddresses = new Set<string>()
+  readonly #faultListeners = new Set<(fault: HostFault) => void>()
+  readonly #servedCheckpoints = new Map<string, string>()
+  readonly #seenRoots = new Map<string, { readonly stateRoot: string; readonly address: string }>()
+  #checked = false
+
+  /** The address of the host this session currently uses, or null without a host. */
+  get activeHost_(): string | null { return this.#session.host?.url ?? this.#session.host?.address ?? null }
+
+  /** Verified faults observed from hosts of this log, oldest first. */
+  get hostFaults_(): readonly HostFault[] { return this.#faults }
+
+  /** Subscribe to verified host faults as they are noticed. Returns the unsubscribe. */
+  onHostFault(listener: (fault: HostFault) => void): () => void {
+    this.#faultListeners.add(listener)
+    return () => { this.#faultListeners.delete(listener) }
+  }
+
+  /** Whether another host besides the active one is currently available. */
+  hasOther_(): boolean { return this.#hosts?.hasOther() === true }
+
+  /** Record a verified fault against a host, distrust it, and notify status/fault listeners. */
+  noteFault_(fault: HostFault): void {
+    const key = `${fault.address}\0${fault.kind}\0${fault.domain ?? ''}\0${fault.reason}`
+    if (this.#faultKeys.has(key)) return
+    this.#faultKeys.add(key)
+    this.#faultedAddresses.add(fault.address)
+    this.#faults.push(fault)
+    this.#hosts?.markDistrusted(fault.address)
+    for (const listener of [...this.#faultListeners]) {
+      try { listener(fault) } catch { /* a listener's failure is its own */ }
+    }
+    if (!this.#parts.life.closed) this.#parts.status.emit_()
+  }
+
+  /** Remember which host served an installed checkpoint so later wrong-root or equivocation checks attribute it. */
+  noteCheckpointServed_(domain: string, throughMs: number, authorityMs: number, stateRoot: string, address: string): void {
+    if (address === '') return
+    this.#servedCheckpoints.set(`${domain}\0${throughMs}\0${stateRoot}`, address)
+    const cutKey = `${domain}\0${throughMs}\0${authorityMs}`
+    const prior = this.#seenRoots.get(cutKey)
+    if (prior !== undefined && prior.stateRoot !== stateRoot) {
+      const atMs = this.#session.nowMs()
+      this.noteFault_({ address, kind: 'wrong-root', domain, reason: 'CHECKPOINT_ROOT_EQUIVOCATION', stateRoot, throughMs, atMs })
+      if (prior.address !== address) this.noteFault_({ address: prior.address, kind: 'wrong-root', domain, reason: 'CHECKPOINT_ROOT_EQUIVOCATION', stateRoot: prior.stateRoot, throughMs, atMs })
+    } else {
+      this.#seenRoots.set(cutKey, { stateRoot, address })
+    }
+  }
+
+  /** Attribute a `WrongRoot` discovered by `checkBases` or root comparison to the host that served or signed it, and leave that host if active. */
+  onWrongRoot_(wrong: WrongRoot): void {
+    const targets = new Set<string>()
+    const servedBy = this.#servedCheckpoints.get(`${wrong.domain}\0${wrong.throughMs}\0${wrong.stateRoot}`)
+    if (servedBy !== undefined) targets.add(servedBy)
+    for (const h of this.hosts ?? []) {
+      if (h.keeps === 'all' && wrong.signedBy.includes(h.key)) targets.add(h.address)
+    }
+    for (const address of targets) {
+      this.noteFault_({ address, kind: 'wrong-root', domain: wrong.domain, reason: 'WRONG_ROOT', stateRoot: wrong.stateRoot, throughMs: wrong.throughMs, atMs: this.#session.nowMs() })
+      if (address === this.activeHost_) {
+        void this.choose_().then(() => this.#hosts?.leaveIf(address)).then(left => { if (left && !this.#parts.life.closed) this.#atOtherHost() }).catch(() => undefined)
+      }
+    }
+  }
+
+  /** Forget prior per-host read lockouts after this device joins or approves its own join. */
+  clearShutOut_(): void { this.#hosts?.clearShutOut() }
 
   /** Where the log is kept, as its authority lists it; null where it has only the host it was opened at. */
   get hosts(): readonly LogHost[] | null { return this.#session.authority?.latest().registers.hosts ?? null }
@@ -101,6 +179,36 @@ export class LogHostDesk {
     return (await import('./log-host-list.js')).deleteEverywhere(this.#session, this.#firstHost())
   }
 
+  /** Cross-check this session's state against every other listed host: pull missing verified entries/votes, push entries others lack, and detect withholding or equivocation. */
+  async checkHosts(): Promise<HostCheckResult> {
+    await this.choose_()
+    const first = this.#firstHost(), list = await import('./log-host-list.js')
+    return list.checkHosts(this.#session, first, {
+      ...(this.#parts.options.hosts?.also === undefined ? {} : { also: this.#parts.options.hosts.also }),
+      ...(this.#parts.options.hosts?.patienceMs === undefined ? {} : { patienceMs: this.#parts.options.hosts.patienceMs }),
+      noteFault: fault => { this.noteFault_(fault) },
+      seenRoots: this.#seenRoots,
+      switchTo: api => {
+        if (this.#hosts !== null) this.#hosts.useApi(api)
+        else this.#session.useHost(api)
+        this.#atOtherHost()
+      },
+    })
+  }
+
+  /** Schedule one background cross-host check after `hosts.checkAfterMs` on multi-host logs (no work on single-host logs or first load). */
+  checkSoon_(): void {
+    const after = this.#parts.options.hosts?.checkAfterMs
+    if (after === false || this.#checked || this.#parts.life.closed) return
+    const first = this.#parts.options.host ?? null
+    if (first?.at === undefined || [...this.#session.hosts, ...this.#parts.options.hosts?.also ?? []].every(url => url === first.url)) return
+    this.#checked = true
+    this.#parts.due.in('check-hosts', Math.max(0, after ?? DEFAULT_HOST_CHECK_AFTER_MS), () => {
+      if (this.#parts.life.closed || !this.#session.online) return
+      void this.checkHosts().catch(() => undefined).finally(() => { if (!this.#parts.life.closed) this.#parts.status.emit_() })
+    })
+  }
+
   #firstHost(): LogServiceApi {
     const host = this.#parts.options.host
     if (host == null) throw new Error('SESSION_NO_HOST')
@@ -112,7 +220,11 @@ export class LogHostDesk {
     const first = this.#parts.options.host ?? null, hosts = this.#parts.options.hosts
     if (this.#hosts !== null || first?.at === undefined || [...this.#session.hosts, ...hosts?.also ?? []].every(url => url === first.url)) return
     const { HostChoice } = await import('./log-host-choice.js')
-    if (this.#hosts === null && !this.#parts.life.closed) this.#session.watchHost(this.#hosts = new HostChoice(this.#session, first, hosts))
+    if (this.#hosts === null && !this.#parts.life.closed) {
+      this.#hosts = new HostChoice(this.#session, first, hosts, fault => { this.noteFault_(fault) })
+      for (const addr of this.#faultedAddresses) this.#hosts.markDistrusted(addr)
+      this.#session.watchHost(this.#hosts, hosts?.also)
+    }
   }
 
   /** `ask`, and where the host in use fails it, the same at the next one that answers. */
@@ -138,12 +250,17 @@ export class LogHostDesk {
     this.#parts.sync.kick_(0)
   }
 
-  /** After a sync: take up a host the log has since, and go back to the first one where that serves again. */
+  /** After a sync: take up a host the log has since, leave a faulted active host if another is available, and go back to the first one where that serves again. */
   async settle_(): Promise<void> {
     await this.choose_()
+    const active = this.activeHost_
+    if (active !== null && this.#faultedAddresses.has(active) && await this.#hosts?.leaveIf(active) === true) {
+      this.#atOtherHost()
+      return
+    }
     if (await this.#hosts?.served() === true) this.#atOtherHost()
   }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */
-export type LogHostDeskCalls = Pick<LogHostDesk, 'hosts' | 'addHost' | 'removeHost' | 'hostStates' | 'copySize' | 'deleteLog'>
+export type LogHostDeskCalls = Pick<LogHostDesk, 'hosts' | 'addHost' | 'removeHost' | 'hostStates' | 'copySize' | 'deleteLog' | 'checkHosts' | 'onHostFault'>

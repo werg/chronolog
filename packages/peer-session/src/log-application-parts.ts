@@ -134,10 +134,12 @@ export function applicationParts(base: ApplicationBase): ApplicationParts {
 
 /** What the log session says, to the parts it concerns. Returns how to stop. */
 export function applicationEvents(parts: ApplicationParts): () => void {
-  const { session, life, sync, views, operations, writes, drafts, delivery, status, entering, voting, removals } = parts
+  const { session, life, sync, views, operations, writes, drafts, delivery, hosts, status, entering, voting, removals } = parts
   const emit = (): void => { if (!life.closed) status.emit_() }
   session.renewChanges = () => removals.renewChanges_()
+  session.setHostFaultListener(fault => { hosts.noteFault_(fault) })
   const stops = [
+    () => { session.setHostFaultListener(null) },
     session.onChange((domains, source) => {
       sync.stateMoved_()
       views.changed_(domains, source)
@@ -161,8 +163,8 @@ export function applicationEvents(parts: ApplicationParts): () => void {
     }),
     session.onPeerKeys(() => { status.emit_(); delivery.lookAtKeys_() }),
     session.onGivenUp(entries => { void writes.followGivenUp_(entries).catch(() => undefined) }),
-    // A wrong root shows in the status at once, not at the next sync
-    session.onWrongRoot(emit),
+    // A wrong root shows in the status at once, not at the next sync, and attributes the fault to the serving/signing host
+    session.onWrongRoot(wrong => { hosts.onWrongRoot_(wrong); emit() }),
     session.onUnsavedFold(emit),
     // A fold that stops may be all that happens: no sync follows it on a page that is offline or quiet
     session.onInterrupted(emit),

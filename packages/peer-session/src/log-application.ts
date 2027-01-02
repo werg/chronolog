@@ -89,6 +89,8 @@ export type { AskingWhy, Fix, Missing, WhoCan, Why, WhyLine } from './log-applic
 export { SIGNAL_STREAM_BLOCKED_MS, SIGNAL_STREAM_PATIENT, SIGNAL_STREAM_RETRY_MAX_MS, SIGNAL_STREAM_RETRY_MS, SIGNAL_STREAM_STABLE_MS } from './log-application-signal-stream.js'
 export type { LogPresenceApi, LogSignalsApi } from './log-application-signals.js'
 export type { LogApplicationStatus } from './log-application-status.js'
+export type { HostCheckResult, HostFault, HostFaultKind, LogHost } from './log-hosts.js'
+export type { LogHostsOptions } from './log-host-choice.js'
 export { CHECK_AFTER_MS } from './log-application-sync.js'
 export type { LogNetworkApi } from './log-application-sync.js'
 export type { LogChange, LogEvent, LogEvents, LogHistoryCommand, LogHistoryPage, LogMomentView, LogPlaceView, LogReadEventsOptions, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision, ReadTopicSource, ReadViewOptions, SnapshotHandle } from './log-application-view-types.js'
@@ -164,7 +166,7 @@ export class LogApplicationSession {
       .of<LogShowingCalls>(parts => parts.showing, { show: 1, showBinding: 1 })
       .of<LogSyncCalls>(parts => parts.sync, { setOnline: 1, network: 0, sync: 1, caughtUp: 1 })
       .of<LogVotingCalls>(parts => parts.voting, { validate: 1 })
-      .of<LogHostDeskCalls>(parts => parts.hosts, { hosts: 0, addHost: 1, removeHost: 1, hostStates: 1, copySize: 1, deleteLog: 1 })
+      .of<LogHostDeskCalls>(parts => parts.hosts, { hosts: 0, addHost: 1, removeHost: 1, hostStates: 1, copySize: 1, deleteLog: 1, checkHosts: 1, onHostFault: 1 })
       .of<LogBesideCalls>(parts => parts.beside, { followedReleases: 1, releaseNotices: 1 })
       .of<LogAuthorityWriterCalls>(parts => parts.authority, { bindTopic: 1, setReducer: 1, rebindTopic: 1 })
       .of<LogRightsCalls>(parts => parts.rights, { can: 1, only: 1, rights: 1, needOf: 1, isMember: 1, members: 1, keyrings: 1, removedKeyrings: 1, setDisplayName: 1, powers: 1, give: 1, lend: 1, delegate: 1, end: 1, words: 1, defineWords: 1, groupMembers: 1, addGroupMember: 1, removeGroupMember: 1, audiences: 1, declareAudience: 1, banned: 1, ban: 1, admit: 1, newSeat: 1, invites: 1 })
