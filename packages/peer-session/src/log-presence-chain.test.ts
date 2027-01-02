@@ -84,6 +84,19 @@ describe('presence hash chains', () => {
     p.stop()
   }, 30_000)
 
+  it('a newcomer whose clock is far behind hears of a member that was already here', async () => {
+    // a's clock is 75 s ahead and a's first announcement is gone before b comes: to a, everything b says has lapsed
+    let joined = false
+    const p = pair((bytes, to) => (to === 'b' && !joined ? [] : [bytes]), { a: 75_000, b: 0 }, 30_000)
+    p.engines.a.presence.start()
+    await until(() => p.relayed.a.length > 0, 5_000)
+    joined = true
+    p.engines.b.presence.start()
+    await until(() => p.engines.b.presence.get(p.ids.a.id)?.online === true, 5_000)
+    expect(p.engines.b.presence.get(p.ids.a.id)?.online).toBe(true)
+    p.stop()
+  }, 30_000)
+
   it('lost and reordered ticks, made-up ones and steps revealed before their time change nothing', async () => {
     let n = 0
     let previous: Uint8Array | null = null

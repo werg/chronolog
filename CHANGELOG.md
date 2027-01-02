@@ -6,6 +6,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+### Fixes
+
+- A newcomer whose clock is more than 30 s behind a member already on the page now hears of it: the member announces itself instead of finding nobody to answer. Before, the two never linked, not even after a reload.
+
 ### Private runs
 
 - Private matching between two devices of a log ([what each side learns](docs/HOMOMORPHIC.md)): the program `match` (`@chronolog/he/match.wasm`), and `MatchAnswerer` and `MatchAsker` in `@chronolog/he`. The log counts answers per asking device and for all askers in a period. The other side and the log's operator see who asks whom, when, and which items, not the query or the scores. **Breaking:** `matchTake` (op 41 of `he.wasm`) is gone.

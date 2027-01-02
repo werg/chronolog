@@ -1274,7 +1274,13 @@ export class LogPresence {
     this.#scheduleExpiry()
     this.#emit()
     // The answer must carry a frame the newcomer can check: a new anchor, not a tick of one it lacks
-    if (viaRelay && fresh && entry.online && frame.author !== this.#host.id) { this.#own = null; this.changed() }
+    if (viaRelay && fresh && entry.online && frame.author !== this.#host.id) {
+      this.#own = null
+      // Lapsed already on this device's clock, which then runs ahead of the sender's: it is no member to send the answer
+      // to, so announce. The sender corrects for the difference as it reads it
+      if (entry.expiresAtMs <= this.#host.now()) this.#announced = false
+      this.changed()
+    }
     return true
   }
 
