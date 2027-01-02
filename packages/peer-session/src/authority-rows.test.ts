@@ -2,10 +2,10 @@
 import { describe, expect, it } from 'vitest'
 import { NEVER, NOT_HELD, PAGE, SIGNERS, type RowId, type RuleRow } from '@chronolog/authority'
 import { CODE, countedAt, HOSTED, maskOf, packRules, PASSKEY, placeKey, RENEW, runtimeWord, SAYS, type RowMore } from '@chronolog/authority/rights'
-import { guestState, judgeChange, mayTake, waitingState } from './authority-rights.js'
+import { guestState, judgeChange, mayTake, waitingState, authorityStateOf } from './authority-rights.js'
 import { countedSet, guardedSet, partyOf, powersOf, rowsOf, SETS, targetAt, wordOf } from './authority-rows.js'
 import { expectSameRows, grant, page, pid, START, type Page } from './authority-page.fixture.js'
-import { authorityStateOf, type AuthorityRegisters } from './datalog-authority.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 import { createLogIdentity } from './log-session.js'
 
 const id = (n: number): RowId => n.toString(16).padStart(2, '0').repeat(32)

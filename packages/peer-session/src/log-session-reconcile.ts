@@ -1,4 +1,4 @@
-import type { SignedHostRequest } from './datalog-authority.js'
+import type { SignedHostRequest } from './authority-fold.js'
 import type { WholeKey } from './log-keys.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'

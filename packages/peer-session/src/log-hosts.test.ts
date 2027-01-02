@@ -8,7 +8,7 @@ import { contentOf } from './log-programs.js'
 import { restoreLog } from './log-restore.js'
 import { createLogIdentity } from './log-session.js'
 import { domainsOf } from './domain-records.js'
-import { signHostRequest } from './datalog-authority.js'
+import { signHostRequest } from './authority-fold.js'
 import { publicNames } from './public-name.js'
 
 const SOON = { timeout: 10_000, interval: 20 }

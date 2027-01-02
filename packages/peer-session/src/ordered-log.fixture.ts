@@ -1,6 +1,6 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
+import { admitAs } from './authority-asked.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { notaryPolicy, type SettlementPolicy } from './log-anchors.js'
 import { give } from './entries.fixture.js'

@@ -4,11 +4,11 @@
  * they can reach it. What it carries is signed by who wrote it, or named by its hash: neither host takes the other's word.
  */
 import { domainsOf } from './domain-records.js'
-import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { NOTHING_HELD } from '@chronolog/kernel/negentropy'
 import { decodeCasNode, plainCasTransferBody } from '@chronolog/records'
 import { backoffMs } from './backoff.js'
-import { AUTHORITY_DOMAIN, signHostRequest, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { signHostRequest, type HostRequestAction, type SignedHostRequest } from './authority-fold.js'
 import { signersOf, votedOn, votesDomain } from './entry-log.js'
 import { LogKeys, MAX_KEYS_ASKED } from './log-keys.js'
 import type { LogHost } from './log-hosts.js'

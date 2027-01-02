@@ -1,5 +1,6 @@
 import type { ApprovalObject } from './approval.js'
-import { capable, oldestFirst, type JoinRequest } from './datalog-authority.js'
+import { capable } from './authority-asked.js'
+import { oldestFirst, type JoinRequest } from './authority-registers.js'
 import type { DeviceActsDesk } from './device-acts.js'
 import { takenOver, type ConfirmNeeds, type TakenOver } from './device-confirm.js'
 import type { RemovalStands } from './early-word.js'

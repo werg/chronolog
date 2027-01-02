@@ -1,7 +1,7 @@
 /** Decides about `setReducer` (docs/TOPIC_TREE.md). Loaded with the first one: most pages never see any. */
 import { encodeKernelCbor, type OwnTopic, type ReducerAsked, type ReducerDecision } from '@chronolog/kernel'
 import { isTemplate, isTopicName } from '@chronolog/canonical'
-import { isBindConfig } from './datalog-authority.js'
+import { isBindConfig } from './authority-values.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
 

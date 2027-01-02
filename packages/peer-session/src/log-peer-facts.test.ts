@@ -7,7 +7,7 @@ import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER
 import { programRef } from './program-bodies.js'
 import { notaryPolicy } from './log-anchors.js'
 import { buildLogGenesis } from './log-session-authority-commands.js'
-import { admitAs } from './datalog-authority.js'
+import { admitAs } from './authority-asked.js'
 import { LogSession } from './log-session.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import { createLogIdentity } from './log-session-identity.js'

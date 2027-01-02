@@ -1,7 +1,7 @@
 import { handIn, give, given, written } from './entries.fixture.js'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { createAuthorityEntry } from './datalog-authority.js'
+import { createAuthorityEntry } from './authority-fold.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LATE_HOLD_MS } from './log-late-writes.js'
 import { LogApplicationSession } from './log-application.js'

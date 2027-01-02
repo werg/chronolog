@@ -1,10 +1,10 @@
 /**
  * The values that the authority's statements are made of: what is allowed as one, and the one form it is written in. The table of
- * statements (`authority-relations.ts`) and the rules (`datalog-authority.ts`) both go by these.
+ * statements (`authority-relations.ts`) and the rules (`authority-fold.ts`) both go by these.
  */
 import { areSignerChanges } from '@chronolog/authority'
 import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
-import type { AuthorityAssertion, BranchPolicy, HistoryRetention, SignersRule } from './datalog-authority.js'
+import type { AuthorityAssertion, BranchPolicy, HistoryRetention, SignersRule } from './authority-statements.js'
 import { MAX_WINDOW_MS, type GuestLimits } from '@chronolog/kernel'
 
 /** The most topics one binding names. */

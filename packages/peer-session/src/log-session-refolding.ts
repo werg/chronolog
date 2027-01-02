@@ -1,5 +1,6 @@
 import type { LogEntry } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, type AuthorityRegisters } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import type { AuthorityRegisters } from './authority-registers.js'
 import { votedOn } from './entry-log.js'
 import { keysChanged } from './layered-map.js'
 import type { DomainDecisions } from './log-anchors.js'

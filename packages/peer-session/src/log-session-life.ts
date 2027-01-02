@@ -1,5 +1,5 @@
 import type { PrincipalId } from '@chronolog/canonical'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { votesDomain } from './entry-log.js'
 import type { LiveKept } from './live-topic-run.js'
 import type { SessionBranchEngine } from './log-branch.js'

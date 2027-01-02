@@ -1,5 +1,4 @@
 import { isPrivateContentReference, type BlobReference } from './content-bytes.js'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import type { DueWork } from './due-work.js'
 import type { LogBoot } from './log-application-boot.js'
@@ -14,7 +13,7 @@ import type { LogVoting } from './log-application-voting.js'
 import type { BootCheckpoint, BootResponse, DomainLogGenesis, LogSession } from './log-session.js'
 import { signedPicture } from './published-picture.js'
 import { rootNamed } from './signed-root.js'
-import { perfCount, perfTimeAsync } from '@chronolog/canonical'
+import { perfCount, perfTimeAsync, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 
 /** How long an empty domain waits for the service's checkpoint before it reads from its linked peers (`checkpoints.serviceWaitMs`). */
 export const DEFAULT_CHECKPOINT_SERVICE_WAIT_MS = 10_000

@@ -2,14 +2,18 @@
  * What a session does for an entry that somebody approves (`log-approver.ts`), and for the rule that asks for it (docs/APPROVALS.md).
  * A file of its own: most pages never load it.
  */
-import { bytesToHex, hexToBytes, isTemplate, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, isTemplate, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, utf8, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { draftParts, encodeEntry, readEntry, type EntryDraft, type RootVote } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { agreesOf, SIGNERS, type Held, type Place, type Rule, type RuleRow } from '@chronolog/authority'
 import type { ApprovalObject } from './approval.js'
 import type { RuleRegisters } from './authority-acts.js'
 import { writeStatement } from './authority-relations.js'
-import { admitKeyringAs, AUTHORITY_DOMAIN, deviceSubjectOf, displayNameKey, said, type AuthorityAssertion, type AuthoredEntry, type AuthorityRegisters } from './datalog-authority.js'
+import { admitKeyringAs } from './authority-asked.js'
+import { deviceSubjectOf } from './authority-values.js'
+import { displayNameKey, type AuthorityRegisters } from './authority-registers.js'
+import { said, type AuthoredEntry } from './authority-fold.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { domainLabel } from './domain-records.js'
 import { votesDomain } from './entry-log.js'
 import { alsoApproved, sealApproved, signsAlso, type ApprovedSigner, type Approver } from './log-approver.js'

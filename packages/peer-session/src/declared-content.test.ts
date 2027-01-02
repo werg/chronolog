@@ -1,13 +1,14 @@
 // An entry that names content nobody gives must not stop a log for good: no batch takes it in until enough
 // members hold what it names.
 import { readFile } from 'node:fs/promises'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { bytesToHex, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { journalIn } from './committee-network.fixture.js'
-import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest } from './datalog-authority.js'
+import { admitAs } from './authority-asked.js'
+import { createAuthorityEntry, signHostRequest } from './authority-fold.js'
 import { DeclaredContent } from './declared-content.js'
 import { handIn, give, written } from './entries.fixture.js'
 import { votedOn } from './entry-log.js'

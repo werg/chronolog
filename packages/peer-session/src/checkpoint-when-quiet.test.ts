@@ -1,7 +1,6 @@
-import { perfCounters, utf8 } from '@chronolog/canonical'
+import { perfCounters, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'

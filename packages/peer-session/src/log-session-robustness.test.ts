@@ -8,7 +8,8 @@ import { describe, expect, it } from 'vitest'
 import { LOG_BATCH_BYTES, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, createPseudonym, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity, metadataHiddenAt, rotateGroupEpoch } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { PAGE } from '@chronolog/authority'
-import { deviceSubjectOf, signHostRequest } from './datalog-authority.js'
+import { deviceSubjectOf } from './authority-values.js'
+import { signHostRequest } from './authority-fold.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 
 const notes: DomainProgram = {

@@ -1,5 +1,7 @@
 import { inCircle } from './circles.js'
-import { cameInThrough, capable, displayNameKey, type AuthorityAssertion, type RemovedKey } from './datalog-authority.js'
+import { cameInThrough, displayNameKey, type RemovedKey } from './authority-registers.js'
+import { capable } from './authority-asked.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import type { RemovalStands } from './early-word.js'
 import { ChangeRefused, type LogAuthorityWriter } from './log-application-authority.js'
 import { NO_ONE, type LogGroupKeys } from './log-application-group-keys.js'

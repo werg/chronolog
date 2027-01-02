@@ -3,11 +3,7 @@
  * authority's state (`authority-tree.ts`). A fact changes only the rows of what it changed, since a copy of
  * the registers shares the values it leaves alone (`clone`).
  */
-import {
-  AuthorityRegisters,
-  type AuthorityRegistersRecord,
-  type GroupEpochRegister,
-} from './datalog-authority.js'
+import { AuthorityRegisters, type AuthorityRegistersRecord, type GroupEpochRegister } from './authority-registers.js'
 import { keysChanged } from './layered-map.js'
 
 /**

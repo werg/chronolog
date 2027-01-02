@@ -6,10 +6,11 @@
 import { bytesToHex, hexToBytes, principalOf } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import type { LogStanding, StandingGuard } from './authority-standing.js'
-import {
-  createAuthorityEntry, inviteIdOf, PROPOSAL_TTL_MS, signHostRequest, signInviteRedeem, validDisplayName,
-  type AuthorityAssertion, type HostRequestAction, type JoinAttestation,
-} from './datalog-authority.js'
+import { createAuthorityEntry, signHostRequest, type HostRequestAction } from './authority-fold.js'
+import { inviteIdOf, signInviteRedeem } from './authority-credentials.js'
+import { PROPOSAL_TTL_MS } from './authority-registers.js'
+import { validDisplayName } from './authority-values.js'
+import type { AuthorityAssertion, JoinAttestation } from './authority-statements.js'
 import type { TakenOver } from './device-confirm.js'
 import { answerRecoveryNumber, recoveryCode, type RecoveryAnswer, type RecoveryNumber, type RecoveryNumbers } from './log-recovery.js'
 import { isGenesisOf } from './genesis-parts.js'

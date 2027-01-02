@@ -1,10 +1,9 @@
 // A device that has a log's entries compares the roots others signed with its own (docs/FINALITY.md): a false one
 // is said loudly (`status.wrongRoots`), on a page with one signer as with several, and a true one never is.
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { handedOver, saidBy } from './checkpoint-state-fixture.js'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { committeePolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogSession, type LogPrincipalIdentity } from './log-session.js'

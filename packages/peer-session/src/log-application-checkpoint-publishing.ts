@@ -1,5 +1,5 @@
 import type { BlobReference } from './content-bytes.js'
-import { AUTHORITY_DOMAIN, factsNamedIn } from './datalog-authority.js'
+import { factsNamedIn } from './authority-registers.js'
 import { domainLabel } from './domain-records.js'
 import type { DueWork } from './due-work.js'
 import type { LogCheckpointStarts } from './log-application-checkpoint-starts.js'
@@ -12,7 +12,7 @@ import type { LogCheckpoint } from './log-session-types.js'
 import { checkpointPartsOf, encodeCheckpointBundle, type BootCheckpoint, type DomainLogGenesis, type LogPrincipalIdentity, type LogSession } from './log-session.js'
 import type { PictureGap, PictureQuestion } from './picture.js'
 import { PICTURE_MEDIA_TYPE, encodePicture } from './published-picture.js'
-import { ROOT_TOPIC, perfCount, throwHostFault } from '@chronolog/canonical'
+import { ROOT_TOPIC, perfCount, throwHostFault, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 
 /** Facts settled past a domain's last checkpoint before an owner or admin device publishes another. */
 export const DEFAULT_CHECKPOINT_EVERY = 256

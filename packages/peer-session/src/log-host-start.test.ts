@@ -1,7 +1,8 @@
 /** The only host of a page is gone for good, and who is left started from a signed state: the new host starts there too, and goes back further as soon as somebody can. */
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import { createAuthorityEntry, signHostRequest } from './authority-fold.js'
 import { handIn } from './entries.fixture.js'
 import { committeePolicy } from './log-anchors.js'
 import { GROUP, pageWithHosts, type TestHost } from './hosts.fixture.js'

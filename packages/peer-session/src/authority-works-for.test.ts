@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { PAGE, SIGNED_IN } from '@chronolog/authority'
 import { can, type AuthorityState } from './authority-rights.js'
-import { isAgentAccount,
-  admitAs, inviteIdOf, isMember, seatDevices, signInviteRedeem, type AuthorityAssertion, type AuthorityGenesis, type KeyLimit,
-} from './datalog-authority.js'
+import { isAgentAccount, admitAs, isMember, seatDevices } from './authority-asked.js'
+import { inviteIdOf, signInviteRedeem } from './authority-credentials.js'
+import type { AuthorityAssertion, AuthorityGenesis, KeyLimit } from './authority-statements.js'
 import { HOUR, LOG, START, accept, expectReplay, grant, lend, member, only, page, pid, responsible, revoke, secretOf } from './authority-page.fixture.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { approvedFirst, ruleStatement } from './log-session-rules.js'

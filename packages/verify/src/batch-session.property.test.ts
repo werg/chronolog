@@ -16,7 +16,7 @@ import { give as giveTo, handIn, held, sealed as sealedBy, written } from '../..
 import { BatchModules } from '../../peer-session/src/batch-binding.js'
 import { topicPathInTree } from '../../peer-session/src/domain-tree.js'
 import { MAX_WAITING, outerEntry } from '../../peer-session/src/entry-log.js'
-import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
+import type { AuthoredEntry } from '../../peer-session/src/authority-fold.js'
 import { ruleStatement } from '../../peer-session/src/log-session-rules.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { createInProcessSandbox } from '@chronolog/materializer'

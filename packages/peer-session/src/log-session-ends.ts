@@ -1,5 +1,5 @@
 import { NO_STEP } from '@chronolog/canonical'
-import type { FinalitySegment } from './datalog-authority.js'
+import type { FinalitySegment } from './authority-registers.js'
 import type { DomainDecisions, HeldFact, NamedEnd } from './log-anchors.js'
 import { type Settled, withSettled } from './log-session-members.js'
 import type { VerifierBinding } from './log-session-types.js'

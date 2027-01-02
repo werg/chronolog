@@ -1,7 +1,7 @@
 import { bytesToHex, concatBytes, hexToBytes, utf8, type PrincipalId } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
-import { admitAs } from './datalog-authority.js'
+import { admitAs } from './authority-asked.js'
 import { LogApplicationSession } from './log-application.js'
 import { committeePolicy } from './log-anchors.js'
 import { createLog, createLogIdentity, LogSession } from './log-session.js'

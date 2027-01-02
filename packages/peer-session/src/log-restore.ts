@@ -1,5 +1,6 @@
 /** A whole log for a host that doesn't have it, from its history. */
-import { AUTHORITY_DOMAIN, signHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import { signHostRequest } from './authority-fold.js'
 import { endCopy, sendCopy, type CopyRequest } from './log-copies.js'
 import { keysBeside, type WholeKey } from './log-keys.js'
 import type { LogServiceApi } from './log-service-runtime.js'

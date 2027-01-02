@@ -6,7 +6,7 @@ import type { StateRef } from './domain-tree.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { LogRows } from './log-rows.js'
 import type { CheckpointParts } from './log-session-types.js'
-import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority.js'
+import type { AuthorityRegistersRecord, BindRegister } from './authority-registers.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 
 /** How a device writes the bases it starts from. One of another format is dropped, and the domain read again from its start. */

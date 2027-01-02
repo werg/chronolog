@@ -5,7 +5,9 @@
  */
 export { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 export { groupSubject } from '@chronolog/authority'
-export { deviceSubjectOf, domainPrivacyAt, domainUsesAt, proposalIdOf, registryAt } from './datalog-authority.js'
+export { deviceSubjectOf } from './authority-values.js'
+export { domainPrivacyAt, domainUsesAt, proposalIdOf } from './authority-registers.js'
+export { registryAt } from './authority-names.js'
 export { bindingProgramHash } from './named-bytes.js'
 export { domainLabel } from './domain-records.js'
 export { LOG_BATCH_BYTES } from './log-session-wire-limits.js'

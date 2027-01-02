@@ -1,5 +1,5 @@
 import { readClaimAsk } from './claims-needed.js'
-import { guestMaySignal } from './datalog-authority.js'
+import { guestMaySignal } from './authority-credentials.js'
 import { domainLabel } from './domain-records.js'
 import type { LogBoot } from './log-application-boot.js'
 import type { LogDraftDesk } from './log-application-drafts.js'

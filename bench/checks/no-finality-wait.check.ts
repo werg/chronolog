@@ -17,7 +17,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { LogOperations } from '../../packages/peer-session/src/log-application-operations.js'
 import { onlyHere, ruleStatement } from '../../packages/peer-session/src/log-session-rules.js'
-import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
+import { deviceSubjectOf } from '../../packages/peer-session/src/authority-values.js'
 import { committeePolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
 import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'

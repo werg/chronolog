@@ -1,7 +1,7 @@
 import { perfCount } from '@chronolog/canonical'
 import { type DomainFoldEngine, FoldInterruptedError } from '@chronolog/kernel'
 import { isBatch } from './batch-config.js'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import type { StateRef } from './domain-tree.js'
 import type { LogReadViewQueryResult } from './log-application.js'
 import type { LogProgram } from './log-programs.js'

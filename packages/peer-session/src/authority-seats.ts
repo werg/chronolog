@@ -14,7 +14,7 @@ import {
 import { memberCommitment, vacantSeat } from '@chronolog/crypto'
 import type { Members } from './authority-members.js'
 import { cohortsOf, cohortUntil, type AuthorityState } from './authority-rights.js'
-import { isAgentAccount } from './datalog-authority.js'
+import { isAgentAccount } from './authority-asked.js'
 
 /** A lockbox of a group that begins like this has one of a person's secrets (`SeatSecrets`): its digest in their seat follows. */
 export const SEAT_GROUP = 'seat:'

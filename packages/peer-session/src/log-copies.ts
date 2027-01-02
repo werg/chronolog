@@ -1,5 +1,6 @@
 /** Comparing two copies of a log, and giving a host what this one has, a page at a time. What gathers it from a session is in `log-session-recovery.ts`, which a page loads when it needs it. */
-import { AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import type { SignedHostRequest } from './authority-fold.js'
 import { outerEntry, signerKeys } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
 import type { LogServiceApi } from './log-service-runtime.js'

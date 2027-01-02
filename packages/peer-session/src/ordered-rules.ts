@@ -3,10 +3,12 @@
  * other, and each says from when on its changes count and who judges the next one. The replacement of an orderer needs no batch.
  * A step of the log's signers names the batch it goes on from, and is judged by the rules as they were after that one, whatever was placed since.
  */
-import { sameStep, type StepName } from '@chronolog/canonical'
+import { sameStep, type StepName, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { LogEntry } from '@chronolog/kernel'
 import { GENESIS_POSITION } from './domain-records.js'
-import { assertionOf, AUTHORITY_DOMAIN, registryAt, type AuthorityRegisters } from './datalog-authority.js'
+import { assertionOf } from './authority-fold.js'
+import { registryAt } from './authority-names.js'
+import type { AuthorityRegisters } from './authority-registers.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'

@@ -1,11 +1,10 @@
 // What a domain exports is under the roots that its signers sign. Whoever gets a checkpoint whose exports are not what its entries give reads it all the same,
 // says so (`wrongRoots`), and goes by the entries once it has them.
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { noRows, SharedMap, type DomainExportData, type DomainRows } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
 import type * as ExportRules from '@chronolog/protocol/export-data'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { DomainTree, type StateNode } from './domain-tree.js'
 import { tallyPage } from './tally-page.fixture.js'
 

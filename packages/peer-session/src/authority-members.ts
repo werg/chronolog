@@ -5,7 +5,7 @@
  * which is all that seats and audiences are made anew from.
  */
 import { NEVER, accountSubject, directCohort, isSomebody, jobCohort, keyringSubject, orgSubject, type Until } from '@chronolog/authority'
-import type { AuthorityRegistersRecord, WorksFor } from './datalog-authority.js'
+import type { AuthorityRegistersRecord, WorksFor } from './authority-registers.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
 import { keysChanged, LayeredMap } from './layered-map.js'

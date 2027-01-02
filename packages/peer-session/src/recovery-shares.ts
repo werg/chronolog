@@ -11,7 +11,7 @@ import { mlkemOpenBase, mlkemSealBase } from '@chronolog/crypto'
 import { combineShares, splitSecret } from '@chronolog/crypto/shamir'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import type { StandingRecovery } from './authority-standing.js'
-import type { LogGuardian, LogGuardiansConfig, SealedRecoveryShare } from './datalog-authority.js'
+import type { LogGuardian, LogGuardiansConfig, SealedRecoveryShare } from './authority-statements.js'
 import { deriveLogPrincipal, type LogPrincipalIdentity } from './log-session-identity.js'
 
 /** The HKDF `info` the recovery keyring derives under (salted with the log id). */

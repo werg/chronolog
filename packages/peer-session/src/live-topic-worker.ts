@@ -7,7 +7,7 @@
  */
 import { ContentAddressedStore, giveContent, PortBytesStore } from '@chronolog/records'
 import type { FactLabel } from '@chronolog/kernel'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import { createModuleProgram } from './log-programs.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { boundReduce, reducerProgram, type LiveProgram } from './live-topic-program.js'

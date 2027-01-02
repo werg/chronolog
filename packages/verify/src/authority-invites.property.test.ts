@@ -33,7 +33,8 @@ import {
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import { quorumRule, speaksAs, wholeCheck } from '../../peer-session/src/authority-page.fixture.js'
-import { approverKey, authorityStateOf } from '../../peer-session/src/datalog-authority.js'
+import { approverKey } from '../../peer-session/src/authority-asked.js'
+import { authorityStateOf } from '../../peer-session/src/authority-rights.js'
 
 const LOG = 'e'.repeat(64)
 /** What a device doesn't have yet that only signed in as somebody, until more than the host's word says it is theirs. */

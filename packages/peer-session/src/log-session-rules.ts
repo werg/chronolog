@@ -3,7 +3,7 @@
  * whether it passes, say the rights module (`authority-rights.ts`) and whoever counts (`authority-decides.ts`).
  */
 import { agreesOf, decidingOf, ENTERS, fewest, governsItself, ruleProblem, sealed, type Enough, type Held, type Place, type RowId, type Rule, type RuleRow, type Way } from '@chronolog/authority'
-import type { AuthorityAssertion } from './datalog-authority.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 
 const TOP: Place = '/'
 

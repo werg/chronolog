@@ -1,7 +1,7 @@
 import { claimsAbout, handIn, said, written } from './entries.fixture.js'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { deferred } from './content-test-fixture.js'
-import { isJoined } from './datalog-authority.js'
+import { isJoined } from './authority-asked.js'
 import {
   WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'

@@ -5,7 +5,7 @@
 import { throwHostFault } from '@chronolog/crypto'
 import { decodeKernelCbor, FoldInterruptedError, type DomainFoldContext } from '@chronolog/kernel'
 import { CasMissingNodeError, contentHash, contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import type { StateKey } from './domain-tree.js'
 import { sealedEntryContent } from './log-programs.js'
 import { openBody, sealedEpoch } from './log-sealed-content.js'

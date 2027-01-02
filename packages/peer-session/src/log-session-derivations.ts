@@ -2,7 +2,7 @@ import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import type { DomainFoldEngine, FoldInterruptedError, PendingStep, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
-import type { GuestEntry } from './datalog-authority.js'
+import type { GuestEntry } from './authority-credentials.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type {
   DerivationClaimIndex,

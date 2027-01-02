@@ -5,7 +5,9 @@
  */
 import { agreesOf, fromOf, governsItself, isWithinName, PAGE, placeOfName, SIGNED_IN, SIGNERS, wayTo, type Place, type RuleRow, type SignerList } from '@chronolog/authority'
 import { inPlaces, nearest, placeOfDomain, rulesAt, targetOf } from './authority-acts.js'
-import { lawPolicyAt, registryAt, type AuthorityRegisters, type BindRegister, type HistoryRetention } from './datalog-authority.js'
+import { lawPolicyAt, type AuthorityRegisters, type BindRegister } from './authority-registers.js'
+import { registryAt } from './authority-names.js'
+import type { HistoryRetention } from './authority-statements.js'
 import { fuelOf } from './domain-records.js'
 import type { LawPolicy } from './laws.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'

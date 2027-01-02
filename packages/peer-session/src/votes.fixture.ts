@@ -1,6 +1,6 @@
-import { bytesToHex, hexToBytes, KEY_SCHEME, principalIdSync, principalOf } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, KEY_SCHEME, principalIdSync, principalOf, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { readVote, voteParts, wholeKeys, type LogEntry, type Vote } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, signHostRequest, type SignedHostRequest } from './datalog-authority.js'
+import { signHostRequest, type SignedHostRequest } from './authority-fold.js'
 import { votesDomain } from './entry-log.js'
 import { signVote } from './own-votes.js'
 import { voteOf } from './vote-book.js'

@@ -1,14 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import { ANYONE, NEVER, NOT_HELD, PAGE, placeOfTarget, SIGNED_IN, STANDARD_ROLES_REF, UNNAMED, OWN_CAPABILITIES, RUNTIME_CAPABILITIES, accountSubject, directCohort, jobCohort, passStands, secretCounts } from '@chronolog/authority'
 import { RIGHTS_REF } from '@chronolog/authority/rights'
-import { actsAs, can, cohortUntil, cohortsOf } from './authority-rights.js'
+import { actsAs, can, cohortUntil, cohortsOf, authorityStateOf } from './authority-rights.js'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { memberLasting } from '@chronolog/crypto'
 import { checkRight } from '@chronolog/state-tree/rights'
-import {
-  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, isMember, memberIndex, withheldFrom, seatDevices,
-  signInviteRedeem, inviteAccountDigest, inviteIdOf, type AuthorityAssertion, type AuthorityGenesis,
-} from './datalog-authority.js'
+import { AuthorityRegisters, memberIndex, withheldFrom, inviteAccountDigest } from './authority-registers.js'
+import { admitAs, isMember, seatDevices } from './authority-asked.js'
+import { applyAuthorityEntry, createAuthorityEntry } from './authority-fold.js'
+import { deviceSubjectOf } from './authority-values.js'
+import { signInviteRedeem, inviteIdOf } from './authority-credentials.js'
+import type { AuthorityAssertion, AuthorityGenesis } from './authority-statements.js'
 import { HOUR, MIN, START, LOG, grant, revoke, member, STAYS, secretOf, nextOf, commitmentTo, pid, lend, accept, responsible, only, page, type Page, expectReplay } from './authority-page.fixture.js'
 import { endsIn } from './authority-ends.js'
 import { registerRowChanges } from './authority-index.js'

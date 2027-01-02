@@ -1,6 +1,6 @@
 ---- MODULE GuestSignals ----
 \* Bounded model of who may send signals as a signed-in guest (packages/peer-session/src/
-\* datalog-authority.ts `signedInGuestMaySignal`, log-session.ts `signedInGuest`,
+\* authority-credentials.ts `signedInGuestMaySignal`, log-session.ts `signedInGuest`,
 \* log-service-runtime.ts; docs/PAGE_PEERS.md). One guest signer authors guest facts, each carrying
 \* one of its sign-ins (an account credential with an issue and an expiry time) or none. A fact is
 \* accepted when the log opens writes to signed-in guests and its sign-in holds at its time; any

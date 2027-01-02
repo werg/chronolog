@@ -1,7 +1,7 @@
 import { isTemplate } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import type { LogProgram, ModulePrograms } from './log-programs.js'
 import { BATCH_INTERPRETER_REF } from './program-registry.js'
 import type * as BindingMigration from './binding-migration.js'

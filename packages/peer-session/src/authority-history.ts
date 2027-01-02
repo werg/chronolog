@@ -2,9 +2,8 @@
  * The authority's history before the signed state that a session started from: read, checked against that state, and kept. Loaded with the first need for it: a page that starts
  * from such a state needs none of it.
  */
-import { perfCount, throwHostFault } from '@chronolog/canonical'
+import { perfCount, throwHostFault, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { LogEntry, SignatureCheck } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { checksOf, entryRow, signerKeys, votesDomain, votesRecord, votesStanding, type EntryLogs, type IncomingEntry, type TakeOptions } from './entry-log.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { LogAuthorityView } from './log-authority-view.js'

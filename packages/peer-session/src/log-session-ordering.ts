@@ -3,14 +3,15 @@
  * next one and when, what it says to another member's, and the state of the application that batches name. A session loads this
  * with its ordering key. What everybody does with a batch that is out is in log-session-lane.ts.
  */
-import { hexToBytes, sameStep, templateOf, type StepName } from '@chronolog/canonical'
+import { hexToBytes, sameStep, templateOf, type StepName, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine, type LogEntry, type Standing } from '@chronolog/kernel'
 import { PAGE, topicTarget } from '@chronolog/authority'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { AtHost } from './at-host.js'
 import { programsRoot, type AuthorityRoots } from './authority-roots.js'
-import { AUTHORITY_DOMAIN, epochsByNumber, type AuthorityAssertion } from './datalog-authority.js'
+import { epochsByNumber } from './authority-registers.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import type { DeclaredContent } from './declared-content.js'
 import type { EntryLogs } from './entry-log.js'
 import type { DomainDecisions } from './log-anchors.js'

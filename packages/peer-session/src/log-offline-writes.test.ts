@@ -1,6 +1,6 @@
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession, type LogOperation } from './log-application.js'
 import { createPseudonym } from './log-session-identity.js'

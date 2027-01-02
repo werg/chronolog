@@ -1,6 +1,7 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
-import { epochsByNumber, signHostRequest, type AuthorityRegisters } from './datalog-authority.js'
+import { epochsByNumber, type AuthorityRegisters } from './authority-registers.js'
+import { signHostRequest } from './authority-fold.js'
 import {
   createLog,
   createLogIdentity,

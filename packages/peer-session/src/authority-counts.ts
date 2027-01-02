@@ -7,7 +7,9 @@ import { agreesOf, decide, decidingOf, tally, type Enough, type RuleRow, type Sa
 import { fallbackOf, takenBy } from './authority-acts.js'
 import type { AuthorityState } from './authority-rights.js'
 import { speaksFor } from './authority-voters.js'
-import { voterName, type AuthorityAssertion, type AuthorityRegisters, type ProposalBallot, type ProposalRegister } from './datalog-authority.js'
+import { voterName } from './authority-asked.js'
+import type { AuthorityAssertion } from './authority-statements.js'
+import type { AuthorityRegisters, ProposalBallot, ProposalRegister } from './authority-registers.js'
 import { equal } from './domain-records.js'
 
 /** How many of the log's signers it takes now (`need: 'signers'`). */

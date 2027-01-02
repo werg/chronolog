@@ -1,12 +1,11 @@
 /** Which program a log runs, for somebody outside of it (docs/SHOWN.md §8). */
 import { readFileSync } from 'node:fs'
-import { bytesToHex, type Path, utf8 } from '@chronolog/canonical'
+import { bytesToHex, type Path, utf8, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { GivenRow } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { Tree } from '@chronolog/state-tree'
 import { afterEach, describe, expect, it } from 'vitest'
 import { registerRowPath } from './authority-index.js'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity } from './log-session.js'

@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest'
 import { fallbackOf, heldAs, inPlaces, keepsSetting, nearest, ownOf, placeAt, placeOfDomain, rulesOnTheWay, settingsAt, TAKES, takenBy, targetOf, targetOfName, type Taken } from './authority-acts.js'
 import { grant, page } from './authority-page.fixture.js'
 import { rulesAsked } from './authority-rights.js'
-import type { AuthorityAssertion } from './datalog-authority.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { onlyHere, ruleStatement } from './log-session-rules.js'
 import type { SaidRelease } from './release-lines.js'
 

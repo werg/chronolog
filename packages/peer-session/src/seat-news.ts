@@ -9,7 +9,8 @@ import { ageOf, type SeatedAssertion, type SeatShown } from './authority-sources
 import type { AuthorityTree } from './authority-tree.js'
 import { mayHaveLost, removedPath } from './source-rules.js'
 import { personOf } from './authority-members.js'
-import { deviceSubjectOf, type AuthorityRegisters, type GroupMemberRegister } from './datalog-authority.js'
+import { deviceSubjectOf } from './authority-values.js'
+import type { AuthorityRegisters, GroupMemberRegister } from './authority-registers.js'
 
 /** What one entry says, and the rows it shows for that. */
 export interface SeatNews { readonly says: readonly SeatedAssertion[]; readonly rows: readonly ShownRow[] }

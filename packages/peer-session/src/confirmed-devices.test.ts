@@ -10,7 +10,9 @@ import { expectReplay, grant, HOUR, member, MIN, page, pid, revoke, type Page } 
 import { genesisSigners } from './authority-signers.js'
 import { letIn } from './signer-steps.js'
 import { approvedFirst, ruleStatement } from './log-session-rules.js'
-import { admitKeyringAs, capable, inviteIdOf, signInviteRedeem, signsAs, type AuthorityAssertion } from './datalog-authority.js'
+import { admitKeyringAs, capable, signsAs } from './authority-asked.js'
+import { inviteIdOf, signInviteRedeem } from './authority-credentials.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 
 const key = createLogIdentity

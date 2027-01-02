@@ -4,7 +4,7 @@ import type { DomainFoldEngine } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, putBlobDag, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { LocalMigrationDerivation, MigrationProgramSpec } from './binding-sync.js'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import { interpreterOf, type ModulePrograms } from './log-programs.js'
 import { PROGRAM_MAX_BYTES } from './program-bodies.js'
 

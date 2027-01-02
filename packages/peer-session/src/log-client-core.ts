@@ -21,7 +21,11 @@ export {
   sha1Bytes,
   type GitIdentity,
 } from '@chronolog/records'
-export { admitKeyringAs, assertionOf, authorityStateOf, cameInThrough, inviteIdOf, pageRoleOf } from './datalog-authority.js'
+export { admitKeyringAs, pageRoleOf } from './authority-asked.js'
+export { assertionOf } from './authority-fold.js'
+export { authorityStateOf } from './authority-rights.js'
+export { cameInThrough } from './authority-registers.js'
+export { inviteIdOf } from './authority-credentials.js'
 export type { Approver } from './log-approver.js'
 export {
   createTopicGroup,
@@ -80,30 +84,11 @@ export { LogSessionStore } from './log-session-store.js'
 export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogTrial, type LogAnswer, type LogAsking, type AskingRight, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions, asksRules, type RuleAsksError, type LogRuled, type DecidedOptions, type ProposeOptions, type LogProposal, type LogProposalResult } from './log-application.js'
 export { agree, approvedFirst, onlyHere, ruleStatement, ruleWarnings, type DecidingWay, type PeopleThere, type RuleParams, type WhoDecides } from './log-session-rules.js'
 export type { AskedFirst } from './session-approvals.js'
-export {
-  capable,
-  membersOf,
-  isMember,
-  deviceSubjectOf,
-  opensWrites,
-  groupAdmits,
-  parseBranchPolicy,
-  type BranchPolicy,
-  type AuthorityAssertion,
-  DEFAULT_GUEST_LIMITS,
-  canDecideDerivation,
-  credentialOf,
-  guestLimitsOf,
-  guestStanding,
-  parseGuestLimits,
-  DEFAULT_HISTORY_RETENTION,
-  historyRetentionOf,
-  parseHistoryRetention,
-  type HistoryRetention,
-  signHostRequest,
-  type SignedHostRequest,
-  createAuthorityEntry,
-} from './datalog-authority.js'
+export { capable, membersOf, isMember, opensWrites, groupAdmits, guestLimitsOf, historyRetentionOf } from './authority-asked.js'
+export { deviceSubjectOf, parseBranchPolicy, DEFAULT_GUEST_LIMITS, parseGuestLimits, parseHistoryRetention } from './authority-values.js'
+export { type BranchPolicy, type AuthorityAssertion, DEFAULT_HISTORY_RETENTION, type HistoryRetention } from './authority-statements.js'
+export { canDecideDerivation, credentialOf, guestStanding } from './authority-credentials.js'
+export { signHostRequest, type SignedHostRequest, createAuthorityEntry } from './authority-fold.js'
 export { domainsOf } from './domain-records.js'
 export { principalOfSubject } from './authority-values.js'
 export { decodeLogValue, decodeLogWire, encodeLogValue, encodeLogWire } from './log-wire.js'

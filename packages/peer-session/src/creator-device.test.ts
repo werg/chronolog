@@ -1,7 +1,9 @@
 /** The device that made a page is one of its person's devices: they remove it like the others. */
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, signHostRequest, type AuthorityAssertion } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
+import { signHostRequest } from './authority-fold.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { approvedFirst, ruleStatement } from './log-session-rules.js'

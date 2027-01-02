@@ -5,7 +5,8 @@ import { authorityStateOf, rulesAsked, type AuthorityState } from './authority-r
 import { isUse } from './authority-rows.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { speaksFor, votersOf } from './authority-voters.js'
-import { entersNamed, oldestFirst, type ProposalRegister } from './datalog-authority.js'
+import { entersNamed } from './authority-asked.js'
+import { oldestFirst, type ProposalRegister } from './authority-registers.js'
 
 /** What a device waiting for approval needs, where it takes the agreement of those whom a rule names (`approvalByProposal`). */
 export interface ApprovalByProposal {

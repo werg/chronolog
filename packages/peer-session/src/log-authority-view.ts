@@ -12,43 +12,21 @@ import { bytesToHex, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog
 import { COMMAND_WORD, isLogWord, isWord, PROGRAM_WORD } from '@chronolog/protocol'
 import { shownId } from './laws.js'
 import { agreesOf, isSomebody, NOT_HELD, PAGE, placeOfName, targetKind, topicTarget, type Place } from '@chronolog/authority'
-import { can as canOn, capsOf, holdsWithin, isBindSealed, rulesAsked, withinUntil, type AuthorityState } from './authority-rights.js'
-import { domainFactKey, factsNamedIn, lawShownAt, shownAt, signedInAs, trusting,
-  AuthorityRegisters,
-  applyAuthorityEntry,
-  voterName,
-  authorityPrincipals,
-  interpreterRefusal,
-  registryAt,
-  introducing,
-  endsOf,
-  authorityStateOf,
-  withheldFrom,
-  canDecideDerivation,
-  capable,
-  deviceSubjectOf,
-  domainFinalityAt,
-  domainPrivacyAt,
-  guestLimitsOf,
-  guestStanding,
-  isJoined,
-  memberIndex,
-  visitorOf,
-  assertionOf,
-  signsAs,
-  stopsVoting,
-  votersFrom,
-  type RulesOrder,
-  type BindRegister,
-  type GuestEntry,
-  domainSourceKey,
-} from './datalog-authority.js'
+import { can as canOn, capsOf, holdsWithin, isBindSealed, rulesAsked, withinUntil, type AuthorityState, authorityStateOf } from './authority-rights.js'
+import {
+  domainFactKey, factsNamedIn, lawShownAt, shownAt, AuthorityRegisters, withheldFrom, domainFinalityAt, domainPrivacyAt, memberIndex, type RulesOrder,
+  type BindRegister, domainSourceKey,
+} from './authority-registers.js'
+import { signedInAs, trusting, introducing, canDecideDerivation, guestStanding, visitorOf, type GuestEntry } from './authority-credentials.js'
+import { applyAuthorityEntry, assertionOf } from './authority-fold.js'
+import { voterName, authorityPrincipals, endsOf, capable, guestLimitsOf, isJoined, signsAs, stopsVoting, votersFrom } from './authority-asked.js'
+import { interpreterRefusal, registryAt } from './authority-names.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { signersOf } from './signed-root.js'
 import { placeOfDomain, targetOfName } from './authority-acts.js'
 import { decisionTopic } from './votes-binding.js'
-import { kindsOf } from './authority-values.js'
+import { kindsOf, deviceSubjectOf } from './authority-values.js'
 import { laneOfPolicy, settlesTopics } from './domain-records.js'
 import { holdsFromMs, VOTING_PERIODS } from './periods.js'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'

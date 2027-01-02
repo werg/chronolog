@@ -1,5 +1,5 @@
 import type { LogStanding } from './authority-standing.js'
-import { opensWrites } from './datalog-authority.js'
+import { opensWrites } from './authority-asked.js'
 import type { ConfirmNeeds } from './device-confirm.js'
 import type { LogCheckpointStarts } from './log-application-checkpoint-starts.js'
 import type { LogContentStore } from './log-application-content.js'

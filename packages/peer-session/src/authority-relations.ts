@@ -15,7 +15,10 @@ import type { SeatShown } from './authority-sources.js'
 import {
   canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, MAX_BIND_TOPICS, readSignersRule, validDisplayName, validOrgGroups,
 } from './authority-values.js'
-import type { AuthorityAssertion, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, ReleaseFile, SealedRecoveryShare, SignersRule, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
+import type {
+  AuthorityAssertion, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, ReleaseFile, SealedRecoveryShare, SignersRule,
+  KeyLimit, WithdrawnRequest, WithdrawnSealings,
+} from './authority-statements.js'
 import { isLaw, lawId, MAX_BIND_LAWS, MAX_LAW_ASK_BYTES, MAX_LAW_CHECKERS, MAX_LAW_REASON_BYTES, type Law, type LawClaim, type LawPolicy } from './laws.js'
 import { readHosts, writeHosts } from './log-hosts.js'
 import { MAX_FACT_FUEL, settingsProblem } from './domain-records.js'

@@ -3,10 +3,10 @@
  * which ones a session takes, how a voter gets those that the service can't judge, and when its own go to the service again. A session loads
  * this with the first such entry or domain. How one entry is tried is in entry-trials.ts.
  */
-import { hexToBytes } from '@chronolog/canonical'
+import { hexToBytes, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { throwHostFault } from '@chronolog/crypto'
 import type { LogEntry } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, signHostRequest } from './datalog-authority.js'
+import { signHostRequest } from './authority-fold.js'
 import { domainLabel } from './domain-records.js'
 import type { EntryLogs } from './entry-log.js'
 import { EntryTrials, type EntryTrialsHost } from './entry-trials.js'

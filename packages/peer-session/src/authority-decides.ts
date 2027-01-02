@@ -1,7 +1,7 @@
 /**
  * How what takes the agreement of several is decided (docs/POWERS.md §5): one ballot for each rule that asks for it, who may vote in it, when enough agree,
  * how long it waits then, who stops it meanwhile, and what came of voices that stand in a domain of their own. Which rules something asks for says the
- * rights module, and the fold does what was decided (`datalog-authority.ts`): here voices are counted and nothing is judged. With it comes what changes the
+ * rights module, and the fold does what was decided (`authority-fold.ts`): here voices are counted and nothing is judged. With it comes what changes the
  * settings of topics (`authority-settings.ts`). Few pages have any of it, so it loads with the first such rule or setting (`AuthorityCheck.decides`).
  * How a ballot stands says `authority-counts.ts`.
  */
@@ -17,10 +17,10 @@ import type { AuthorityCheck } from './authority-sources.js'
 import { bodyOf, speaksFor, votersOf } from './authority-voters.js'
 import { equal } from './domain-records.js'
 import { decisionTopic, outcomePath, voteOf, votesTopics } from './votes-binding.js'
-import {
-  assertionOf, isJoined, mayAgree, MAX_BALLOTS, MAX_PROPOSAL_TTL_MS, memberIndex,
-  type AuthorityAssertion, type AuthorityRegisters, type AuthorityRejected, type ProposalBallot, type ProposalRegister,
-} from './datalog-authority.js'
+import { assertionOf } from './authority-fold.js'
+import { isJoined, mayAgree } from './authority-asked.js'
+import { MAX_BALLOTS, MAX_PROPOSAL_TTL_MS, memberIndex, type AuthorityRegisters, type AuthorityRejected, type ProposalBallot, type ProposalRegister } from './authority-registers.js'
+import type { AuthorityAssertion } from './authority-statements.js'
 
 export { openedAt } from './authority-counts.js'
 export { beginDomain, changeSettings, holdSettings } from './authority-settings.js'

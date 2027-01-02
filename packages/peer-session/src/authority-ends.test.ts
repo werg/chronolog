@@ -4,7 +4,7 @@ import { ANYONE, PAGE, SIGNED_IN } from '@chronolog/authority'
 import { can, holdsWithin, withinUntil } from './authority-rights.js'
 import { END_WAIT_MS, endsIn, openEnds } from './authority-ends.js'
 import { expectReplay, grant, HOUR, lend, member, MIN, page, pid, responsible, revoke, START, type Page } from './authority-page.fixture.js'
-import type { AuthorityAssertion, AuthorityGenesis } from './datalog-authority.js'
+import type { AuthorityAssertion, AuthorityGenesis } from './authority-statements.js'
 import { createLogIdentity } from './log-session.js'
 
 const DAY = 24 * HOUR, FRIDAY = START + DAY

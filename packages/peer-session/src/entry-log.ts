@@ -13,7 +13,7 @@ import {
   copyBySealing, decodeAnyEntry, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest, shownSigners,
   signatureHolds, signsOf, withoutSeal, type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type FactLabel, type LogEntry, type MaybeSealed, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
-import type { AuthoredEntry } from './datalog-authority.js'
+import type { AuthoredEntry } from './authority-fold.js'
 import { domainLabel } from './domain-records.js'
 import { keysBeside, type KeyOf, wholeKeys, type WholeKey } from './log-keys.js'
 import type { ResultNode } from './log-result-nodes.js'

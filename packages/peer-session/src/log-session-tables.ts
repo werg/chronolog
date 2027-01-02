@@ -1,7 +1,7 @@
 import { computeTotalFuel, DEFAULT_COST_SCHEDULE, FoldInterruptedError, meteredUsage } from '@chronolog/kernel'
 import type { DerivationAnswer, DerivationTable, SettledAnswer } from '@chronolog/materializer/derivation-table'
 import type { JsonValue } from '@chronolog/protocol'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import { domainLabel } from './domain-records.js'
 import { bindingDerivations, isDeterministicSandboxCode } from './log-programs.js'
 import type { SessionClaims } from './log-session-claims.js'

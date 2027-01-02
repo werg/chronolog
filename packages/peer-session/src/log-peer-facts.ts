@@ -55,11 +55,10 @@
  * (`keys`), votes like all others, and are asked for where they are missing (`key-want`).
  */
 import { MAX_SIGNERS } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { DueWork } from './due-work.js'
 import { MAX_INTEREST_TOPICS, MAX_INTEREST_TOPIC_CHARS, peerInterestsMatch } from './log-topic-affinity.js'
 import { RESULT_BYTES, RESULT_COUNT, type ResultNode } from './log-result-nodes.js'
-import { bytesToHex, isPrincipalId, reportFault, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, isPrincipalId, reportFault, type PrincipalId, AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import { MAX_KEYS_ASKED, idOfKey, type WholeKey, wholeKeys } from './log-keys.js'
 import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry } from '@chronolog/kernel'

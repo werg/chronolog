@@ -2,7 +2,7 @@
 import { TopicTree, type DomainFoldEngine } from '@chronolog/kernel'
 import type { BatchBinding } from './batch-binding.js'
 import { isBatch } from './batch-config.js'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import type { LogProgram } from './log-programs.js'
 
 export interface Binder {

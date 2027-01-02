@@ -118,7 +118,7 @@ theorem foreign_group_insert_preserves_fold {S : Type} (step : S -> PartitionedO
 
 /-! ## 3. Seal ratchet: sealed bindings and registry entries never change (`SealRatchet.tla`)
 
-The authority fold over seals, topic bindings and registry entries, as `datalog-authority.ts`
+The authority fold over seals, topic bindings and registry entries, as `authority-fold.ts`
 applies them (docs/AUTHORITY_MODEL.md §2.7); a refused fact leaves the state as it was. A seal is
 only ever added; a sealed binding (`bind` on its topic) and a sealed registry entry
 (`registry:<name>`) never change again over any sequence of facts; and a rebind whose `from` is

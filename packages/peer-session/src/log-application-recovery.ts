@@ -1,4 +1,6 @@
-import { oldestFirst, pageRoleOf, recoveryShareCount, type AuthorityAssertion, type JoinAttestation } from './datalog-authority.js'
+import { oldestFirst, recoveryShareCount } from './authority-registers.js'
+import { pageRoleOf } from './authority-asked.js'
+import type { AuthorityAssertion, JoinAttestation } from './authority-statements.js'
 import type { LogAuthorityWriter } from './log-application-authority.js'
 import type { LogBoot } from './log-application-boot.js'
 import type { LogEntering } from './log-application-entering.js'

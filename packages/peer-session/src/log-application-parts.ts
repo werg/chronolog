@@ -1,4 +1,4 @@
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import type { DueWork } from './due-work.js'
 import { LogAuthorityWriter } from './log-application-authority.js'
 import { LogBeside } from './log-application-beside.js'

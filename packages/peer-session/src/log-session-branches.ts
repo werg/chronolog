@@ -25,7 +25,9 @@ import {
   type LogEntry,
 } from '@chronolog/kernel'
 import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
-import { opensWrites, type AuthorityAssertion, type BindRegister } from './datalog-authority.js'
+import { opensWrites } from './authority-asked.js'
+import type { AuthorityAssertion } from './authority-statements.js'
+import type { BindRegister } from './authority-registers.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'

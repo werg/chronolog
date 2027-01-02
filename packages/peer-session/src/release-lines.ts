@@ -6,7 +6,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import type { ShownValues } from './authority-sources.js'
 import type { MigrationProgramSpec } from './binding-sync.js'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 
 /** The line a binding follows, and where in it the binding stands. */
 export interface FollowedLine {

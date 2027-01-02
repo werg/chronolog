@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { BuiltinRuntime, seedStandardModules, type BuiltinProvider } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import type { BindRegister } from './datalog-authority.js'
+import type { BindRegister } from './authority-registers.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'

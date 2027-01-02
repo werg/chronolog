@@ -13,7 +13,9 @@ import {
 } from '@chronolog/authority/rights'
 import { isTemplate, ROOT_TOPIC, type PrincipalId } from '@chronolog/canonical'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
-import { isHostedAccount, keyringKind, memberIndex, withheldFrom, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
+import { isHostedAccount, keyringKind } from './authority-asked.js'
+import { memberIndex, withheldFrom, type AuthorityRegisters } from './authority-registers.js'
+import type { AuthorityGenesis } from './authority-statements.js'
 import { keysChanged, layersNow, LayeredMap, sameLayers } from './layered-map.js'
 
 // ---- names ----

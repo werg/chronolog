@@ -19,7 +19,7 @@
 import { perfCounters, utf8 } from '../../packages/canonical/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '../../packages/records/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
-import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
+import { deviceSubjectOf } from '../../packages/peer-session/src/authority-values.js'
 import { sharedPolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { onlyHere, ruleStatement } from '../../packages/peer-session/src/log-session-rules.js'

@@ -3,7 +3,7 @@ import { KEY_SCHEME, authorId, bytesToHex, hexToBytes, utf8 } from '@chronolog/c
 import { decodeEntry, showPart } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { contentRootOf } from './content-bytes.js'
-import { signHostRequest } from './datalog-authority.js'
+import { signHostRequest } from './authority-fold.js'
 import { notaryPolicy } from './log-anchors.js'
 import { createLiveView, type ReactiveSession } from './live-view.js'
 import { LogApplicationSession, type LogReadView } from './log-application.js'

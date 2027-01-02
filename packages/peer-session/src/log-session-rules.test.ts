@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { rowIdOf, type Enough, type Place, type Rule, type RuleRow } from '@chronolog/authority'
 import { page } from './authority-page.fixture.js'
 import { rulesAsked } from './authority-rights.js'
-import { waitsToEnter } from './datalog-authority.js'
+import { waitsToEnter } from './authority-asked.js'
 import { shortestWaitMs } from './log-application-rules.js'
 import { agree, approvedFirst, onlyHere, ruleStatement, ruleWarnings } from './log-session-rules.js'
 
