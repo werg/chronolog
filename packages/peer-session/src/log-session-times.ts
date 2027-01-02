@@ -23,10 +23,10 @@ const FAR_CLOCK_MS = 5_000
 
 /** What `SessionTimes` uses of the session. */
 export interface SessionTimesParts extends Pick<SessionBase, 'entries' | 'genesis' | 'identity' | 'now' | 'votes'> {
-  readonly host: Pick<SessionHost, 'at'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly decisions: Pick<SessionDecisions, 'settlement'>
-  readonly voting: Pick<SessionVoting, 'knownSince' | 'votingPolicy'>
+  readonly host: Pick<SessionHost, 'at_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly decisions: Pick<SessionDecisions, 'settlement_'>
+  readonly voting: Pick<SessionVoting, 'knownSince_' | 'votingPolicy_'>
   readonly domains: Pick<SessionDomains, 'domainOf'>
 }
 
@@ -41,12 +41,12 @@ export class SessionTimes {
   /** The author time for a new entry of `domain`: this device's clock, kept above all that voters have closed and its last write. */
   nextAuthorTime(name = ROOT_TOPIC): number {
     const domain = this.#parts.domains.domainOf(name)
-    return this.authorNow(domain)
+    return this.authorNow_(domain)
   }
 
   /** The author time this device signs a new fact of `domain` with: its clock, kept above all that voters have closed and its last write. */
   /** An explicit author time must not precede the genesis: every replica would refuse the fact (`before_genesis`). */
-  assertAfterGenesis(authorTimeMs: number): void {
+  assertAfterGenesis_(authorTimeMs: number): void {
     if (authorTimeMs < this.#parts.genesis.createdAtMs) {
       throw new Error(`AUTHOR_TIME_BEFORE_GENESIS: ${authorTimeMs} precedes the log's creation at ${this.#parts.genesis.createdAtMs}`)
     }
@@ -56,8 +56,8 @@ export class SessionTimes {
    * An explicit author time must not precede the on-log binding of a topic the write commands: every
    * replica would refuse the command (`TOPIC_UNBOUND_AT_TIME`), so the caller hears it now.
    */
-  assertBoundAt(domain: string, topics: readonly string[], authorTimeMs: number): void {
-    const bound = this.#parts.authority.view?.boundSince(domain)
+  assertBoundAt_(domain: string, topics: readonly string[], authorTimeMs: number): void {
+    const bound = this.#parts.authority.view_?.boundSince(domain)
     for (const topic of topics) {
       const since = bound?.get(topic)
       if (since !== undefined && authorTimeMs < since) {
@@ -67,12 +67,12 @@ export class SessionTimes {
   }
 
   /** `late`: the entry of a write that came too late, and is dated anew now. */
-  authorNow(domain: string, late?: LogEntry): number {
-    return this.#lastAuthored = this.nextTime(domain, late)
+  authorNow_(domain: string, late?: LogEntry): number {
+    return this.#lastAuthored = this.nextTime_(domain, late)
   }
 
-  nextTime(domain: string, late?: LogEntry): number {
-    const newest = this.#parts.votes.held(domain)?.newestClosed() ?? Number.NEGATIVE_INFINITY
+  nextTime_(domain: string, late?: LogEntry): number {
+    const newest = this.#parts.votes.held_(domain)?.newestClosed() ?? Number.NEGATIVE_INFINITY
     // After every authority entry this device holds too: a write right after its author's admission
     // (or a key rotation) sorts after it, whatever the clocks
     // and never before the genesis, whatever this device's clock says (an entry dated before it is refused)
@@ -103,10 +103,10 @@ export class SessionTimes {
    * whose clock is wrong moves nobody's dates.
    */
   #lead(domain: string, late?: LogEntry): number {
-    const policy = this.#parts.decisions.settlement(domain)
+    const policy = this.#parts.decisions.settlement_(domain)
     if (policy === null) return 0
     // Until a voter says something, a clock that is far from the service's is a first guess
-    const guess = Math.abs(this.#parts.host.at.skewMs) > FAR_CLOCK_MS ? this.#parts.host.at.skewMs : 0
+    const guess = Math.abs(this.#parts.host.at_.skewMs) > FAR_CLOCK_MS ? this.#parts.host.at_.skewMs : 0
     const voters = this.#voterOffsets.size === 0 && guess === 0 ? undefined : this.#votersNow(policy), margin = this.#margins.get(domain) ?? 0
     let lead = 0
     if (voters !== undefined) {
@@ -124,7 +124,7 @@ export class SessionTimes {
   }
 
   /** A write of this device was taken: a margin that was too large comes down again. */
-  easeMargin(domain: string): void {
+  easeMargin_(domain: string): void {
     const ms = (this.#margins.get(domain) ?? 0) * 0.7
     if (ms <= CLOCK_NOISE_MS) this.#margins.delete(domain)
     else this.#margins.set(domain, ms)
@@ -132,7 +132,7 @@ export class SessionTimes {
 
   /** Who votes under `policy` as of the latest authority held. */
   #votersNow(policy: ResolvedSettlement): SignerSegment | undefined {
-    const view = this.#parts.authority.view
+    const view = this.#parts.authority.view_
     return view?.signerSegments(policy, view.startsAtMs === Number.NEGATIVE_INFINITY ? view.startsAtMs : view.startsAtMs + 1).at(-1)
   }
 
@@ -146,10 +146,10 @@ export class SessionTimes {
 
   /** What this voter tells `author`, who sent it these copies, where its date and this clock are apart: the newest one, and when it came. Null where they agree, or this device has no vote there. */
   clockApart(domain: string, copies: readonly string[], author: PrincipalId): { readonly copy: string; readonly at: number } | null {
-    if (this.#parts.voting.votingPolicy(domain) === null) return null
+    if (this.#parts.voting.votingPolicy_(domain) === null) return null
     let out: { readonly copy: string; readonly at: number } | null = null, newest = Number.NEGATIVE_INFINITY
     for (const copy of copies) {
-      const entry = this.#parts.entries.entry(domain, copy), at = this.#parts.voting.knownSince.get(domain)?.get(copy)
+      const entry = this.#parts.entries.entry(domain, copy), at = this.#parts.voting.knownSince_.get(domain)?.get(copy)
       if (entry?.by !== author || at === undefined || entry.head.at! <= newest) continue
       newest = entry.head.at!
       out = Math.abs(at - newest) > CLOCK_NOISE_MS ? { copy, at } : null
@@ -160,7 +160,7 @@ export class SessionTimes {
   #lastAuthored = 0
 
   /** Whatever is signed from now on is dated after `atMs`. */
-  noteAuthored(atMs: number): void { this.#lastAuthored = atMs }
+  noteAuthored_(atMs: number): void { this.#lastAuthored = atMs }
   #newestAuthority = { version: -1, t: 0 }
 
   /** Per domain, the dates of this device's writes being written now (`commitAuthored`), and until when no vote of this device closes past them. */
@@ -170,23 +170,23 @@ export class SessionTimes {
    * This device's writes being written now and the peer entries being ingested, each settled when
    * it is stored or failed: `close` waits for them before it tears anything down.
    */
-  readonly running = new Set<Promise<void>>()
+  readonly running_ = new Set<Promise<void>>()
 
   /** Count an operation as running from its call on; the returned function ends it. */
-  startRunning(): () => void {
+  startRunning_(): () => void {
     let done!: () => void
     const running = new Promise<void>(resolve => { done = resolve })
-    this.running.add(running)
+    this.running_.add(running)
     return () => {
-      this.running.delete(running)
+      this.running_.delete(running)
       done()
     }
   }
 
-  startWriting(domain: string, at: number, untilMs = Number.POSITIVE_INFINITY): WritingDate {
+  startWriting_(domain: string, at: number, untilMs = Number.POSITIVE_INFINITY): WritingDate {
     let all = this.#writing.get(domain)
     if (all === undefined) this.#writing.set(domain, all = new Set())
-    const dates = all, one = { at, untilMs }, ended = this.startRunning()
+    const dates = all, one = { at, untilMs }, ended = this.startRunning_()
     dates.add(one)
     return {
       still: () => one.untilMs > this.#parts.now(),
@@ -206,7 +206,7 @@ export class SessionTimes {
   }
 
   /** The dates of this device's writes of `domain` still being written that no vote of its own may close past. */
-  writingNow(domain: string): readonly { readonly at: number; readonly untilMs: number }[] {
+  writingNow_(domain: string): readonly { readonly at: number; readonly untilMs: number }[] {
     return [...this.#writing.get(domain) ?? []].filter(({ untilMs }) => untilMs > this.#parts.now())
   }
 
@@ -219,7 +219,7 @@ export class SessionTimes {
   }
 
   #newestAuthorityTime(): number {
-    const view = this.#parts.authority.view
+    const view = this.#parts.authority.view_
     if (view === null) return 0
     if (this.#newestAuthority.version !== view.version) {
       let t = 0

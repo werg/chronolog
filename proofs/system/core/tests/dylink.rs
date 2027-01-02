@@ -409,7 +409,6 @@ fn loads(library: &str) -> Result<chronolog_wasi_proof_core::statement::Outcome,
         intent_id: "0".repeat(64),
         max_fuel: 20_000_000,
         max_memory_bytes: 16 * 1024 * 1024,
-        processes: Some("posix-processes-v1".into()),
         ..Default::default()
     };
     inv.drive.mounted = true;

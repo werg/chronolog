@@ -3,15 +3,16 @@
  * follows from them the module alone says. Here people, words and places get the names that a log has for them.
  */
 import {
-  accountSubject, ANYONE, directGrant, isSomebody, jobOf, keyringSubject, NEVER, orgSubject, OWN_CAPABILITIES, PAGE, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, UNNAMED, type Place, type RowId, type RuleRow,
+  accountSubject, ANYONE, directGrant, isSomebody, jobOf, keyringSubject, NEVER, orgSubject, OWN_CAPABILITIES, PAGE, sealed, SIGNED_IN, subjectKind, targetKind, targetName, topicTarget, UNNAMED, type Held, type Place, type RowId, type RuleRow,
 } from '@chronolog/authority'
 import {
   EVERYBODY, GONE, holdsAt, keyParty, NOT_HELD, ORG, packRow,
-  partyKey, personParty, placeOf, Rights, rulesKey, setParty, SIGNED, topicKey, VISITORS, type Fact, type PartyRow,
+  partyKey, personParty, placeKey, placeOf, Rights, rulesKey, setParty, SIGNED, topicKey, VISITORS, type Fact, type PartyRow,
   type RightsRefusal, type Source, type Subject,
 } from '@chronolog/authority/rights'
 import type { PrincipalId } from '@chronolog/canonical'
 import { isCircle } from '@chronolog/protocol'
+import { heldAs, placesOfName, type Taken } from './authority-acts.js'
 import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
 import { capOf, inviteSet, knownWord, nameOf, partyOf, personIn, powersOf, RegisterRows, rowsOf, SETS, targetAt, wordOf } from './authority-rows.js'
 import { domainPrivacyAt, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
@@ -96,9 +97,24 @@ export function mayTake(
   // Who waits to come in, and what works for somebody at a key group, have less than their rows say (`rightUntil`), and nobody's agreement gives them more
   const less = (state.guest?.device === principal && state.guest.waits !== undefined) || (targetKind(target) === 'keys' && bossOf(state, principal) !== undefined)
   if (less && rightUntil(state, principal, word, target) === NOT_HELD) return { until: NOT_HELD, asks: [] }
-  const names = new Set(acts.flatMap(act => (act.includes(':') ? [act.slice(0, act.indexOf(':')), act] : [act])))
-  return state.rights.may(subjectOf(state, principal), wordOf(word), placeOf(target), at, met, from, [...names].map(act => wordOf(`act:${act}`)), proposed)
+  return state.rights.may(subjectOf(state, principal), wordOf(word), placeOf(target), at, met, from, actWords(acts), proposed)
 }
+/** The numbers of these acts. One with a name of its own (`registry:x`) goes by what is said of its kind, too. */
+const actWords = (acts: readonly string[]): readonly number[] =>
+  [...new Set(acts.flatMap(act => (act.includes(':') ? [act.slice(0, act.indexOf(':')), act] : [act])))].map(act => wordOf(`act:${act}`))
+
+const rulesOf = ({ regs, rights }: AuthorityState, word: string, acts: readonly string[], place: string, given?: string): readonly RuleRow[] =>
+  (regs.rules.size === 0 ? [] : rights.asks(wordOf(word), place, actWords(acts), given).flatMap(id => regs.rules.get(id) ?? []))
+/** The rules that whoever does what a statement takes has to meet, by a power given there: from `/` down, and then by id. Among them is each without ways (`sealed`), which nobody meets. */
+export const rulesFor = (state: AuthorityState, { word, target, acts }: Taken): readonly RuleRow[] => rulesOf(state, word, acts, placeOf(target))
+/** The same for `held`, a word or the name of an act, at a place. `given`: where the power was given that it is done by, a place on the way; without it there itself. */
+export function rulesAsked(state: AuthorityState, held: Held, at: Place, given: Place = at): readonly RuleRow[] {
+  const { word, acts } = heldAs(held, at)
+  return rulesOf(state, word, acts, placeKey(at), placeKey(given))
+}
+/** Whether a rule without ways holds back another program for `name`: a topic, or one like `account/*` that stands for many, of which one is enough. */
+export const isBindSealed = (state: AuthorityState, name: string): boolean =>
+  placesOfName(state.regs, name).some(at => rulesFor(state, { word: 'bind', target: topicTarget(at), acts: ['rebind'] }).some(sealed))
 
 export const can = (state: AuthorityState, principal: string, cap: string, target: string, at: number): boolean => { const until = rightUntil(state, principal, cap, target); return until !== NOT_HELD && at <= until }
 

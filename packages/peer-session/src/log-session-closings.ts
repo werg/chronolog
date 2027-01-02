@@ -49,7 +49,7 @@ export class SessionClosings {
    */
   decide(domain: string, name: string, decide: (settled: Settled | null) => DomainDecisions, held: (finalThroughMs: number | null) => HeldNow, said?: VoteBook): DomainDecisions {
     const line = this.#line(domain, name, said !== undefined)
-    const { closings } = line, all = this.#host.votes.agreeing(domain)
+    const { closings } = line, all = this.#host.votes.agreeing_(domain)
     closings.read(said === undefined ? all : all.filter(({ id }) => said.countsHere(bytesToHex(id))))
     // What nobody showed in time is out, whenever it comes
     const of = (fact: HeldFact) => (line.settled.get(fact.id) ?? closings.of(fact.copies, fact.t)) === 'accepted' ? 'accepted' : 'refused'
@@ -69,7 +69,7 @@ export class SessionClosings {
     const { votes, clock, engine } = this.#host, closings = new Closings()
     const line: Line = {
       domain, closings, settled: new Map(), held: null,
-      voter: engine === null || over ? null : new ClosingVoter({ domain, self: votes.self, clock, closings, held: () => line.held, journal: () => votes.journal(), engine, vote: agreements => votes.agree(domain, agreements), given: () => { this.#host.given() } }),
+      voter: engine === null || over ? null : new ClosingVoter({ domain, self: votes.self_, clock, closings, held: () => line.held, journal: () => votes.journal_(), engine, vote: agreements => votes.agree_(domain, agreements), given: () => { this.#host.given() } }),
     }
     this.#lines.set(name, line)
     return line

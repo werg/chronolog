@@ -62,7 +62,8 @@ fn run(case: &Json) -> (Vec<Json>, Json, Json) {
     for (path, names) in fields(witness.get("dirs").unwrap()) {
         drive.dirs.insert(path.clone(), items(names).iter().map(|n| String::from(n.as_str().unwrap())).collect());
     }
-    let mut vfs = Vfs::new(drive, Vec::new(), false, 0);
+    let mut vfs = Vfs::new(drive, Vec::new(), 0);
+    vfs.enable_posix();
     let mut results = Vec::new();
     for op in items(case.get("ops").unwrap()) {
         let args: Vec<&str> = items(op).iter().map(|a| a.as_str().unwrap()).collect();

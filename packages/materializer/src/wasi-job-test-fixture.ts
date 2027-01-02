@@ -4,7 +4,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { runWasiProcessForProof } from './wasi-process-proof.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 
@@ -197,7 +197,7 @@ export async function oneShot(bytes: Uint8Array, child?: Uint8Array, packages?: 
   const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
   const { output } = await executeWasiProcV3({
     cas, partition: 'public', context: {}, inputs: { args: ['t'], ...inputs },
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, program: await put(bytes), packages: { ...(child === undefined ? {} : { child: await put(child) }), ...await packages?.(cas) }, ...LIMITS },
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: await put(bytes), packages: { ...(child === undefined ? {} : { child: await put(child) }), ...await packages?.(cas) }, ...LIMITS },
   })
   return output as { stdout?: string; exitCode?: number; signal?: number; rejected?: string; asks?: JsonValue }
 }
@@ -237,5 +237,5 @@ export async function prints(body: string, quantumFuel = 100, packages?: Package
 /** Runs the program whose body this is for a proof. */
 export async function proves(body: string) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), { hash } = await putBlobDag(cas, program(body), 'public')
-  return runWasiProcessForProof({ cas, partition: 'public', inputs: {}, context: null, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, program: casRef(hash), ...LIMITS } })
+  return runWasiProcessForProof({ cas, partition: 'public', inputs: {}, context: null, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(hash), ...LIMITS } })
 }

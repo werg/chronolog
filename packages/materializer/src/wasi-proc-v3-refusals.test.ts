@@ -39,9 +39,10 @@ const program = (body: string, data = '', memory = '(memory (export "memory") 1 
 /** A program whose exit code is what the call answers. */
 const answer = (call: string, data = ''): Uint8Array => program(`(call $exit ${call})`, data)
 
+/** Runs `/pkg/p` as a child, and writes what it hears of it. */
+const SPAWN = program(`(i32.store (i32.const 0) (i32.const 1024))
+  (i32.store (i32.const 4) (call $spawn (i32.const 64) (i32.const 15) (i32.const 1024) (i32.const 4096))) (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))`, '{"package":"p"}')
 /** Runs `/pkg/p` as a child, and exits as it did. */
-const SPAWN = program(`(drop (call $spawn (i32.const 64) (i32.const 15) (i32.const 1024) (i32.const 4096)))
-  (i32.store (i32.const 0) (i32.const 1024)) (i32.store (i32.const 4) (i32.const 24)) (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))`, '{"package":"p"}')
 const POSIX = program(`(call $exit (if (result i32) (call $posix (i32.const 64) (i32.const 6) (i32.const 71) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 1024))
   (then (i32.const 99)) (else (drop (call $wait (i32.load (i32.const 1024)) (i32.const 1028) (i32.const 0))) (i32.shr_u (i32.load (i32.const 1028)) (i32.const 8)))))`, '/pkg/p\\00p\\00')
 
@@ -64,18 +65,19 @@ async function run(bytes: Uint8Array, way: Way = {}, options: Partial<ExecuteWas
   return { output: output as Output, reads, cas }
 }
 
-/** How a run ended, in a word: its code or refusal. */
+/** How a run ended, in a word: its code or refusal, or why the child was not started. */
 async function ended(bytes: Uint8Array, way: Way): Promise<string | number> {
   const { output } = await run(bytes, way)
   if (output.rejected !== undefined) return output.rejected
   if (way.child !== true || way.resident === true) return output.exitCode!
-  return Number(/"exitCode":(-?\d+)/u.exec(output.stdout!)![1])
+  const heard = JSON.parse(output.stdout!) as { readonly exitCode?: number; readonly code?: string }
+  return heard.code ?? heard.exitCode!
 }
 
 type Ended = string | number
-/** [what, program, how a one-shot run of it ends, and one that is a child, a resident process, a child of one, whose parent exits as it did, or with 99 if it was not started] */
+/** [what, program, how a one-shot run of it ends, a resident process, a child of one, whose parent exits as it did, or with 99 if it was not started, and a child of a one-shot run where that is not as the run ends] */
 // A resident process answers `spawn` with a refusal of 44 bytes, whatever is asked
-const cases: [string, () => Uint8Array, Ended, Ended, Ended][] = [
+const cases: [string, () => Uint8Array, Ended, Ended, Ended, Ended?][] = [
   ['a call that is right', () => answer('(call $random (i32.const 8) (i32.const 8))'), 0, 0, 0],
   ['a path that is no UTF-8', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 6) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 8))', 'tmp/\\ff\\fe'), 25, 25, 25],
   ['a result outside memory', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 5) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const -2))', 'tmp/a'), 21, 21, 21],
@@ -86,23 +88,23 @@ const cases: [string, () => Uint8Array, Ended, Ended, Ended][] = [
   ['SQL that is no text', () => answer('(call $sql (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 22) (i32.const 1024) (i32.const 64))', '{"sql":{"toString":1}}'), -2, -2, 254],
   ['a child whose input is no base64', () => answer('(call $spawn (i32.const 64) (i32.const 36) (i32.const 1024) (i32.const 64))', '{"package":"p","stdinBase64":"!!!!"}'), -2, 44, 44],
   ['half a character to a child', () => answer('(call $spawn (i32.const 64) (i32.const 34) (i32.const 1024) (i32.const 64))', '{"package":"p","args":["\\5cud800"]}'), -2, -2, 254],
-  ['a segment outside memory', () => wat('(module (memory (export "memory") 1 1) (data (i32.const 65535) "abc") (func (export "_start")))'), 'wasi:trapped', 'wasi:wasm_continuation_guest_trap', 99],
-  ['a call nobody has', () => wat('(module (import "wasi_snapshot_preview1" "nothing" (func $n)) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 99],
-  ['a call of another type, never made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 99],
+  ['a segment outside memory', () => wat('(module (memory (export "memory") 1 1) (data (i32.const 65535) "abc") (func (export "_start")))'), 'wasi:trapped', 'wasi:wasm_continuation_guest_trap', 99, 'proc:not_executable'],
+  ['a call nobody has', () => wat('(module (import "wasi_snapshot_preview1" "nothing" (func $n)) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 99, 'proc:not_executable'],
+  ['a call of another type, never made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 99, 'proc:not_executable'],
   ['no memory to answer into', () => program('(drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))', '', '(memory 1 64)'), 'wasi:module_rejected', 0, 0],
-  ['a start function that takes an i64', () => wat('(module (memory (export "memory") 1 1) (func (export "_start") (param i64)))'), 'wasi:module_rejected', 'wasi:run_failed', 99],
+  ['a start function that takes an i64', () => wat('(module (memory (export "memory") 1 1) (func (export "_start") (param i64)))'), 'wasi:module_rejected', 'wasi:run_failed', 99, 'proc:not_executable'],
 ]
 
 describe('what a program passes wrongly', () => {
-  it.each(cases)('%s', async (_what, make, oneShot, resident, residentChild) => {
+  it.each(cases)('%s', async (_what, make, oneShot, resident, residentChild, child = oneShot) => {
     const bytes = make()
-    expect([await ended(bytes, {}), await ended(bytes, { child: true })]).toEqual([oneShot, oneShot])
+    expect([await ended(bytes, {}), await ended(bytes, { child: true })]).toEqual([oneShot, child])
     expect([await ended(bytes, { resident: true }), await ended(bytes, { resident: true, child: true })]).toEqual([resident, residentChild])
   })
 
   it('refuses a program with a start section, which would run before it is metered', async () => {
     const bytes = wat('(module (func $s) (start $s) (memory (export "memory") 1 1) (func (export "_start")))')
-    expect([await ended(bytes, {}), await ended(bytes, { child: true })]).toEqual(['wasi:module_rejected', 'wasi:module_rejected'])
+    expect([await ended(bytes, {}), await ended(bytes, { child: true })]).toEqual(['wasi:module_rejected', 'proc:not_executable'])
   })
 
   it('refuses inputs that have no bytes', async () => {

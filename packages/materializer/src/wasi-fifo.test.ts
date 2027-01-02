@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 
 const MEMORY = 1 << 20
@@ -22,7 +22,7 @@ it('opens FIFOs as Linux does, also in a job that is saved while they are open',
   const wasm = new Uint8Array(await readFile(new URL('../../../proofs/system/fixtures/posix-v1/fifos.wasm', import.meta.url)))
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), common = { profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: MEMORY, maxFuel: 50_000_000 }
   const { output } = await executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: {},
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, ...common, processes: WASI_PROC_V3_PROCESSES_V1, program: casRef(await cas.put(wasm, [], 'public')) } })
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, ...common, program: casRef(await cas.put(wasm, [], 'public')) } })
   const lines = (stdout: unknown) => (stdout as string).split('\n')
   expect(output).toMatchObject({ exitCode: 0 })
   expect(lines((output as { stdout: string }).stdout)).toEqual(FIFOS)

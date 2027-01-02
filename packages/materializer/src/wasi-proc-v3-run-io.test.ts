@@ -214,9 +214,9 @@ describe('programs started by their path', () => {
   }
 
   // The drive program, a package command named with `+`, and a package file by its path run;
-  // a missing path is ENOENT, a file that is not Wasm ENOEXEC, a directory EACCES, and a
+  // a missing path is ENOENT, a file that nobody may run EACCES, as is a directory, and a
   // relative path (the caller resolves it against its own directory) ENOENT.
-  const expected = 'hi\n00 00 hi\n00 00 hi\n00 00 44 45 02 44 '
+  const expected = 'hi\n00 00 hi\n00 00 hi\n00 00 44 02 02 44 '
 
   it('runs a drive file, a package command and a package file in a one-shot run, bound to the file\'s content', async () => {
     const { cas, run, mounted, hello } = await setup()
@@ -237,8 +237,7 @@ describe('programs started by their path', () => {
     const { run, mounted, hello } = await setup()
     const drive1 = mounted(hello)
     const result = await run.resident(drive1)
-    // A job's processes have modes: who may not run a file does not hear that it is no program (EACCES, not ENOEXEC)
-    expect(result.output).toMatchObject({ status: 'exited', stdout: expected.replace('44 45', '44 02') })
+    expect(result.output).toMatchObject({ status: 'exited', stdout: expected })
     expect(result.reads.entries['/bin/hello']).toMatch(/^[0-9a-f]{64}$/u)
     // Starting a program needs the authority to read it: outside `vfsAllow` the drive answers
     // ENOTCAPABLE (76) and records no read, while packages stay reachable.

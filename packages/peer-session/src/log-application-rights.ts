@@ -53,10 +53,10 @@ export interface LogRightsParts {
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
   readonly identity: LogPrincipalIdentity
-  readonly authority: Pick<LogAuthorityWriter, 'say'>
-  readonly delivery: Pick<LogKeyDelivery, 'handOnKeys'>
-  readonly devices: Pick<LogDevices, 'letSignToo'>
-  readonly groups: Pick<LogGroupKeys, 'rotateStale'>
+  readonly authority: Pick<LogAuthorityWriter, 'say_'>
+  readonly delivery: Pick<LogKeyDelivery, 'handOnKeys_'>
+  readonly devices: Pick<LogDevices, 'letSignToo_'>
+  readonly groups: Pick<LogGroupKeys, 'rotateStale_'>
 }
 
 /** Who is on the page and what they may: members, grants, roles, groups, bans and invitations. */
@@ -116,7 +116,7 @@ export class LogRights {
       const worksFor = workerOf(at.registers, principalHex), from = seats.get(personOf(at.registers, deviceSubjectOf(principalHex)))
       out.push({
         principalHex,
-        role: pageRoleOf(this.authorityGenesis, at.registers, principalHex),
+        role: pageRoleOf(this.authorityGenesis_, at.registers, principalHex),
         ...(accountId !== undefined ? { accountId } : {}),
         ...(keyringScope !== undefined ? { keyringScope } : {}),
         ...(worksFor !== undefined ? { worksFor } : {}),
@@ -155,16 +155,16 @@ export class LogRights {
     if (displayName !== null && !validDisplayName(displayName)) {
       throw Object.assign(new Error('DISPLAY_NAME_INVALID'), { code: 'DISPLAY_NAME_INVALID' })
     }
-    await this.#parts.authority.say([{ relation: 'display_name', displayName }])
+    await this.#parts.authority.say_([{ relation: 'display_name', displayName }])
   }
 
   /** The role approving a waiting device grants unless the approver names one: its invite's, else the page's default (null: none). */
-  requestedRole(request: JoinRequest): string | null {
+  requestedRole_(request: JoinRequest): string | null {
     // A key with a limit comes in with that
     return request.limit !== undefined || request.signIn !== undefined ? null : request.role ?? this.defaultRole
   }
 
-  get authorityGenesis(): ReturnType<typeof authorityGenesisOf> {
+  get authorityGenesis_(): ReturnType<typeof authorityGenesisOf> {
     return authorityGenesisOf(this.#parts.genesis)
   }
 
@@ -182,15 +182,15 @@ export class LogRights {
    * narrows who reads a key group rotates its key.
    */
   async grant(params: { readonly subject: string; readonly role: string; readonly target?: string; readonly untilMs?: number }): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'grant', subject: subjectOf(params.subject), role: params.role, target: params.target ?? PAGE, ...(params.untilMs !== undefined ? { untilMs: params.untilMs } : {}) }])
-    await this.#parts.delivery.handOnKeys()
+    await this.#parts.authority.say_([{ relation: 'grant', subject: subjectOf(params.subject), role: params.role, target: params.target ?? PAGE, ...(params.untilMs !== undefined ? { untilMs: params.untilMs } : {}) }])
+    await this.#parts.delivery.handOnKeys_()
   }
 
   /** Revoke a grant (needs what granting it needs); key groups it let read rotate. */
   async revokeGrant(params: { readonly subject: string; readonly role: string; readonly target?: string }): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'revoke_grant', subject: subjectOf(params.subject), role: params.role, target: params.target ?? PAGE }])
-    await this.#parts.groups.rotateStale()
-    await this.#parts.delivery.handOnKeys()
+    await this.#parts.authority.say_([{ relation: 'revoke_grant', subject: subjectOf(params.subject), role: params.role, target: params.target ?? PAGE }])
+    await this.#parts.groups.rotateStale_()
+    await this.#parts.delivery.handOnKeys_()
   }
 
   /** The page's roles: the standard five as the page holds them now, and any it defined. */
@@ -200,7 +200,7 @@ export class LogRights {
 
   /** Define or change a role (`caps` its capabilities; needs `govern` and each of them), or delete an unused one (`null`). */
   async defineRole(name: string, def: { readonly label: string; readonly caps: readonly string[] } | null): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'role', name, ...(def === null ? { label: '', caps: null } : { label: def.label, caps: [...def.caps] }) }])
+    await this.#parts.authority.say_([{ relation: 'role', name, ...(def === null ? { label: '', caps: null } : { label: def.label, caps: [...def.caps] }) }])
   }
 
   /** Members of named groups (`grp:<name>`), each with its expiry if any. */
@@ -210,15 +210,15 @@ export class LogRights {
 
   /** Add `member` (a subject, or a group) to `group` (needs `admit` and to dominate the group). */
   async addGroupMember(group: string, member: string, options: { readonly untilMs?: number } = {}): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'group_member', group, member: subjectOf(member), ...(options.untilMs !== undefined ? { untilMs: options.untilMs } : {}) }])
-    await this.#parts.delivery.handOnKeys()
+    await this.#parts.authority.say_([{ relation: 'group_member', group, member: subjectOf(member), ...(options.untilMs !== undefined ? { untilMs: options.untilMs } : {}) }])
+    await this.#parts.delivery.handOnKeys_()
   }
 
   /** Remove `member` from `group`; key groups it read through the group rotate. */
   async removeGroupMember(group: string, member: string): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'group_member', group, member: subjectOf(member), remove: true }])
-    await this.#parts.groups.rotateStale()
-    await this.#parts.delivery.handOnKeys()
+    await this.#parts.authority.say_([{ relation: 'group_member', group, member: subjectOf(member), remove: true }])
+    await this.#parts.groups.rotateStale_()
+    await this.#parts.delivery.handOnKeys_()
   }
 
   /**
@@ -240,9 +240,9 @@ export class LogRights {
       assertions.push({ relation: 'grant', subject: ANYONE, role, target: PAGE })
     }
     if (assertions.length === 0) return
-    await this.#parts.authority.say(assertions)
-    await this.#parts.groups.rotateStale()
-    await this.#parts.delivery.handOnKeys()
+    await this.#parts.authority.say_(assertions)
+    await this.#parts.groups.rotateStale_()
+    await this.#parts.delivery.handOnKeys_()
   }
 
   /** The questions others may ask of this log, by name: the page's roles, and what its owners declared. */
@@ -258,7 +258,7 @@ export class LogRights {
    * One role or grant has to give all of `caps`: whoever has one by a group and another by a grant of their own is refused, though each alone holds.
    */
   async declareAudience(name: string, question: AudienceQuestion | null): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'audience', name, question }])
+    await this.#parts.authority.say_([{ relation: 'audience', name, question }])
   }
 
   /** Who is banned: `pid:<key id>` and `acct:<id>`. */
@@ -274,7 +274,7 @@ export class LogRights {
    * banned there comes back with a new key.
    */
   async ban(subject: string, banned = true): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'ban', subject: subjectOf(subject), banned }])
+    await this.#parts.authority.say_([{ relation: 'ban', subject: subjectOf(subject), banned }])
   }
 
   /**
@@ -288,12 +288,12 @@ export class LogRights {
 
   /** Set the default role (needs `govern`). */
   async setDefaultRole(role: string | null): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'default_role', role }])
+    await this.#parts.authority.say_([{ relation: 'default_role', role }])
   }
 
   /** Decline a waiting device's request (needs `admit`). */
   async declineJoin(principalHex: string): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'decline_join', principalHex }])
+    await this.#parts.authority.say_([{ relation: 'decline_join', principalHex }])
   }
 
   /**
@@ -303,14 +303,14 @@ export class LogRights {
    * everything written since the log began, in private domains too: for one who must not, start a new log.
    */
   async admitMember(params: { readonly principalHex: string; readonly role: string | null; readonly accountId?: string; readonly keyringScope?: string; readonly wrapKeyHex?: string }): Promise<void> {
-    await this.#parts.authority.say([
+    await this.#parts.authority.say_([
       // A keyring kept elsewhere (`keyringScope`, its wrap key below) is admitted as its own key, under no account
       ...(params.keyringScope !== undefined ? admitKeyringAs(params.principalHex, params.role, params.keyringScope) : admitAs(params.principalHex, params.role, params.accountId)),
       // A member that is not online (a keyring kept elsewhere): its wrap key in the same fact
       ...(params.wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex: params.principalHex, wrapKeyHex: params.wrapKeyHex }] : []),
     ])
-    await this.#parts.delivery.handOnKeys()
-    await this.#parts.devices.letSignToo(principalOf(params.principalHex))
+    await this.#parts.delivery.handOnKeys_()
+    await this.#parts.devices.letSignToo_(principalOf(params.principalHex))
   }
 
   /**
@@ -325,22 +325,22 @@ export class LogRights {
   }): Promise<void> {
     const { principalHex, page, wrapKeyHex, hostKeyHex } = params, worksFor = params.worksFor ?? this.#session.authority?.latest().registers.accounts.get(this.#parts.identity.id)
     if (worksFor === undefined) throw Object.assign(new Error('LIMITED_KEY_FOR_NOBODY: this device acts for no account'), { code: 'LIMITED_KEY_FOR_NOBODY' })
-    await this.#parts.authority.say([
+    await this.#parts.authority.say_([
       { relation: 'admit', principalHex, worksFor, ...(page !== undefined ? { page } : {}), ...(hostKeyHex !== undefined ? { hostKeyHex } : {}) },
       ...params.grants.map(({ role, target = PAGE, untilMs }) => ({ relation: 'grant' as const, subject: deviceSubjectOf(principalHex), role, target, ...(untilMs !== undefined ? { untilMs } : {}) })),
       ...(wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex, wrapKeyHex }] : []),
     ])
-    await this.#parts.delivery.handOnKeys()
+    await this.#parts.delivery.handOnKeys_()
   }
 
   /**
    * Give a person (`acct:<id>`, or a key without an account) a new seat, because they lost the secret behind what they did once and for
    * good (`seatSecrets`): to whoever counts seats they are somebody new. How often is for the page to say. Nobody does it for themselves.
    */
-  async newSeat(person: string): Promise<void> { await this.#parts.authority.say([{ relation: 'new_seat', person }]) }
+  async newSeat(person: string): Promise<void> { await this.#parts.authority.say_([{ relation: 'new_seat', person }]) }
 
   async revokeInvite(inviteId: string): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'revoke_invite', inviteId }])
+    await this.#parts.authority.say_([{ relation: 'revoke_invite', inviteId }])
   }
 
   /** The log's invitations (ids, roles, uses), as this device folded its authority. */

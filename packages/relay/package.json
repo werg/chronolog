@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/relay",
-  "version": "0.24.0",
+  "version": "0.26.0",
   "type": "module",
   "description": "Hides a client's network address from a log service or executor: Oblivious HTTP (RFC 9458) with ML-KEM-768, relay chains and Tor.",
   "sideEffects": false,

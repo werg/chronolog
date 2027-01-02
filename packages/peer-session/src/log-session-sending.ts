@@ -13,11 +13,11 @@ import type { NamedContent } from './named-content.js'
 
 /** What `SessionSending` uses of the session. */
 export interface SessionSendingParts extends Pick<SessionBase, 'entries' | 'logId' | 'modulePrograms' | 'now'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'withHostClock'>
-  readonly publishing: Pick<SessionPublishing, 'giveNamed' | 'named'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'withHostClock_'>
+  readonly publishing: Pick<SessionPublishing, 'giveNamed_' | 'named_'>
   readonly judging: Pick<SessionJudging, 'passKeys'>
-  readonly lanes: Pick<SessionBatchLanes, 'giveWanted'>
-  readonly asks: Pick<SessionAsks, 'askThrough' | 'asksWaiting' | 'tellDeadlines'>
+  readonly lanes: Pick<SessionBatchLanes, 'giveWanted_'>
+  readonly asks: Pick<SessionAsks, 'askThrough_' | 'asksWaiting_' | 'tellDeadlines_'>
   readonly times: Pick<SessionTimes, 'noteSent' | 'noteVoterClock'>
 }
 
@@ -29,9 +29,9 @@ export class SessionSending {
     this.#parts = parts
   }
 
-  handIn(domain: string, copy: string, entry: Uint8Array): void {
-    const on = votedOn(domain) ?? domain, own = this.#parts.host.at.handedIn.get(on) ?? new Map<string, Uint8Array>()
-    this.#parts.host.at.handedIn.set(on, own.set(copy, entry))
+  handIn_(domain: string, copy: string, entry: Uint8Array): void {
+    const on = votedOn(domain) ?? domain, own = this.#parts.host.at_.handedIn.get(on) ?? new Map<string, Uint8Array>()
+    this.#parts.host.at_.handedIn.set(on, own.set(copy, entry))
   }
 
   /**
@@ -40,10 +40,10 @@ export class SessionSending {
    * The same for content that an entry declares: what the service names as missing is sent, and the entry again.
    */
   async #giveSigned<R extends { readonly ok: boolean; readonly code?: unknown; readonly missing?: readonly string[]; readonly reason?: string }>(items: readonly GivenEntry[], send: (items: readonly GivenEntry[], again: boolean) => Promise<readonly R[]>): Promise<readonly R[]> {
-    const given = items.map(item => this.withoutKnown(item)), results = [...await send(given, false)]
+    const given = items.map(item => this.withoutKnown_(item)), results = [...await send(given, false)]
     const again = [...results.keys()].filter(i => { const res = results[i]!; return !res.ok && res.code === 'KEY_NEEDED' && given[i]!.keys.length < items[i]!.keys.length })
     if (again.length > 0) {
-      for (const i of again) for (const key of items[i]!.keys) this.#parts.host.at.keys.delete(idOfKey(key)!)
+      for (const i of again) for (const key of items[i]!.keys) this.#parts.host.at_.keys.delete(idOfKey(key)!)
       for (const [j, res] of (await send(again.map(i => items[i]!), true)).entries()) results[again[j]!] = res
     }
     const giveContent = async (of: readonly number[]): Promise<void> => {
@@ -51,53 +51,53 @@ export class SessionSending {
       for (let named: NamedContent | null = null; ;) {
         const refused = of.filter(i => { const res = results[i]!; return !res.ok && res.code === 'CONTENT_UNAVAILABLE' })
         if (refused.length === 0) return
-        named ??= cas === undefined ? null : await this.#parts.publishing.named(cas, refused.flatMap(i => contentOf({ label: 'public', entry: given[i]!.entry })))
-        const over = named === null ? { why: 'this device keeps no content' } : await this.#parts.publishing.giveNamed(named, [...new Set(refused.flatMap(i => results[i]!.missing ?? []))])
+        named ??= cas === undefined ? null : await this.#parts.publishing.named_(cas, refused.flatMap(i => contentOf({ label: 'public', entry: given[i]!.entry })))
+        const over = named === null ? { why: 'this device keeps no content' } : await this.#parts.publishing.giveNamed_(named, [...new Set(refused.flatMap(i => results[i]!.missing ?? []))])
         // One that can't be helped takes no other with it
         if (over !== null && refused.length > 1) { for (const i of refused) await giveContent([i]); return }
         if (over !== null) { const i = refused[0]!, res = results[i]!, { why, ...more } = over; results[i] = { ...res, ...more, reason: `${res.reason ?? ''}; ${why}` }; return }
-        for (const [j, res] of (await send(refused.map(i => this.withoutKnown(items[i]!)), true)).entries()) results[refused[j]!] = res
+        for (const [j, res] of (await send(refused.map(i => this.withoutKnown_(items[i]!)), true)).entries()) results[refused[j]!] = res
       }
     }
     await giveContent([...results.keys()])
-    for (const [i, res] of results.entries()) if (res.ok) this.noteThere(items[i]!)
+    for (const [i, res] of results.entries()) if (res.ok) this.noteThere_(items[i]!)
     return results
   }
 
   /** `given` without the keys the service has, as far as this device knows. */
-  withoutKnown<G extends GivenEntry>(given: G): G {
-    return { ...given, keys: given.keys.filter(key => !this.#parts.host.at.keys.has(idOfKey(key)!)) }
+  withoutKnown_<G extends GivenEntry>(given: G): G {
+    return { ...given, keys: given.keys.filter(key => !this.#parts.host.at_.keys.has(idOfKey(key)!)) }
   }
 
   /** The service took an entry with these keys. It answers without them, so one that came from here, such as a keyring's, is kept now. */
-  noteThere({ keys }: GivenEntry): void {
+  noteThere_({ keys }: GivenEntry): void {
     this.#parts.judging.passKeys(keys)
-    for (const key of keys) this.#parts.host.at.keys.add(idOfKey(key)!)
+    for (const key of keys) this.#parts.host.at_.keys.add(idOfKey(key)!)
   }
 
   /** Hand entries to the service. */
-  async submitEntries(domain: string, items: readonly SubmittedEntry[], { content, ...more }: Omit<SubmitEntriesParams, 'domain' | 'items'> = {}): Promise<readonly SubmitEntryResult[]> {
+  async submitEntries_(domain: string, items: readonly SubmittedEntry[], { content, ...more }: Omit<SubmitEntriesParams, 'domain' | 'items'> = {}): Promise<readonly SubmitEntryResult[]> {
     let sentMs = this.#parts.now()
     const wants: string[] = []
-    this.#parts.asks.tellDeadlines(domain)
+    this.#parts.asks.tellDeadlines_(domain)
     const results = await this.#giveSigned(items, (some, again) => {
       sentMs = this.#parts.now()
-      return this.#parts.host.withHostClock(() => this.#parts.host.host!.submitEntries(this.#parts.logId, { domain, items: some, ...more, ...(content !== undefined && !again ? { content } : {}) }))
+      return this.#parts.host.withHostClock_(() => this.#parts.host.host!.submitEntries(this.#parts.logId, { domain, items: some, ...more, ...(content !== undefined && !again ? { content } : {}) }))
     })
     for (const [i, res] of results.entries()) if (res.ok) {
-      this.handIn(domain, res.entry.copy, items[i]!.entry)
+      this.handIn_(domain, res.entry.copy, items[i]!.entry)
       if (res.entry.wants !== undefined) wants.push(...res.entry.wants)
-      this.askNowThere(domain, res.entry.copy)
+      this.askNowThere_(domain, res.entry.copy)
       this.#parts.times.noteSent([res.entry.copy], sentMs)
       if (res.clock !== undefined) this.#parts.times.noteVoterClock(res.clock.by ?? null, res.entry.copy, res.clock.at)
     }
-    if (wants.length > 0) await this.#parts.lanes.giveWanted(votedOn(domain)!, wants)
+    if (wants.length > 0) await this.#parts.lanes.giveWanted_(votedOn(domain)!, wants)
     return results
   }
 
   /** The service has an entry now: where somebody waits for its time to be closed, it is asked (`askClosing`). */
-  askNowThere(domain: string, copy: string): void {
-    const asked = this.#parts.asks.asksWaiting.get(copy), at = asked === undefined ? undefined : this.#parts.entries.known.get(domain)?.get(asked)?.head.at
-    if (this.#parts.asks.asksWaiting.delete(copy) && at != null) this.#parts.asks.askThrough(domain, asked!, at)
+  askNowThere_(domain: string, copy: string): void {
+    const asked = this.#parts.asks.asksWaiting_.get(copy), at = asked === undefined ? undefined : this.#parts.entries.known.get(domain)?.get(asked)?.head.at
+    if (this.#parts.asks.asksWaiting_.delete(copy) && at != null) this.#parts.asks.askThrough_(domain, asked!, at)
   }
 }

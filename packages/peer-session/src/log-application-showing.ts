@@ -11,8 +11,8 @@ import { throwHostFault } from '@chronolog/canonical'
 export interface LogShowingParts {
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
-  readonly publishing: Pick<LogCheckpointPublishing, 'publishCheckpoint' | 'signsStates'>
-  readonly starts: Pick<LogCheckpointStarts, 'readBundle'>
+  readonly publishing: Pick<LogCheckpointPublishing, 'publishCheckpoint' | 'signsStates_'>
+  readonly starts: Pick<LogCheckpointStarts, 'readBundle_'>
 }
 
 /** Rows of this log as another one takes them (docs/SHOWN.md). */
@@ -59,7 +59,7 @@ export class LogShowing {
       try { await session.signedRoot(checkpoint, checkpoint.steps) } catch (error) { throwHostFault(error); return null }
       return session.showRows(checkpoint, hints, rows, options)
     }
-    const made = this.#parts.publishing.signsStates() ? await session.exportCheckpoint(domain) : null
+    const made = this.#parts.publishing.signsStates_() ? await session.exportCheckpoint(domain) : null
     if (made !== null) {
       const { base } = made, now = `${base.stateRoot} ${base.cut.throughMs} ${session.authority!.latest().registers.signers.step.hash}`
       let own = this.#shown.get(domain)
@@ -72,7 +72,7 @@ export class LogShowing {
       // Where it takes others too, they add their word at the service
       if (host !== null) await this.#parts.publishing.publishCheckpoint(domain)
     }
-    const latest = await host?.getLatestCheckpoint(this.#parts.genesis.logId, domain, session.reader(domain)), bundle = latest && await this.#parts.starts.readBundle(latest, false)
+    const latest = await host?.getLatestCheckpoint(this.#parts.genesis.logId, domain, session.reader(domain)), bundle = latest && await this.#parts.starts.readBundle_(latest, false)
     return latest && bundle ? shown(latest, decodeCheckpointBundle(bundle)) : null
   }
 

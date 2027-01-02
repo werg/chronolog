@@ -971,7 +971,6 @@ export class PackageMounts {
   readonly #cas: ContentAddressedStore
   readonly #partition: CasPartition | 'any'
   readonly #packages: Readonly<Record<string, string>>
-  readonly #pathInodes: boolean
   readonly #mounts = new Map<string, PackageMount>()
   /** Packages whose `/lib` this run looked at (a library put on a search path), by name. */
   readonly #libraries = new Set<string>()
@@ -981,13 +980,10 @@ export class PackageMounts {
     readonly cas: ContentAddressedStore
     readonly partition: CasPartition | 'any'
     readonly packages: Readonly<Record<string, string>>
-    /** Inodes derived from each path (`packageInodes: 'path-v1'`) rather than the original positional ones. */
-    readonly pathInodes: boolean
   }) {
     this.#cas = options.cas
     this.#partition = options.partition
     this.#packages = options.packages
-    this.#pathInodes = options.pathInodes
   }
 
   /** The mounted package names, sorted. */
@@ -995,11 +991,9 @@ export class PackageMounts {
     return Object.keys(this.#packages).sort()
   }
 
-  // Header-search tools identify files by (device, inode). Keep file stat
-  // and readdir in sync, independent of access order and graph pagination.
-  // Requests predating this opt-in keep their original observable values.
-  #inode(path: string, legacy: number): number {
-    if (!this.#pathInodes) return legacy
+  // Header-search tools identify files by (device, inode). An inode follows from its path, so file stat
+  // and readdir agree, independent of access order and graph pagination.
+  #inode(path: string): number {
     return kept(pathInodes, MAX_FILE_FACTS, path, () => 2 ** 48 + Number.parseInt(digestStr('/pkg' + path).slice(0, 12), 16))
   }
 
@@ -1082,7 +1076,7 @@ export class PackageMounts {
     const size = this.#size(mount, rel, hash)
     let open: BlobDagReader | undefined
     const reader: BlobDagReader = { byteLength: size, root: hash, readInto: (offset, target) => (open ??= this.#open(mount, rel, hash, rel)).readInto(offset, target) }
-    return { kind: 'file', ino: this.#inode(sub, 5), size, reader }
+    return { kind: 'file', ino: this.#inode(sub), size, reader }
   }
 
   #size(mount: PackageMount, rel: string, hash: string): number {
@@ -1107,7 +1101,7 @@ export class PackageMounts {
     const idx = this.#index(parts[0]!, rel.startsWith('/lib/'))
     if (idx === null) return null
     if (rel === '/lib' && idx.lib !== undefined && idx.library === undefined) this.#libraries.add(parts[0]!)
-    if (idx.root.dirs.has(rel) || idx.library?.dirs.has(rel) === true) return { kind: 'dir', ino: this.#inode(sub, 4) }
+    if (idx.root.dirs.has(rel) || idx.library?.dirs.has(rel) === true) return { kind: 'dir', ino: this.#inode(sub) }
     const hash = this.#blob(idx, rel)
     return hash === undefined ? null : this.#fileNode(idx, rel, hash, sub)
   }
@@ -1206,7 +1200,7 @@ export class PackageMounts {
     const found = new Map<string, { readonly name: string; readonly kind: 'file' | 'dir'; readonly ino: number }>()
     for (const pkg of this.#sharing()) {
       for (const [name, kind] of this.#index(pkg, false)!.root.dirs.get(sub) ?? []) {
-        if (!found.has(name)) found.set(name, { name, kind, ino: this.#inode(`/${pkg}${sub}/${name}`, 200 + found.size) })
+        if (!found.has(name)) found.set(name, { name, kind, ino: this.#inode(`/${pkg}${sub}/${name}`) })
       }
     }
     return [...found.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
@@ -1241,11 +1235,11 @@ export class PackageMounts {
 
   /** The sorted entries of the directory `sub`, or null when it is not one. */
   readdir(sub: string): { readonly name: string; readonly kind: 'file' | 'dir'; readonly ino: number }[] | null {
-    if (sub === '/') return this.names().map((name, i) => ({ name, kind: 'dir' as const, ino: this.#inode('/' + name, 100 + i) }))
+    if (sub === '/') return this.names().map(name => ({ name, kind: 'dir' as const, ino: this.#inode('/' + name) }))
     const parts = sub.slice(1).split('/')
     const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
     const idx = this.#index(parts[0]!, inLib(rel))
     const entries = idx === null ? null : this.#entries(idx, rel)
-    return entries === null ? null : entries.map(([name, kind], i) => ({ name, kind, ino: this.#inode(sub + '/' + name, 200 + i) }))
+    return entries === null ? null : entries.map(([name, kind]) => ({ name, kind, ino: this.#inode(sub + '/' + name) }))
   }
 }

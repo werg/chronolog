@@ -34,7 +34,7 @@ beforeAll(async () => {
   try {
     lean = await load('device.mjs', made.device)
     stars = await load('stars.mjs', makeApp(await read('Stars'), 'Stars').device)
-    ;[quick, slow] = [await load('quick.mjs', translate(lists, asked).code), await load('slow.mjs', translate(lists, asked, { quick: false }).code)]
+    ;[quick, slow] = [await load('quick.mjs', translate(lists, asked).code), await load('slow.mjs', translate(lists, asked, { quick: false, loops: false }).code)]
   } finally { await rm(dir, { recursive: true }) }
 }, 60_000)
 
@@ -70,6 +70,17 @@ describe('what Lean computes', () => {
     }
     expect(Object.keys(cases).sort()).toEqual([...LISTS].sort())
     for (const [name, [is, f]] of Object.entries(cases)) for (const by of [quick, slow]) expect([name, f(by, by.roots[name])]).toEqual([name, is])
+  })
+
+  it('counts and walks long lists in the second computation too, on a small stack', async () => {
+    const dir = ownedTempDir('ui-')
+    try {
+      await writeFile(join(dir, 'twin.mjs'), translate(await read('Ui'), { roots: ['List.length', 'List.reverse'], types: [], forms: { nats: ['List', 'Nat'] } }, { quick: false }).code)
+      const twin: Lean = await import(/* @vite-ignore */ join(dir, 'twin.mjs'))
+      const long = twin.into('nats', Array.from({ length: 100_000 }, () => 1))
+      expect(twin.now(twin.call(twin.roots['List.length'], null, long))).toBe(100_000n)
+      expect(twin.items(twin.call(twin.roots['List.reverse'], null, long)).length).toBe(100_000)
+    } finally { await rm(dir, { recursive: true }) }
   })
 
   it('is plain data outside, and nothing else gets in', () => {

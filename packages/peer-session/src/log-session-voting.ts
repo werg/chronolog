@@ -67,30 +67,30 @@ interface VotingDuty extends Voting { readonly domain: string }
 
 /** What `SessionVoting` uses of the session. */
 export interface SessionVotingParts extends Pick<SessionBase, 'entries' | 'genesis' | 'identity' | 'keyOf' | 'logId' | 'members' | 'now' | 'orderingKey' | 'piece' | 'votes'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'hostNow' | 'online' | 'withHostClock'>
-  readonly publishing: Pick<SessionPublishing, 'contentHere' | 'declaredContent'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'hostNow_' | 'online' | 'withHostClock_'>
+  readonly publishing: Pick<SessionPublishing, 'contentHere_' | 'declaredContent_'>
   readonly programs: Pick<SessionPrograms, 'factFuel'>
-  readonly keyring: Pick<SessionKeyring, 'getGroupKey' | 'sealsAt'>
+  readonly keyring: Pick<SessionKeyring, 'getGroupKey' | 'sealsAt_'>
   readonly changes: Pick<SessionChanges, 'submitAuthority'>
-  readonly outbox: Pick<SessionOutbox, 'pendingOutbox'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly bases: Pick<SessionBases, 'checkpointBases'>
-  readonly judging: Pick<SessionJudging, 'lookAgain' | 'maxFutureSkew' | 'namedBy' | 'sealedTooOld'>
-  readonly lanes: Pick<SessionBatchLanes, 'certifies' | 'futureCertificates' | 'giveWanted' | 'ingestCertificates' | 'lanePositions' | 'laneRecord' | 'nextBatchDueAt' | 'rulesOrdered' | 'sequenceMoved' | 'sequences'>
-  readonly committees: Pick<SessionCommittees, 'committeeLinks'>
+  readonly outbox: Pick<SessionOutbox, 'pendingOutbox_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly bases: Pick<SessionBases, 'checkpointBases_'>
+  readonly judging: Pick<SessionJudging, 'lookAgain_' | 'maxFutureSkew_' | 'namedBy_' | 'sealedTooOld_'>
+  readonly lanes: Pick<SessionBatchLanes, 'certifies_' | 'futureCertificates_' | 'giveWanted_' | 'ingestCertificates' | 'lanePositions_' | 'laneRecord_' | 'nextBatchDueAt_' | 'rulesOrdered_' | 'sequenceMoved_' | 'sequences_'>
+  readonly committees: Pick<SessionCommittees, 'committeeLinks_'>
   readonly givenUp: Pick<SessionGivenUp, 'validates'>
-  readonly decisions: Pick<SessionDecisions, 'byTopic' | 'finalityBindings' | 'held' | 'sequencePolicy' | 'settlement' | 'verifiers'>
+  readonly decisions: Pick<SessionDecisions, 'byTopic_' | 'finalityBindings_' | 'held_' | 'sequencePolicy_' | 'settlement_' | 'verifiers_'>
   readonly status: Pick<SessionStatus, 'factStatus'>
-  readonly asks: Pick<SessionAsks, 'askBudget' | 'asks' | 'rushes'>
-  readonly own: Pick<SessionOwnWrites, 'copiesOf' | 'heldBackWrites'>
-  readonly times: Pick<SessionTimes, 'writingNow'>
-  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine'>
-  readonly live: Pick<SessionLiveFolds, 'foldMoves' | 'foldRows' | 'keepFolded' | 'runs'>
-  readonly refolding: Pick<SessionRefolding, 'refold' | 'refoldVoted' | 'whileRunning'>
-  readonly peers: Pick<SessionPeerAccess, 'ingestPeerEntries' | 'tagLinks' | 'tagRelay' | 'takePeerVotes' | 'withPeerVotes'>
-  readonly sending: Pick<SessionSending, 'handIn' | 'noteThere' | 'submitEntries' | 'withoutKnown'>
-  readonly domains: Pick<SessionDomains, 'allDomains' | 'domainOf' | 'engines' | 'specOf' | 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen' | 'notifyChange' | 'whileOpen'>
+  readonly asks: Pick<SessionAsks, 'askBudget_' | 'asks_' | 'rushes_'>
+  readonly own: Pick<SessionOwnWrites, 'copiesOf_' | 'heldBackWrites_'>
+  readonly times: Pick<SessionTimes, 'writingNow_'>
+  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine_'>
+  readonly live: Pick<SessionLiveFolds, 'foldMoves_' | 'foldRows_' | 'keepFolded_' | 'runs_'>
+  readonly refolding: Pick<SessionRefolding, 'refold_' | 'refoldVoted_' | 'whileRunning_'>
+  readonly peers: Pick<SessionPeerAccess, 'ingestPeerEntries' | 'tagLinks' | 'tagRelay' | 'takePeerVotes_' | 'withPeerVotes_'>
+  readonly sending: Pick<SessionSending, 'handIn_' | 'noteThere_' | 'submitEntries_' | 'withoutKnown_'>
+  readonly domains: Pick<SessionDomains, 'allDomains_' | 'domainOf' | 'engines_' | 'specOf_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_' | 'notifyChange_' | 'whileOpen_'>
 }
 
 /** What this device votes on, when, and sending its votes. */
@@ -106,16 +106,16 @@ export class SessionVoting {
 
   /** Whether this device votes (a replaced signer until it closed its segment), or signs batches as a sequencer, for any domain of the log now. */
   get signsFinality(): boolean {
-    for (const domain of this.#parts.domains.allDomains()) {
-      if (this.votingPolicy(domain) !== null || this.#parts.lanes.sequences(domain) !== null) return true
+    for (const domain of this.#parts.domains.allDomains_()) {
+      if (this.votingPolicy_(domain) !== null || this.#parts.lanes.sequences_(domain) !== null) return true
     }
     return false
   }
 
   /** Through which time this device has closed `domain` as a voter. */
   #closedHere(domain: string): number {
-    if (domain === AUTHORITY_DOMAIN && this.#parts.lanes.rulesOrdered()) return this.#parts.lanes.laneRecord(domain)?.chain.atMs ?? Number.NEGATIVE_INFINITY
-    return this.#parts.votes.held(domain)?.closedThrough(this.#parts.votes.self) ?? Number.NEGATIVE_INFINITY
+    if (domain === AUTHORITY_DOMAIN && this.#parts.lanes.rulesOrdered_()) return this.#parts.lanes.laneRecord_(domain)?.chain.atMs ?? Number.NEGATIVE_INFINITY
+    return this.#parts.votes.held_(domain)?.closedThrough(this.#parts.votes.self_) ?? Number.NEGATIVE_INFINITY
   }
 
   /**
@@ -124,8 +124,8 @@ export class SessionVoting {
    * votes up to then count, and where the others are too few nothing after its last closing would be
    * final without it. Null once it has closed that.
    */
-  votingPolicy(domain: string): Voting | null {
-    const bindings = this.#parts.decisions.finalityBindings(domain), closed = this.#closedHere(domain)
+  votingPolicy_(domain: string): Voting | null {
+    const bindings = this.#parts.decisions.finalityBindings_(domain), closed = this.#closedHere(domain)
     for (let i = bindings.length - 1; i >= 0; i--) {
       const policy = settlementOf(bindings[i]!.verifier)
       // A time that a step ended is decided by the votes it names
@@ -137,25 +137,25 @@ export class SessionVoting {
   }
 
   /** Those who vote while they are there (member-presence.ts); null where nobody does, or until the code for it is here. */
-  #presence(): SessionPresence | null { return this.#parts.decisions.settlement(AUTHORITY_DOMAIN)?.oneLiarIn == null ? null : this.#parts.members.for(AUTHORITY_DOMAIN)?.presence ?? null }
+  #presence(): SessionPresence | null { return this.#parts.decisions.settlement_(AUTHORITY_DOMAIN)?.oneLiarIn == null ? null : this.#parts.members.for(AUTHORITY_DOMAIN)?.presence ?? null }
   /** Who said to this device at the last call that they are there (`SessionPresence.take`): a link brought it. Null where nobody asks, or until the code for it is here. */
   get hereLinks(): Pick<SessionPresence, 'take' | 'tell'> | null { return this.#presence() }
 
   /** Whether `id` votes on `domain` now, or this device still owes it votes: it is given the domain's entries for that, also where it can't open them. */
   votesOnDomain(name: string, id: PrincipalId = this.#parts.identity.id): boolean {
     const domain = this.#parts.domains.domainOf(name)
-    if (id === this.#parts.identity.id) return this.votingPolicy(domain) !== null
-    const binding = this.#parts.decisions.finalityBindings(domain).at(-1), policy = binding === undefined ? null : settlementOf(binding.verifier)
+    if (id === this.#parts.identity.id) return this.votingPolicy_(domain) !== null
+    const binding = this.#parts.decisions.finalityBindings_(domain).at(-1), policy = binding === undefined ? null : settlementOf(binding.verifier)
     return policy !== null && this.#signsUntil(domain, policy, id) === Number.POSITIVE_INFINITY
   }
 
   /** The last time that `me` is a signer of `policy` in `domain` for: +Infinity for a key it lists or a role it holds, -Infinity where it never was one. */
   #signsUntil(domain: string, policy: ResolvedSettlement, me: PrincipalId = this.#parts.identity.id): number {
-    const view = this.#parts.authority.view
+    const view = this.#parts.authority.view_
     if ((policy.oneLiarIn === null || view === null) && policy.keys.includes(me)) return Number.POSITIVE_INFINITY
     if ((policy.roles.length === 0 && policy.oneLiarIn === null) || view === null) return Number.NEGATIVE_INFINITY
     // From where the authority starts here: what lies before its checkpoint is final
-    const segments = view.signerSegments(policy, view.startsAtMs === Number.NEGATIVE_INFINITY ? view.startsAtMs : view.startsAtMs + 1, endsIn(this.#parts.decisions.finalityBindings(domain)))
+    const segments = view.signerSegments(policy, view.startsAtMs === Number.NEGATIVE_INFINITY ? view.startsAtMs : view.startsAtMs + 1, endsIn(this.#parts.decisions.finalityBindings_(domain)))
     const last = segments.findLastIndex(s => s.signers.includes(me))
     return last < 0 ? Number.NEGATIVE_INFINITY : last + 1 < segments.length ? segments[last + 1]!.from - 1 : Number.POSITIVE_INFINITY
   }
@@ -166,44 +166,44 @@ export class SessionVoting {
    */
   * #votable(domain: string, atMs = this.#parts.now()): Generator<Votable> {
     if (domain === AUTHORITY_DOMAIN) {
-      if (this.#parts.lanes.rulesOrdered()) { for (const { entry, t } of this.#parts.authority.view?.unplaced() ?? []) yield { copy: entry.id, t, last: t, at: t, entry }; return }
-      for (const [id, entry] of this.#parts.authority.view?.entries() ?? []) { const t = entry.head.at!; yield { copy: id, t, last: t, at: t, entry } }
+      if (this.#parts.lanes.rulesOrdered_()) { for (const { entry, t } of this.#parts.authority.view_?.unplaced() ?? []) yield { copy: entry.id, t, last: t, at: t, entry }; return }
+      for (const [id, entry] of this.#parts.authority.view_?.entries() ?? []) { const t = entry.head.at!; yield { copy: id, t, last: t, at: t, entry } }
       return
     }
-    const base = this.#parts.bases.checkpointBases.get(domain), heldBack = this.#parts.own.heldBackWrites(domain), openly = this.#votesOpenly(domain)
+    const base = this.#parts.bases.checkpointBases_.get(domain), heldBack = this.#parts.own.heldBackWrites_(domain), openly = this.#votesOpenly(domain)
     for (const [id, entry] of this.#parts.entries.known.get(domain) ?? []) {
       const t = entry.head.at!
       // A vote naming a write kept back would hand it out
       if ((base && t <= base.throughMs) || heldBack.has(id)) continue
-      for (const copy of this.#parts.own.copiesOf(domain, [id])) yield { copy, t, last: t, at: openly && this.#parts.entries.row(domain, copy)!.at === 0 ? null : t, entry }
+      for (const copy of this.#parts.own.copiesOf_(domain, [id])) yield { copy, t, last: t, at: openly && this.#parts.entries.row(domain, copy)!.at === 0 ? null : t, entry }
     }
     yield* this.#sealedVotable(domain, atMs)
   }
 
   /** Those of them that this device can't open. */
   * #sealedVotable(domain: string, atMs = this.#parts.now()): Generator<Votable> {
-    const base = this.#parts.bases.checkpointBases.get(domain), book = this.#parts.votes.held(domain), skew = this.#parts.judging.maxFutureSkew(domain)
+    const base = this.#parts.bases.checkpointBases_.get(domain), book = this.#parts.votes.held_(domain), skew = this.#parts.judging.maxFutureSkew_(domain)
     for (const sealed of this.#parts.entries.sealed(domain)) {
       const { at, row: { copy } } = sealed
       if (base && at !== null && at <= base.throughMs) continue
-      const known = this.knownSince.get(domain)?.get(copy)
-      const t = at ?? (known === undefined ? book?.datesListed(this.#parts.votes.self, copy)?.first ?? atMs : known + CLOCK_NOISE_MS)
+      const known = this.knownSince_.get(domain)?.get(copy)
+      const t = at ?? (known === undefined ? book?.datesListed(this.#parts.votes.self_, copy)?.first ?? atMs : known + CLOCK_NOISE_MS)
       yield { copy, t, last: at ?? t + skew, at, entry: sealed }
     }
   }
 
   /** Whether `domain` is private and this device has no key of its group. */
-  blindOn(domain: string): boolean { const label = domainLabel(this.#parts.domains.specOf(domain)); return label !== undefined && label !== 'public' && this.#parts.keyring.getGroupKey(label) === null }
+  blindOn_(domain: string): boolean { const label = domainLabel(this.#parts.domains.specOf_(domain)); return label !== undefined && label !== 'public' && this.#parts.keyring.getGroupKey(label) === null }
 
   /** Whether this device's votes on `domain` can be read by everybody: it has no key that the group still writes under. They say no more then than anybody sees. */
   #votesOpenly(domain: string): boolean {
-    const label = domainLabel(this.#parts.domains.specOf(domain))!
-    return this.blindOn(domain) || (label !== 'public' && !this.#parts.keyring.sealsAt(label, this.#parts.keyring.getGroupKey(label)!.epoch, Number.MAX_SAFE_INTEGER))
+    const label = domainLabel(this.#parts.domains.specOf_(domain))!
+    return this.blindOn_(domain) || (label !== 'public' && !this.#parts.keyring.sealsAt_(label, this.#parts.keyring.getGroupKey(label)!.epoch, Number.MAX_SAFE_INTEGER))
   }
 
   /** The dates at which `domain` has to be closed for the sake of its deadlines, once it is closed through `closed`. A device that can't read it learns of them by being asked. */
   #deadlineDates(domain: string, closed: number): readonly OpenDate[] {
-    const open = (this.#parts.domains.engines.get(domain)?.ahead.deadlines ?? []).filter(t => t > closed)
+    const open = (this.#parts.domains.engines_.get(domain)?.ahead.deadlines ?? []).filter(t => t > closed)
     return open.length === 0 ? open as [] : deadlineDates(open.slice(0, DEADLINES_KEPT), open.length > DEADLINES_KEPT ? open.at(-1) : undefined, closed, this.#parts.now())
   }
 
@@ -212,12 +212,12 @@ export class SessionVoting {
    * shuts it out, unless another voter had it in time.
    */
   #afterDeadline(domain: string, copy: string, entry: LogEntry): boolean {
-    const engine = this.#parts.domains.engines.get(domain)?.ahead, known = this.knownSince.get(domain)?.get(copy)
+    const engine = this.#parts.domains.engines_.get(domain)?.ahead, known = this.knownSince_.get(domain)?.get(copy)
     if (known === undefined || engine === undefined || engine.deadlines.length === 0) return false
     const first = commandTopics(entry).reduce((t, _, i) => Math.min(t, engine.getOutcome(entry.id, i)?.deadlines?.first ?? Number.POSITIVE_INFINITY), Number.POSITIVE_INFINITY)
     if (first === Number.POSITIVE_INFINITY) return false
-    const inTime = first + this.#parts.decisions.settlement(domain)!.quietMs
-    return known > inTime && this.#parts.votes.held(domain)?.othersListed(copy, this.#parts.votes.self, inTime) !== true
+    const inTime = first + this.#parts.decisions.settlement_(domain)!.quietMs
+    return known > inTime && this.#parts.votes.held_(domain)?.othersListed(copy, this.#parts.votes.self_, inTime) !== true
   }
 
   /**
@@ -225,13 +225,13 @@ export class SessionVoting {
    * so it doesn't hold up the others.
    */
   #unlisted(domain: string, { copy, at, entry }: Votable): boolean {
-    if (domain === AUTHORITY_DOMAIN && this.#parts.lanes.rulesOrdered()) return true
-    const book = this.#parts.votes.held(domain), self = this.#parts.votes.self
+    if (domain === AUTHORITY_DOMAIN && this.#parts.lanes.rulesOrdered_()) return true
+    const book = this.#parts.votes.held_(domain), self = this.#parts.votes.self_
     // Listed without its date, it is listed again where that turns out later than the vote
     if (at === null ? book?.listedBy(self, copy) === true : book?.vote(self, copy, at) === 'accept') return false
     if (domain === AUTHORITY_DOMAIN && !('row' in entry) && entry.says.some(said => assertionOf(said)?.relation === 'present') && this.#presence()?.rightly(entry)?.rightly !== true) return false
     if (!('row' in entry) && domain !== AUTHORITY_DOMAIN && this.#afterDeadline(domain, copy, entry)) return false
-    return (!('row' in entry) || this.#mayStand(domain, entry)) && this.#parts.publishing.contentHere(domain, entry)
+    return (!('row' in entry) || this.#mayStand(domain, entry)) && this.#parts.publishing.contentHere_(domain, entry)
   }
 
   /**
@@ -239,24 +239,24 @@ export class SessionVoting {
    * under a key that the group still wrote under then. Its signature and that it isn't dated ahead were checked before it was held.
    */
   #mayStand(domain: string, { row, by, at, epoch }: SealedCopy): boolean {
-    const view = this.#parts.authority.view, label = domainLabel(this.#parts.domains.specOf(domain))!, group = view?.latest().registers.groups.get(label)
+    const view = this.#parts.authority.view_, label = domainLabel(this.#parts.domains.specOf_(domain))!, group = view?.latest().registers.groups.get(label)
     if (view === null || group?.epochs.has(epoch) !== true || view.withdrawn(domain, row.id)) return false
     const t = at ?? this.#parts.now()
-    if (t < this.#parts.genesis.createdAtMs || t < view.startsAtMs || this.#parts.judging.sealedTooOld(domain, row.copy, epoch, t)) return false
+    if (t < this.#parts.genesis.createdAtMs || t < view.startsAtMs || this.#parts.judging.sealedTooOld_(domain, row.copy, epoch, t)) return false
     if (at !== null) return view.can(by, 'write', this.#parts.logId, t)
     const key = this.#parts.keyOf(by)
     return key !== null && group.pseudonyms.get(epoch)?.has(pseudonymHash(key)) === true
   }
 
   /** By domain, when this device came to know of each entry (its copy's id, an authority entry's own): voters wait a little for what else is on its way. One that isn't here it has known for long. */
-  readonly knownSince = new Map<string, Map<string, number>>()
-  noteKnown(domain: string, id: string): void {
-    let known = this.knownSince.get(domain)
-    if (known === undefined) this.knownSince.set(domain, known = new Map<string, number>())
+  readonly knownSince_ = new Map<string, Map<string, number>>()
+  noteKnown_(domain: string, id: string): void {
+    let known = this.knownSince_.get(domain)
+    if (known === undefined) this.knownSince_.set(domain, known = new Map<string, number>())
     if (known.has(id)) return
     if (known.size >= MAX_KNOWN_SINCE) for (const old of [...known.keys()].slice(0, MAX_KNOWN_SINCE / 2)) known.delete(old)
     known.set(id, this.#parts.now())
-    this.#parts.asks.askBudget.came(domain)
+    this.#parts.asks.askBudget_.came(domain)
   }
 
   /**
@@ -264,13 +264,13 @@ export class SessionVoting {
    * further than it is. `until`: a voter that is none any more closes the time it was one for.
    */
   #openDates({ domain, policy, until }: { readonly domain: string; readonly policy: VotePace; readonly until: number }): OpenDate[] {
-    const { intervalMs } = policy, pause = (d: string) => ({ pauseMs: askedPause(policy, this.#parts.asks.rushes.get(d)) })
-    const asks = (d: string) => this.#parts.asks.asks.get(d) ?? [], asked = (d: string, t: number) => asks(d).some(a => a.throughMs === t)
-    const closed = this.#closedHere(domain), open: OpenDate[] = [], since = (d: string, id: string): number => this.knownSince.get(d)?.get(id) ?? Number.NEGATIVE_INFINITY
+    const { intervalMs } = policy, pause = (d: string) => ({ pauseMs: askedPause(policy, this.#parts.asks.rushes_.get(d)) })
+    const asks = (d: string) => this.#parts.asks.asks_.get(d) ?? [], asked = (d: string, t: number) => asks(d).some(a => a.throughMs === t)
+    const closed = this.#closedHere(domain), open: OpenDate[] = [], since = (d: string, id: string): number => this.knownSince_.get(d)?.get(id) ?? Number.NEGATIVE_INFINITY
     for (const one of this.#votable(domain)) {
       const { copy, t, last, entry } = one
       if (last <= closed) continue
-      const known = since(domain, copy), whole = this.#parts.publishing.contentHere(domain, entry)
+      const known = since(domain, copy), whole = this.#parts.publishing.contentHere_(domain, entry)
       if (t > closed) open.push({ t, knownMs: Math.max(known, t), unlisted: this.#unlisted(domain, one), asked: asked(domain, t), ...pause(domain), ...(whole ? {} : { holdsMs: Math.max(known, t) + intervalMs }) })
       if (last > t) open.push({ t: last, knownMs: Math.max(known, last), unlisted: this.#unlisted(domain, one) })
     }
@@ -278,37 +278,37 @@ export class SessionVoting {
     for (const { throughMs: t, heardMs } of asks(domain)) if (t > closed) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true, ...pause(domain) })
     if (domain !== AUTHORITY_DOMAIN) open.push(...this.#deadlineDates(domain, closed))
     // Whoever had a right until then could still date something before that
-    if (this.#parts.authority.view !== null) for (const end of openEnds(authorityGenesisOf(this.#parts.genesis), this.#parts.authority.view.latest().registers, domain, closed)) open.push({ ...end, unlisted: false })
+    if (this.#parts.authority.view_ !== null) for (const end of openEnds(authorityGenesisOf(this.#parts.genesis), this.#parts.authority.view_.latest().registers, domain, closed)) open.push({ ...end, unlisted: false })
     // The next voters wait for these
     if (domain === AUTHORITY_DOMAIN) open.push(...(this.#presence()?.openDates() ?? []).filter(({ t }) => t > closed))
-    if (domain === AUTHORITY_DOMAIN) for (const d of this.#parts.domains.specs.keys()) {
-      const order = this.#parts.decisions.sequencePolicy(d)
-      if (order === null && this.#parts.decisions.settlement(d) === null) continue
+    if (domain === AUTHORITY_DOMAIN) for (const d of this.#parts.domains.specs_.keys()) {
+      const order = this.#parts.decisions.sequencePolicy_(d)
+      if (order === null && this.#parts.decisions.settlement_(d) === null) continue
       // Batches go by the authority as far as it is final, and by none from longer ago than `rulesMs`. So it need not be closed for each of them:
       // from half of that on it is, before one has to wait for it. After a longer pause whoever orders asks for it
-      const from = Math.max(order === null ? closed : closed + (this.#parts.decisions.finalityBindings(d).at(-1)?.rulesMs ?? order.windowMs) / 2, this.#parts.bases.checkpointBases.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
+      const from = Math.max(order === null ? closed : closed + (this.#parts.decisions.finalityBindings_(d).at(-1)?.rulesMs ?? order.windowMs) / 2, this.#parts.bases.checkpointBases_.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
       // Those of a calendar everybody has known for long
-      const byTopic = this.#parts.decisions.byTopic(d)
-      for (const { copy, t } of this.heldTimes(d)) if (t > from) open.push({ t, ...byTopic ? { byTag: true } : {}, knownMs: byTopic ? t : Math.max(since(d, copy), t), unlisted: false, asked: byTopic || asked(d, t), ...pause(d) })
+      const byTopic = this.#parts.decisions.byTopic_(d)
+      for (const { copy, t } of this.heldTimes_(d)) if (t > from) open.push({ t, ...byTopic ? { byTag: true } : {}, knownMs: byTopic ? t : Math.max(since(d, copy), t), unlisted: false, asked: byTopic || asked(d, t), ...pause(d) })
       for (const { throughMs: t, heardMs } of asks(d)) if (t > from) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true, ...pause(d) })
       if (!byTopic && order === null) open.push(...this.#deadlineDates(d, from))
     }
     // Whoever lost the right to write could still date something before that
-    else for (const { id, t } of this.pageTurns()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: asked(AUTHORITY_DOMAIN, t), ...pause(AUTHORITY_DOMAIN) })
+    else for (const { id, t } of this.pageTurns_()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: asked(AUTHORITY_DOMAIN, t), ...pause(AUTHORITY_DOMAIN) })
     // None closes past this device's own write, dated and still being written: the vote after it lists it
-    for (const { at, untilMs } of this.#parts.times.writingNow(domain)) open.push({ t: at, knownMs: at, unlisted: false, holdsMs: untilMs })
+    for (const { at, untilMs } of this.#parts.times.writingNow_(domain)) open.push({ t: at, knownMs: at, unlisted: false, holdsMs: untilMs })
     if (Number.isFinite(until)) open.push({ t: until, knownMs: until + 1, unlisted: false })
     return open
   }
 
   #turns: { readonly of: number; readonly dates: readonly PageTurn[] } = { of: 0, dates: [] }
   /** The authority's entries that every domain is closed past (`turnsPage`). */
-  pageTurns(): readonly PageTurn[] {
-    const entries = this.#parts.authority.view?.entries()
-    if (entries === undefined || (entries.size === this.#turns.of && !this.#parts.lanes.rulesOrdered())) return this.#turns.dates
-    const { registers } = this.#parts.authority.view!.latest()
-    const voting = new Set(this.#parts.domains.allDomains().flatMap(d => this.#parts.decisions.finalityBindings(d).flatMap(b => settlementOf(b.verifier)?.roles ?? [])))
-    this.#turns = { of: entries.size, dates: [...entries.values()].filter(e => turnsPage(e, voting, registers)).map(e => ({ id: e.id, t: this.#parts.authority.view!.positionOf(e), votesOnly: !turnsPage(e, NOBODY_VOTES, registers) })) }
+  pageTurns_(): readonly PageTurn[] {
+    const entries = this.#parts.authority.view_?.entries()
+    if (entries === undefined || (entries.size === this.#turns.of && !this.#parts.lanes.rulesOrdered_())) return this.#turns.dates
+    const { registers } = this.#parts.authority.view_!.latest()
+    const voting = new Set(this.#parts.domains.allDomains_().flatMap(d => this.#parts.decisions.finalityBindings_(d).flatMap(b => settlementOf(b.verifier)?.roles ?? [])))
+    this.#turns = { of: entries.size, dates: [...entries.values()].filter(e => turnsPage(e, voting, registers)).map(e => ({ id: e.id, t: this.#parts.authority.view_!.positionOf(e), votesOnly: !turnsPage(e, NOBODY_VOTES, registers) })) }
     return this.#turns.dates
   }
 
@@ -318,7 +318,7 @@ export class SessionVoting {
    * next, and only the last one closes.
    */
   #say(domain: string, through: number, atMs: number): Partial<Vote> | null {
-    const book = this.#parts.votes.book(domain), closed = this.#closedHere(domain)
+    const book = this.#parts.votes.book_(domain), closed = this.#closedHere(domain)
     const list: { readonly copy: string; readonly t: number; readonly at: number | null }[] = []
     // A listing says nothing about a date later than its vote: before a hidden one is closed over, it is listed again
     const again: { readonly copy: string; readonly t: number; readonly at: null }[] = []
@@ -328,7 +328,7 @@ export class SessionVoting {
       // One dated ahead of its clock waits: a vote counts for nothing dated later than itself
       if (last <= closed || t > atMs) continue
       if (this.#unlisted(domain, one)) list.push({ copy, t, at })
-      else if (at === null && (book.datesListed(this.#parts.votes.self, copy)?.last ?? Number.POSITIVE_INFINITY) < Math.min(last, through)) again.push({ copy, t, at })
+      else if (at === null && (book.datesListed(this.#parts.votes.self_, copy)?.last ?? Number.POSITIVE_INFINITY) < Math.min(last, through)) again.push({ copy, t, at })
     }
     // The oldest go first, since a later vote would be too late for them
     list.sort((a, b) => a.t - b.t || (a.copy < b.copy ? -1 : 1))
@@ -344,18 +344,18 @@ export class SessionVoting {
 
   /** The domains this device votes on, the authority first: no other is final further than it is. Topics settled singly have votes of their own (`SessionPlaces`). */
   #duties(): readonly VotingDuty[] {
-    return this.#parts.domains.allDomains().flatMap(domain => { const voting = this.#parts.decisions.byTopic(domain) ? null : this.votingPolicy(domain); return voting === null ? [] : [{ domain, ...voting }] })
+    return this.#parts.domains.allDomains_().flatMap(domain => { const voting = this.#parts.decisions.byTopic_(domain) ? null : this.votingPolicy_(domain); return voting === null ? [] : [{ domain, ...voting }] })
   }
 
   /** When whoever orders the rules closes them next because somebody waits for that, or null. */
-  rulesDueAt(): number | null {
-    const policy = this.#parts.lanes.laneRecord(AUTHORITY_DOMAIN)?.policy
+  rulesDueAt_(): number | null {
+    const policy = this.#parts.lanes.laneRecord_(AUTHORITY_DOMAIN)?.policy
     return policy == null ? null : voteDueAt(policy, this.#openDates({ domain: AUTHORITY_DOMAIN, policy, until: Number.POSITIVE_INFINITY }), this.#closedHere(AUTHORITY_DOMAIN), this.#parts.now())
   }
 
   /** When this device next votes on `domain` (`voteDueAt`), or null. */
   #voteDueOn(duty: VotingDuty): number | null {
-    return voteDueAt(duty.policy, this.#openDates(duty), this.#parts.votes.held(duty.domain)?.tip(this.#parts.votes.self)?.atMs ?? null, this.#parts.now())
+    return voteDueAt(duty.policy, this.#openDates(duty), this.#parts.votes.held_(duty.domain)?.tip(this.#parts.votes.self_)?.atMs ?? null, this.#parts.now())
   }
 
   /**
@@ -364,17 +364,17 @@ export class SessionVoting {
    * stored and on their way; a sync sends them again until the service has them).
    */
   async publishVotes(): Promise<readonly (OwnVote & { readonly domain: string })[]> {
-    this.#parts.life.assertOpen()
-    if (this.#parts.lanes.futureCertificates.length > 0) await this.#parts.lanes.ingestCertificates(this.#parts.lanes.futureCertificates.splice(0))
-    await this.#parts.judging.lookAgain()
+    this.#parts.life.assertOpen_()
+    if (this.#parts.lanes.futureCertificates_.length > 0) await this.#parts.lanes.ingestCertificates(this.#parts.lanes.futureCertificates_.splice(0))
+    await this.#parts.judging.lookAgain_()
     const given: (OwnVote & { readonly domain: string })[] = []
-    if (this.votesRead && this.#parts.votes.votes) this.#parts.members.on?.tags.look()
+    if (this.votesRead_ && this.#parts.votes.votes_) this.#parts.members.on?.tags.look()
     try {
-      const duties = this.votesRead ? this.#duties() : [], due: VotingDuty[] = []
+      const duties = this.votesRead_ ? this.#duties() : [], due: VotingDuty[] = []
       for (const duty of duties) {
         // Declared content that lies here already counts at once
         this.#openDates(duty)
-        await this.#parts.publishing.declaredContent.looked()
+        await this.#parts.publishing.declaredContent_.looked()
         const at = this.#voteDueOn(duty)
         if (at !== null && at <= this.#parts.now()) due.push(duty)
       }
@@ -383,7 +383,7 @@ export class SessionVoting {
       const say = (duty: VotingDuty) => (atMs: number) => this.#say(duty.domain, closesThrough(duty.policy, this.#openDates(duty), atMs), atMs)
       const all = async (domain: string, say: (atMs: number) => Partial<Vote> | null, bare: Bare = () => false) => {
         for (let last = Number.NEGATIVE_INFINITY; this.#parts.now() > last;) {
-          const vote = await this.#parts.votes.vote(domain, say, bare)
+          const vote = await this.#parts.votes.vote_(domain, say, bare)
           if (vote === null) break
           given.push({ ...vote, domain })
           last = vote.atMs
@@ -393,22 +393,22 @@ export class SessionVoting {
       if (together) {
         const { copies, signed } = await this.#parts.votes.unsigned(others.map(({ domain }) => domain)), first = due[0]!.domain === AUTHORITY_DOMAIN ? say(due[0]!) : () => null
         if (copies.length > 0) {
-          const vote = await this.#parts.votes.vote(AUTHORITY_DOMAIN, atMs => ({ ...first(atMs), signs: copies }))
+          const vote = await this.#parts.votes.vote_(AUTHORITY_DOMAIN, atMs => ({ ...first(atMs), signs: copies }))
           if (vote !== null) { given.push({ ...vote, domain: AUTHORITY_DOMAIN }); signed() }
         }
       }
       if (due[0]?.domain === AUTHORITY_DOMAIN) { const duty = due[0]; await all(AUTHORITY_DOMAIN, say(duty), said => this.#authorityByTag(duty, said)) }
       // Where that came to nothing, now or before this device stopped, each has its own
-      for (const { domain } of duties) if (domain !== AUTHORITY_DOMAIN && this.#parts.votes.isBare(domain)) await this.#parts.votes.show(domain)
+      for (const { domain } of duties) if (domain !== AUTHORITY_DOMAIN && this.#parts.votes.isBare_(domain)) await this.#parts.votes.show_(domain)
     } finally {
       // Those of all domains in one request
-      if (given.length > 0) this.votesGoOut()
-      await this.#parts.refolding.refoldVoted()
+      if (given.length > 0) this.votesGoOut_()
+      await this.#parts.refolding.refoldVoted_()
     }
     await this.#parts.members.on?.closings.look()
     await this.#parts.members.on?.places.look()
     // Not waited for: with a service it is on its way there and back
-    void this.#parts.life.whileOpen(async () => { await this.#presence()?.look() }).catch(() => undefined)
+    void this.#parts.life.whileOpen_(async () => { await this.#presence()?.look() }).catch(() => undefined)
     return given
   }
 
@@ -417,8 +417,8 @@ export class SessionVoting {
    * when something is written.
    */
   #authorityTagGroups(): TagGroups | null {
-    const view = this.#parts.authority.view, policy = this.#parts.decisions.settlement(AUTHORITY_DOMAIN)
-    if (view === null || policy === null || ![...this.#parts.domains.specs.keys()].some(d => this.#parts.decisions.byTopic(d))) return null
+    const view = this.#parts.authority.view_, policy = this.#parts.decisions.settlement_(AUTHORITY_DOMAIN)
+    if (view === null || policy === null || ![...this.#parts.domains.specs_.keys()].some(d => this.#parts.decisions.byTopic_(d))) return null
     const now = this.#parts.now(), hour = Math.floor(now / VOTING_PERIODS.periodMs), known = this.#authorityTags, at = view.latest().registers
     if (known?.at === at && known.policy === policy && known.hour === hour) return known.groups
     const segments = view.signerSegments(policy, Math.max(now, view.startsAtMs + 1)), first = segments.findLastIndex(s => s.from <= now)
@@ -449,14 +449,14 @@ export class SessionVoting {
 
   /** Have a signature stand for all that this device said by tag so far, before it leaves: nobody else could show it to others. */
   async showVotes(): Promise<void> {
-    if (!this.votesRead) return
-    for (const domain of this.#parts.domains.allDomains()) if (this.#parts.votes.isBare(domain)) { await this.#parts.votes.show(domain); this.votesGoOut() }
+    if (!this.votesRead_) return
+    for (const domain of this.#parts.domains.allDomains_()) if (this.#parts.votes.isBare_(domain)) { await this.#parts.votes.show_(domain); this.votesGoOut_() }
   }
 
   /** The dates of what is held of `domain`, to close past, each with its copy. One that is hidden here has two: when it was listed, and the latest it can be. */
-  * heldTimes(domain: string): Generator<{ readonly copy: string; readonly t: number }> {
-    if (this.#parts.decisions.byTopic(domain)) {
-      const policy = this.#parts.decisions.settlement(domain)!, genesisMs = this.#parts.genesis.createdAtMs
+  * heldTimes_(domain: string): Generator<{ readonly copy: string; readonly t: number }> {
+    if (this.#parts.decisions.byTopic_(domain)) {
+      const policy = this.#parts.decisions.settlement_(domain)!, genesisMs = this.#parts.genesis.createdAtMs
       for (const { copy, head } of this.#parts.entries.known.get(domain)?.values() ?? []) for (const t of settlingTimes(policy, genesisMs, head.at!)) yield { copy, t }
       return
     }
@@ -470,20 +470,20 @@ export class SessionVoting {
    */
   nextVoteDueAt(): number | null {
     let next = Number.POSITIVE_INFINITY
-    if (this.#parts.votes.error === null) {
+    if (this.#parts.votes.error_ === null) {
       for (const duty of this.#duties()) next = Math.min(next, this.#voteDueOn(duty) ?? Number.POSITIVE_INFINITY)
-      next = Math.max(Math.min(next, this.#parts.members.on?.closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#parts.members.on?.places.dueAt() ?? Number.POSITIVE_INFINITY), this.#parts.votes.leftUntil)
+      next = Math.max(Math.min(next, this.#parts.members.on?.closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#parts.members.on?.places.dueAt() ?? Number.POSITIVE_INFINITY), this.#parts.votes.leftUntil_)
     }
-    next = Math.min(next, this.#parts.lanes.nextBatchDueAt() ?? Number.POSITIVE_INFINITY, this.#presence()?.dueAt() ?? Number.POSITIVE_INFINITY)
+    next = Math.min(next, this.#parts.lanes.nextBatchDueAt_() ?? Number.POSITIVE_INFINITY, this.#presence()?.dueAt() ?? Number.POSITIVE_INFINITY)
     return Number.isFinite(next) ? next : null
   }
 
   #confirmGroup(domain: string, factId: string) {
-    const entry = this.#parts.decisions.held(domain)?.get(factId)
+    const entry = this.#parts.decisions.held_(domain)?.get(factId)
     if (entry === undefined) return null
     const at = entry.head.at!
-    if (domain !== AUTHORITY_DOMAIN) return this.#parts.decisions.byTopic(domain) ? this.#parts.members.on?.places.groupFor(domain, commandTopics(entry)[0]!, at) ?? null : null
-    const policy = this.#parts.decisions.settlement(AUTHORITY_DOMAIN), seg = policy === null ? undefined : this.#parts.authority.view?.signerSegments(policy, at).findLast(s => s.from <= at)
+    if (domain !== AUTHORITY_DOMAIN) return this.#parts.decisions.byTopic_(domain) ? this.#parts.members.on?.places.groupFor(domain, commandTopics(entry)[0]!, at) ?? null : null
+    const policy = this.#parts.decisions.settlement_(AUTHORITY_DOMAIN), seg = policy === null ? undefined : this.#parts.authority.view_?.signerSegments(policy, at).findLast(s => s.from <= at)
     return policy === null || seg === undefined ? null : { voters: seg, liars: mayLie(policy, seg) }
   }
 
@@ -497,55 +497,62 @@ export class SessionVoting {
    * Whether the votes of this key that others hold were read once: with a service, by a boot or a pull. A device whose store was lost would otherwise begin
    * a second chain, and so would a session that only reads on (`checkBases`) beside the one that votes.
    */
-  get votesRead(): boolean { return this.#parts.piece === null && (this.#parts.host.host === null || this.#parts.host.at.lastBoot !== null || this.#parts.host.at.pulledVotes) }
+  get votesRead_(): boolean { return this.#parts.piece === null && (this.#parts.host.host === null || this.#parts.host.at_.lastBoot !== null || this.#parts.host.at_.pulledVotes) }
 
-  /** Why this device votes no more (`SessionVotes.error`), or why it only lists and closes and takes no part in agreeing (`SessionClosings.error`, `SessionPlaces.error`). Null while all is well. */
-  get votingError(): string | null { return this.#parts.votes.error ?? this.#parts.members.on?.closings.error ?? this.#parts.members.on?.places.error ?? null }
+  /** Why this device votes no more (`SessionVotes.error_`), or why it only lists and closes and takes no part in agreeing (`SessionClosings.error`, `SessionPlaces.error`). Null while all is well. */
+  get votingError(): string | null { return this.#parts.votes.error_ ?? this.#parts.members.on?.closings.error ?? this.#parts.members.on?.places.error ?? null }
 
-  votesHost(store: BytesStore | null): SessionVotesHost {
+  /** Resolves when this device has said what it has to say by now where voters agree with each other. `publishVotes` doesn't wait for that. */
+  async agreeing(): Promise<void> {
+    const { on } = this.#parts.members
+    await on?.closings.settled()
+    await on?.places.settled()
+  }
+
+  votesHost_(store: BytesStore | null): SessionVotesHost {
     return {
       logId: this.#parts.logId, identity: this.#parts.identity, store, clock: { now: () => this.#parts.now(), after: (ms, run) => systemClock.after(ms, run) },
       votesOn: domain => this.votesOn(domain),
       give: async (domain, entry, id) => {
-        await this.#parts.life.whileOpen(() => this.#parts.entries.give(votesDomain(domain), entry))
+        await this.#parts.life.whileOpen_(() => this.#parts.entries.give(votesDomain(domain), entry))
         const copy = entryCopy(hexToBytes(id), null)
         if (this.#parts.entries.row(votesDomain(domain), bytesToHex(copy))?.tagged === true) this.#parts.members.on?.tags.send(domain, copy, entry)
       },
       onlyTagged: (domain, copy) => this.#parts.entries.row(votesDomain(domain), copy)?.tagged === true,
-      seal: async (domain, contents, id) => domainLabel(this.#parts.domains.specOf(domain)) === 'public' ? null : this.#sealVote(domain, contents, id),
-      under: () => { const step = this.#parts.authority.view?.latest().registers.signers.step; return step === undefined ? NO_STEP : { number: step.number, hash: step.hash } },
-      evidence: (domain, e) => { this.#parts.decisions.verifiers.evidence(domain, e) },
+      seal: async (domain, contents, id) => domainLabel(this.#parts.domains.specOf_(domain)) === 'public' ? null : this.sealVote(domain, contents, id),
+      under: () => { const step = this.#parts.authority.view_?.latest().registers.signers.step; return step === undefined ? NO_STEP : { number: step.number, hash: step.hash } },
+      evidence: (domain, e) => { this.#parts.decisions.verifiers_.evidence(domain, e) },
     }
   }
 
   #trialsLoad: Promise<SessionTrials> | null = null
   /** How this device takes entries of keys without a right, once loaded. */
-  trialsHere: SessionTrials | null = null
-  trials(): Promise<SessionTrials> {
-    return this.#trialsLoad ??= trials().then(({ SessionTrials }) => this.trialsHere = new SessionTrials(this.#trialsAccess))
+  trialsHere_: SessionTrials | null = null
+  trials_(): Promise<SessionTrials> {
+    return this.#trialsLoad ??= trials().then(({ SessionTrials }) => this.trialsHere_ = new SessionTrials(this.#trialsAccess))
   }
 
   /** Whether the programs of a domain decide themselves what a key may do. */
-  anybodyWrites(domain: string): boolean {
-    return domain !== AUTHORITY_DOMAIN && this.#parts.authority.view?.latest().registers.programsDecide(domain, null) === true
+  anybodyWrites_(domain: string): boolean {
+    return domain !== AUTHORITY_DOMAIN && this.#parts.authority.view_?.latest().registers.programsDecide(domain, null) === true
   }
 
   /** Ask the service for the entries that it can't judge and this device can (`LogService.takeOffers`); they come over the signal stream. `opened`: that stream is a new one. */
   async takeOffers(opened = false): Promise<void> {
-    if (this.trialsHere !== null || [...this.#parts.domains.specs.keys()].some(domain => this.anybodyWrites(domain))) await (await this.trials()).takeOffers(opened)
+    if (this.trialsHere_ !== null || [...this.#parts.domains.specs_.keys()].some(domain => this.anybodyWrites_(domain))) await (await this.trials_()).takeOffers(opened)
   }
 
   /** An entry the service handed on (`ENTRY_OFFER_SIGNAL`). */
-  async ingestOffer(offer: EntryOffer): Promise<void> { await (await this.trials()).ingestOffer(offer) }
+  async ingestOffer(offer: EntryOffer): Promise<void> { await (await this.trials_()).ingestOffer(offer) }
   /** Somebody judges again what the service can't. Whether a write of this device waited for that. */
-  votersCame(): boolean { return this.trialsHere?.votersCame() === true }
+  votersCame(): boolean { return this.trialsHere_?.votersCame() === true }
   /** Whether a write of this device that went to voters goes again with the next sync. */
-  offersDue(): boolean { return this.trialsHere?.offersDue() === true }
+  offersDue(): boolean { return this.trialsHere_?.offersDue() === true }
 
   /** Ask the links for what was let go here and is named since. */
-  askAgain(domain: string): void {
+  askAgain_(domain: string): void {
     const copies = this.#parts.entries.listedAgain(domain)
-    if (copies.length > 0) for (const link of this.#parts.committees.committeeLinks) link.askEntries(domain, copies)
+    if (copies.length > 0) for (const link of this.#parts.committees.committeeLinks_) link.askEntries(domain, copies)
   }
 
   /**
@@ -554,20 +561,20 @@ export class SessionVoting {
    * get goes with the next sync.
    */
   giveVote(domain: string, entry: Uint8Array): Promise<void> {
-    return this.#parts.life.whileOpen(async () => {
+    return this.#parts.life.whileOpen_(async () => {
       await this.#parts.entries.give(votesDomain(domain), entry)
-      this.votesGoOut()
+      this.votesGoOut_()
     })
   }
 
   /** Sends the votes without waiting: what the service did not get goes with the next sync. */
-  votesGoOut(): void {
-    void this.#parts.refolding.whileRunning(() => this.sendVotes()).catch(() => undefined)
+  votesGoOut_(): void {
+    void this.#parts.refolding.whileRunning_(() => this.sendVotes_()).catch(() => undefined)
   }
 
   /** A vote's contents (`entryContents`) sealed for the readers of `domain` under the newest key held, or null while this device has none. */
-  async #sealVote(domain: string, contents: Uint8Array, id: Uint8Array): Promise<EntrySealing | null> {
-    const label = domainLabel(this.#parts.domains.specOf(domain))
+  async sealVote(domain: string, contents: Uint8Array, id: Uint8Array): Promise<EntrySealing | null> {
+    const label = domainLabel(this.#parts.domains.specOf_(domain))
     if (label === undefined || label === 'public') throw new Error(`VOTE_NOT_SEALED: everybody reads ${domain}`)
     const newest = this.#parts.keyring.getGroupKey(label)
     return newest === null || this.#votesOpenly(domain) ? null : sealFor(label, newest.key, contents, id)
@@ -578,28 +585,28 @@ export class SessionVoting {
 
   /** Drop these copies of votes on `domain`, here and in the store: no link is offered them any more. */
   forgetVotes(domain: string, copies: readonly string[]): void {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     this.#parts.entries.forget(votesDomain(domain), copies)
   }
 
   /** Calls `listener` with votes as they come, from wherever, or once they can be read. */
   onVotes(listener: (domain: string, votes: readonly LogEntry[]) => void): () => void {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     return this.#parts.entries.on((domain, votes) => { const on = votedOn(domain); if (on !== null) listener(on, votes) })
   }
 
-  async sendVotes(): Promise<void> {
+  async sendVotes_(): Promise<void> {
     const host = this.#parts.host.host
     if (host === null || !this.#parts.host.online) return
     await this.#parts.entries.send({
-      one: (domain, items) => this.#parts.sending.submitEntries(domain, items),
+      one: (domain, items) => this.#parts.sending.submitEntries_(domain, items),
       all: async entries => {
-        const taken = await this.#parts.host.withHostClock(() => host.submitTogether(this.#parts.logId, { entries: entries.map(e => this.#parts.sending.withoutKnown(e)) }))
+        const taken = await this.#parts.host.withHostClock_(() => host.submitTogether(this.#parts.logId, { entries: entries.map(e => this.#parts.sending.withoutKnown_(e)) }))
         // Refused, each goes by itself and hears what is wrong with it, a key the service lacks too
         if (taken.ok) for (const [i, { copy, wants }] of taken.entries.entries()) {
-          this.#parts.sending.handIn(entries[i]!.domain, copy, entries[i]!.entry)
-          this.#parts.sending.noteThere(entries[i]!)
-          if (wants !== undefined) await this.#parts.lanes.giveWanted(votedOn(entries[i]!.domain)!, wants)
+          this.#parts.sending.handIn_(entries[i]!.domain, copy, entries[i]!.entry)
+          this.#parts.sending.noteThere_(entries[i]!)
+          if (wants !== undefined) await this.#parts.lanes.giveWanted_(votedOn(entries[i]!.domain)!, wants)
         }
         return taken.ok
       },
@@ -615,74 +622,74 @@ export class SessionVoting {
       get host() { return parts.host.host },
       get online() { return parts.host.online },
       now: () => parts.now(),
-      hostNow: () => parts.host.hostNow(),
-      withHostClock: call => parts.host.withHostClock(call),
-      whileRunning: run => parts.refolding.whileRunning(run),
-      get authorityView() { return parts.authority.view },
-      domainSpecs: parts.domains.specs,
+      hostNow: () => parts.host.hostNow_(),
+      withHostClock: call => parts.host.withHostClock_(call),
+      whileRunning: run => parts.refolding.whileRunning_(run),
+      get authorityView() { return parts.authority.view_ },
+      domainSpecs: parts.domains.specs_,
       entries: parts.entries,
       trial: {
-        live: domain => parts.domains.engines.get(domain),
-        begin: domain => parts.folding.rebuildDomainEngine(domain),
-        moves: domain => parts.live.foldMoves.get(domain)?.count ?? 0,
-        rest: async domain => { await parts.live.runs.get(domain)?.over },
-        ordered: domain => parts.lanes.laneRecord(domain) !== undefined,
-        place: domain => parts.lanes.lanePositions.get(domain) ?? placeAfter(parts.bases.checkpointBases.get(domain)),
+        live: domain => parts.domains.engines_.get(domain),
+        begin: domain => parts.folding.rebuildDomainEngine_(domain),
+        moves: domain => parts.live.foldMoves_.get(domain)?.count ?? 0,
+        rest: async domain => { await parts.live.runs_.get(domain)?.over },
+        ordered: domain => parts.lanes.laneRecord_(domain) !== undefined,
+        place: domain => parts.lanes.lanePositions_.get(domain) ?? placeAfter(parts.bases.checkpointBases_.get(domain)),
         mostFuel: domain => parts.programs.factFuel(domain),
-        fold: (domain, engine, rows, given, committed) => parts.live.foldRows(engine, domain, rows, { given, committed }),
-        passed: (domain, row, folded) => { parts.live.keepFolded(domain, row, folded, parts.authority.view?.version ?? -1) },
+        fold: (domain, engine, rows, given, committed) => parts.live.foldRows_(engine, domain, rows, { given, committed }),
+        passed: (domain, row, folded) => { parts.live.keepFolded_(domain, row, folded, parts.authority.view_?.version ?? -1) },
         now: () => parts.now(),
       },
-      certifies: domain => parts.lanes.certifies(domain),
-      votingPolicy: domain => this.votingPolicy(domain),
-      namedBy: (domain, name) => parts.judging.namedBy(domain, name),
-      copiesOf: (domain, ids) => parts.own.copiesOf(domain, ids),
-      waits: id => parts.outbox.pendingOutbox.some(item => item.factId === id),
-      askAgain: domain => { this.askAgain(domain) },
-      rebuildDomainEngine: domain => parts.folding.rebuildDomainEngine(domain),
-      sequenceMoved: (domain, why) => { parts.lanes.sequenceMoved(domain, why) },
+      certifies: domain => parts.lanes.certifies_(domain),
+      votingPolicy: domain => this.votingPolicy_(domain),
+      namedBy: (domain, name) => parts.judging.namedBy_(domain, name),
+      copiesOf: (domain, ids) => parts.own.copiesOf_(domain, ids),
+      waits: id => parts.outbox.pendingOutbox_.some(item => item.factId === id),
+      askAgain: domain => { this.askAgain_(domain) },
+      rebuildDomainEngine: domain => parts.folding.rebuildDomainEngine_(domain),
+      sequenceMoved: (domain, why) => { parts.lanes.sequenceMoved_(domain, why) },
       ingestPeerEntries: (...args) => parts.peers.ingestPeerEntries(...args),
     }
   }
 
   /** What voting members do together (`log-session-members.ts`), once a domain asks for it. */
-  makeMembers(options: LogSessionOptions): SessionMembers {
+  makeMembers_(options: LogSessionOptions): SessionMembers {
     const { engine } = options
     const voting = {
       votes: this.#parts.votes, clock: { now: () => this.#parts.now(), after: options.after ?? ((ms: number, run: () => void) => systemClock.after(ms, run)) }, engine: engine === undefined ? null : () => engine('bft-qc'),
-      mayVote: () => this.votesRead && this.#parts.votes.votes,
+      mayVote: () => this.votesRead_ && this.#parts.votes.votes_,
       // No sync follows it: the others wait for it now
-      given: () => { this.votesGoOut(); void this.#parts.life.whileOpen(() => this.#parts.refolding.refoldVoted()).catch(() => undefined) },
+      given: () => { this.votesGoOut_(); void this.#parts.life.whileOpen_(() => this.#parts.refolding.refoldVoted_()).catch(() => undefined) },
     }
     return new SessionMembers({
       closings: voting,
       places: { ...voting, tags: () => this.#parts.members.on?.tags ?? null },
       tags: {
-        logId: this.#parts.logId, identity: this.#parts.identity, store: options.store ?? null, now: () => this.#parts.now(), links: () => this.#parts.peers.tagLinks, relay: () => this.#parts.peers.tagRelay, domains: () => this.#parts.domains.allDomains(), tagsFrom: options.tagsFrom,
-        wrapKeyOf: id => this.#parts.authority.view?.latest().registers.wrapKeys.get(id),
+        logId: this.#parts.logId, identity: this.#parts.identity, store: options.store ?? null, now: () => this.#parts.now(), links: () => this.#parts.peers.tagLinks, relay: () => this.#parts.peers.tagRelay, domains: () => this.#parts.domains.allDomains_(), tagsFrom: options.tagsFrom,
+        wrapKeyOf: id => this.#parts.authority.view_?.latest().registers.wrapKeys.get(id),
         // Whoever can't open a domain couldn't check whose a vote is
-        groups: domain => (domain === AUTHORITY_DOMAIN ? this.#authorityTagGroups() : domainLabel(this.#parts.domains.specs.get(domain)) === 'public' ? this.#parts.members.on?.places.tagGroups(domain) ?? null : null),
+        groups: domain => (domain === AUTHORITY_DOMAIN ? this.#authorityTagGroups() : domainLabel(this.#parts.domains.specs_.get(domain)) === 'public' ? this.#parts.members.on?.places.tagGroups(domain) ?? null : null),
         voters: () => this.#tagVoters(),
-        member: id => this.#parts.authority.view?.latest().registers.wrapKeys.has(id) === true,
+        member: id => this.#parts.authority.view_?.latest().registers.wrapKeys.has(id) === true,
         groupFor: (domain, factId) => this.#confirmGroup(domain, factId),
         statusOf: (domain, factId) => { const s = this.#parts.status.factStatus(domain, factId, true); return s === 'final' || s === 'accepted' || s === 'refused' ? s : null },
-        onConfirm: domain => { this.#parts.life.notifyChange([domain]) },
-        last: domain => { const tip = this.#parts.votes.isBare(domain) ? this.#parts.votes.held(domain)?.tip(this.#parts.identity.id) : undefined; return tip === undefined ? null : bytesToHex(entryCopy(hexToBytes(tip.id), null)) },
-        show: async domain => { await this.#parts.votes.show(domain); voting.given() },
-        named: (domain, copy, by) => this.#parts.peers.withPeerVotes(domain, () => this.#parts.entries.named(votesDomain(domain), copy, by)),
+        onConfirm: domain => { this.#parts.life.notifyChange_([domain]) },
+        last: domain => { const tip = this.#parts.votes.isBare_(domain) ? this.#parts.votes.held_(domain)?.tip(this.#parts.identity.id) : undefined; return tip === undefined ? null : bytesToHex(entryCopy(hexToBytes(tip.id), null)) },
+        show: async domain => { await this.#parts.votes.show_(domain); voting.given() },
+        named: (domain, copy, by) => this.#parts.peers.withPeerVotes_(domain, () => this.#parts.entries.named(votesDomain(domain), copy, by)),
         here: (from, { from: period, said }) => { this.#presence()?.take(from, period, said) },
-        take: (domain, votes) => this.#parts.peers.takePeerVotes(domain, votes.map(entry => ({ entry, tagged: true as const }))),
+        take: (domain, votes) => this.#parts.peers.takePeerVotes_(domain, votes.map(entry => ({ entry, tagged: true as const }))),
         vote: (domain, copy) => this.#parts.entries.entry(votesDomain(domain), copy), bytes: (domain, copy) => this.#parts.entries.row(votesDomain(domain), copy)?.entry,
       },
       presence: {
         logId: this.#parts.logId, identity: this.#parts.identity, now: () => this.#parts.now(), validates: () => this.#parts.givenUp.validates, links: () => this.#parts.peers.tagLinks, relay: () => this.#parts.peers.tagRelay,
-        authority: () => { const view = this.#parts.authority.view, genesis = this.#parts.genesis, policy = this.#parts.decisions.settlement(AUTHORITY_DOMAIN); return view === null || policy === null ? null : { view, genesis, policy } },
+        authority: () => { const view = this.#parts.authority.view_, genesis = this.#parts.genesis, policy = this.#parts.decisions.settlement_(AUTHORITY_DOMAIN); return view === null || policy === null ? null : { view, genesis, policy } },
         submit: assertions => this.#parts.changes.submitAuthority(assertions),
       },
-      ready: domains => this.#parts.life.whileOpen(() => this.#parts.refolding.refold(domains)),
+      ready: domains => this.#parts.life.whileOpen_(() => this.#parts.refolding.refold_(domains)),
     })
   }
 }
 
 /** What `LogSession` hands on to `SessionVoting`. */
-export type SessionVotingCalls = Pick<SessionVoting, 'tags' | 'signsFinality' | 'hereLinks' | 'votesOnDomain' | 'publishVotes' | 'showVotes' | 'nextVoteDueAt' | 'askConfirm' | 'votingError' | 'takeOffers' | 'ingestOffer' | 'votersCame' | 'offersDue' | 'giveVote' | 'votesOn' | 'forgetVotes' | 'onVotes'>
+export type SessionVotingCalls = Pick<SessionVoting, 'tags' | 'signsFinality' | 'hereLinks' | 'votesOnDomain' | 'publishVotes' | 'showVotes' | 'nextVoteDueAt' | 'askConfirm' | 'votingError' | 'takeOffers' | 'ingestOffer' | 'votersCame' | 'offersDue' | 'giveVote' | 'votesOn' | 'forgetVotes' | 'onVotes' | 'agreeing' | 'sealVote'>

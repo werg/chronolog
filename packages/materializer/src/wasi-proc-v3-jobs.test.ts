@@ -665,7 +665,7 @@ it('begins a program with the root directory at 3 where its parent has closed th
   const { cas } = spawns, put = async (bytes: Uint8Array) => casRef(await cas.put(bytes, [], 'public'))
   const { output } = await executeWasiProcV3({
     cas, partition: 'public', context: {}, inputs: {},
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: 'posix-processes-v1', program: await put(wasm(parent)), packages: { what: await put(wasm(packages.what)) }, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000_000 },
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: await put(wasm(parent)), packages: { what: await put(wasm(packages.what)) }, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000_000 },
   })
   expect(output).toMatchObject({ exitCode: 0, stdout })
 })

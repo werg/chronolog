@@ -79,7 +79,6 @@ fn main() {
         intent_id: "parity".into(),
         max_fuel,
         max_memory_bytes: max_mem,
-        processes: posix.then(|| "posix-processes-v1".into()),
         ..Default::default()
     };
     for (pkg_name, files) in pkg_files {
@@ -110,7 +109,7 @@ fn main() {
         inv.drive.nodes.insert(tree_hash, CasNode { bytes: cbor, links });
         inv.packages.push((pkg_name, cas_ref(&tree_hash)));
     }
-    let slices = reference::run_slices(inv, &wasm, quantum).expect("run_slices");
+    let slices = reference::run_slices(inv, &wasm, quantum, posix).expect("run_slices");
     let mut items = Vec::new();
     for s in slices {
         let host_hex = s.host_state.as_ref().map(|h| hex(&h.encode()));

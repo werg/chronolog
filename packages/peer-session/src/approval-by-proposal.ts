@@ -1,11 +1,10 @@
 import { accountSubject, agreesOf, decidingOf, ENTERS, fewest, type Enough, type RuleRow } from '@chronolog/authority'
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
-import { authorityStateOf, type AuthorityState } from './authority-rights.js'
+import { authorityStateOf, rulesAsked, type AuthorityState } from './authority-rights.js'
 import { isUse } from './authority-rows.js'
 import { deviceSubjectOf } from './authority-values.js'
 import { speaksFor, votersOf } from './authority-voters.js'
 import { entersNamed, oldestFirst, type ProposalRegister } from './datalog-authority.js'
-import { holdsBack } from './log-session-rules.js'
 
 /** What a device waiting for approval needs, where it takes the agreement of those whom a rule names (`approvalByProposal`). */
 export interface ApprovalByProposal {
@@ -72,7 +71,8 @@ function asked(state: AuthorityState, rule: RuleRow, comes: () => Comes, lacks: 
     return ways.some(enough => votersOf(then, rule, enough, regs.timeMs).some(who => as.includes(who)))
   }
   // Whoever lets them in uses `admit`
-  return (rule.at === '/' && (holdsBack(rule, ENTERS) || holdsBack(rule, 'admit')) && (need.missing ?? Infinity) > 1) || counts() ? [need] : []
+  const holds = [ENTERS, 'admit'].some(held => rulesAsked(state, held, '/').some(({ id }) => id === rule.id))
+  return (holds && (need.missing ?? Infinity) > 1) || counts() ? [need] : []
 }
 /** What is missing in each ballot of a proposal that hasn't passed, by the way that lacks least. */
 function ballots({ regs }: AuthorityState, p: ProposalRegister, lacks: (enough: Enough, people: number, yes: number) => Lacks, hears: Hears): readonly Lacks[] {

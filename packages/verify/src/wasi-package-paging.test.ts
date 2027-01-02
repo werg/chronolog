@@ -176,7 +176,7 @@ it('exposes deterministic character devices and stages a single write after prea
     commands: [{
       command: 'writeFile',
       arguments: { path: '/out', base64: Buffer.from('\0\0' + 'TEXT'.repeat(257)).toString('base64') },
-    }],
+    }, { command: 'utimes', arguments: { times: { '/out': expect.any(String) } } }],
   })
   expect(await run()).toEqual(result)
 })
@@ -186,16 +186,16 @@ it('fills a partial dirent header and resumes at the last complete cookie', asyn
     (import "wasi_snapshot_preview1" "fd_readdir" (func $scan (param i32 i32 i32 i64 i32) (result i32)))
     (memory (export "memory") 1 2)
     (func (export "_start")
-      ;; The first root entry (dev) is 27 bytes. Leave eight bytes of the next header.
+      ;; The first root entry (bin) is 27 bytes. Leave eight bytes of the next header.
       (i32.store8 (i32.const 99) (i32.const 123))
       (if (call $scan (i32.const 3) (i32.const 64) (i32.const 35) (i64.const 0) (i32.const 0)) (then (unreachable)))
       (if (i32.ne (i32.load (i32.const 0)) (i32.const 35)) (then (unreachable)))
       (if (i64.ne (i64.load (i32.const 91)) (i64.const 2)) (then (unreachable)))
       (if (i32.ne (i32.load8_u (i32.const 99)) (i32.const 123)) (then (unreachable)))
-      (if (call $scan (i32.const 3) (i32.const 128) (i32.const 128) (i64.load (i32.const 64)) (i32.const 0)) (then (unreachable)))
-      (if (i32.ne (i32.load (i32.const 0)) (i32.const 81)) (then (unreachable)))
+      (if (call $scan (i32.const 3) (i32.const 128) (i32.const 256) (i64.load (i32.const 64)) (i32.const 0)) (then (unreachable)))
+      (if (i32.ne (i32.load (i32.const 0)) (i32.const 190)) (then (unreachable)))
       (if (i64.ne (i64.load (i32.const 128)) (i64.const 2)) (then (unreachable)))
-      (if (i32.ne (i32.load8_u (i32.const 152)) (i32.const 109)) (then (unreachable)))))`)
+      (if (i32.ne (i32.load8_u (i32.const 152)) (i32.const 100)) (then (unreachable)))))`)
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const program = await putPackageDag(cas, {
     runtime: WASI_PROC_V3_PROFILE, files: { 'bin/ls.wasm': wasm }, tool: { bin: { ls: 'bin/ls.wasm' } },

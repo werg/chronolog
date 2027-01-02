@@ -32,6 +32,7 @@ import {
   MAX_RULES_AT,
   rowIdOf,
   ruleProblem,
+  sealed,
   SIGNERS,
   governsItself,
   depthOf,
@@ -79,9 +80,8 @@ import {
 import type { SequenceChain } from './settled-sequence.js'
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './sequence-policies.js'
 import { workerOf, nextMembers, personOf, type MemberRegisters } from './authority-members.js'
-import { inPlaces, nearest, ownOf, placeAt, placeOfDomain, placesOfName, rulesAt, rulesOnTheWay, sealedAt, settingsAt, takenBy, targetOf, type Taken } from './authority-acts.js'
+import { inPlaces, keepsSetting, nearest, ownOf, placeAt, placeOfDomain, rulesAt, rulesOnTheWay, settingsAt, takenBy, targetOf, type Taken } from './authority-acts.js'
 import { DEFAULT_GUEST_LIMITS, deviceSubjectOf, isProposable, principalOfSubject, SETTING_NAMES } from './authority-values.js'
-import { isSealedAt } from './log-session-rules.js'
 import { reliedAsks } from './authority-relies.js'
 import { votesTopics } from './votes-binding.js'
 import { credential, guestName, keyLimit, isWritten, readStatement, writeStatement, type Said } from './authority-relations.js'
@@ -96,7 +96,7 @@ import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, typ
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 export { authorityStateOf, type AuthorityState } from './authority-rights.js'
 import { NOT_HELD } from '@chronolog/authority/rights'
-import { actsAs, actsFor, authorityStateOf, bossOf, can, capsOf, cohortUntil, guestState, holdsWithin, judgeChange, lacksOf, mayTake, namesSubject, rightUntil, waitingState, type AuthorityState, type Evidence, type Refused } from './authority-rights.js'
+import { actsAs, actsFor, authorityStateOf, bossOf, can, capsOf, cohortUntil, guestState, holdsWithin, isBindSealed, judgeChange, lacksOf, mayTake, namesSubject, rightUntil, rulesAsked, rulesFor, waitingState, type AuthorityState, type Evidence, type Refused } from './authority-rights.js'
 import type { DomainPrivacy, LogSettings, ShownWithKeys, TopicSettings, VerifierBinding } from './log-session-types.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { afterPresence, afterStanding, liarsAmong, NO_SEED, type MemberRules, type Presence, type PresentVoters, type Validators } from './member-draw.js'
@@ -483,10 +483,11 @@ export function guestMaySignal(
 const MAX_KEYS_FOR_A_PERSON = 64, MAX_JOBS = 128, MAX_ACCEPTED = 20
 const acceptedBy = (job: string, person: string): string => `${job}\u0000${person}`
 
-/** The rules at `/` about coming in, for whoever comes: all of them have to be met. */
-const entering = (regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt'>): readonly RuleRow[] => rulesAt(regs, '/').filter(r => r.to === undefined && r.may.includes(ENTERS))
+/** Whether whoever comes in by themselves waits for an approval: a rule about that stands at `/` alone. `named`: somebody gave them `read` by name. The registers alone say it, also to a service and for a checkpoint. */
+export const waitsToEnter = (regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt'>, named: boolean): boolean =>
+  rulesAt(regs, '/').some(r => r.to === undefined && r.may.includes(ENTERS) && !(named && r.ways.includes('named')))
 /** Whether whom the log names comes in on a sign-in service's word, where not everybody does. */
-export const entersNamed = (regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt'>): boolean => entering(regs).every(r => r.ways.includes('named'))
+export const entersNamed = (regs: Pick<AuthorityRegisters, 'rules' | 'ruleAt'>): boolean => !waitsToEnter(regs, true)
 /** Whether the page takes the sign-in service's word for whose device a key is: not where every account waits for approval. */
 const trustsSignIn = entersNamed
 
@@ -500,7 +501,7 @@ const signsInAgain = (genesis: Pick<AuthorityGenesis, 'trustedIssuers'>, regs: P
 
 /** Whether a join of `device` waits for an approval, in the state `signedIn` it would have as its account. */
 const joinWaits = (regs: AuthorityRegisters, signedIn: AuthorityState, device: string, at: number): boolean =>
-  !trustsSignIn(regs) || (entering(regs).length > 0 && !namesSubject(signedIn, device, at))
+  waitsToEnter(regs, true) || (waitsToEnter(regs, false) && !namesSubject(signedIn, device, at))
 
 /**
  * The authority state a key that has not joined acts in, signed in as `account` (null: as none). One whose join
@@ -1942,7 +1943,7 @@ export function confirmersOf(genesis: AuthorityGenesis, regs: AuthorityRegisters
   }
   return {
     keys: [...keys], devices, others,
-    alone: governs && Object.keys(proofs).length === 0 && helpers === null && need === null && sealedAt(regs, 'govern', '/') === undefined && (regs.groups.size === 0 || hostKeeps),
+    alone: governs && Object.keys(proofs).length === 0 && helpers === null && need === null && !rulesAsked(state, 'govern', '/').some(sealed) && (regs.groups.size === 0 || hostKeeps),
   }
 }
 
@@ -2067,7 +2068,7 @@ export function votersFrom({ validators }: Pick<AuthorityRegisters, 'validators'
  */
 export function opensWrites(regs: AuthorityRegisters, only?: typeof ANYONE): boolean {
   return setGrants(regs).some(([subject, role, target]) =>
-    (target !== PAGE || entering(regs).length === 0) &&
+    (target !== PAGE || !waitsToEnter(regs, false)) &&
     (only === undefined ? isUnboundedSubject(subject) : subject === only) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))
 }
 
@@ -2611,11 +2612,6 @@ export class AuthorityRegisters {
   /** Whether a binding goes by the name `topic` of `domain` for who sends it commands. */
   isClaimed(topic: string, domain: string): boolean {
     return this.#claims.has(`name:${topic}`) || this.#claims.has(`from:${domain}/${topic}`) || this.#claims.has(`from-all:${domain}`)
-  }
-
-  /** Whether a rule without ways holds back another program for `name`: a topic, or one like `account/*` that stands for many, of which one is enough. */
-  isBindSealed(name: string): boolean {
-    return placesOfName(this, name).some(at => isSealedAt(this, 'rebind', at))
   }
 
   /** The binding that names `name`: a topic, or `account/*`. One that a command made is in its template's (`templateOf`). */
@@ -3717,7 +3713,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     const { until, asks: takes } = allowed({ word, target, acts })
     for (const id of takes) asks.add(id)
     if (takes.length > 0 || (until !== NOT_HELD && at <= until)) return null
-    const place = placeAt(target), sealing = sealedAt(regs, word, place, acts)
+    const sealing = rulesFor(before, { word, target, acts }).find(sealed)
     return sealing !== undefined ? reject('AUTHORITY_SEALED', `${what}: ${[word, ...acts].find(name => sealing.may.includes(name)) ?? word} at ${sealing.at} is sealed`)
       : reject(refusal(author, word, target), `${what} needs ${word}${target === PAGE ? '' : ` on ${target}`}`)
   }
@@ -4731,7 +4727,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
             const refused = takes(a, `the source ${a.name} of ${a.domain}`), key = domainSourceKey(a.domain, a.name)
             if (refused !== null) return refused
             if (a.domain === AUTHORITY_DOMAIN || !next.domainFinality.has(a.domain)) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
-            if (sealedAt(next, 'bind', SOURCE_TOPICS + a.name) !== undefined) return reject('AUTHORITY_SEALED', `bind on ${SOURCE_TOPICS}${a.name} is sealed`)
+            if (rulesAsked(before, 'bind', SOURCE_TOPICS + a.name).some(sealed)) return reject('AUTHORITY_SEALED', `bind on ${SOURCE_TOPICS}${a.name} is sealed`)
             if (a.rule === null) {
               if (!next.domainSources.delete(key)) return reject('AUTHORITY_MALFORMED', `no source ${a.name} of ${a.domain}`)
               break
@@ -4817,7 +4813,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
             if (stands.length === segments.length) continue
             next.domainFinality.set(domain, stands)
             const { order: _, ...own } = next.settings.get(domain)!, last = stands.at(-1)!
-            next.setSettings(domain, last.own === true || sealedAt(next, null, placeOfDomain(domain), ['settings.order']) !== undefined ? { ...own, order: last.verifier } : own)
+            next.setSettings(domain, last.own === true || keepsSetting(next, domain, 'settings.order') ? { ...own, order: last.verifier } : own)
           }
           const orders = ordersAfter(next, out.orders, out.step, nowMs)
           if ('code' in orders) return reject(orders.code, orders.reason)
@@ -5065,9 +5061,8 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     if (why === 'nobody') return reject('AUTHORITY_UNGOVERNABLE', 'this would leave no one governing the page')
     if (why === 'few') return reject('AUTHORITY_QUORUM_LOCKOUT', 'this would leave fewer who decide than a rule asks for: a person counts once, with all their devices and keyrings')
     if (why === 'above') return reject('AUTHORITY_RULE_ABOVE', `a rule${place} that leaves nothing to whoever governs above is theirs to write: name \`above\` among its ways`)
-    const act = cap.startsWith('act:') ? [cap.slice('act:'.length)] : []
     if (ended.some(row => row.ways.length === 0 || row.fixed === true) && (why === 'rule' || why === 'door')) return reject('AUTHORITY_SEALED', `a rule${place} that holds fast ends by a decision above it`)
-    if (sealedAt(regs, act.length > 0 ? null : cap, placeAt(target), act) !== undefined) return reject('AUTHORITY_SEALED', `${cap}${place} is sealed`)
+    if (rulesAsked(before, cap, placeAt(target)).some(sealed)) return reject('AUTHORITY_SEALED', `${cap}${place} is sealed`)
     const key = who?.startsWith('pid:') === true ? principalOfSubject(who) : undefined
     const via = key === undefined ? undefined : regs.returned.get(key)
     if (why === 'theirs' && (via?.atMs ?? -1) > (regs.returned.get(author)?.atMs ?? -1)) {
@@ -5096,8 +5091,8 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
     if (line === undefined) return reject('AUTHORITY_RELEASE', `${names} follows no release line`)
     const refused = takes(a, 'a release')
     if (refused !== null) return refused
-    const sealed = a.topics.find(t => next.isBindSealed(t))
-    if (sealed !== undefined) return reject('AUTHORITY_SEALED', `bind on ${sealed} is sealed`)
+    const held = a.topics.find(t => isBindSealed(before, t))
+    if (held !== undefined) return reject('AUTHORITY_SEALED', `bind on ${held} is sealed`)
     const { module, exportName, imports } = a, { withdrawn: _, ...stands } = line, withdrawn = release.withdrawn
     const programHash = bindingProgramHash({ ...bound, module, exportName, imports }), runs = programHash === bound.programHash
     // Two devices brought it: the second changes nothing
@@ -5138,7 +5133,7 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
   }
 
   // Where no rule is about coming in any more, nobody waits: whoever asked comes in when they join again
-  if (ended.some(rule => rule.may.includes(ENTERS)) && entering(next).length === 0) next.joinRequests.clear()
+  if (ended.some(rule => rule.may.includes(ENTERS)) && !waitsToEnter(next, false)) next.joinRequests.clear()
 
   if (pendingJoin !== undefined) {
     const join = pendingJoin
@@ -5225,7 +5220,9 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
 
   // Signers make steps that need nobody's word but theirs: whoever could change the rule for that would decide about all else
   if (stepRule(next.signers) !== stepRule(regs.signers) && (regs.signersRule === null || stepRule(next.signers) !== stepRule(regs.signersRule))) {
-    const over = rulesAt(regs, '/').filter(row => row.to === undefined && (governsItself(row) || row.may.includes('signers') || row.may.includes('*')) && agreesOf(row).some(enough => !enough.of.includes(SIGNERS)) && !agreed.includes(row.id))
+    const asked = rulesAsked(before, 'signers', '/')
+    if (asked.some(sealed)) return reject('AUTHORITY_SEALED', 'how signers make their steps is sealed')
+    const over = asked.filter(row => agreesOf(row).some(enough => !enough.of.includes(SIGNERS)) && !agreed.includes(row.id))
     const { need, by, waitMs } = next.signers
     if (over.length > 0) return { ...asksFor(regs, over.map(row => row.id), [{ relation: 'signers_rule', rule: { need, by, waitMs } }]), reason: 'how signers make their steps is for whoever decides about the rules: propose it (`signers_rule`), and make the step then' }
   }

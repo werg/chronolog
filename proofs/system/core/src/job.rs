@@ -36,6 +36,11 @@ pub struct Facts {
     /// How long the table is that a library would share.
     pub linker_table: Option<u32>,
 }
+impl Facts {
+    fn starts(&self) -> bool {
+        self.segments_fit && self.begins
+    }
+}
 
 pub trait Engine: Sized + 'static {
     type Program: Clone;
@@ -72,6 +77,13 @@ struct Nested<E: Engine> {
 }
 
 impl<E: Engine> Spawner for Nested<E> {
+    fn starts(&mut self, sh: &Shared, exe: usize) -> Result<bool, Stop> {
+        match self.engine.child(sh, exe) {
+            Ok(program) => Ok(E::facts(&program).starts()),
+            Err(Stop::ModuleRejected) => Ok(false),
+            Err(stop) => Err(stop),
+        }
+    }
     fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process, caller: Option<usize>) -> Result<ProcessEnd, Stop> {
         E::spawn(&self.engine, sh, exe, child, caller)
     }
@@ -474,7 +486,7 @@ impl<E: Engine> Job<E> {
         let program = self.engine.child(&self.sh, exe);
         self.sh.started(program, |program| {
             let facts = E::facts(program);
-            facts.segments_fit && facts.begins
+            (facts.starts(), facts.whole)
         })
     }
 
@@ -560,9 +572,7 @@ pub fn run_job<E: Steps>(engine: &Rc<E>, sh: Shared, program: E::Program, first:
 /// [`Engine::spawn`] of an engine that runs programs itself.
 pub fn run_nested<E: Steps>(engine: &Rc<E>, sh: &mut Shared, exe: usize, child: Process, caller: Option<usize>) -> Result<ProcessEnd, Stop> {
     let program = engine.child(sh, exe)?;
-    let schedule = core::mem::take(&mut sh.schedule);
-    let (result, mut owned) = run_job(engine, core::mem::take(sh), program, child, caller);
-    owned.schedule = schedule;
+    let (result, owned) = run_job(engine, core::mem::take(sh), program, child, caller);
     *sh = owned;
     result
 }

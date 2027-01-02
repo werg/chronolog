@@ -93,7 +93,7 @@ export class SessionPlaces {
     line.now = now
     line.turn++
     const { votes, clock } = this.#host, { histories, decided, since } = line
-    histories.read(votes.book(domain), votes.agreeing(domain))
+    histories.read(votes.book_(domain), votes.agreeing_(domain))
     for (const { id, t } of now.facts) {
       if (t > histories.closedMs && !since.has(id)) since.set(id, clock.now())
       let is = decided.get(id)
@@ -149,11 +149,11 @@ export class SessionPlaces {
     const line: Line = {
       domain, now, periods, histories, decided: new Map(), since: new Map(), lasts: { by: '', ids: new Set() }, turn: 0,
       voter: new PlaceVoter({
-        domain, self: votes.self, clock, times, histories, book: () => votes.book(domain), groupsAt, entryOf,
+        domain, self: votes.self_, clock, times, histories, book: () => votes.book_(domain), groupsAt, entryOf,
         held: () => this.#open(line), mayComeNext: (entry, place) => at().mayComeNext(entry, place),
-        journal: () => votes.journal(), engine: engine ?? (() => Promise.reject(new Error('CONSENSUS_ENGINE_MISSING: this session has none to settle with'))),
-        vote: async said => { const vote = await votes.vote(domain, () => said, () => this.#bare(line, said)); if (vote !== null) this.#host.given(domain); return vote },
-        show: async () => { await votes.show(domain); this.#host.given(domain) },
+        journal: () => votes.journal_(), engine: engine ?? (() => Promise.reject(new Error('CONSENSUS_ENGINE_MISSING: this session has none to settle with'))),
+        vote: async said => { const vote = await votes.vote_(domain, () => said, () => this.#bare(line, said)); if (vote !== null) this.#host.given(domain); return vote },
+        show: async () => { await votes.show_(domain); this.#host.given(domain) },
         // Every vote goes on to the service and over all links as it comes
         handOn: () => undefined,
         want: () => { this.#wantsMs = Math.min(this.#wantsMs, clock.now() + 200) },
@@ -177,13 +177,13 @@ export class SessionPlaces {
   /** The groups that may still settle something, and those of the next period once they are drawn. */
   #groups({ histories, periods }: Line): readonly Groups[] {
     const nowMs = this.#host.clock.now(), now = periods.at(nowMs), next = now === null ? null : periods.at(now.untilMs + 1)
-    return [...new Set([...histories.openTo(this.#host.votes.self, nowMs).map(stretch => periods.at(stretch.from)), now, next])].filter(groups => groups !== null)
+    return [...new Set([...histories.openTo(this.#host.votes.self_, nowMs).map(stretch => periods.at(stretch.from)), now, next])].filter(groups => groups !== null)
   }
-  #own(groups: Groups): Stretch | undefined { return groups.all.find(stretch => votesIn(stretch, this.#host.votes.self)) }
+  #own(groups: Groups): Stretch | undefined { return groups.all.find(stretch => votesIn(stretch, this.#host.votes.self_)) }
 
   /** The groups that settle `domain` with this device: those it still owes something, and all it knows. */
   tagGroups(domain: string): TagGroups | null {
-    const line = this.#lines.get(domain), { self } = this.#host.votes, of = ({ policy, voters }: Stretch): TagGroup => ({ voters, enough: placeWeight(policy, voters) })
+    const line = this.#lines.get(domain), { self_: self } = this.#host.votes, of = ({ policy, voters }: Stretch): TagGroup => ({ voters, enough: placeWeight(policy, voters) })
     return line === undefined ? null : { open: line.histories.openTo(self, this.#host.clock.now()).map(of), all: this.#groups(line).flatMap(groups => this.#own(groups) ?? []).map(of) }
   }
   /** The group that decides `topic` in `domain` at `atMs`, for tag confirmation by a non-voter. */
@@ -207,7 +207,7 @@ export class SessionPlaces {
    */
   #bare({ domain }: Line, { closed, came, agreements = [] }: Said): boolean {
     const { votes } = this.#host
-    return came === undefined && agreements.length === 0 && (closed === undefined || !endsPeriod(VOTING_PERIODS, votes.book(domain).closedThrough(votes.self), closed)) && this.#host.tags()?.byTag(domain) === true
+    return came === undefined && agreements.length === 0 && (closed === undefined || !endsPeriod(VOTING_PERIODS, votes.book_(domain).closedThrough(votes.self_), closed)) && this.#host.tags()?.byTag(domain) === true
   }
 
   /** `domain` is decided anew, from the first vote on. */

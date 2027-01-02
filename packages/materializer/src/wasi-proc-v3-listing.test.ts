@@ -3,7 +3,7 @@ import { utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, type ContentAddressedStore, putBlobDag } from '@chronolog/records'
 import { $, drop, job, LIMITS, prints, program } from './wasi-job-test-fixture.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 // A program reads a directory in many calls (`fd_readdir`), and may change it between two of them.
 
@@ -62,7 +62,7 @@ it('a large directory is looked up once, not again in each call', async () => {
   const inJob = looked.mock.calls.length
   looked.mockClear()
   const { output } = await executeWasiProcV3({ cas, partition: 'public', context, inputs: { args: ['t'] }, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-    processes: WASI_PROC_V3_PROCESSES_V1, program: casRef((await putBlobDag(cas, bytes, 'public')).hash), ...LIMITS } })
+    program: casRef((await putBlobDag(cas, bytes, 'public')).hash), ...LIMITS } })
   expect(output).toMatchObject({ exitCode: 0, stdout: `${FILES} ` })
   expect(inJob).toBeLessThan(FILES * 6)
   expect(looked.mock.calls.length).toBeLessThan(FILES * 6)

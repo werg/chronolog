@@ -36,9 +36,7 @@ pub fn read(text: &str, base: &Path) -> Read<(Invocation, Vec<u8>)> {
         program_limits: limits(&v, "programLimits")?,
         salt: digest(&string(&v, "saltHex")?)?,
         place: unhex(&string(&v, "placeHex")?)?,
-        package_inodes: flag(&v, "packageInodes")?,
         queries_log: flag(&v, "queriesLog")?,
-        processes: maybe(&v, "processes", string)?,
         packages: pairs(&v, "packages")?,
         writes: maybe(&v, "writes", strings)?.unwrap_or_default(),
         ..Default::default()

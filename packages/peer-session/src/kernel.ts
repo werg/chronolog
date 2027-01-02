@@ -54,7 +54,6 @@ export {
   type WasmContinuationProgram,
   type ContinuationProfile,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
-  WASI_PROC_V3_PROCESSES_V1,
   WASI_PROC_V3_PROFILE,
   DerivationNotVerifiableError,
   DerivationRefusedError,

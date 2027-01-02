@@ -89,6 +89,9 @@ impl Instance for Live {
         // SAFETY: the device's own function
         unsafe { begin_thread(self.handle, tid, arg) }
     }
+    fn call_depth(&mut self) -> Result<u64, Stop> {
+        Err(Stop::Unsupported(String::from("chronolog_proc.spawn on a device")))
+    }
 }
 
 impl Running for Live {

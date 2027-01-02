@@ -16,7 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Stop, Turn, SIGXCPU};
+use chronolog_wasi_proof_core::host::{depth_inside, Instance, Process, Shared, Stop, Turn, SIGXCPU};
 use chronolog_wasi_proof_core::job::{self, run_job, run_nested, Engine, HostDispatch, Running, Steps};
 use chronolog_wasi_proof_core::memory::Mem;
 use chronolog_wasi_proof_core::meter::{DL_FUNCTIONS, WASM_MAX_CALL_DEPTH};
@@ -25,7 +25,7 @@ use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 #[cfg(feature = "slices")]
 use chronolog_wasi_proof_core::classify;
 use chronolog_wasi_proof_core::{conclude, fit, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINE_MASK, LINKER, MEMORY, MEMORY_MASK, MODULES, MOST_ARGUMENTS, OWNER, OWNER_MASK};
+use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FRAME, FUEL_BIT, GUEST_STACK, LAST_NUMBERS, LINE_BITS, LINE_MASK, LINKER, MEMORY, MEMORY_MASK, MODULES, MOST_ARGUMENTS, OWNER, OWNER_MASK, PLACE};
 use linker::{File, Linkable, Linker};
 use runtime::{bear, bytes, claim, enter, give, must, no, number, refuse, room, say, see};
 
@@ -375,6 +375,16 @@ impl Instance for LiveInstance {
         let at = Some([line, with(born(owner(now), false), self.number, frame)]);
         let thread = Thread { at, with: Some([tid as u64, arg as u64]), first: false, started: true, pending: None, answer: 0 };
         self.threads.insert(tid, thread);
+    }
+    fn call_depth(&mut self) -> Result<u64, Stop> {
+        if self.is_called() {
+            return depth_inside();
+        }
+        // A function's frame lies as many units further than its caller's as it counts for, and the one of a call of the system
+        // one. The line that begins a program, or a thread, has the first
+        let Some([_, frame]) = self.thread.at else { no() };
+        let place = frame & ((1 << PLACE) - 1);
+        Ok((place - GUEST_STACK.0) / FRAME - 1)
     }
 }
 impl LiveInstance {

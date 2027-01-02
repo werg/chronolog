@@ -313,8 +313,8 @@ describe('memory the host cannot give', () => {
     const run = await both(cas, wasm(spawner(['/pkg/refused'])), { refused: await tool(cas, 'refused', refused, { maxMemoryBytes: 2 * PAGE }) })
     await expect(run.attempt.once()).rejects.toBeInstanceOf(HostFaultError)
     await expect(run.attempt.resident()).rejects.toBeInstanceOf(HostFaultError)
-    // The same trap without the host's refusal is the program's own.
+    // The same trap without the host's refusal is the program's own: its parent hears of SIGILL.
     vi.restoreAllMocks()
-    expect((await run.attempt.once()).output).toEqual({ rejected: 'wasi:trapped' })
+    expect((await run.attempt.once()).output).toMatchObject({ exitCode: 0, stdout: '04 00 ' })
   })
 })

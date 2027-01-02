@@ -8,6 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: one-shot runs always have POSIX processes, and packages' inodes always come from their paths.**
+  `processes`, `packageInodes` and `pathInodes` are gone. Runs that use `chronolog_proc.spawn` are proved, under the
+  runtime's own bounds on nesting, and so are runs that list `/` or look at `/proc` itself. Proofs and run names have
+  to be made anew. Each start of a program costs fuel, as it did for a run with processes.
+- Fixed in `@chronolog/ui`: in Chromium a longer command, such as a payment, could not be sent (“Maximum call stack size exceeded”): the Guard's second computation counted bytes one stack frame at a time.
 - Runs on split data: `@chronolog/derivations/split` deals hidden inputs to three named seats, runs them and reads
   what they give back. Its protocol has had no review from outside.
 - **Breaking: who counts for a rule is worked out in one place**, by the module that decides rights. A rule's row also
@@ -16,6 +21,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   because of the kind of key it asks for, and so is taking the last such key away. A rule met by using a word asks
   nobody who has the word, and an app may still propose it: the proposer's own voice passes it. `ruleWarnings` says
   where too few are there to agree.
+- **Security: a seal on how the log's signers make their steps holds.** Under a rule at `/` without ways about `signers`, `govern` or `*`, a step of the signers could still change how many of them it takes, who counts
+  the days and how long one key waits. It is refused now (`AUTHORITY_SEALED`). Who the signers are still changes by their steps.
+- **Breaking: which rules are asked about something is worked out by the rights module alone.** `registers.isBindSealed(name)` is `session.authority.isBindSealed(name)`, and `whoDecides('withdraw')` names the rules about `moderate`, which it takes.
 - **Breaking:** a grant or a rule may name a place with one `*`, at its end. One at `a/*/*` is refused. Binding or
   rebinding the program of a template also asks the rules of the topics below it.
 - **What became of what somebody sent** (`@chronolog/ui`): below each proved app stands whether the last command is pending, provisional, final or refused, and why, and in a fold all that was sent from this device, in the words that the Guard had on it, with time and entry id, to copy or save as a receipt. Only the log's own finality makes one final (`World.follow`, `followEntry`). `Kept` has `add` and `last` and moved with `keptHere` and `keptInProfile` to `@chronolog/ui/kept`.

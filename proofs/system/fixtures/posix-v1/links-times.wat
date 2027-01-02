@@ -35,7 +35,7 @@
     (i32.store (i32.const 4) (i32.const 2))
     (drop (call $fd_write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 8)))
 
-    ;; Open via /dev/fd/4 (since posix-processes-v1 allocates lowest free fd = 4)
+    ;; Open via /dev/fd/4 (the lowest free fd is 4)
     (if (i32.ne (local.get $fd) (i32.const 4)) (then (call $exit (i32.const 2))))
     (if (call $path_stat (i32.const 3) (i32.const 1) (i32.const 210) (i32.const 8) (i32.const 400))
       (then (call $exit (i32.const 3))))

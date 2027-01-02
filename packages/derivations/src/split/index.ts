@@ -2,6 +2,8 @@
  * Runs that three named seats do on shares of hidden inputs, so that none of them sees one (docs/PRIVATE_COMPUTE_PHASE2-4.md §5). If at most one of them lies, nobody learns an input, and the
  * asker gets the right output or none.
  *
+ * Who was asked, what was dealt and that an attempt is done stands in a log, in the program `groups` (§6.6), and nothing goes to the asker before it does.
+ *
  *   request.ts    what is asked, and the ids that follow from it
  *   dealing.ts    an owner's inputs for the three seats
  *   seat.ts       a seat: what it does next is step.ts, what it says frame.ts and pairs.ts, what it keeps journal.ts
@@ -11,10 +13,10 @@
  */
 export { SplitFormatError, type Id, type SplitFormatCode } from './form.js'
 export { circuitShape, type CircuitOutput, type CircuitShape } from './circuit.js'
-export { readSplitRequest, splitContext, splitDoneLeaf, splitDraftId, splitRequest, splitRequestId, type SplitDraft, type SplitRequest, type SplitRun } from './request.js'
-export { openDealing, sealDealing, type DealingFor, type HeldParts, type SplitPart } from './dealing.js'
+export { parseSplitRequest, readSplitRequest, splitContext, splitDoneLeaf, splitDraftId, splitRequest, splitRequestId, splitRequestText, type SplitDraft, type SplitRequest, type SplitRun } from './request.js'
+export { dealingNames, openDealing, sealDealing, type DealingFor, type HeldParts, type SplitPart } from './dealing.js'
 export { linkWay, SeatWays, streamWay, type SeatWay, type SplitCarrier } from './carrier.js'
 export { splitEngine, workerEngine, type EngineSaid, type EngineStart, type EngineWorker, type SplitCost, type SplitEngine } from './engine.js'
 export type { SplitStop, SplitStore } from './journal.js'
 export { openSplitOutput, type SplitOpened } from './output.js'
-export { forgetSplitSeat, takeSplitSeat, type SplitEnd, type SplitSeat, type SplitSeatOptions } from './seat.js'
+export { forgetSplitSeat, giveSplitOutput, takeSplitSeat, type KeptSeat, type SplitEnd, type SplitSeat, type SplitSeatOptions } from './seat.js'

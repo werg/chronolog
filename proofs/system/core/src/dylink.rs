@@ -776,6 +776,9 @@ pub(crate) mod runtime {
         fn stays(&mut self) -> bool {
             true
         }
+        fn call_depth(&mut self) -> Result<u64, Stop> {
+            crate::host::depth_inside()
+        }
     }
 
     enum CallError {

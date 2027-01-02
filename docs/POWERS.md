@@ -102,8 +102,9 @@ A rule holds back the words or acts it names, at its place and below. Its `ways`
 | none | nobody: sealed |
 
 - **One power meets a way.** The word and the `govern` of `above` come from one grant: with `write` by one role and `govern` by another, both from above, nobody has met it. So giving either of them makes nobody more than the giver sees, and who counts by `has:<word>` (§5) is worked out in the same way.
-- **Which rules are asked:** those from the place up to the nearest one that governs itself (§3), by the rows before the entry. For a power given above that, those from there up to `/` too. A rule without ways is always asked below its place. All that are asked must pass.
+- **Which rules are asked:** those from the place up to the nearest one that governs itself (§3), by the rows before the entry. For a power given above that, those from there up to `/` too. A rule without ways is always asked below its place. All that are asked must pass. The rights module alone says which they are (`Side::asks` in `rust/core/rights/src/may.rs`): for an act, for `app.whoDecides`, and for a seal, which is a rule among them without ways.
 - **An act on a name that stands for many topics also asks the rules at each of them.** Another program for `account/*` is one for `account/7` too, so a seal there holds it back, and so does one at a place between the two. A topic that has a program of its own isn't meant.
+- **Two things about rules are read from the registers and not asked of the module,** since they aren't whether somebody may. A rule without ways that names a part of the settings (`settings.order`) keeps that part of a domain as it is, also where a topic above or a step of the signers would change it. One about `govern` or `*` doesn't, or a place could seal what stands above it. And whether whoever comes in waits (`enter`, at `/` alone) is also for services and checkpoints to know.
 - A rule below `/` that has ways but not `above` can be written only by who governs above.
 - `may` takes words and the names of acts: `settings.order`, `registry`, `words`, `rebind` (another program where one runs), `release`, `withdraw` (taking back or hiding what was written). So whatever has a seal today still can have one. Giving somebody a word asks the rules about the word, and none that is only about an act done by it.
 - What a place has decided by `agree` is done with the words that rule holds back, there and below, and nowhere else. So whoever makes such a rule must have those words, or the decision of the rule in force.
@@ -276,7 +277,7 @@ Money: nothing leaves an account but by its own word, and **entries of a batch p
 
 ## 10. Every relation
 
-*Built:* `rule` in place of its six, `end` for rules, `carry_out` in place of two, `settings`, `history_retention`, `registry_entry` and `law_policy` at their places, and `signers_rule`, by which a place's decision says how the signers' steps are made. The rest is as under "Today". The switch is still one.
+*Built:* `rule` in place of its six, `end` for rules, `carry_out` in place of two, `settings`, `history_retention`, `registry_entry` and `law_policy` at their places, and `signers_rule`, by which the decision at `/` says how the signers' steps are made (a step that changes that asks the rules there about `signers` and `govern`, and under one without ways it stays as it is). The rest is as under "Today". The switch is still one.
 
 | Today | Becomes |
 |---|---|

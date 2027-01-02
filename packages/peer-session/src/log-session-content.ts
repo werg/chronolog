@@ -59,14 +59,14 @@ interface NodeFetchOptions {
 
 /** What `SessionContent` uses of the session. */
 export interface SessionContentParts extends Pick<SessionBase, 'logId' | 'modulePrograms' | 'now' | 'states'> {
-  readonly host: Pick<SessionHost, 'at' | 'firstHost' | 'host' | 'metered'>
-  readonly idle: Pick<SessionIdle, 'idleRequests' | 'reading'>
+  readonly host: Pick<SessionHost, 'at_' | 'firstHost_' | 'host' | 'metered_'>
+  readonly idle: Pick<SessionIdle, 'idleRequests_' | 'reading_'>
   readonly programs: Pick<SessionPrograms, 'takeStandardPrograms'>
-  readonly authority: Pick<SessionAuthority, 'view'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
   readonly work: Pick<SessionFoldWork, 'privateDomains'>
-  readonly peers: Pick<SessionPeerAccess, 'bodyPeers'>
-  readonly domains: Pick<SessionDomains, 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen'>
+  readonly peers: Pick<SessionPeerAccess, 'bodyPeers_'>
+  readonly domains: Pick<SessionDomains, 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_'>
 }
 
 /** Fetching content by its hash: from the host, other hosts, and peers. */
@@ -77,7 +77,7 @@ export class SessionContent {
     this.#parts = parts
   }
 
-  readonly contentProgress = new ContentProgressEmitter()
+  readonly contentProgress_ = new ContentProgressEmitter()
 
   /**
    * Hear how far each cold content read is (`ContentProgress`): a blob read whole
@@ -87,7 +87,7 @@ export class SessionContent {
    * fold, hash or replay sees it. Returns the unsubscribe.
    */
   onContentProgress(listener: (progress: ContentProgress) => void): () => void {
-    return this.contentProgress.on(listener)
+    return this.contentProgress_.on(listener)
   }
 
   /** Asks the service for those of `hashes` whose names it knows. The others count as absent. */
@@ -117,7 +117,7 @@ export class SessionContent {
     /** Cap a single closure fetch to this many encoded bytes and stop after one round. */
     readonly maxBytes?: number
   }): Promise<number> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const cas = this.#parts.modulePrograms?.options.cas
     if (limits !== undefined) {
       if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
@@ -126,20 +126,20 @@ export class SessionContent {
       const roots: readonly string[] = Array.isArray(hashes) ? (hashes as readonly string[]).slice() : hashes, within = { ...limits }
       return import('./content-fetch.js').then(({ fetchBoundedContent }) => fetchBoundedContent(cas, roots, within, host === null ? undefined : requested => this.#askContentNamed(requested)))
     }
-    return cas === undefined ? 0 : this.fetchContentInto(cas, hashes, progress)
+    return cas === undefined ? 0 : this.fetchContentInto_(cas, hashes, progress)
   }
 
   /** Fetches nodes that are called so in the clear, such as sealed copies. */
-  async fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean, maxBytes?: number): Promise<void> {
-    if (this.#parts.host.host !== null || this.hasContentFallback()) {
-      await this.fetchNodesInto(cas, this.#parts.host.host, publicNames(hashes), null, {
+  async fetchOpen_(cas: ContentAddressedStore, hashes: readonly string[], links: boolean, maxBytes?: number): Promise<void> {
+    if (this.#parts.host.host !== null || this.hasContentFallback_()) {
+      await this.fetchNodesInto_(cas, this.#parts.host.host, publicNames(hashes), null, {
         ...(links ? {} : { links: false as const }),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
       })
     }
   }
 
-  async fetchContentInto(cas: ContentAddressedStore, hashes: readonly string[], progress?: {
+  async fetchContentInto_(cas: ContentAddressedStore, hashes: readonly string[], progress?: {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     readonly links?: false
@@ -156,22 +156,22 @@ export class SessionContent {
     if (progress?.isPublic === true) names = publicNames(hashes)
     else {
       hashes = await this.#parts.states.openInto(cas, hashes, !alone, progress?.maxBytes)
-      if (this.#parts.host.host === null && !this.hasContentFallback()) return 0
+      if (this.#parts.host.host === null && !this.hasContentFallback_()) return 0
       names = await this.#parts.states.askable(hashes)
       if (names.length < hashes.length) {
-        await this.#parts.states.fetchUnknown(cas, hashes, names, !alone, unknown => this.#contentFromPeers(cas, unknown, progress?.signal, true), more => this.fetchContentInto(cas, more, progress))
+        await this.#parts.states.fetchUnknown(cas, hashes, names, !alone, unknown => this.#contentFromPeers(cas, unknown, progress?.signal, true), more => this.fetchContentInto_(cas, more, progress))
         return hashes.length
       }
     }
     if (names.length === 0) return 0
     const host = this.#parts.host.host
-    if (host === null && !this.hasContentFallback()) return 0
+    if (host === null && !this.hasContentFallback_()) return 0
     // A whole read (what the roots link too) reports its progress; a node read alone does not
-    const shown = progress?.links !== false && this.contentProgress.active
-      ? new ContentReadProgress(this.contentProgress, [...new Set(hashes)], progress?.total) : null
+    const shown = progress?.links !== false && this.contentProgress_.active
+      ? new ContentReadProgress(this.contentProgress_, [...new Set(hashes)], progress?.total) : null
     let completed = false
     try {
-      const fetched = await this.fetchNodesInto(cas, host, names, shown, progress)
+      const fetched = await this.fetchNodesInto_(cas, host, names, shown, progress)
       completed = true
       if (alone && this.#parts.work.privateDomains().length > 0) await this.#parts.states.heard((await cas.getMany(hashes, 'public')).flatMap(node => node?.links ?? []))
       return fetched
@@ -205,7 +205,7 @@ export class SessionContent {
     })
     if (progress?.idle === true) return arrived
     // Somebody waits for it: what is only fetched ahead steps aside, unless it is this very pack
-    const done = this.#parts.idle.reading()
+    const done = this.#parts.idle.reading_()
     try { return await arrived } finally { done() }
   }
 
@@ -214,7 +214,7 @@ export class SessionContent {
 
   async #fetchPack(cas: ContentAddressedStore, host: LogServiceApi, rootHash: PublicName, signal: AbortSignal, tell: (arrived: PackArrived) => void): Promise<PackFetched | null> {
     try {
-      const response = await host.fetchBlob!(this.unnamed.has(rootHash) && this.#parts.host.at.givesContent ? null : this.#parts.logId, rootHash, { mediaType: 'pack', signal })
+      const response = await host.fetchBlob!(this.unnamed_.has(rootHash) && this.#parts.host.at_.givesContent ? null : this.#parts.logId, rootHash, { mediaType: 'pack', signal })
       if (response === null) return null
       const bodyStream = response.body ?? new Response(await response.arrayBuffer()).body
       if (bodyStream === null) return null
@@ -232,8 +232,8 @@ export class SessionContent {
           let newBytes = 0
           for (let i = 0; i < batch.length; i++) {
             const node = batch[i]!
-            this.#parts.host.at.holds.add(node.hash)
-            this.unnamed.learn(node.hash, node.links)
+            this.#parts.host.at_.holds.add(node.hash)
+            this.unnamed_.learn(node.hash, node.links)
             if (existing[i] !== null) continue
             fresh.push({ hash: node.hash, bytes: node.encoded, partition: 'public' })
             newBytes += node.encoded.byteLength
@@ -259,7 +259,7 @@ export class SessionContent {
   }
 
   /** `#tryFetchPackInto` of each root, side by side: each holds one batch of nodes at most. What is only fetched ahead takes one connection. */
-  async fetchPacks(cas: ContentAddressedStore, host: LogServiceApi, roots: readonly string[], shown: ContentReadProgress | null, progress?: NodeFetchOptions): Promise<readonly (PackFetched | null)[]> {
+  async fetchPacks_(cas: ContentAddressedStore, host: LogServiceApi, roots: readonly string[], shown: ContentReadProgress | null, progress?: NodeFetchOptions): Promise<readonly (PackFetched | null)[]> {
     const packs: (PackFetched | null)[] = roots.map(() => null)
     let next = 0
     await Promise.all(Array.from({ length: Math.min(progress?.idle === true ? 1 : PACKS_AT_ONCE, roots.length) }, async () => {
@@ -273,7 +273,7 @@ export class SessionContent {
     return packs
   }
 
-  async fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly PublicName[], shown: ContentReadProgress | null, progress?: NodeFetchOptions): Promise<number> {
+  async fetchNodesInto_(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly PublicName[], shown: ContentReadProgress | null, progress?: NodeFetchOptions): Promise<number> {
     // Nodes that came and are not stored yet: whoever asks for one of them meanwhile joins its request (`#getContentOnce`)
     const coming: (() => void)[] = []
     const stored = (): void => { for (const release of coming.splice(0)) release() }
@@ -334,7 +334,7 @@ export class SessionContent {
       const receivedSet = new Set<string>()
       const roots = candidates.filter(rootHash => !packAttempted.has(rootHash))
       for (const rootHash of roots) packAttempted.add(rootHash)
-      const packs = await this.fetchPacks(cas, host, roots, shown, progress)
+      const packs = await this.fetchPacks_(cas, host, roots, shown, progress)
       for (const [at, rootHash] of roots.entries()) {
         const packed = packs[at] ?? null
         if (packed === null) continue
@@ -404,7 +404,7 @@ export class SessionContent {
           }
         }
       }
-      const preferPeersNow = progress?.idle !== true && this.hasPeerNodes() && this.#parts.now() < this.#peerPreferredUntil
+      const preferPeersNow = progress?.idle !== true && this.hasPeerNodes_() && this.#parts.now() < this.#peerPreferredUntil
       // Trigger A: Pre-indexed cold root (e.g. a package library `chronolog-tree/v1` whose root
       // node was already fetched alone, now faulted whole with `[fileHash, treeRoot]` or `[treeRoot]`).
       if (packEligible && !preferPeersNow && rootCandidateLinks.size > 0) {
@@ -442,7 +442,7 @@ export class SessionContent {
       // immediately instead of fighting 6 background streams for WAN bandwidth.
       todo.sort()
       const isIdle = progress?.idle === true
-      const fallback = this.hasContentFallback()
+      const fallback = this.hasContentFallback_()
       const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
       const answered = new Set<string>()
       // Asked for and not taken from the host: absent there, or its bytes do not hash to the name
@@ -465,7 +465,7 @@ export class SessionContent {
       // When a connected peer recently served nodes absent at the host (e.g. a peer-pushed entry
       // whose background R2 upload is still in flight), ask peers first on demand reads to stream
       // the remaining pages directly over WebRTC without paying a host `absent` RTT per round.
-      if (!isIdle && this.hasPeerNodes() && this.#parts.now() < this.#peerPreferredUntil) {
+      if (!isIdle && this.hasPeerNodes_() && this.#parts.now() < this.#peerPreferredUntil) {
         askedPeersFirst = true
         const fromPeers = await this.#contentFromPeers(cas, todo, progress?.signal)
         take(fromPeers)
@@ -555,7 +555,7 @@ export class SessionContent {
           }
           const cachedNode = cachedNodes.get(at)
           if (cachedNode !== undefined) {
-            this.#parts.host.at.holds.add(n.hash)
+            this.#parts.host.at_.holds.add(n.hash)
             if (closure) for (const link of cachedNode.links) allowed.add(link)
             answered.add(n.hash)
             seen.add(n.hash)
@@ -571,8 +571,8 @@ export class SessionContent {
           }
           // Named by its hash just above, and the store decodes it in full: here only its links are read
           const nodeLinks = trustedCasNodeLinks(bytes)
-          this.#parts.host.at.holds.add(n.hash)
-          this.unnamed.learn(n.hash, nodeLinks)
+          this.#parts.host.at_.holds.add(n.hash)
+          this.unnamed_.learn(n.hash, nodeLinks)
           if (closure) for (const link of nodeLinks) allowed.add(link)
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
@@ -616,7 +616,7 @@ export class SessionContent {
         // Even if peers were queried first, re-asking peers after a host round trip catches nodes
         // that finished flushing on a peer while the host query was in flight.
         const taken = fallback ? await this.#contentFromSources(cas, publicNames([...missing].sort()), progress?.signal, false) : []
-        if (!askedPeersFirst && hostError === null && state.refused === null && taken.length > 0 && this.hasPeerNodes()) {
+        if (!askedPeersFirst && hostError === null && state.refused === null && taken.length > 0 && this.hasPeerNodes_()) {
           // Host reported absent while a peer held the nodes (e.g. peer's R2 upload still in flight):
           // prefer direct peer transfer for the next few seconds so subsequent rounds skip host-absent RTTs.
           this.#peerPreferredUntil = this.#parts.now() + 4_000
@@ -625,7 +625,7 @@ export class SessionContent {
         // When a demand read misses at both host (absent, no host error) and linked peers, a peer
         // may still be finishing a background R2 upload for an entry it just pushed over WebRTC.
         // Retry briefly (peers + host) before failing with CONTENT_MISSING.
-        if (missing.size > 0 && !isIdle && progress?.bestEffort !== true && hostError === null && state.refused === null && this.hasPeerNodes()) {
+        if (missing.size > 0 && !isIdle && progress?.bestEffort !== true && hostError === null && state.refused === null && this.hasPeerNodes_()) {
           for (const waitMs of [250, 750]) {
             if (missing.size === 0) break
             await new Promise<void>((resolve, reject) => {
@@ -683,23 +683,23 @@ export class SessionContent {
   #peerPreferredUntil = 0
 
   /** Whether any linked peer supports direct public CAS node transfer (`fetchNodes`). */
-  hasPeerNodes(): boolean {
-    for (const peer of this.#parts.peers.bodyPeers) if (peer.fetchNodes !== undefined) return true
+  hasPeerNodes_(): boolean {
+    for (const peer of this.#parts.peers.bodyPeers_) if (peer.fetchNodes !== undefined) return true
     return false
   }
 
   /** Whether a content read that misses at the host has anywhere else to ask. */
-  hasContentFallback(): boolean {
-    return this.hasPeerNodes() || this.#otherHosts().length > 0
+  hasContentFallback_(): boolean {
+    return this.hasPeerNodes_() || this.#otherHosts().length > 0
   }
 
   /** Content that this device asks for without saying for which log. */
-  readonly unnamed = new UnnamedContent()
+  readonly unnamed_ = new UnnamedContent()
 
   /** This image (a content hash), and all it links, belongs to no log: from here on it is asked for without saying which log is read, where a host gives that. */
   async imageNamed(hash: string): Promise<void> {
     const cas = this.#parts.modulePrograms?.options.cas
-    if (cas !== undefined) await this.unnamed.root(cas, hash)
+    if (cas !== undefined) await this.unnamed_.root(cas, hash)
   }
 
   readonly #hostsByAddress = new Map<string, LogServiceApi>()
@@ -716,21 +716,21 @@ export class SessionContent {
 
   /** The hosts that the log lists beside the one in use, in their order. */
   #otherHosts(): readonly { readonly api: LogServiceApi; readonly keeps: LogHost['keeps'] }[] {
-    const first = this.#parts.host.firstHost, listed = this.#parts.authority.view?.latest().registers.hosts ?? []
+    const first = this.#parts.host.firstHost_, listed = this.#parts.authority.view_?.latest().registers.hosts ?? []
     return listed.flatMap(({ address, keeps }) => {
       if (address === this.#parts.host.host?.url || (address !== first?.url && first?.at === undefined)) return []
       let api = address === first.url ? first : this.#hostsByAddress.get(address)
-      if (api === undefined) this.#hostsByAddress.set(address, api = this.#parts.host.metered(first.at!(address)))
+      if (api === undefined) this.#hostsByAddress.set(address, api = this.#parts.host.metered_(first.at!(address)))
       return [{ api, keeps }]
     })
   }
 
   /** `host`'s answer to a request for content. What belongs to no log is asked for without naming one, from whoever gives that, and by the log only where nobody has it. */
-  async askContent(host: LogServiceApi, hashes: readonly PublicName[], options: NonNullable<Parameters<LogServiceApi['getContent']>[2]>): Promise<ContentAnswer> {
+  async askContent_(host: LogServiceApi, hashes: readonly PublicName[], options: NonNullable<Parameters<LogServiceApi['getContent']>[2]>): Promise<ContentAnswer> {
     const nodes: ContentAnswer['nodes'][number][] = []
-    let left: readonly PublicName[] = this.unnamed.size === 0 ? [] : hashes.filter(hash => this.unnamed.has(hash))
-    const own = left.length === 0 ? hashes : hashes.filter(hash => !this.unnamed.has(hash))
-    if (left.length > 0) for (const api of [...this.#parts.host.at.givesContent ? [host] : [], ...this.#otherHosts().flatMap(h => (h.keeps === 'content' ? [h.api] : []))]) {
+    let left: readonly PublicName[] = this.unnamed_.size === 0 ? [] : hashes.filter(hash => this.unnamed_.has(hash))
+    const own = left.length === 0 ? hashes : hashes.filter(hash => !this.unnamed_.has(hash))
+    if (left.length > 0) for (const api of [...this.#parts.host.at_.givesContent ? [host] : [], ...this.#otherHosts().flatMap(h => (h.keeps === 'content' ? [h.api] : []))]) {
       const answer = await this.#atOtherHost(api, null, left, options)
       if (answer === null) continue
       nodes.push(...answer.nodes)
@@ -744,7 +744,7 @@ export class SessionContent {
 
   /** Fetch public content nodes from linked peers using bounded parallel `node-want` slices. */
   async #contentFromPeers(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal, readers = false): Promise<{ hash: string; bytes: Uint8Array }[]> {
-    const peers = [...this.#parts.peers.bodyPeers].filter(peer => peer.fetchNodes !== undefined && (!readers || peer.readsAll?.() === true))
+    const peers = [...this.#parts.peers.bodyPeers_].filter(peer => peer.fetchNodes !== undefined && (!readers || peer.readsAll?.() === true))
     if (peers.length === 0 || hashes.length === 0) return []
     const left = new Set(hashes)
     const out: { hash: string; bytes: Uint8Array }[] = []
@@ -828,7 +828,7 @@ export class SessionContent {
     if (!CAS_HEX.test(hash)) return null
     let node = await this.#parts.modulePrograms?.options.cas.get(hash, 'public').catch(() => null) ?? null
     // A part of a state, which only readers of its domain can open
-    for (const domain of this.#parts.domains.specs.keys()) node ??= (await this.#parts.states.parts(domain).read([hash]))[0] ?? null
+    for (const domain of this.#parts.domains.specs_.keys()) node ??= (await this.#parts.states.parts(domain).read([hash]))[0] ?? null
     return node === null ? null : encodeCasNode(node.bytes, node.links)
   }
 
@@ -878,13 +878,13 @@ export class SessionContent {
   askable(hashes: readonly string[]): Promise<readonly PublicName[]> { return this.#parts.states.askable(hashes) }
 
   /** A blob in one answer, if the service knows its name. */
-  async blobOf(host: LogServiceApi, ...[hash, options]: BlobAsked): Promise<Response | null> {
+  async blobOf_(host: LogServiceApi, ...[hash, options]: BlobAsked): Promise<Response | null> {
     const [name] = await this.#parts.states.askable([hash])
     return name === undefined ? null : host.fetchBlob!(this.#parts.logId, name, options)
   }
 
   readonly #contentAbsent = new Set<string>()
-  contentHeard({ nodes, absent }: ContentAnswer): void {
+  contentHeard_({ nodes, absent }: ContentAnswer): void {
     for (const h of absent) this.#contentAbsent.add(h)
     for (const n of nodes) this.#contentAbsent.delete(n.hash)
   }
@@ -924,14 +924,14 @@ export class SessionContent {
       const mayLeave = !idle && signal !== undefined
       const request = new SharedRequest<ContentAnswer>(async stop => {
         const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}), ...(mayLeave ? { signal: stop } : {}) }
-        if (idle) this.#parts.idle.idleRequests.add(options)
+        if (idle) this.#parts.idle.idleRequests_.add(options)
         try {
-          const answer = await this.askContent(host, fresh, options)
+          const answer = await this.askContent_(host, fresh, options)
           // What a host leaves out is asked for again: one that leaves out everything would be asked forever
           if (answer.nodes.length === 0 && answer.absent.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
-          this.contentHeard(answer)
+          this.contentHeard_(answer)
           for (const n of answer.nodes) {
-            if (n.partition === 'public') this.#parts.host.at.holds.add(n.hash)
+            if (n.partition === 'public') this.#parts.host.at_.holds.add(n.hash)
           }
           const came = new Set<string>(untilStored === undefined ? [] : answer.nodes.map(n => n.hash))
           done(fresh.filter(h => !came.has(h)))

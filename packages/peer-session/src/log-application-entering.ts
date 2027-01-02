@@ -16,12 +16,12 @@ export interface LogEnteringParts {
   readonly session: LogSession
   readonly identity: LogPrincipalIdentity
   readonly options: Pick<OpenLogApplicationOptions, 'onPictures'>
-  readonly boot: Pick<LogBoot, 'keepBoxless' | 'needed' | 'once' | 'take'>
-  readonly hosts: Pick<LogHostDesk, 'atSome'>
-  readonly rights: Pick<LogRights, 'authorityGenesis' | 'can'>
-  readonly starts: Pick<LogCheckpointStarts, 'trust'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
-  readonly sync: Pick<LogSync, 'noteError' | 'readOn' | 'sync'>
+  readonly boot: Pick<LogBoot, 'keepBoxless_' | 'needed_' | 'once_' | 'take_'>
+  readonly hosts: Pick<LogHostDesk, 'atSome_'>
+  readonly rights: Pick<LogRights, 'authorityGenesis_' | 'can'>
+  readonly starts: Pick<LogCheckpointStarts, 'trust_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
+  readonly sync: Pick<LogSync, 'noteError_' | 'readOn_' | 'sync'>
 }
 
 /** How this device comes in: a join, a sign-in as a guest, or a keyring. */
@@ -56,13 +56,13 @@ export class LogEntering {
    * member's at once (replicas judge it so from the grants), and the join goes out beside it, never
    * ahead of it, so the device is listed with its keys from then on. No approval, no wait.
    */
-  joinOpenPage(): void {
+  joinOpenPage_(): void {
     const at = this.#session.authority?.latest()
     if (this.#openJoin !== undefined || at === undefined) return
     const cred = this.#guestCredential
-    if (!pageOpensTo(this.#parts.rights.authorityGenesis, at.registers, this.#parts.identity.id, cred?.accountId ?? null)) return
+    if (!pageOpensTo(this.#parts.rights.authorityGenesis_, at.registers, this.#parts.identity.id, cred?.accountId ?? null)) return
     const name = cred?.displayName !== undefined ? { displayName: cred.displayName } : {}
-    this.#openJoin = this.join(cred !== null && !pageOpensTo(this.#parts.rights.authorityGenesis, at.registers, this.#parts.identity.id, null)
+    this.#openJoin = this.join(cred !== null && !pageOpensTo(this.#parts.rights.authorityGenesis_, at.registers, this.#parts.identity.id, null)
       ? { accountId: cred.accountId, attestation: cred.attestation, ...name }
       : { open: true, ...name })
       .catch(() => undefined)
@@ -80,8 +80,8 @@ export class LogEntering {
    * person's vote: not `applied` while they have to confirm (`approvalByProposal`).
    */
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> {
-    const { applied, standing } = await this.#parts.hosts.atSome(async () => (await this.#session.entrance()).approveJoinWith(keyring))
-    await this.hear(standing)
+    const { applied, standing } = await this.#parts.hosts.atSome_(async () => (await this.#session.entrance()).approveJoinWith(keyring))
+    await this.hear_(standing)
     return { applied }
   }
 
@@ -100,10 +100,10 @@ export class LogEntering {
    * read on: a member with no other member online opens the page with them. Returns the keys gained.
    */
   async unlockWith(keyring: LogPrincipalIdentity): Promise<number> {
-    await this.#parts.boot.once()
+    await this.#parts.boot.once_()
     const gained = await this.#session.adoptGroupKeys(keyring)
     if (gained > 0) {
-      this.#parts.boot.keepBoxless()
+      this.#parts.boot.keepBoxless_()
       await this.#parts.sync.sync()
     }
     return gained
@@ -118,36 +118,36 @@ export class LogEntering {
     let entered: string
     this.#joinsUnderWay++
     try {
-      const { id, standing, lockboxes, boot } = await this.#parts.hosts.atSome(async () => {
-        const bootReq = this.#parts.boot.needed
+      const { id, standing, lockboxes, boot } = await this.#parts.hosts.atSome_(async () => {
+        const bootReq = this.#parts.boot.needed_
           ? await this.#session.prepareBootRequest({
               authenticated: true,
-              ...(this.#parts.starts.trust === 'none'
+              ...(this.#parts.starts.trust_ === 'none'
                 ? { checkpoints: false }
                 : { pictures: this.#parts.options.onPictures !== undefined }),
             })
           : undefined
         return (await this.#session.entrance()).join(how, this.#session.seatSecrets, bootReq)
       })
-      if (boot !== undefined) this.#parts.boot.take(boot)
+      if (boot !== undefined) this.#parts.boot.take_(boot)
       // The sync brings the rights; keys the service sealed in its answer wait for them
       await this.#session.ingestPeerLockboxes(lockboxes)
       this.#session.takeStanding(standing)
       entered = id
     } finally { this.#joinsUnderWay-- }
-    await this.hear(undefined, () => this.#session.authority?.has(entered) === true)
+    await this.hear_(undefined, () => this.#session.authority?.has(entered) === true)
   }
 
   /** After a step on the way in: read on where the log is open to this device now, or show that it waits. `has`: whether what was read has the step. */
-  async hear(standing?: LogStanding, has: () => boolean = () => this.#parts.rights.can('read')): Promise<void> {
+  async hear_(standing?: LogStanding, has: () => boolean = () => this.#parts.rights.can('read')): Promise<void> {
     if (standing !== undefined) this.#session.takeStanding(standing)
-    if (this.#session.outside === null) await this.#parts.sync.readOn(has)
-    else { this.#parts.sync.noteError(null); this.#parts.status.emit() }
+    if (this.#session.outside === null) await this.#parts.sync.readOn_(has)
+    else { this.#parts.sync.noteError_(null); this.#parts.status.emit_() }
   }
 
   /** Joins in flight (`join`): a sync meanwhile leaves the keys to the join's answer. */
   #joinsUnderWay = 0
-  get joinsUnderWay() { return this.#joinsUnderWay }
+  get joinsUnderWay_() { return this.#joinsUnderWay }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

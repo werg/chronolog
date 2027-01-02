@@ -16,9 +16,9 @@ export interface LogCirclesParts {
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
   readonly identity: LogPrincipalIdentity
-  readonly authority: Pick<LogAuthorityWriter, 'say'>
-  readonly groups: Pick<LogGroupKeys, 'epochExpired' | 'holdsGroup' | 'rotateStale' | 'startEpochs'>
-  readonly peers: Pick<LogPeers, 'pushLockboxes'>
+  readonly authority: Pick<LogAuthorityWriter, 'say_'>
+  readonly groups: Pick<LogGroupKeys, 'epochExpired_' | 'holdsGroup' | 'rotateStale_' | 'startEpochs_'>
+  readonly peers: Pick<LogPeers, 'pushLockboxes_'>
 }
 
 /** Circles: some members share a key that nobody else on the page has, and seal cells with it. */
@@ -63,8 +63,8 @@ export class LogCircles {
     const assertion: AuthorityAssertion = { relation: 'circle', circle: id, keepers, members, gone }
     const circle = at.registers.circles.get(id), was = (who: PrincipalId): boolean => circle?.has(who) === true
     const moves = [...keepers, ...members].some(who => !was(who)) || gone.some(was)
-    if (!moves || gone.includes(this.#parts.identity.id)) await this.#parts.authority.say([assertion])
-    else await this.#parts.groups.startEpochs([id], { removed: new Set(gone), before: [assertion], added: new Set([...keepers, ...members]) })
+    if (!moves || gone.includes(this.#parts.identity.id)) await this.#parts.authority.say_([assertion])
+    else await this.#parts.groups.startEpochs_([id], { removed: new Set(gone), before: [assertion], added: new Set([...keepers, ...members]) })
   }
 
   /** Hand every earlier key of a circle that this device holds to `member`: it then reads what was sealed before it came. */
@@ -80,7 +80,7 @@ export class LogCircles {
       if (held !== null) lockboxes.push(await sealGroupLockbox({ logId: this.#parts.genesis.logId, group: id, epochKey: held.key, recipientHex: principalHex, recipientWrapPublicKey: hexToBytes(wrapKey) }))
     }
     await this.#session.storeLockboxes(lockboxes)
-    this.#parts.peers.pushLockboxes(lockboxes)
+    this.#parts.peers.pushLockboxes_(lockboxes)
   }
 
   /**
@@ -88,9 +88,9 @@ export class LogCircles {
    * column, say): `openSealed` needs the same. While the circle is due a new key and this device cannot make it, it throws `CIRCLE_KEY_DUE`.
    */
   async sealFor(circle: string, value: JsonValue, place: readonly string[]): Promise<SealedCell> {
-    const due = (): boolean => { const at = this.#session.authority?.latest(); return at !== undefined && (at.registers.staleGroups.has(circle) || this.#parts.groups.epochExpired(circle, at)) }
+    const due = (): boolean => { const at = this.#session.authority?.latest(); return at !== undefined && (at.registers.staleGroups.has(circle) || this.#parts.groups.epochExpired_(circle, at)) }
     if (!isCircle(circle) || !this.#parts.groups.holdsGroup(circle)) throw Object.assign(new Error(`CIRCLE_NOT_IN:${circle}`), { code: 'CIRCLE_NOT_IN' })
-    if (due()) await this.#parts.groups.rotateStale().catch(() => false)
+    if (due()) await this.#parts.groups.rotateStale_().catch(() => false)
     const held = this.#session.getGroupKey(circle)
     if (due() || held === null || held.epoch !== this.#session.authority?.latest().registers.groups.get(circle)?.currentEpoch) throw Object.assign(new Error(`CIRCLE_KEY_DUE:${circle}`), { code: 'CIRCLE_KEY_DUE' })
     return sealCell(circle, held, value, place)
@@ -113,7 +113,7 @@ export class LogCircles {
   }
 
   /** Boxes came in, or somebody asks for the log: shared keys are looked for again. */
-  lookAgain(): void { this.#sharedKeys = null }
+  lookAgain_(): void { this.#sharedKeys = null }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

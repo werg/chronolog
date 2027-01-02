@@ -7,6 +7,7 @@ import { gzipSync } from 'node:zlib'
 import { resolve } from 'node:path'
 import { build } from 'esbuild'
 import { expect, it } from 'vitest'
+import { SHORTENED_NAMES } from '../../tools/lib/session-entries.ts'
 import { BUDGET } from './budgets.js'
 
 const root = resolve(import.meta.dirname, '../..')
@@ -34,6 +35,8 @@ for (const [part, entries] of Object.entries(PAGE)) {
       stdin: { contents: Object.entries(entries).map(([entry, names]) => `export { ${names.join(', ')} } from './packages/peer-session/src/${entry}.ts'`).join('\n'), resolveDir: root },
       tsconfig: resolve(root, 'tsconfig.base.json'), absWorkingDir: root, external: ['binaryen'], outdir: 'out', write: false, metafile: true, logLevel: 'error',
       bundle: true, splitting: true, minify: true, format: 'esm', platform: 'browser', target: 'es2022',
+      // As the package is built
+      mangleProps: SHORTENED_NAMES,
     })
     const add = (files: Set<string>, file: string): Set<string> => {
       if (files.has(file)) return files

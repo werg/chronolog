@@ -281,7 +281,6 @@ pub enum Seen {
 pub struct Packages {
     pub nodes: Rc<Nodes>,
     refs: BTreeMap<String, String>,
-    path_inodes: bool,
     mounts: BTreeMap<String, Mount>,
     libraries: BTreeMap<Hash, Rc<Index>>,
     /// The packages with files of their own in `SHARED`, in the order of their names.
@@ -300,8 +299,8 @@ fn item(name: String, kind: NodeKind, ino: i64) -> DirItem {
 }
 
 impl Packages {
-    pub fn new(nodes: Rc<Nodes>, refs: Vec<(String, String)>, path_inodes: bool) -> Packages {
-        Packages { nodes, refs: refs.into_iter().collect(), path_inodes, mounts: BTreeMap::new(), libraries: BTreeMap::new(), sharing: None }
+    pub fn new(nodes: Rc<Nodes>, refs: Vec<(String, String)>) -> Packages {
+        Packages { nodes, refs: refs.into_iter().collect(), mounts: BTreeMap::new(), libraries: BTreeMap::new(), sharing: None }
     }
 
     fn names(&self) -> Vec<String> {
@@ -310,10 +309,8 @@ impl Packages {
         names
     }
 
-    fn inode(&self, path: &str, legacy: i64) -> i64 {
-        if !self.path_inodes {
-            return legacy;
-        }
+    /// An inode follows from its path, whatever was looked at before.
+    fn inode(path: &str) -> i64 {
         let digest = digest_str(&alloc::format!("/pkg{path}"));
         (1 << 48) + i64::from_str_radix(&digest[..12], 16).expect("hex")
     }
@@ -337,7 +334,7 @@ impl Packages {
     }
 
     fn open(&self, hash: Hash, sub: &str, executable: bool) -> Result<Seen, Stop> {
-        Ok(Seen::File { ino: self.inode(sub, 5), content: Stored::blob(&self.nodes, hash)?.into(), executable })
+        Ok(Seen::File { ino: Self::inode(sub), content: Stored::blob(&self.nodes, hash)?.into(), executable })
     }
 
     /// `command`: the program that the command `name` runs, as a file.
@@ -367,15 +364,15 @@ impl Packages {
         match file {
             Some(_) if dir => Err(both(sub)),
             Some(hash) => self.open(hash, sub, false).map(Some),
-            None => Ok(dir.then(|| Seen::Dir { ino: self.inode(sub, 4) })),
+            None => Ok(dir.then(|| Seen::Dir { ino: Self::inode(sub) })),
         }
     }
 
     /// `readdir`: what the directory `sub` below `/pkg` holds.
     pub fn list(&mut self, sub: &str) -> Result<Option<Vec<DirItem>>, Stop> {
         if sub == "/" {
-            return Ok(Some(self.names().into_iter().enumerate().map(|(i, name)| {
-                let ino = self.inode(&joined("/", &name), 100 + i as i64);
+            return Ok(Some(self.names().into_iter().map(|name| {
+                let ino = Self::inode(&joined("/", &name));
                 item(name, NodeKind::Dir, ino)
             }).collect()));
         }
@@ -389,8 +386,8 @@ impl Packages {
         }
         let mut names: Vec<(String, NodeKind)> = mount.names(path, true)?.into_iter().collect();
         names.sort_by(|a, b| js_cmp(&a.0, &b.0));
-        Ok(Some(names.into_iter().enumerate().map(|(i, (name, kind))| {
-            let ino = self.inode(&joined(sub, &name), 200 + i as i64);
+        Ok(Some(names.into_iter().map(|(name, kind)| {
+            let ino = Self::inode(&joined(sub, &name));
             item(name, kind, ino)
         }).collect()))
     }
@@ -457,12 +454,9 @@ impl Packages {
         let mut found: BTreeMap<String, DirItem> = BTreeMap::new();
         for package in self.sharing()? {
             let names = self.mount(&package, false)?.expect("a package by its name").names(&sub[1..], false)?;
-            if !names.is_empty() && !self.path_inodes {
-                return Err(Stop::Unsupported(String::from("package_inodes (a listing below /usr with inodes that go by the order of the files)")));
-            }
             for (name, kind) in names {
                 if !found.contains_key(&name) {
-                    let ino = self.inode(&joined(&alloc::format!("/{package}{sub}"), &name), 0);
+                    let ino = Self::inode(&joined(&alloc::format!("/{package}{sub}"), &name));
                     found.insert(name.clone(), item(name, kind, ino));
                 }
             }

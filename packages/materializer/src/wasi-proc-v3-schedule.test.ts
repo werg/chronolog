@@ -3,7 +3,7 @@ import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { PROCESS_TURN_FUEL } from './process-schedule.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 
 // Processes of one run side by side: programs that stop where they wait, and those that cannot.
 
@@ -74,7 +74,7 @@ async function run(main: Uint8Array, packages: Record<string, Uint8Array> = {}, 
     const { output } = await executeWasiProcV3({
       cas, inputs: { args: ['t'], env: { LD_LIBRARY_PATH: '/pkg/lib' } }, context: { drive: null }, partition: 'public',
       descriptor: {
-        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, program: casRef((await putBlobDag(cas, main, 'public')).hash),
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, main, 'public')).hash),
         packages: refs, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 20_000_000_000, ...over.descriptor,
       },
     })

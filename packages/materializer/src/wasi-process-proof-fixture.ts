@@ -51,7 +51,6 @@ export interface Scenario {
   readonly saltHex?: string
   readonly placeHex?: string
   readonly queriesLog?: boolean
-  readonly processes?: WasiProcV3Descriptor['processes']
   readonly writes?: readonly string[]
   /** Committed drive files (tree paths, `/mnt` stripped); parent directories are added. */
   readonly drive?: {
@@ -76,8 +75,6 @@ export interface Scenario {
     readonly files?: Readonly<Record<string, FileText>>; readonly bin?: Readonly<Record<string, string>>; readonly library?: Readonly<Record<string, FileText>>
     readonly form?: 'tree' | 'program' | 'text'
   }>>
-  /** Inodes by the paths (`packageInodes: 'path-v1'`). */
-  readonly packageInodes?: boolean
   /** Run the root module as a package with these `tool.limits`, not as a bare blob. */
   readonly rootLimits?: ChronologProgramLimits
   readonly accounts?: Readonly<Record<string, { readonly user: string; readonly uid: number }>>
@@ -208,7 +205,6 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
     maxMemoryBytes: s.maxMemoryBytes, maxFuel: s.maxFuel,
     ...(Object.keys(packages).length === 0 ? {} : { packages }),
     ...(s.queriesLog === true ? { queriesLog: true } : {}),
-    ...(s.processes === undefined ? {} : { processes: s.processes }),
   }
   const inputs: Record<string, JsonValue> = { args: [...s.args], timeMs: s.timeMs, intentId: s.intentId }
   if (s.env !== undefined) inputs.env = { ...s.env }
@@ -216,7 +212,6 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
   if (s.stdinStored === true) inputs.stdinRef = casRef((await putBlobDag(cas, utf8(s.stdin!), 'public')).hash)
   else if (s.stdin !== undefined) inputs.stdin = s.stdin
   if (s.stdinBase64 !== undefined) inputs.stdinBase64 = s.stdinBase64
-  if (s.packageInodes === true) inputs.packageInodes = 'path-v1'
   if (s.writes !== undefined) inputs.writes = [...s.writes]
   const context: Record<string, JsonValue> = {}
   if (s.drive !== undefined) {

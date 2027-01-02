@@ -24,7 +24,7 @@ import { isCircle } from '@chronolog/protocol'
 /**
  * Several members online may each owe the same key. They take turns, in the order of their device keys:
  * the first delivers at once, each next one this much later, if it is still missing then
- * (`LogKeyDelivery.keyTurn`). The order counts `KEY_TURNS_MAX` of them; the rest go with the last.
+ * (`LogKeyDelivery.keyTurn_`). The order counts `KEY_TURNS_MAX` of them; the rest go with the last.
  */
 const KEY_TURN_MS = 1_500
 
@@ -46,7 +46,7 @@ interface OwedKey {
   readonly pseudonym: boolean
 }
 
-/** Something about a group's keys that several devices may owe, by its name (`LogKeyDelivery.keyTurn`). */
+/** Something about a group's keys that several devices may owe, by its name (`LogKeyDelivery.keyTurn_`). */
 interface KeyWork { readonly name: string; readonly group: string }
 
 /** All that one member is owed is one work: whoever hands it over may go offline before the next, and the newest key alone reads nothing written before it. A circle's keys only its members have. */
@@ -60,17 +60,17 @@ export interface LogKeyDeliveryParts {
   readonly life: LogLife
   readonly due: DueWork
   readonly intervalMs: number
-  readonly authority: Pick<LogAuthorityWriter, 'say'>
-  readonly boot: Pick<LogBoot, 'needed'>
-  readonly groups: Pick<LogGroupKeys, 'groupsToRotate' | 'holdsGroup' | 'missingKeys' | 'recipients' | 'rotating'>
-  readonly peers: Pick<LogPeers, 'linked' | 'pushLockboxes'>
-  readonly publishing: Pick<LogCheckpointPublishing, 'expectReader'>
+  readonly authority: Pick<LogAuthorityWriter, 'say_'>
+  readonly boot: Pick<LogBoot, 'needed_'>
+  readonly groups: Pick<LogGroupKeys, 'groupsToRotate_' | 'holdsGroup' | 'missingKeys_' | 'recipients_' | 'rotating_'>
+  readonly peers: Pick<LogPeers, 'linked_' | 'pushLockboxes_'>
+  readonly publishing: Pick<LogCheckpointPublishing, 'expectReader_'>
   readonly rights: Pick<LogRights, 'can' | 'members'>
-  readonly signals: Pick<LogLiveSignals, 'engine'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
-  readonly stream: Pick<LogSignalStream, 'pushed'>
-  readonly sync: Pick<LogSync, 'failed' | 'moved'>
-  readonly voting: Pick<LogVoting, 'noteSilent' | 'silent'>
+  readonly signals: Pick<LogLiveSignals, 'engine_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
+  readonly stream: Pick<LogSignalStream, 'pushed_'>
+  readonly sync: Pick<LogSync, 'failed_' | 'moved_'>
+  readonly voting: Pick<LogVoting, 'noteSilent_' | 'silent_'>
 }
 
 /** Keys this device owes.
@@ -93,8 +93,8 @@ export class LogKeyDelivery {
   }
 
   /** Publish this device's wrap key once it is a member, so others can seal group keys to it. */
-  async ensureWrapKey(): Promise<void> {
-    if (this.#wrapKeyDue()) await this.#parts.authority.say([{ relation: 'wrap_key', wrapKeyHex: bytesToHex(this.#parts.identity.wrapPublicKey) }])
+  async ensureWrapKey_(): Promise<void> {
+    if (this.#wrapKeyDue()) await this.#parts.authority.say_([{ relation: 'wrap_key', wrapKeyHex: bytesToHex(this.#parts.identity.wrapPublicKey) }])
   }
 
   #wrapKeyDue(): boolean {
@@ -106,20 +106,20 @@ export class LogKeyDelivery {
    * The keys that a change of the rights gives somebody. The change stands whatever becomes of them: while the service doesn't answer, the
    * links bring them, and the next sync does what is left.
    */
-  async handOnKeys(): Promise<void> {
-    try { await this.deliver() } catch (err) {
+  async handOnKeys_(): Promise<void> {
+    try { await this.deliver_() } catch (err) {
       if (this.#parts.life.closed) return
-      this.#parts.sync.failed(err)
-      this.#parts.voting.noteSilent()
-      await this.deliverNow(null, false, false).catch(() => undefined)
+      this.#parts.sync.failed_(err)
+      this.#parts.voting.noteSilent_()
+      await this.deliverNow_(null, false, false).catch(() => undefined)
     }
   }
 
   /** The person's own secrets for the log. Rights by name work without them: a round that fails here is made up for by the next. */
-  tendSeat(ask = true): Promise<void> {
+  tendSeat_(ask = true): Promise<void> {
     // Nobody tells this device of new boxes: it looks with each sync, as for a group's key
-    if (ask && !this.#parts.stream.pushed) this.#session.seatSecrets.boxesCame()
-    return this.#session.seatSecrets.tend(boxes => this.#parts.peers.pushLockboxes(boxes)).catch(() => undefined)
+    if (ask && !this.#parts.stream.pushed_) this.#session.seatSecrets.boxesCame()
+    return this.#session.seatSecrets.tend(boxes => this.#parts.peers.pushLockboxes_(boxes)).catch(() => undefined)
   }
 
   /** Whether this device hands keys to everybody who may have them. */
@@ -156,7 +156,7 @@ export class LogKeyDelivery {
   /** The lockboxes the service said it stored (`lockboxTag`), until this device owes what is in them. */
   readonly #stored = new Set<string>()
 
-  /** When this device's turn is to do what several may owe, by its name (`LogKeyDelivery.keyTurn`). */
+  /** When this device's turn is to do what several may owe, by its name (`LogKeyDelivery.keyTurn_`). */
   readonly #keyTurns = new Map<string, number>()
 
   /** The missing keys this device last asked the service for. */
@@ -167,7 +167,7 @@ export class LogKeyDelivery {
 
   /** What this device found it owes and could not deliver yet (`LogApplicationStatus.owedKeys`). */
   #owedKeys: readonly OwedKey[] = []
-  get owed(): readonly OwedKey[] { return this.#owedKeys }
+  get owed_(): readonly OwedKey[] { return this.#owedKeys }
 
   /** The delivery in progress: deliveries through the service run one at a time, each after the one before it. */
   #delivering: Promise<unknown> = Promise.resolve()
@@ -186,7 +186,7 @@ export class LogKeyDelivery {
     const owed: OwedKey[] = []
     for (const [group, g] of this.#groupsToDeliver(at)) {
       // A group's keys go only to the members its policy admits
-      const members = this.#parts.groups.recipients(group, NO_ONE, explicitRecipient).filter(m => this.#delivers(at, group, m))
+      const members = this.#parts.groups.recipients_(group, NO_ONE, explicitRecipient).filter(m => this.#delivers(at, group, m))
       for (const epoch of this.#toDeliver(group, g)) {
         const key = this.#session.getGroupKey(group, epoch)
         if (key === null) continue
@@ -210,7 +210,7 @@ export class LogKeyDelivery {
   }
 
   /** Seal an epoch's key to a member; null where the member published a wrap key that is none (nobody else waits for that). */
-  async seal(group: string, epochKey: Uint8Array, principalHex: string, wrapKeyHex: string, pseudonymSeed?: Uint8Array): Promise<GroupLockbox | null> {
+  async seal_(group: string, epochKey: Uint8Array, principalHex: string, wrapKeyHex: string, pseudonymSeed?: Uint8Array): Promise<GroupLockbox | null> {
     try {
       return await sealGroupLockbox({
         logId: this.#parts.genesis.logId, group, epochKey, recipientHex: principalHex, recipientWrapPublicKey: hexToBytes(wrapKeyHex),
@@ -223,13 +223,13 @@ export class LogKeyDelivery {
   }
 
   /** Starting a group's next epoch, among the turns. */
-  epochWork(group: string): KeyWork {
+  epochWork_(group: string): KeyWork {
     return { name: `epoch:${group}@${this.#session.authority?.latest().registers.groups.get(group)?.currentEpoch ?? ''}`, group }
   }
 
   /** All that this device has to do about keys and that others may owe as well. */
   #keyWork(): KeyWork[] {
-    return [...this.#keysOwed().map(keyWorkOf), ...this.#parts.groups.groupsToRotate().map(group => this.epochWork(group))]
+    return [...this.#keysOwed().map(keyWorkOf), ...this.#parts.groups.groupsToRotate_().map(group => this.epochWork_(group))]
   }
 
   /**
@@ -238,15 +238,15 @@ export class LogKeyDelivery {
    * of the devices' ids, the same for everybody: for a circle's keys its members, else those who hand keys to all
    * (`#isCourier`), and anybody else after them. Presence says who is online. Without presence nobody can know, and chance keeps them apart.
    */
-  keyTurn({ name, group }: KeyWork, own = false): number {
+  keyTurn_({ name, group }: KeyWork, own = false): number {
     let at = this.#keyTurns.get(name)
     if (at === undefined || own) {
-      const online = this.#parts.signals.engine?.presence.online().map(e => e.device) ?? []
-      const circle = isCircle(group) ? new Set(this.#parts.groups.recipients(group).map(m => m.principalHex)) : null, late = circle === null && !this.#isCourier
+      const online = this.#parts.signals.engine_?.presence.online().map(e => e.device) ?? []
+      const circle = isCircle(group) ? new Set(this.#parts.groups.recipients_(group).map(m => m.principalHex)) : null, late = circle === null && !this.#isCourier
       const before = own ? 0 : online.length > 0
         ? this.#parts.rights.members().filter(m => m.principalHex !== this.#parts.identity.id && (late || m.principalHex < this.#parts.identity.id) && m.keyringScope === undefined && online.includes(m.principalHex) &&
           (circle?.has(m.principalHex) ?? (m.capabilities.includes('admit') || m.capabilities.includes('courier')))).length
-        : this.#parts.stream.pushed ? Math.random() : 0
+        : this.#parts.stream.pushed_ ? Math.random() : 0
       this.#keyTurns.set(name, at = Date.now() + Math.min(before, KEY_TURNS_MAX) * KEY_TURN_MS)
     }
     return at
@@ -259,17 +259,17 @@ export class LogKeyDelivery {
    * Whoever made the change does that as a rule: the moment lets them. What a link brought (`linked`) waits for no sync under way:
    * the service may never answer it.
    */
-  lookAtKeys(linked = false, own = false): void {
+  lookAtKeys_(linked = false, own = false): void {
     if (this.#parts.life.closed || (this.#deliveryAhead && !linked) || this.#awaitsBoot) return
     const works = this.#keyWork(), names = new Set(works.map(w => w.name))
     for (const name of this.#keyTurns.keys()) if (!names.has(name)) this.#keyTurns.delete(name)
-    for (const work of works) this.keyTurn(work, own)
-    void this.deliverNow(null, false).catch(() => {})
+    for (const work of works) this.keyTurn_(work, own)
+    void this.deliverNow_(null, false).catch(() => {})
     this.#lookAgain(CHANGE_LINK_GRACE_MS)
   }
 
   /** The first answer of the service is still to come and will bring what the log says; a service that gives none is waited for no longer. */
-  get #awaitsBoot(): boolean { return this.#parts.boot.needed && !this.#parts.voting.silent }
+  get #awaitsBoot(): boolean { return this.#parts.boot.needed_ && !this.#parts.voting.silent_ }
 
   /** After `delayMs` (or sooner, if a look is due sooner): do what this device has to do about keys by then. */
   #lookAgain(delayMs: number): void {
@@ -277,29 +277,29 @@ export class LogKeyDelivery {
       void this.#keysDue().then(due => {
         if (due === null) return
         if (due > Date.now()) this.#lookAgain(due - Date.now())
-        else if (this.#parts.stream.pushed || this.#parts.intervalMs > 0) this.#parts.sync.moved()
+        else if (this.#parts.stream.pushed_ || this.#parts.intervalMs > 0) this.#parts.sync.moved_()
       }).catch(() => {})
     })
   }
 
   /** Look again when the next turn of this device comes for what it left to others when it looked, at `lookedMs`. That can be over by now. */
-  lookLater(lookedMs: number): void {
-    const later = this.#keyWork().map(work => this.keyTurn(work)).filter(at => at > lookedMs)
+  lookLater_(lookedMs: number): void {
+    const later = this.#keyWork().map(work => this.keyTurn_(work)).filter(at => at > lookedMs)
     if (later.length > 0) this.#lookAgain(Math.max(0, Math.min(...later) - Date.now()))
   }
 
   /** When this device next has to do something about keys that no work under way does (null: never; what is past: now). */
   async #keysDue(): Promise<number | null> {
-    await Promise.all([this.#delivering, this.#parts.groups.rotating].map(work => within(KEY_WORK_PATIENCE_MS, work).catch(() => undefined)))
+    await Promise.all([this.#delivering, this.#parts.groups.rotating_].map(work => within(KEY_WORK_PATIENCE_MS, work).catch(() => undefined)))
     if (this.#parts.life.closed || this.#deliveryAhead || this.#awaitsBoot) return null
-    const now = Date.now(), owed = this.#keysOwed(), mine = owed.filter(t => this.keyTurn(keyWorkOf(t)) <= now)
+    const now = Date.now(), owed = this.#keysOwed(), mine = owed.filter(t => this.keyTurn_(keyWorkOf(t)) <= now)
     if (mine.length > 0 || this.#owedKeys.length > 0) {
       this.#owedKeys = mine
-      this.#parts.status.emit()
+      this.#parts.status.emit_()
     }
-    const missing = this.#parts.groups.missingKeys().map(k => `${k.group}@${k.epoch}`).join()
+    const missing = this.#parts.groups.missingKeys_().map(k => `${k.group}@${k.epoch}`).join()
     if (this.#wrapKeyDue() || (missing !== '' && missing !== this.#keysAsked)) return now
-    const turns = this.#keyWork().map(work => this.keyTurn(work))
+    const turns = this.#keyWork().map(work => this.keyTurn_(work))
     return turns.length === 0 ? null : Math.min(...turns)
   }
 
@@ -309,11 +309,11 @@ export class LogKeyDelivery {
    * delivered, so this device seals each lockbox once. `inTurnOnly`: only what it is this device's
    * turn to deliver (`keyTurn`).
    */
-  deliver(recheck: string | null = null, inTurnOnly = false): Promise<void> {
+  deliver_(recheck: string | null = null, inTurnOnly = false): Promise<void> {
     const run = inTurn(this.#delivering, () => {
       // Ask the host again about `recheck`'s lockboxes, whatever this device delivered before
       if (recheck !== null) for (const id of this.#delivered) if (id.includes(`:${recheck}:`)) this.#delivered.delete(id)
-      return this.deliverNow(recheck, true, inTurnOnly)
+      return this.deliverNow_(recheck, true, inTurnOnly)
     })
     this.#delivering = run
     return run
@@ -326,14 +326,14 @@ export class LogKeyDelivery {
    * follows a moment later (`#lookAgain`). A writer of a hidden-sender epoch needs a pseudonym listed on the log,
    * an authority write, so its key goes through the service only.
    */
-  async deliverNow(explicitRecipient: string | null, service: boolean, inTurnOnly = !service): Promise<void> {
-    await this.tendSeat(service)
+  async deliverNow_(explicitRecipient: string | null, service: boolean, inTurnOnly = !service): Promise<void> {
+    await this.tendSeat_(service)
     if (!this.#handsOnKeys()) { this.#owedKeys = []; return }
-    const linked = new Set(this.#parts.peers.linked())
+    const linked = new Set(this.#parts.peers.linked_())
     if (!service && linked.size === 0) return
     const now = Date.now()
     const owed = this.#keysOwed(explicitRecipient).filter(t => (service || (linked.has(t.member.principalHex) && !t.pseudonym && !this.#handed.has(t.id))) &&
-      (!inTurnOnly || this.keyTurn(keyWorkOf(t)) <= now))
+      (!inTurnOnly || this.keyTurn_(keyWorkOf(t)) <= now))
     let lacking = owed
     try {
       if (service) {
@@ -345,7 +345,7 @@ export class LogKeyDelivery {
       const pseudonyms = new Map<string, { group: string; epoch: string; hashes: string[] }>()
       for (const t of lacking) {
         const pseudonym = t.pseudonym ? createPseudonym() : null
-        const lockbox = await this.seal(t.group, t.key, t.member.principalHex, t.wrapKeyHex, pseudonym?.seed)
+        const lockbox = await this.seal_(t.group, t.key, t.member.principalHex, t.wrapKeyHex, pseudonym?.seed)
         if (lockbox === null) continue
         lockboxes.push(lockbox)
         sealed.push(t)
@@ -355,22 +355,22 @@ export class LogKeyDelivery {
         pseudonyms.set(`${t.group}@${t.epoch}`, list)
       }
       if (!service) {
-        const reached = this.#parts.peers.pushLockboxes(lockboxes)
+        const reached = this.#parts.peers.pushLockboxes_(lockboxes)
         const handed = sealed.filter(t => reached.has(t.member.principalHex))
         for (const t of handed) this.#handed.add(t.id)
         return
       }
       if (pseudonyms.size > 0) {
         // The new pseudonyms are listed in the same authority fact that stores their lockboxes
-        await this.#parts.authority.say(
+        await this.#parts.authority.say_(
           [...pseudonyms.values()].map(p => ({ relation: 'group_pseudonyms' as const, group: p.group, epoch: p.epoch, pseudonyms: [...p.hashes].sort() })),
           { lockboxes },
         )
       } else if (lockboxes.length > 0) {
         await this.#session.storeLockboxes(lockboxes)
-        this.#parts.peers.pushLockboxes(lockboxes)
+        this.#parts.peers.pushLockboxes_(lockboxes)
       }
-      if (lockboxes.length > 0) this.#parts.publishing.expectReader()
+      if (lockboxes.length > 0) this.#parts.publishing.expectReader_()
       for (const t of owed) this.#delivered.add(t.id)
       this.#owedKeys = []
     } catch (err) {
@@ -380,26 +380,26 @@ export class LogKeyDelivery {
   }
 
   /** A sync began and will deliver, or has come to that. */
-  syncDelivers(ahead: boolean): void { this.#deliveryAhead = ahead }
+  syncDelivers_(ahead: boolean): void { this.#deliveryAhead = ahead }
 
   /** The service is asked for the keys that are missing now. */
-  noteAsked(): void { this.#keysAsked = this.#parts.groups.missingKeys().map(k => `${k.group}@${k.epoch}`).join() }
+  noteAsked_(): void { this.#keysAsked = this.#parts.groups.missingKeys_().map(k => `${k.group}@${k.epoch}`).join() }
   /** Another host is asked for all of them. */
-  askAnew(): void { this.#keysAsked = '' }
+  askAnew_(): void { this.#keysAsked = '' }
 
   /** The service stored these (`lockboxTag`), whoever gave them. */
-  noteStored(tags: readonly string[]): void {
+  noteStored_(tags: readonly string[]): void {
     if (this.#stored.size > KEYS_STORED_MAX) this.#stored.clear()
     for (const tag of tags) this.#stored.add(tag)
   }
 
   /** These (`owedKeyId`) go to the service with an entry, or didn't get there. */
-  noteDelivered(ids: readonly string[], delivered = true): void {
+  noteDelivered_(ids: readonly string[], delivered = true): void {
     for (const id of ids) if (delivered) this.#delivered.add(id); else this.#delivered.delete(id)
   }
 
   /** The keys this device sealed for others went with the service's store: it seals them again. */
-  lostByService(): void {
+  lostByService_(): void {
     this.#delivered.clear()
     this.#stored.clear()
     this.#session.seatSecrets.sealAgain()

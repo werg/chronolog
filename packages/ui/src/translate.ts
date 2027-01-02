@@ -56,7 +56,7 @@ export const QUICK: Record<string, string> = {
   'String.toNat?': 's=>{const t=now(s);return /^[0-9]+$/.test(t)?{c:1,f:[BigInt(t)]}:{c:0,f:[]};}',
   'ByteArray.size': 'a=>BigInt(bytesOf(a).length)', 'ByteArray.append': 'a=>b=>joined(bytesOf(a),bytesOf(b))', 'ByteArray.push': 'a=>x=>joined(bytesOf(a),[Number(number(x))])',
   'ByteArray.toList': 'a=>now(list(Array.from(bytesOf(a),byte)))',
-  // Lean's go into themselves for each element, and a browser's stack ends at some thousands
+  // Lists: used by the second computation too (`LOOPS`)
   'List.length': '_=>l=>BigInt(items(l).length)', 'List.map': '_=>_=>f=>l=>now(list(items(l).map(x=>later(()=>now(f)(x)))))',
   'List.find?': '_=>p=>l=>{for(l=now(l);l.c===1;l=now(l.f[1]))if(now(now(p)(l.f[0])).c===1)return {c:1,f:[l.f[0]]};return {c:0,f:[]};}',
   'List.all': '_=>l=>p=>{for(l=now(l);l.c===1;l=now(l.f[1]))if(now(now(p)(l.f[0])).c===0)return bool(false);return bool(true);}',
@@ -221,8 +221,14 @@ export function constantOf(text: string, term: Term): string {
   translate(text, { roots: [], types: [] }, { constant: { term, tell: name => { is = name } } })
   return is
 }
-/** `quick`: false computes texts, bytes and lists as Lean's library says, one by one. */
-export function translate(text: string, asked: Asked, { quick = true, constant }: { readonly quick?: boolean; readonly constant?: { readonly term: Term; readonly tell: (name: string) => void } } = {}): { readonly code: string; readonly forms: Forms } {
+/**
+ * Lean's functions on lists go into themselves for each element, and a browser's stack ends at some thousands: a loop stands for each. That is no shortcut that a second computation
+ * could do without. The command of a payment has about a thousand bytes, and in Chromium the Guard's twin ran out of stack counting them.
+ */
+const LOOPS = (name: string): boolean => name.startsWith('List.') || name === 'Ui.sorted'
+
+/** `quick`: false computes texts and bytes as Lean's library says, one by one. `loops`: false computes lists so too, for the test that holds each loop against what Lean says. */
+export function translate(text: string, asked: Asked, { quick = true, loops = true, constant }: { readonly quick?: boolean; readonly loops?: boolean; readonly constant?: { readonly term: Term; readonly tell: (name: string) => void } } = {}): { readonly code: string; readonly forms: Forms } {
   const { roots, types } = asked
   const names = [''], exprs: LeanExpr[] = [], decls = new Map<number, Decl>(), ctors = new Map<number, Ctor>(), recs = new Map<number, Rec>(), kinds = new Map<number, Type>()
   for (const row of rowsOf(text)) {
@@ -390,7 +396,7 @@ export function translate(text: string, asked: Asked, { quick = true, constant }
     const name = names[id]!
     if (Object.hasOwn(NATS, name)) return `a=>b=>((a,b)=>${NATS[name]})(now(a),now(b))`
     if (Object.hasOwn(TEXTS, name)) return TEXTS[name]!
-    if (quick && Object.hasOwn(QUICK, name)) return QUICK[name]!
+    if (Object.hasOwn(QUICK, name) && (LOOPS(name) ? loops : quick)) return QUICK[name]!
     if (name === 'Nat.zero') return '0n'
     if (name === 'Nat.succ') return 'n=>now(n)+1n'
     if (name === 'String.ofByteArray') return 'b=>_=>textOfBytes(b)'

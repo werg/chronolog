@@ -30,18 +30,18 @@ import { publicNames } from './public-name.js'
 
 /** What `SessionPublishing` uses of the session. */
 export interface SessionPublishingParts extends Pick<SessionBase, 'genesis' | 'logId' | 'modulePrograms' | 'now' | 'states' | 'store'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'online' | 'request' | 'withHostClock'>
-  readonly guests: Pick<SessionGuests, 'guestCredential' | 'mayWriteIn'>
-  readonly idle: Pick<SessionIdle, 'foregroundBusy' | 'prefetch' | 'prefetcher' | 'requested' | 'savesData'>
-  readonly content: Pick<SessionContent, 'fetchContent' | 'fetchNodesInto'>
-  readonly outbox: Pick<SessionOutbox, 'pendingOutbox'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly lanes: Pick<SessionBatchLanes, 'liesReckoned' | 'sequenceMoved' | 'signersNow'>
-  readonly own: Pick<SessionOwnWrites, 'rowOf'>
-  readonly work: Pick<SessionFoldWork, 'retries'>
-  readonly writing: Pick<SessionWriting, 'authoringAccess'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'specOf' | 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen' | 'closing' | 'whileOpen'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'online' | 'request_' | 'withHostClock_'>
+  readonly guests: Pick<SessionGuests, 'guestCredential_' | 'mayWriteIn_'>
+  readonly idle: Pick<SessionIdle, 'foregroundBusy' | 'prefetch' | 'prefetcher_' | 'requested_' | 'savesData_'>
+  readonly content: Pick<SessionContent, 'fetchContent' | 'fetchNodesInto_'>
+  readonly outbox: Pick<SessionOutbox, 'pendingOutbox_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly lanes: Pick<SessionBatchLanes, 'liesReckoned_' | 'sequenceMoved_' | 'signersNow_'>
+  readonly own: Pick<SessionOwnWrites, 'rowOf_'>
+  readonly work: Pick<SessionFoldWork, 'retries_'>
+  readonly writing: Pick<SessionWriting, 'authoringAccess_'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'specOf_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_' | 'closing_' | 'whileOpen_'>
 }
 
 /** Giving content to the host: what entries declare, states, results, and the programs every device needs. */
@@ -56,12 +56,12 @@ export class SessionPublishing {
 
   /** Record public CAS hashes already confirmed held whole by the host (e.g. from `holdsContent`). */
   noteHostHolds(hashes: Iterable<string>): void {
-    for (const h of hashes) this.#parts.host.at.holds.add(h)
+    for (const h of hashes) this.#parts.host.at_.holds.add(h)
   }
 
   /** Put public content (each root and everything it links) on the host for the log. */
   async publishContent(roots: readonly string[]): Promise<number> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const cas = this.#parts.modulePrograms?.options.cas
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
     if (!this.#parts.host.host) throw new Error('SESSION_NO_HOST')
@@ -73,7 +73,7 @@ export class SessionPublishing {
       const only = roots[0]!
       const existing = this.#publishingRoots.get(only)
       if (existing !== undefined) return existing
-      const run = this.#parts.idle.requested(() => this.#publishContentChecked(cas, this.#parts.host.host!, roots))
+      const run = this.#parts.idle.requested_(() => this.#publishContentChecked(cas, this.#parts.host.host!, roots))
       this.#publishingRoots.set(only, run)
       try { return await run } finally {
         if (this.#publishingRoots.get(only) === run) this.#publishingRoots.delete(only)
@@ -81,18 +81,18 @@ export class SessionPublishing {
     }
     const inFlight = roots.map(r => this.#publishingRoots.get(r)).filter((p): p is Promise<number> => p !== undefined)
     if (inFlight.length > 0) await Promise.allSettled(inFlight)
-    return this.#parts.idle.requested(() => this.#publishContentChecked(cas, this.#parts.host.host!, roots))
+    return this.#parts.idle.requested_(() => this.#publishContentChecked(cas, this.#parts.host.host!, roots))
   }
 
   /** Bring the state of `domain` whose top part this is to the service: the parts it lacks, and of the content they name what it lacks. */
   async publishState(name: string, top: string): Promise<number> {
     const domain = this.#parts.domains.domainOf(name)
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const host = this.#parts.host.host, cas = this.#parts.modulePrograms?.options.cas
     if (host === null) throw new Error('SESSION_NO_HOST')
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
     // Content that this device never read and the service lacks: whoever has it gives it (`NamedContent`)
-    return this.#parts.idle.requested(() => this.#publishContentChecked(this.#withParts(domain, cas), host, [top]))
+    return this.#parts.idle.requested_(() => this.#publishContentChecked(this.#withParts(domain, cas), host, [top]))
   }
 
   /** What this device can send of a private domain: the nodes that lie sealed with the parts of its state, and content in the clear. */
@@ -116,11 +116,11 @@ export class SessionPublishing {
   }
 
   /** Sends what the claims of entries name that the service has by now. The writes are done, so nobody waits for it, and what fails is let go: whoever looks for it runs the step. */
-  publishResults(domain: string, entries: readonly LogEntry[]): void {
-    const cas = this.#parts.modulePrograms?.options.cas, label = domainLabel(this.#parts.domains.specs.get(domain))!, source = cas === undefined ? null : label === 'public' ? cas : this.#withParts(domain, cas)
+  publishResults_(domain: string, entries: readonly LogEntry[]): void {
+    const cas = this.#parts.modulePrograms?.options.cas, label = domainLabel(this.#parts.domains.specs_.get(domain))!, source = cas === undefined ? null : label === 'public' ? cas : this.#withParts(domain, cas)
     const results = entries.map(entry => [domain, entry.copy, claimedContent(entry, label)] as const).filter(([, , roots]) => roots.length > 0)
     if (source === null || results.length === 0) return
-    void this.#parts.life.whileOpen(() => this.#parts.idle.requested(async () => {
+    void this.#parts.life.whileOpen_(() => this.#parts.idle.requested_(async () => {
       for (const result of results) if (this.#parts.host.host !== null) await this.#publishContentChecked(source, this.#parts.host.host, result[2], [result])
     })).catch(() => { perfCount('session.results.not-sent') })
   }
@@ -130,7 +130,7 @@ export class SessionPublishing {
     // A machine's next state shares all but a few pages with the one the host already took, so the walk stops at every
     // subtree it took before. A large new graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
     const { contentToPublish, namedMissing } = await contentProbe()
-    const { here, elsewhere, named: byPrograms } = await contentToPublish(cas, roots, this.#parts.host.at.holds, this.#contentProbe(host))
+    const { here, elsewhere, named: byPrograms } = await contentToPublish(cas, roots, this.#parts.host.at_.holds, this.#contentProbe(host))
     this.#programsName(byPrograms)
     let sent = 0
     for (let named: NamedContent | null = null, next = here; ;) {
@@ -139,15 +139,15 @@ export class SessionPublishing {
         sent += next.length
         await this.#putNodes(cas, host, next, results === undefined ? roots : [], results)
         // Closed under links: the host found all that lies under the roots
-        for (const hash of [...here, ...elsewhere]) this.#parts.host.at.holds.add(hash)
+        for (const hash of [...here, ...elsewhere]) this.#parts.host.at_.holds.add(hash)
         return sent
       } catch (err) {
         const missing = namedMissing(err)
         if (missing === null) throw err
-        named ??= await this.named(cas, roots)
+        named ??= await this.named_(cas, roots)
         const more = await named.take(missing, this.#contentProbe(host))
         if ('why' in more) throw new Error(`${errorMessage(err)}; ${more.why}`, { cause: err })
-        this.#parts.host.at.holds.clear()
+        this.#parts.host.at_.holds.clear()
         next = more
       }
     }
@@ -167,7 +167,7 @@ export class SessionPublishing {
     if (news.length === 0) return
     for (const hash of news) this.#namedByPrograms.set(hash, false)
     this.#askedNamedMs = 0
-    void this.#parts.life.whileOpen(() => this.askNamed()).catch(() => { perfCount('session.named.not-asked') })
+    void this.#parts.life.whileOpen_(() => this.askNamed()).catch(() => { perfCount('session.named.not-asked') })
   }
 
   /** Ask the service whether what those programs name is there by now: at once what it wasn't asked yet, and once a minute what it lacked. */
@@ -177,7 +177,7 @@ export class SessionPublishing {
     this.#askedNamedMs = now
     const asked = [...this.#namedByPrograms.keys()].slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES)
     let held: ReadonlySet<string>
-    try { held = new Set(await this.#parts.idle.requested(() => this.#contentProbe(host)(asked))) } catch (err) { this.#askedNamedMs = 0; throw err }
+    try { held = new Set(await this.#parts.idle.requested_(() => this.#contentProbe(host)(asked))) } catch (err) { this.#askedNamedMs = 0; throw err }
     for (const hash of asked) if (held.has(hash)) this.#namedByPrograms.delete(hash); else this.#namedByPrograms.set(hash, true)
   }
 
@@ -185,22 +185,22 @@ export class SessionPublishing {
   readonly #contentProbe = (host: LogServiceApi) => async (asked: readonly string[]): Promise<readonly string[]> => (await host.holdsContent(this.#parts.logId, publicNames(asked))).held
 
   /** What a host names of what lies under `roots`. A node that isn't here is fetched by itself from whoever within reach has it. */
-  async named(cas: ContentToSend, roots: readonly string[]): Promise<NamedContent> {
+  async named_(cas: ContentToSend, roots: readonly string[]): Promise<NamedContent> {
     return new (await import('./named-content.js')).NamedContent(cas, roots, async hashes => {
       const own = this.#parts.modulePrograms?.options.cas
-      if (own !== undefined) await this.#parts.content.fetchNodesInto(own, this.#parts.host.host, publicNames(hashes), null, { links: false, bestEffort: true })
+      if (own !== undefined) await this.#parts.content.fetchNodesInto_(own, this.#parts.host.host, publicNames(hashes), null, { links: false, bestEffort: true })
     })
   }
 
   /** Give the host `hashes`, which it named as missing from what an entry declares. Why not, when this device can do nothing more about them. */
-  async giveNamed(named: NamedContent, hashes: readonly string[]): Promise<{ readonly why: string; readonly nowhere?: true } | null> {
+  async giveNamed_(named: NamedContent, hashes: readonly string[]): Promise<{ readonly why: string; readonly nowhere?: true } | null> {
     const host = this.#parts.host.host
     if (host === null) return { why: 'there is no service' }
     const more = await named.take(hashes, this.#contentProbe(host))
     if ('why' in more) return more
-    this.#parts.host.at.holds.clear()
+    this.#parts.host.at_.holds.clear()
     try {
-      await this.#parts.idle.requested(() => this.#putNodes(named.cas, host, more, []))
+      await this.#parts.idle.requested_(() => this.#putNodes(named.cas, host, more, []))
       return null
     } catch (err) {
       // It takes no content from this device: then the entry stays refused
@@ -213,8 +213,8 @@ export class SessionPublishing {
   async #putNodes(cas: ContentToSend, host: LogServiceApi, hashes: readonly string[], roots: readonly string[], results?: PutContentBody['results']): Promise<void> {
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0
-    const guestCred = !this.#parts.guests.mayWriteIn() && this.#parts.guests.guestCredential !== null
-      ? { accountId: this.#parts.guests.guestCredential.accountId, ...this.#parts.guests.guestCredential.attestation }
+    const guestCred = !this.#parts.guests.mayWriteIn_() && this.#parts.guests.guestCredential_ !== null
+      ? { accountId: this.#parts.guests.guestCredential_.accountId, ...this.#parts.guests.guestCredential_.attestation }
       : undefined
     // Independent immutable uploads overlap. Only the last request names roots,
     // after all prior batches have succeeded. Drain started work even on a CAS fault.
@@ -228,7 +228,7 @@ export class SessionPublishing {
       const nodes = batch
       batch = []
       bytes = 0; plainBytes = 0
-      const sentBatch = this.#parts.host.withHostClock(() => host.putContent(this.#parts.host.request('put_content', this.#parts.logId, {
+      const sentBatch = this.#parts.host.withHostClock_(() => host.putContent(this.#parts.host.request_('put_content', this.#parts.logId, {
         nodes, roots: last ? [...roots] : [], ...(last && results !== undefined ? { results } : {}),
         ...(guestCred !== undefined ? { credential: guestCred } : {}),
       })))
@@ -267,13 +267,13 @@ export class SessionPublishing {
    * Returns `{ kind: 'none' }` when all roots are already held, `{ kind: 'inline', ... }` when
    * small enough to piggyback, or `{ kind: 'separate' }` when large (fall back to `putContent`).
    */
-  async prepareInlineDeclaredContent(
+  async prepareInlineDeclaredContent_(
     domain: string,
     entries: readonly LogEntry[],
   ): Promise<{ readonly kind: 'none' } | { readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }> {
     const own = this.#parts.modulePrograms?.options.cas
     if (own === undefined || !this.#parts.host.host) return { kind: 'none' }
-    const roots = await (await authoring()).unpublishedDeclaredRoots(this.#parts.writing.authoringAccess, domain, entries), label = domainLabel(this.#parts.domains.specs.get(domain))!
+    const roots = await (await authoring()).unpublishedDeclaredRoots(this.#parts.writing.authoringAccess_, domain, entries), label = domainLabel(this.#parts.domains.specs_.get(domain))!
     const claimed = entries.map(entry => [domain, entry.copy, claimedContent(entry, label)] as const).filter(([, , named]) => named.length > 0)
     // What the claims name goes with the writes if all of it is small, otherwise after them: nobody waits for it
     if (claimed.length > 0) {
@@ -285,14 +285,14 @@ export class SessionPublishing {
 
   async inlineContent(cas: ContentToSend, roots: readonly string[], results: NonNullable<PutContentBody['results']>, most = results.length > 0 ? 64 * 1024 : 512 * 1024):
     Promise<{ readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }> {
-    const walked = await (await contentProbe()).contentToInline(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#parts.host.at.holds, most)
+    const walked = await (await contentProbe()).contentToInline(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#parts.host.at_.holds, most)
     if (walked === null) return { kind: 'separate' }
     const { nodes } = walked
     this.#programsName(walked.named)
-    const guestCred = !this.#parts.guests.mayWriteIn() && this.#parts.guests.guestCredential !== null
-      ? { accountId: this.#parts.guests.guestCredential.accountId, ...this.#parts.guests.guestCredential.attestation }
+    const guestCred = !this.#parts.guests.mayWriteIn_() && this.#parts.guests.guestCredential_ !== null
+      ? { accountId: this.#parts.guests.guestCredential_.accountId, ...this.#parts.guests.guestCredential_.attestation }
       : undefined
-    const request = this.#parts.host.request('put_content', this.#parts.logId, {
+    const request = this.#parts.host.request_('put_content', this.#parts.logId, {
       nodes,
       roots,
       ...(results.length > 0 ? { results } : {}),
@@ -306,23 +306,23 @@ export class SessionPublishing {
    * this device holds it: the service refuses an entry whose declared content it lacks
    * (`CONTENT_UNAVAILABLE`). Content this device lacks, or may not put, is left for the service to judge.
    */
-  publishDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<void> {
+  publishDeclaredContent_(domain: string, entries: readonly LogEntry[]): Promise<void> {
     return authoring.now !== null
-      ? authoring.now.publishDeclaredContent(this.#parts.writing.authoringAccess, domain, entries)
-      : authoring().then(m => m.publishDeclaredContent(this.#parts.writing.authoringAccess, domain, entries))
+      ? authoring.now.publishDeclaredContent(this.#parts.writing.authoringAccess_, domain, entries)
+      : authoring().then(m => m.publishDeclaredContent(this.#parts.writing.authoringAccess_, domain, entries))
   }
 
   /** The service holds the interpreter that the genesis names. Kept over a restart, so a device asks once. */
   #interpreterThere = false
 
   /** What the store says the host has of this build's code. */
-  codeThere({ interpreter = this.#interpreterThere, builtins = this.#builtinsThere }: { readonly interpreter?: boolean; readonly builtins?: boolean }): void {
+  codeThere_({ interpreter = this.#interpreterThere, builtins = this.#builtinsThere }: { readonly interpreter?: boolean; readonly builtins?: boolean }): void {
     this.#interpreterThere = interpreter
     this.#builtinsThere = builtins
   }
 
   /** The host lacks entries, so it may lack this build's code too: it is asked again. */
-  mayLackCode(): void {
+  mayLackCode_(): void {
     if (this.#interpreterThere) { this.#interpreterThere = false; this.#parts.store?.putInterpreterThere(false) }
     if (this.#builtinsThere) { this.#builtinsThere = false; this.#parts.store?.putBuiltinsThere(false) }
   }
@@ -334,12 +334,12 @@ export class SessionPublishing {
 
   /** Whether this device should see to it that the log has the interpreter its genesis names (`carryInterpreter`). */
   get owesInterpreter(): boolean {
-    return !this.#interpreterThere && !this.#carried && this.#parts.genesis.interpreter === QUICKJS_INTERPRETER_REF && this.#parts.host.host !== null && this.#parts.guests.mayWriteIn()
+    return !this.#interpreterThere && !this.#carried && this.#parts.genesis.interpreter === QUICKJS_INTERPRETER_REF && this.#parts.host.host !== null && this.#parts.guests.mayWriteIn_()
   }
 
   /** Whether this device may need to carry this build's `chronolog:sqlite` builtin into the log (`carryBuiltins`). */
   get owesBuiltins(): boolean {
-    return !this.#builtinsThere && !this.#carriedBuiltins && this.#parts.genesis.builtins[DEFAULT_SQLITE_BUILTIN] === SQLITE_BUILTIN_REF && this.#parts.host.host !== null && this.#parts.guests.mayWriteIn()
+    return !this.#builtinsThere && !this.#carriedBuiltins && this.#parts.genesis.builtins[DEFAULT_SQLITE_BUILTIN] === SQLITE_BUILTIN_REF && this.#parts.host.host !== null && this.#parts.guests.mayWriteIn_()
   }
 
   /**
@@ -348,12 +348,12 @@ export class SessionPublishing {
    * Nothing waits for it. It is asked once and noted; one that fails is tried again when the log is next opened.
    */
   async carryInterpreter(): Promise<void> {
-    if (!this.owesInterpreter || this.#parts.idle.savesData() || this.#parts.idle.foregroundBusy || this.#parts.outbox.pendingOutbox.length > 0) return
+    if (!this.owesInterpreter || this.#parts.idle.savesData_() || this.#parts.idle.foregroundBusy || this.#parts.outbox.pendingOutbox_.length > 0) return
     this.#carried = true
-    await this.#parts.life.whileOpen(async () => {
+    await this.#parts.life.whileOpen_(async () => {
       const host = this.#parts.host.host!, [{ carryBody }, { ownBody }] = await Promise.all([import('./body-in-log.js'), import('./interpreter-in-log.js')])
-      if (!await carryBody(this.#parts.genesis.interpreter, ownBody, this.#contentProbe(host), (cas, hashes, root) => this.#parts.idle.requested(() => this.#putNodes(cas, host, hashes, [root])))) return
-      this.#parts.host.at.holds.add(parseCasRef(this.#parts.genesis.interpreter))
+      if (!await carryBody(this.#parts.genesis.interpreter, ownBody, this.#contentProbe(host), (cas, hashes, root) => this.#parts.idle.requested_(() => this.#putNodes(cas, host, hashes, [root])))) return
+      this.#parts.host.at_.holds.add(parseCasRef(this.#parts.genesis.interpreter))
       this.#interpreterThere = true
       this.#parts.store?.putInterpreterThere(true)
     })
@@ -365,10 +365,10 @@ export class SessionPublishing {
    * while SQL pages carry their exact SQLite wasm + shim for future/divergent builds.
    */
   async carryBuiltins(options?: { readonly getWasmBytes?: () => Promise<Uint8Array | null>; readonly force?: boolean }): Promise<void> {
-    if (!this.owesBuiltins || this.#carryingBuiltins || this.#parts.idle.savesData() || this.#parts.idle.foregroundBusy || this.#parts.outbox.pendingOutbox.length > 0) return
+    if (!this.owesBuiltins || this.#carryingBuiltins || this.#parts.idle.savesData_() || this.#parts.idle.foregroundBusy || this.#parts.outbox.pendingOutbox_.length > 0) return
     if (options?.force !== true) {
       const cas = this.#parts.modulePrograms?.options.cas
-      const bindings = this.#parts.authority.view?.latest().registers.bindings
+      const bindings = this.#parts.authority.view_?.latest().registers.bindings
       if (cas === undefined || bindings === undefined || bindings.size === 0) return
       const { moduleBuiltins } = await import('@chronolog/materializer/builtin-need')
       let usesSqlite = false
@@ -383,15 +383,15 @@ export class SessionPublishing {
     }
     this.#carryingBuiltins = true
     try {
-      await this.#parts.life.whileOpen(async () => {
+      await this.#parts.life.whileOpen_(async () => {
         const host = this.#parts.host.host!, [{ carryBody }, { ownSqliteBody }] = await Promise.all([import('./body-in-log.js'), import('./builtin-in-log.js')])
         const getBody = async (): Promise<Uint8Array | null> => {
           const raw = options?.getWasmBytes !== undefined ? await options.getWasmBytes() : undefined
           return ownSqliteBody(raw)
         }
-        if (!await carryBody(SQLITE_BUILTIN_REF, getBody, this.#contentProbe(host), (cas, hashes, root) => this.#parts.idle.requested(() => this.#putNodes(cas, host, hashes, [root])))) return
+        if (!await carryBody(SQLITE_BUILTIN_REF, getBody, this.#contentProbe(host), (cas, hashes, root) => this.#parts.idle.requested_(() => this.#putNodes(cas, host, hashes, [root])))) return
         this.#carriedBuiltins = true
-        this.#parts.host.at.holds.add(parseCasRef(SQLITE_BUILTIN_REF))
+        this.#parts.host.at_.holds.add(parseCasRef(SQLITE_BUILTIN_REF))
         this.#builtinsThere = true
         this.#parts.store?.putBuiltinsThere(true)
       })
@@ -401,7 +401,7 @@ export class SessionPublishing {
   }
 
   /** The log's service as a place for its content. */
-  readonly servicePlace: ContentPlace = {
+  readonly servicePlace_: ContentPlace = {
     held: async hashes => {
       const host = this.#parts.host.host
       if (host === null || !this.#parts.host.online) return null
@@ -412,25 +412,25 @@ export class SessionPublishing {
   }
 
   /** Where this log's content lies: whatever answers `held` can stand here. */
-  readonly #contentPlaces: readonly ContentPlace[] = [this.servicePlace]
+  readonly #contentPlaces: readonly ContentPlace[] = [this.servicePlace_]
 
   /** The declared content this device holds, and looks for, of the entries it may have to order or vote for. */
-  readonly declaredContent = new DeclaredContent({
+  readonly declaredContent_ = new DeclaredContent({
     cas: () => this.#parts.modulePrograms?.options.cas,
     fetch: async (roots, signal) => {
       // On a page once it is open, and then behind everything else it loads
-      if (this.#parts.host.host !== null && this.#parts.idle.prefetcher !== null) await new Promise<void>(resolve => { const idle = this.#parts.idle.prefetch(roots, { priority: 'idle' }); if (idle.onRelease === undefined) resolve(); else idle.onRelease(resolve) })
+      if (this.#parts.host.host !== null && this.#parts.idle.prefetcher_ !== null) await new Promise<void>(resolve => { const idle = this.#parts.idle.prefetch(roots, { priority: 'idle' }); if (idle.onRelease === undefined) resolve(); else idle.onRelease(resolve) })
       await this.#parts.content.fetchContent(roots, undefined, { signal, isPublic: true })
     },
     places: () => this.#contentPlaces,
     turn: (domain, id) => {
-      const [me, signers] = this.#parts.lanes.signersNow(domain), at = signers.indexOf(me)
+      const [me, signers] = this.#parts.lanes.signersNow_(domain), at = signers.indexOf(me)
       return at < 0 ? signers.length : (at + signers.length - Number.parseInt(id.slice(0, 8), 16) % signers.length) % signers.length
     },
     came: domain => {
-      if (this.#parts.life.closing !== null) return
-      this.#parts.work.retries.lift(domain)
-      this.#parts.lanes.sequenceMoved(domain, 'content')
+      if (this.#parts.life.closing_ !== null) return
+      this.#parts.work.retries_.lift(domain)
+      this.#parts.lanes.sequenceMoved_(domain, 'content')
     },
   })
 
@@ -438,12 +438,12 @@ export class SessionPublishing {
    * Whether the content that an entry of `domain` declares is here whole, or, where nobody is reckoned to lie, in one
    * of the log's places. No other is ordered, nor voted for: also no `bind` whose program is missing.
    */
-  contentHere(domain: string, entry: LogEntry | SealedCopy): boolean {
+  contentHere_(domain: string, entry: LogEntry | SealedCopy): boolean {
     const sealed = 'row' in entry ? entry.row : null
-    return this.declaredContent.holds(domain, sealed?.id ?? (entry as LogEntry).id, !this.#parts.lanes.liesReckoned(domain), () => {
-      const label = domainLabel(this.#parts.domains.specOf(domain))!
+    return this.declaredContent_.holds(domain, sealed?.id ?? (entry as LogEntry).id, !this.#parts.lanes.liesReckoned_(domain), () => {
+      const label = domainLabel(this.#parts.domains.specOf_(domain))!
       if (label === 'public') return declaredContent(entry as LogEntry, label)
-      const row = sealed ?? this.#parts.own.rowOf(domain, (entry as LogEntry).id)
+      const row = sealed ?? this.#parts.own.rowOf_(domain, (entry as LogEntry).id)
       return row?.entry === undefined ? [] : contentOf({ label, entry: row.entry })
     })
   }

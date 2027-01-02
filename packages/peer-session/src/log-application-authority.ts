@@ -30,9 +30,9 @@ export const beginning = (topic: string, settings: TopicOptions): readonly Autho
 /** What `LogAuthorityWriter` works with. */
 export interface LogAuthorityWriterParts {
   readonly session: LogSession
-  readonly peers: Pick<LogPeers, 'pushLockboxes'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
-  readonly sync: Pick<LogSync, 'kick'>
+  readonly peers: Pick<LogPeers, 'pushLockboxes_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
+  readonly sync: Pick<LogSync, 'kick_'>
   readonly writes: Pick<LogWrites, 'submit'>
 }
 
@@ -47,21 +47,21 @@ export class LogAuthorityWriter {
   }
 
   /** Say something of the authority. `insteadOf`: a change made here that came too late, which it says again. */
-  async say(assertions: readonly AuthorityAssertion[], options: Omit<SubmitAuthorityOptions, 'authorTimeMs'> = {}): Promise<{ readonly factId: string; readonly sent: boolean }> {
+  async say_(assertions: readonly AuthorityAssertion[], options: Omit<SubmitAuthorityOptions, 'authorTimeMs'> = {}): Promise<{ readonly factId: string; readonly sent: boolean }> {
     const res = await this.#session.submitAuthority(assertions, options)
     if (!res.ok) throw refusalOf(res)
     // Linked members take their keys over the link, after the fact that commits them
-    if (options.lockboxes !== undefined) this.#parts.peers.pushLockboxes(options.lockboxes)
+    if (options.lockboxes !== undefined) this.#parts.peers.pushLockboxes_(options.lockboxes)
     // The service gave no answer: a sync hands it in like a write, and says it again to the links if it took too long meanwhile
-    if (!res.sent) this.#parts.sync.kick(0)
-    this.#parts.status.emit()
+    if (!res.sent) this.#parts.sync.kick_(0)
+    this.#parts.status.emit_()
     return res
   }
 
   /** The same by another key: one this device holds, or a passkey in the approval window. */
-  async sayAs(author: OwnersKey, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
+  async sayAs_(author: OwnersKey, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
     const res = await this.#session.submitAuthorityAs(author, assertions)
-    if (res.ok && !res.sent) this.#parts.sync.kick(0)
+    if (res.ok && !res.sent) this.#parts.sync.kick_(0)
     return res
   }
 
@@ -76,7 +76,7 @@ export class LogAuthorityWriter {
   async bindTopic(params: Parameters<LogSession['bindTopic']>[0]): Promise<void> {
     const res = await this.#session.bindTopic(params)
     if (!res.ok) throw refusalOf(res)
-    this.#parts.status.emit()
+    this.#parts.status.emit_()
   }
 
   /**
@@ -86,7 +86,7 @@ export class LogAuthorityWriter {
    * (`DOMAIN_NAME_TAKEN`) where there is a topic at or below its name already. A name that is a domain stays as it is.
    */
   async setReducer({ then = [], operationId, settings, ...params }: SetReducerParams & { readonly settings?: TopicOptions; readonly then?: readonly LogTopicUpdate[]; readonly operationId?: string }): Promise<LogOperation> {
-    if (settings !== undefined && this.#session.domainOf(params.topic) !== params.topic) await this.say(beginning(params.topic, settings))
+    if (settings !== undefined && this.#session.domainOf(params.topic) !== params.topic) await this.say_(beginning(params.topic, settings))
     const { topic, command, input, content } = await this.#session.reducerCommand(params)
     return this.#parts.writes.submit({ updates: [{ topic, command, input }, ...then], content, ...(operationId === undefined ? {} : { operationId }) })
   }
@@ -101,7 +101,7 @@ export class LogAuthorityWriter {
   async rebindTopic(params: Parameters<LogSession['rebindTopic']>[0]): Promise<{ readonly submitted: boolean; readonly programHash: string }> {
     const res = await this.#session.rebindTopic(params)
     if (!res.ok) throw refusalOf(res)
-    if (res.submitted) this.#parts.status.emit()
+    if (res.submitted) this.#parts.status.emit_()
     return { submitted: res.submitted, programHash: res.programHash }
   }
 }

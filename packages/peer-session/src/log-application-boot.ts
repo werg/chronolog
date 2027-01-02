@@ -15,7 +15,7 @@ export interface LogBootParts {
   readonly due: DueWork
   readonly hints: LogBuiltinHints | null
   readonly rights: Pick<LogRights, 'isMember'>
-  readonly starts: Pick<LogCheckpointStarts, 'install' | 'readBundle' | 'startFromBoot' | 'startFromPeers' | 'takes' | 'trust'>
+  readonly starts: Pick<LogCheckpointStarts, 'install_' | 'readBundle_' | 'startFromBoot_' | 'startFromPeers_' | 'takes_' | 'trust_'>
 }
 
 /** The first request to the service, and again whenever a domain has to start anew. */
@@ -30,9 +30,9 @@ export class LogBoot {
   }
 
   /** Boot from the host once, for a device that is not a member yet. */
-  async once(): Promise<void> {
+  async once_(): Promise<void> {
     if (!this.#needsBoot) return
-    await this.run()
+    await this.run_()
     this.#needsBoot = false
   }
 
@@ -46,14 +46,14 @@ export class LogBoot {
    * Boot from the host, starting each empty domain it can read from the answer's checkpoint
    * (every boot of the application does: a joining device's first one included).
    */
-  run(): ReturnType<LogSession['bootFromHost']> {
+  run_(): ReturnType<LogSession['bootFromHost']> {
     const authenticated = this.#parts.options.bootAuthenticated !== false || this.#parts.rights.isMember() || !isOpen(this.#parts.genesis)
     const preloadedBoot = this.#pendingJoinBoot
     this.#pendingJoinBoot = undefined
     return this.#session.bootFromHost({
       authenticated,
       ...(preloadedBoot !== undefined ? { preloadedBoot } : {}),
-      ...(this.#parts.starts.trust === 'none'
+      ...(this.#parts.starts.trust_ === 'none'
         ? { checkpoints: false, beforeCatchUp: async response => { this.#parts.hints?.bootAnswer(response) } }
         : {
             pictures: this.#parts.options.onPictures !== undefined,
@@ -61,12 +61,12 @@ export class LogBoot {
               const cp = response.bestCheckpoints[AUTHORITY_DOMAIN]
               if (!cp?.bundle || this.#session.checkpointBaseOf(AUTHORITY_DOMAIN) !== undefined) return
               try {
-                const bundle = await this.#parts.starts.readBundle(cp, false)
+                const bundle = await this.#parts.starts.readBundle_(cp, false)
                 if (bundle === null) return
-                await this.#parts.starts.install([{ checkpoint: cp, bundle }])
+                await this.#parts.starts.install_([{ checkpoint: cp, bundle }])
               } catch { /* Fall back cleanly to full authority replay */ }
             },
-            beforeCatchUp: response => { this.#parts.hints?.bootAnswer(response); return this.#parts.starts.startFromBoot(response) },
+            beforeCatchUp: response => { this.#parts.hints?.bootAnswer(response); return this.#parts.starts.startFromBoot_(response) },
           }),
     })
       .then(answer => {
@@ -78,32 +78,32 @@ export class LogBoot {
       }, (error: unknown) => {
         // The service did not answer: linked peers may offer the checkpoints
         this.#bootFailed = true
-        this.#parts.starts.startFromPeers()
+        this.#parts.starts.startFromPeers_()
         throw error
       })
   }
 
   /** A boot failed since open (the service did not answer it). */
   #bootFailed = false
-  get failed() { return this.#bootFailed }
+  get failed_() { return this.#bootFailed }
 
   /** A boot answered since open. */
   #serviceAnswered = false
-  get answered() { return this.#serviceAnswered }
+  get answered_() { return this.#serviceAnswered }
 
   #needsBoot = true
-  get needed() { return this.#needsBoot }
+  get needed_() { return this.#needsBoot }
 
   /**
    * True when the recent boot answer already holds checkpoint offers / first-page deltas for every
    * newly readable held domain (e.g. right after `unlockWith(keyring)`), avoiding a redundant full
    * `/boot` round trip and re-download of all authority entries and reducer modules.
    */
-  reusable(): BootResponse | null {
+  reusable_(): BootResponse | null {
     const last = this.#session.lastBootResponse
     if (last === null || this.#lastBootAtMs === 0 || Date.now() - this.#lastBootAtMs > 60_000) return null
     const due = this.#session.peerDomains().map(spec => spec.domain)
-      .filter(domain => this.#session.heldForCheckpoint(domain) && this.#parts.starts.takes(domain))
+      .filter(domain => this.#session.heldForCheckpoint(domain) && this.#parts.starts.takes_(domain))
     if (due.length === 0) return null
     for (const domain of due) {
       if (!Object.hasOwn(last.bestCheckpoints, domain)) return null
@@ -112,14 +112,14 @@ export class LogBoot {
   }
 
   /** Ask the service anew where the domains start. */
-  again(): void { this.#needsBoot = true }
-  done(): void { this.#needsBoot = false }
+  again_(): void { this.#needsBoot = true }
+  done_(): void { this.#needsBoot = false }
   /** An answer that came with a join: the next boot needs no request. */
-  take(answer: BootResponse): void { this.#pendingJoinBoot = answer }
+  take_(answer: BootResponse): void { this.#pendingJoinBoot = answer }
   /** The next sync keeps what it has no box for. */
-  keepBoxless(): void { this.#keepBoxlessOnce = true }
+  keepBoxless_(): void { this.#keepBoxlessOnce = true }
   /** Whether this sync does (`keepBoxless`). */
-  takeBoxless(): boolean {
+  takeBoxless_(): boolean {
     const keep = this.#keepBoxlessOnce
     this.#keepBoxlessOnce = false
     return keep

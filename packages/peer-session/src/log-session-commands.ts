@@ -50,23 +50,23 @@ function commandParts({ commands }: LogEntry, hidden: boolean, outcomeOf: (index
 
 /** What `SessionCommands` uses of the session. */
 export interface SessionCommandsParts extends Pick<SessionBase, 'entries' | 'genesis' | 'identity' | 'keyOf' | 'logId'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'hostNow'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'hostNow_'>
   readonly changes: Pick<SessionChanges, 'submitAuthority'>
-  readonly authority: Pick<SessionAuthority, 'authority' | 'view'>
-  readonly bases: Pick<SessionBases, 'checkpointBases'>
+  readonly authority: Pick<SessionAuthority, 'authority' | 'view_'>
+  readonly bases: Pick<SessionBases, 'checkpointBases_'>
   readonly judging: Pick<SessionJudging, 'contentGone'>
-  readonly lanes: Pick<SessionBatchLanes, 'laneRecord' | 'lanes' | 'sequenceCertificates'>
-  readonly decisions: Pick<SessionDecisions, 'byDomain'>
+  readonly lanes: Pick<SessionBatchLanes, 'laneRecord_' | 'lanes_' | 'sequenceCertificates'>
+  readonly decisions: Pick<SessionDecisions, 'byDomain_'>
   readonly status: Pick<SessionStatus, 'finality'>
-  readonly own: Pick<SessionOwnWrites, 'refusalOf' | 'rowOf'>
-  readonly times: Pick<SessionTimes, 'authorNow'>
-  readonly folding: Pick<SessionFolding, 'settledEngines' | 'settledFactIds' | 'settledHistory' | 'shownFolds'>
-  readonly live: Pick<SessionLiveFolds, 'withdrawnNow'>
+  readonly own: Pick<SessionOwnWrites, 'refusalOf' | 'rowOf_'>
+  readonly times: Pick<SessionTimes, 'authorNow_'>
+  readonly folding: Pick<SessionFolding, 'settledEngines_' | 'settledFactIds_' | 'settledHistory_' | 'shownFolds_'>
+  readonly live: Pick<SessionLiveFolds, 'withdrawnNow_'>
   readonly earlier: Pick<SessionOwnBases, 'holdEarlier'>
-  readonly sending: Pick<SessionSending, 'submitEntries'>
+  readonly sending: Pick<SessionSending, 'submitEntries_'>
   readonly sync: Pick<SessionSyncing, 'syncWithHost'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines' | 'specs'>
-  readonly life: Pick<SessionLife, 'assertOpen' | 'whileOpen'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'assertOpen_' | 'whileOpen_'>
 }
 
 /** The commands a domain holds, final and provisional, and those of a related log. */
@@ -96,10 +96,10 @@ export class SessionCommands {
     } = {},
   ): readonly SettledCommand[] {
     const domain = this.#parts.domains.domainOf(name)
-    const history = this.#parts.folding.settledHistory.get(domain)
+    const history = this.#parts.folding.settledHistory_.get(domain)
     if (history === undefined) return []
     /** The first index whose command sorts after `place` (or at it, with `inclusive`). */
-    const laned = this.#parts.lanes.laneRecord(domain) !== undefined
+    const laned = this.#parts.lanes.laneRecord_(domain) !== undefined
     const bisect = (place: { readonly authorTimeMs: number; readonly factId: string }, inclusive: boolean): number => {
       if (laned) {
         // A settled order is not by author time: the place is the command itself
@@ -136,16 +136,16 @@ export class SessionCommands {
     { after, limit = 100 }: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
   ): readonly FamilyEntry[] {
     const domain = this.#parts.domains.domainOf(name)
-    const spec = this.#parts.domains.specs.get(domain)
+    const spec = this.#parts.domains.specs_.get(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     if (domainLabel(spec) !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
-    const history = this.#parts.folding.settledHistory.get(domain) ?? []
+    const history = this.#parts.folding.settledHistory_.get(domain) ?? []
     const out: FamilyEntry[] = []
     const listing = ({ factId, entry }: SettledCommandRecord): FamilyEntry | null => {
       const row = this.#parts.entries.rows(domain, factId)[0]
       return row?.entry === undefined ? null : familyListing(entry, row.entry, this.#parts.keyOf)
     }
-    if (this.#parts.lanes.laneRecord(domain) !== undefined) {
+    if (this.#parts.lanes.laneRecord_(domain) !== undefined) {
       // In the settled order: an entry settled later may be dated earlier, and a page by time would miss it
       const all = history.flatMap(rec => this.#parts.judging.contentGone(domain, rec.factId) ? [] : listing(rec) ?? [])
       const start = after === undefined ? 0 : all.findIndex(l => l.factId === after.factId) + 1
@@ -172,7 +172,7 @@ export class SessionCommands {
     options: { readonly after?: { readonly authorTimeMs: number; readonly factId: string }; readonly limit?: number } = {},
   ): Promise<readonly FamilyEntry[]> {
     const domain = this.#parts.domains.domainOf(name)
-    return this.#parts.life.whileOpen(async () => (await family()).fetchFamilyFacts(this.#familyAccess, domain, options))
+    return this.#parts.life.whileOpen_(async () => (await family()).fetchFamilyFacts(this.#familyAccess, domain, options))
   }
 
   /**
@@ -196,14 +196,14 @@ export class SessionCommands {
     },
   ): Promise<readonly FamilyImportResult[]> {
     const domain = this.#parts.domains.domainOf(name)
-    return this.#parts.life.whileOpen(async () => (await family()).importFamilyFacts(this.#familyAccess, domain, entries, options))
+    return this.#parts.life.whileOpen_(async () => (await family()).importFamilyFacts(this.#familyAccess, domain, entries, options))
   }
 
   #describeSettled(domain: string, history: readonly SettledCommandRecord[], i: number): SettledCommand {
     const rec = history[i]!
-    const engine = this.#parts.folding.settledEngines.get(domain)
+    const engine = this.#parts.folding.settledEngines_.get(domain)
     const folded = engine === undefined ? 0 : engine.applied
-    const hidden = this.#parts.authority.view?.hidden(domain, rec.factId) !== undefined
+    const hidden = this.#parts.authority.view_?.hidden(domain, rec.factId) !== undefined
     const { writing, imported } = commandView(rec.entry)
     const credential = credentialOf(writing)
     return {
@@ -228,10 +228,10 @@ export class SessionCommands {
     { after }: { readonly after?: { readonly authorTimeMs: number; readonly factId: string } } = {},
   ): readonly SettledCommand[] {
     const domain = this.#parts.domains.domainOf(name)
-    const live = this.#parts.folding.shownFolds.get(domain)
-    const engine = this.#parts.domains.engines.get(domain)
+    const live = this.#parts.folding.shownFolds_.get(domain)
+    const engine = this.#parts.domains.engines_.get(domain)
     if (live === undefined || engine === undefined) return []
-    const finals = this.#parts.folding.settledFactIds.get(domain)
+    const finals = this.#parts.folding.settledFactIds_.get(domain)
     const out: SettledCommand[] = []
     for (const entry of live.provisional) {
       const factId = entry.id
@@ -255,8 +255,8 @@ export class SessionCommands {
   /** One final entry as `finalCommands` describes it, or undefined if it is not final here. */
   finalCommand(name: string, factId: string): SettledCommand | undefined {
     const domain = this.#parts.domains.domainOf(name)
-    const history = this.#parts.folding.settledHistory.get(domain)
-    if (history === undefined || this.#parts.folding.settledFactIds.get(domain)?.has(factId) !== true) return undefined
+    const history = this.#parts.folding.settledHistory_.get(domain)
+    if (history === undefined || this.#parts.folding.settledFactIds_.get(domain)?.has(factId) !== true) return undefined
     const index = history.findIndex(rec => rec.factId === factId)
     return index < 0 ? undefined : this.#describeSettled(domain, history, index)
   }
@@ -272,7 +272,7 @@ export class SessionCommands {
     const { settled, settledCount, provisional, engine } = captured.folded
     const describe = (factId: string, entry: LogEntry, final: boolean): FoldedCommand => {
       const { writing, imported } = commandView(entry)
-      const hidden = this.#parts.authority.view?.hidden(domain, factId) !== undefined
+      const hidden = this.#parts.authority.view_?.hidden(domain, factId) !== undefined
       return {
       domain,
       factId,
@@ -300,29 +300,29 @@ export class SessionCommands {
   /** The outcome of part `part` of entry `factId` in the domain's final fold. */
   settledOutcome(name: string, factId: string, part: number): CommandOutcomeRecord | undefined {
     const domain = this.#parts.domains.domainOf(name)
-    return this.#parts.folding.settledEngines.get(domain)?.engine.getOutcome(factId,part)
+    return this.#parts.folding.settledEngines_.get(domain)?.engine.getOutcome(factId,part)
   }
 
   /** The domains where `response` starts from a signed state that lies ahead of all this device has: install it with `rebase`. */
   signedAhead(response: BootResponse): readonly string[] {
     return Object.entries(response.bestCheckpoints).flatMap(([domain, best]) => domain !== AUTHORITY_DOMAIN && best?.bundle !== undefined && response.votes[domain] !== undefined &&
-      this.#parts.host.at.cursors.has(domain) && this.#parts.domains.specs.has(domain) && best.throughMs > (this.#parts.status.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY) ? [domain] : [])
+      this.#parts.host.at_.cursors.has(domain) && this.#parts.domains.specs_.has(domain) && best.throughMs > (this.#parts.status.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY) ? [domain] : [])
   }
 
   /** Domains this device fell behind the service's kept history on: install a newer checkpoint with `rebase`. */
   prunedBehind(): readonly string[] {
     // A batch waits for an entry whose content the log hid since: nobody hands that out any more
-    for (const domain of this.#parts.domains.specs.keys()) {
-      const waiting = this.#parts.lanes.laneRecord(domain)?.waiting
-      if (waiting?.kind === 'facts' && waiting.missing.some(id => this.#parts.authority.view?.hidden(domain, id) !== undefined)) this.#parts.host.at.prunedBehind.add(domain)
+    for (const domain of this.#parts.domains.specs_.keys()) {
+      const waiting = this.#parts.lanes.laneRecord_(domain)?.waiting
+      if (waiting?.kind === 'facts' && waiting.missing.some(id => this.#parts.authority.view_?.hidden(domain, id) !== undefined)) this.#parts.host.at_.prunedBehind.add(domain)
     }
-    return [...this.#parts.host.at.prunedBehind]
+    return [...this.#parts.host.at_.prunedBehind]
   }
 
   /** Where `domain`'s order settled the entry known by `ids`: its batch's height, 0 before the order began; undefined: not settled, or behind this device's checkpoint. */
   settledHeight(domain: string, ids: readonly string[]): number | undefined {
-    if (this.#parts.folding.settledFactIds.get(domain)?.has(ids[0]!) !== true) return undefined
-    return this.#parts.lanes.sequenceCertificates(domain).find(c => c.batch.ids.some(id => ids.includes(id)))?.batch.height ?? (this.#parts.bases.checkpointBases.get(domain)?.height === undefined ? 0 : undefined)
+    if (this.#parts.folding.settledFactIds_.get(domain)?.has(ids[0]!) !== true) return undefined
+    return this.#parts.lanes.sequenceCertificates(domain).find(c => c.batch.ids.some(id => ids.includes(id)))?.batch.height ?? (this.#parts.bases.checkpointBases_.get(domain)?.height === undefined ? 0 : undefined)
   }
 
   /**
@@ -332,14 +332,14 @@ export class SessionCommands {
    * earlier entries from its store yet (`holdEarlier`).
    */
   heldEntries(domain: string): readonly WholeEntry[] | null {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const whole = (entries: Iterable<LogEntry>): WholeEntry[] => [...entries].map(entry => {
-      return { ...shownOpenly(this.#parts.own.rowOf(domain, entry.id)), keys: wholeKeys(namedIn(entry), this.#parts.keyOf), said: entry }
+      return { ...shownOpenly(this.#parts.own.rowOf_(domain, entry.id)), keys: wholeKeys(namedIn(entry), this.#parts.keyOf), said: entry }
     })
-    if (domain === AUTHORITY_DOMAIN) return whole(this.#parts.authority.view?.entries().values() ?? [])
+    if (domain === AUTHORITY_DOMAIN) return whole(this.#parts.authority.view_?.entries().values() ?? [])
     const known = this.#parts.entries.known.get(domain)
     if (known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-    if (this.#parts.bases.checkpointBases.has(domain) || this.#parts.host.at.prunedBehind.has(domain)) return null
+    if (this.#parts.bases.checkpointBases_.has(domain) || this.#parts.host.at_.prunedBehind.has(domain)) return null
     return whole(known.values())
   }
 
@@ -348,7 +348,7 @@ export class SessionCommands {
    * authority's checkpoint is cut before the first entry no checkpoint of its own domain covers.
    */
   firstFactAfter(domain: string, afterMs: number): number | null {
-    const decided = this.#parts.decisions.byDomain.get(domain)?.decisions
+    const decided = this.#parts.decisions.byDomain_.get(domain)?.decisions
     let first: number | null = null
     for (const [id, entry] of this.#parts.entries.known.get(domain) ?? []) {
       const t = entry.head.at!
@@ -361,13 +361,13 @@ export class SessionCommands {
   readonly #logRowsMade = new Map<string, { readonly from: LogRows; readonly ids: readonly string[]; readonly rows: LogRows }>()
 
   /** What the log goes by once the first `count` settled entries of `domain` since its base are folded, with what is withdrawn and where the chain stands now (log-rows.ts). */
-  logRows(domain: string, count: number): LogRows {
-    const from = this.#parts.bases.checkpointBases.get(domain)?.log ?? NO_LOG_ROWS, history = (this.#parts.folding.settledHistory.get(domain) ?? []).slice(0, count)
+  logRows_(domain: string, count: number): LogRows {
+    const from = this.#parts.bases.checkpointBases_.get(domain)?.log ?? NO_LOG_ROWS, history = (this.#parts.folding.settledHistory_.get(domain) ?? []).slice(0, count)
     if (history.length !== count) throw new Error(`SETTLED_HISTORY_SHORT: ${domain} has ${history.length} of ${count}`)
     const made = this.#logRowsMade.get(domain), on = made !== undefined && made.from === from && made.ids.length <= count && made.ids.every((id, i) => history[i]!.factId === id) ? made : undefined
     const fresh = history.slice(on?.ids.length ?? 0)
-    const now = { withdrawn: this.#parts.live.withdrawnNow(domain).size, chain: this.#parts.lanes.laneRecord(domain) === undefined ? from.chain : this.#parts.lanes.lanes.chainRow(domain) }
-    const lane = this.#parts.lanes.laneRecord(domain), at = new Map(lane?.order.map((id, i) => [id, i]))
+    const now = { withdrawn: this.#parts.live.withdrawnNow_(domain).size, chain: this.#parts.lanes.laneRecord_(domain) === undefined ? from.chain : this.#parts.lanes.lanes_.chainRow(domain) }
+    const lane = this.#parts.lanes.laneRecord_(domain), at = new Map(lane?.order.map((id, i) => [id, i]))
     const rows = logRowsAfter(on?.rows ?? from, fresh.map(({ factId, entry }): FoldedEntry => {
       const t = entry.head.at!, place = at.get(factId)
       return { id: factId, t, ...(place === undefined ? {} : { batch: { reachedMs: reachedBy(lane!, place) } }) }
@@ -392,21 +392,21 @@ export class SessionCommands {
       get authority() { return parts.authority.authority },
       logId: parts.logId,
       identity: parts.identity,
-      domainSpecs: parts.domains.specs,
+      domainSpecs: parts.domains.specs_,
       submitAuthority: (...args) => parts.changes.submitAuthority(...args),
-      authorNow: domain => parts.times.authorNow(domain),
-      hostNow: () => parts.host.hostNow(),
+      authorNow: domain => parts.times.authorNow_(domain),
+      hostNow: () => parts.host.hostNow_(),
       holdEarlier: domain => parts.earlier.holdEarlier(domain),
-      checkpointBases: parts.bases.checkpointBases,
-      submitEntries: (domain, items) => parts.sending.submitEntries(domain, items),
+      checkpointBases: parts.bases.checkpointBases_,
+      submitEntries: (domain, items) => parts.sending.submitEntries_(domain, items),
       familyFacts: (...args) => this.familyFacts(...args),
       entries: parts.entries,
       syncWithHost: (...args) => parts.sync.syncWithHost(...args),
       keyOf: parts.keyOf,
       genesis: parts.genesis,
       domainOf: name => parts.domains.domainOf(name),
-      importedHere: (domain, factId) => parts.domains.engines.get(domain)?.hasImported(factId) === true || parts.folding.settledEngines.get(domain)?.engine.hasImported(factId) === true,
-      outcomeOf: (domain, factId, part) => parts.domains.engines.get(domain)?.ahead.getOutcome(factId, part),
+      importedHere: (domain, factId) => parts.domains.engines_.get(domain)?.hasImported(factId) === true || parts.folding.settledEngines_.get(domain)?.engine.hasImported(factId) === true,
+      outcomeOf: (domain, factId, part) => parts.domains.engines_.get(domain)?.ahead.getOutcome(factId, part),
       refusalOf: factId => parts.own.refusalOf(factId),
     }
   }

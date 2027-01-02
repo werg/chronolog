@@ -16,6 +16,14 @@ export const pureExternals: string[] = [
   'binaryen',
 ]
 
+/**
+ * Names that a build may shorten, as it does `#private` ones: a class member that only the other parts of a session
+ * (`log-session-*.ts`, `log-application-*.ts`) use ends in `_`. Nothing stored, sent or public is named so, and no such name is
+ * in a string (`log-session-calls.test.ts`). The package's own build shortens them, so who bundles it has nothing to do; who
+ * bundles the sources may leave them long.
+ */
+export const SHORTENED_NAMES = /^[a-z][a-zA-Z0-9]*_$/
+
 // `./live-view` is for pages that show a session of their own and need nothing else of `./browser`,
 // `./rtc-connections` is what `./browser` loads when it serves connections, `./passkey` for any page, also one without a log, `./approval` for one that asks its owner, and `./approval-window` is the window they see.
 const browserThreadNames = new Set(['browser', 'live-view', 'rtc-connections', 'passkey', 'approval', 'approval-window'])
@@ -110,6 +118,7 @@ export async function bundlePortableEntries(
     format: 'esm',
     target: 'es2022',
     legalComments: 'inline',
+    mangleProps: SHORTENED_NAMES,
     metafile: true,
     absWorkingDir: root,
     external: pureExternals,

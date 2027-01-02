@@ -1,4 +1,4 @@
-;; proves posix-processes-v1 signals (sig_catch, proc_kill, sig_next, fatal kill), chmod, stat, and error paths
+;; proves signals (sig_catch, proc_kill, sig_next, fatal kill), chmod, stat, and error paths
 (module
   (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))

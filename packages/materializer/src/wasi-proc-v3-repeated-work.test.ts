@@ -3,7 +3,7 @@ import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putTreeDag } from '@chronolog/records'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import { seedDrive as seed, type Scenario } from './wasi-process-proof-fixture.js'
 
 // A run starts again for what its host does not have at hand: these are the runs that would do so most.
@@ -119,21 +119,19 @@ async function descriptorOf(cas: ContentAddressedStore, wat: string, more: Parti
 }
 
 describe('many files a host has not loaded', () => {
-  for (const processes of [undefined, WASI_PROC_V3_PROCESSES_V1] as const) {
-    it(`reads ${COUNT} drive files one by one with a few stops${processes === undefined ? '' : ' (posix-processes-v1)'}`, async () => {
-      const store = new MemoryBytesStore(), warm = new ContentAddressedStore({ store })
-      const descriptor = await descriptorOf(warm, readAll('/mnt', COUNT, 20), processes === undefined ? {} : { processes })
-      const context = await seedDrive(warm, Object.fromEntries(names.map((name, i) => [`/${name}`, texts[i]!])))
-      const run = (cas: ContentAddressedStore) => executeWasiProcV3({
-        cas, partition: 'public', descriptor, inputs: { args: ['t'] }, context,
-      })
-      const held = await run(warm), cold = new CountingStore({ store })
-      expect(held.output).toMatchObject({ exitCode: 0, stdout: printed })
-      expect(await run(cold)).toEqual(held)
-      expect(cold.stops).toBeGreaterThan(0)
-      expect(cold.stops).toBeLessThan(16)
+  it(`reads ${COUNT} drive files one by one with a few stops`, async () => {
+    const store = new MemoryBytesStore(), warm = new ContentAddressedStore({ store })
+    const descriptor = await descriptorOf(warm, readAll('/mnt', COUNT, 20))
+    const context = await seedDrive(warm, Object.fromEntries(names.map((name, i) => [`/${name}`, texts[i]!])))
+    const run = (cas: ContentAddressedStore) => executeWasiProcV3({
+      cas, partition: 'public', descriptor, inputs: { args: ['t'] }, context,
     })
-  }
+    const held = await run(warm), cold = new CountingStore({ store })
+    expect(held.output).toMatchObject({ exitCode: 0, stdout: printed })
+    expect(await run(cold)).toEqual(held)
+    expect(cold.stops).toBeGreaterThan(0)
+    expect(cold.stops).toBeLessThan(16)
+  })
 
   it('goes on without what the store does not hold, and still reports a file it needs', async () => {
     const store = new MemoryBytesStore(), warm = new ContentAddressedStore({ store })
@@ -145,7 +143,7 @@ describe('many files a host has not loaded', () => {
       for (const key of await store.keys()) if (!key.includes(missing)) await partly.put(key, (await store.get(key))!)
       return new ContentAddressedStore({ store: partly })
     }
-    const descriptor = await descriptorOf(warm, readAll('/mnt', COUNT, 20), { processes: WASI_PROC_V3_PROCESSES_V1 })
+    const descriptor = await descriptorOf(warm, readAll('/mnt', COUNT, 20))
     const run = (cas: ContentAddressedStore) => executeWasiProcV3({ cas, partition: 'public', descriptor, inputs: { args: ['t'] }, context })
     expect((await run(await lost('nobody reads this'))).output).toMatchObject({ exitCode: 0, stdout: printed })
     await expect(run(await lost(texts[599]!))).rejects.toThrow('MISSING_DEPENDENCY')
@@ -154,7 +152,7 @@ describe('many files a host has not loaded', () => {
   it('reads the files of a package, each in its own directory, with a few stops', async () => {
     const store = new MemoryBytesStore(), warm = new ContentAddressedStore({ store })
     const src = (await putTreeDag(warm, Object.fromEntries(namesIn(COUNT).map((name, i) => [name, texts[i]!])), 'public')).ref
-    const descriptor = await descriptorOf(warm, readAll('/pkg/src', COUNT, COUNT), { processes: WASI_PROC_V3_PROCESSES_V1, packages: { src } })
+    const descriptor = await descriptorOf(warm, readAll('/pkg/src', COUNT, COUNT), { packages: { src } })
     const run = (cas: ContentAddressedStore) => executeWasiProcV3({ cas, partition: 'public', descriptor, inputs: { args: ['t'] }, context: {} })
     const held = await run(warm), cold = new CountingStore({ store })
     expect(held.output).toMatchObject({ exitCode: 0, stdout: printed })
@@ -166,7 +164,7 @@ describe('many files a host has not loaded', () => {
 describe('many queries', () => {
   const ask = async (work: number, count: number) => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const descriptor = await descriptorOf(cas, askAll(work, count), { queriesLog: true, processes: WASI_PROC_V3_PROCESSES_V1 })
+    const descriptor = await descriptorOf(cas, askAll(work, count), { queriesLog: true })
     let asked = 0
     const queryTopic = async (): Promise<{ value: JsonValue }> => { asked++; return { value: null } }
     const result = await executeWasiProcV3({ cas, partition: 'public', descriptor, inputs: { args: ['t'] }, context: {}, queryTopic })
@@ -188,7 +186,7 @@ describe('many queries', () => {
     const context = await seedDrive(warm, Object.fromEntries(names.map((name, i) => [`/${name}`, texts[i]!])))
     // Nearly all its fuel first, then queries without end: refused after about 4 * 0.1 G + 16 G of repeated work
     const run = async (cas: CountingStore, count: number) => {
-      const descriptor = await descriptorOf(warm, readAndAsk(11_000_000, count, COUNT, 20), { queriesLog: true, processes: WASI_PROC_V3_PROCESSES_V1 })
+      const descriptor = await descriptorOf(warm, readAndAsk(11_000_000, count, COUNT, 20), { queriesLog: true })
       const asked: string[] = []
       const queryTopic = async (topic: string): Promise<{ value: JsonValue }> => { asked.push(topic); return { value: null } }
       return { result: await executeWasiProcV3({ cas, partition: 'public', descriptor, inputs: { args: ['t'] }, context, queryTopic }), asked, stops: cas.stops }

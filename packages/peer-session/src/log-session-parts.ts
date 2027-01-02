@@ -211,7 +211,7 @@ export function sessionParts(options: LogSessionOptions, { rulesAlone = false, p
     keyOf: id => {
       const key = keys.get(id)
       if (key !== null) return key
-      parts.judging.learnPolicyKeys()
+      parts.judging.learnPolicyKeys_()
       return keys.get(id)
     },
     authorityRoots: new AuthorityRoots(),
@@ -272,24 +272,24 @@ export function sessionParts(options: LogSessionOptions, { rulesAlone = false, p
   parts.writing = new SessionWriting(parts)
   parts.domains = new SessionDomains(parts)
   parts.life = new SessionLife(parts)
-  parts.states = parts.domains.makeStates()
+  parts.states = parts.domains.makeStates_()
   const { states, host, life, refolding } = parts
-  parts.claimed = { cas: () => parts.modulePrograms?.options.cas, states, get hostHolds() { return host.at.holds } }
-  parts.entries = new EntryLogs(parts.judging.entryHost())
-  parts.votes = new SessionVotes(parts.voting.votesHost(parts.bytes), identity.id)
-  parts.members = parts.voting.makeMembers(options)
-  parts.entries.on((domain, votes) => { refolding.takenVotes(domain, votes) })
-  parts.seatSecrets = parts.keyring.makeSeatSecrets()
+  parts.claimed = { cas: () => parts.modulePrograms?.options.cas, states, get hostHolds() { return host.at_.holds } }
+  parts.entries = new EntryLogs(parts.judging.entryHost_())
+  parts.votes = new SessionVotes(parts.voting.votesHost_(parts.bytes), identity.id)
+  parts.members = parts.voting.makeMembers_(options)
+  parts.entries.on((domain, votes) => { refolding.takenVotes_(domain, votes) })
+  parts.seatSecrets = parts.keyring.makeSeatSecrets_()
   parts.interests.onChange(() => {
-    if (life.closing === null && refolding.deferredFoldDomains.size > 0) void refolding.flushDeferredFolds().catch(() => undefined)
+    if (life.closing_ === null && refolding.deferredFoldDomains_.size > 0) void refolding.flushDeferredFolds().catch(() => undefined)
   })
   store?.putGenesis(genesis, options.begins)
-  parts.authority.ensureAuthorityView()
+  parts.authority.ensureAuthorityView_()
   // Two small reads, of which nobody waits here: the first content asked for is then not looked for in vain
   modules?.cas.loadWhole()?.catch(() => {})
-  if (modules !== undefined) parts.modulePrograms = parts.programs.makePrograms(modules)
-  for (const { topic, programHash, initialState } of options.initialBindings ?? []) parts.programs.initialBindings.push({ domain: parts.domains.domainOf(topic), topic, programHash, initialState: structuredClone(initialState ?? {}) })
-  parts.domains.holdDomains(domainsOf(genesis).records)
-  if (parts.lanes.rulesOrdered()) parts.lanes.readyOrders().catch(() => undefined)
+  if (modules !== undefined) parts.modulePrograms = parts.programs.makePrograms_(modules)
+  for (const { topic, programHash, initialState } of options.initialBindings ?? []) parts.programs.initialBindings_.push({ domain: parts.domains.domainOf(topic), topic, programHash, initialState: structuredClone(initialState ?? {}) })
+  parts.domains.holdDomains_(domainsOf(genesis).records)
+  if (parts.lanes.rulesOrdered_()) parts.lanes.readyOrders_().catch(() => undefined)
   return parts
 }

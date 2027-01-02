@@ -277,6 +277,11 @@ impl Side<'_> {
         }
         all
     }
+    /// The rules that have to be met by whoever does this at a place by a power given there, whoever it is: from `/` down, and then by id. `words` are as in `Question`.
+    pub fn asks(&self, words: &[Word], at: &[u8], given: Depth) -> Vec<Id> {
+        let all = self.asked_for(words, at);
+        all.of(given).map(|(_, rule)| rule.id).collect()
+    }
 
     /// Until when `r` has `w` at this place without a limit, or `NOT_HELD`.
     pub fn until(&self, r: &Reach, w: Word, at: &[u8], counting: &Counting) -> i64 {

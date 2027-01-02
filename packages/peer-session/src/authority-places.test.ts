@@ -7,6 +7,7 @@ import { rulesAt } from './authority-acts.js'
 import { expectReplay, grant, page, START, type Page } from './authority-page.fixture.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { readStatement } from './authority-relations.js'
+import { isBindSealed } from './authority-rights.js'
 import { lawCommit, signLawClaim, signLawRefutation } from './laws.js'
 import { AuthorityRegisters, admitAs, historyRetentionOf, lawPolicyAt, lawShownAt, proposalIdOf, registryAt, signsAs, type AuthorityAssertion, type AuthorityGenesis } from './datalog-authority.js'
 import { agree, approvedFirst, ruleStatement } from './log-session-rules.js'
@@ -109,7 +110,7 @@ describe('a name that stands for many topics', () => {
   it('gets no other program where that of one of these topics is sealed', () => {
     const w = bound('account/*', 'shop')
     w.ok(w.owner, [rule('account/7', ['rebind'], [])])
-    expect([w.regs().isBindSealed('account/*'), w.regs().isBindSealed('shop')]).toEqual([true, false])
+    expect(['account/*', 'shop'].map(name => isBindSealed(w.state(), name))).toEqual([true, false])
     expect(w.rebind('account/*')).toMatchObject(refused('AUTHORITY_SEALED'))
     expect(w.rebind('shop').ok).toBe(true)
     w.ok(w.owner, [{ relation: 'end', id: rulesAt(w.regs(), 'account/7')[0]!.id }])
@@ -151,7 +152,7 @@ describe('a rule', () => {
     expect(readStatement('grant', { subject: 'acct:ben', role: 'owner', target: 'topic:money/*/*' })).toBeNull()
     // At the first one it holds for all that the name stands for
     w.ok(w.owner, [{ relation: 'bind', topics: ['money/*/*'], ...program('one') }, rule('money/*', ['rebind'], [])])
-    expect(w.regs().isBindSealed('money/*/*')).toBe(true)
+    expect(isBindSealed(w.state(), 'money/*/*')).toBe(true)
     expect([placeOf('money/*/*', undefined), placeOf('money/*', undefined)]).toEqual(['topic:money/*', 'topic:money/*'])
   })
 

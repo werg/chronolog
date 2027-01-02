@@ -83,11 +83,11 @@ export interface LogCheckpointPublishingParts {
   readonly clock: () => number
   readonly due: DueWork
   readonly intervalMs: number
-  readonly content: Pick<LogContentStore, 'store'>
+  readonly content: Pick<LogContentStore, 'store_'>
   readonly rights: Pick<LogRights, 'members'>
-  readonly settings: Pick<LogPageSettings, 'allReplay'>
-  readonly starts: Pick<LogCheckpointStarts, 'notes'>
-  readonly sync: Pick<LogSync, 'cycle' | 'kick' | 'noteRetryAfter'>
+  readonly settings: Pick<LogPageSettings, 'allReplay_'>
+  readonly starts: Pick<LogCheckpointStarts, 'notes_'>
+  readonly sync: Pick<LogSync, 'cycle_' | 'kick_' | 'noteRetryAfter_'>
 }
 
 /** The checkpoints this device publishes, if it is one of those who sign states: when one is owed, whose turn it is, and the signed state of people's rights. */
@@ -111,7 +111,7 @@ export class LogCheckpointPublishing {
   }
 
   readonly #checkpointEvery: number
-  get every(): number { return this.#checkpointEvery }
+  get every_(): number { return this.#checkpointEvery }
 
   readonly #checkpointMinIntervalMs: number
 
@@ -149,7 +149,7 @@ export class LogCheckpointPublishing {
     }
   }
 
-  noteCheckpoint(domain: string, learned: Partial<LastCheckpoint>): void {
+  noteCheckpoint_(domain: string, learned: Partial<LastCheckpoint>): void {
     this.#checkpoints.set(domain, { ...this.#checkpoints.get(domain), ...learned })
   }
 
@@ -159,9 +159,9 @@ export class LogCheckpointPublishing {
    * thing: after a burst of writes it would publish nothing until the next one, and every new device would
    * fold the burst. One timer syncs when the earliest such domain's falls due.
    */
-  scheduleDue(): void {
+  scheduleDue_(): void {
     let delay = Number.POSITIVE_INFINITY
-    if (this.#parts.intervalMs > 0 && this.#checkpointEvery > 0 && this.#session.online && this.signsStates() && !this.#parts.settings.allReplay()) {
+    if (this.#parts.intervalMs > 0 && this.#checkpointEvery > 0 && this.#session.online && this.signsStates_() && !this.#parts.settings.allReplay_()) {
       const nowMs = this.#parts.clock()
       for (const domain of [AUTHORITY_DOMAIN, ...this.#session.domains.map(d => d.domain)]) {
         const owed = this.#checkpointOwed(domain), spaced = this.#lastCheckpoint(domain).atMs + this.#checkpointSpacing(owed) - nowMs
@@ -169,7 +169,7 @@ export class LogCheckpointPublishing {
         if (wait > 0) delay = Math.min(delay, wait + 50)
       }
     }
-    if (Number.isFinite(delay)) this.#parts.due.in('checkpoint', delay, () => { this.#parts.sync.kick(0) })
+    if (Number.isFinite(delay)) this.#parts.due.in('checkpoint', delay, () => { this.#parts.sync.kick_(0) })
   }
 
   /**
@@ -198,7 +198,7 @@ export class LogCheckpointPublishing {
       const picture = bundle.picture === null ? undefined : await this.#putCheckpointPart(d, encodePicture(bundle.picture), PICTURE_MEDIA_TYPE)
       const published = await this.#session.publishCheckpoint(bundle, { ...await this.#keepBundle(d, encodeCheckpointBundle(bundle)), ...(isAuthority ? {} : checkpointPartsOf(bundle)) }, picture)
       const { throughMs, withdrawn, height } = bundle.base
-      this.noteCheckpoint(d, { throughMs, covers: bundle.count, settled: bundle.count, withdrawn, ...(height === undefined ? {} : { height }), atMs: this.#parts.clock() })
+      this.noteCheckpoint_(d, { throughMs, covers: bundle.count, settled: bundle.count, withdrawn, ...(height === undefined ? {} : { height }), atMs: this.#parts.clock() })
       // Null: it waits for the votes of other signers
       if (published !== null) out.push(published)
     }
@@ -215,7 +215,7 @@ export class LogCheckpointPublishing {
   /** Keep a part of `domain`'s checkpoint here. Convergent under the group's key: devices that make the same checkpoint make the same content. */
   async #putCheckpointPart(domain: string, part: Uint8Array, mediaType: string): Promise<BlobReference> {
     const spec = this.#session.domains.find(d => d.domain === domain), group = spec === undefined ? 'public' : domainLabel(spec)
-    return (await this.#parts.content.store()).put(part, { mediaType, ...(group === 'public' ? { visibility: 'public' } : { visibility: 'private', group, deduplicate: true }) })
+    return (await this.#parts.content.store_()).put(part, { mediaType, ...(group === 'public' ? { visibility: 'public' } : { visibility: 'private', group, deduplicate: true }) })
   }
 
   /** The newest checkpoint of `domain` a reader can start from, by its cut, as far as this device knows (-Infinity: none). */
@@ -271,21 +271,21 @@ export class LogCheckpointPublishing {
   }
 
   /** Whether the key `id` is one of those who sign the states that others start from (the log's list `roots`). */
-  signsStates(id: string = this.#parts.identity.id): boolean {
+  signsStates_(id: string = this.#parts.identity.id): boolean {
     const signer = this.#session.authority?.latest().registers.signerLists.get('roots')?.signers[id]
     return signer !== undefined && this.#parts.clock() < signer.until * 60_000
   }
 
   /** The devices that may, in the order of their turns. A keyring is no device: nobody can wait for it. */
   #stateSigners(): readonly string[] {
-    return this.#parts.rights.members().filter(m => m.keyringScope === undefined && this.signsStates(m.principalHex)).map(m => m.principalHex).sort()
+    return this.#parts.rights.members().filter(m => m.keyringScope === undefined && this.signsStates_(m.principalHex)).map(m => m.principalHex).sort()
   }
 
   /** Somebody new will read the log: they start from what is published by then. */
-  expectReader(): void {
-    if (this.#checkpointEvery === 0 || !this.signsStates()) return
+  expectReader_(): void {
+    if (this.#checkpointEvery === 0 || !this.signsStates_()) return
     this.#newReader = true
-    if (this.#parts.intervalMs > 0) this.#parts.sync.kick(0)
+    if (this.#parts.intervalMs > 0) this.#parts.sync.kick_(0)
   }
 
   /** Whether another administrator's device published what settled in `domain` already. */
@@ -296,7 +296,7 @@ export class LogCheckpointPublishing {
     if (latest?.bundle === undefined || latest.throughMs <= this.#checkpointCut(domain)) return false
     const first = domain === AUTHORITY_DOMAIN ? null : this.#session.firstFactAfter(domain, latest.throughMs)
     if (domain === AUTHORITY_DOMAIN ? latest.throughMs < from : first !== null && first <= from) return false
-    this.noteCheckpoint(domain, { throughMs: latest.throughMs, settled: this.#session.finality(domain).finalCount })
+    this.noteCheckpoint_(domain, { throughMs: latest.throughMs, settled: this.#session.finality(domain).finalCount })
     return true
   }
 
@@ -326,43 +326,43 @@ export class LogCheckpointPublishing {
   }
 
   /** Whatever goes by this log's rights hears of a change as soon as it is final: enough of its signers sign that state (`LogSession.signRights`), and the others only if those don't. */
-  async signRights(): Promise<void> {
+  async signRights_(): Promise<void> {
     // What it took from somebody it says early. The word of one who signs counts so by itself, where it takes more
-    if (!this.signsStates()) {
+    if (!this.signsStates_()) {
       await this.#session.signEarly().catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-signed') })
       return
     }
     const { need } = this.#session.authority!.latest().registers.signerLists.get('roots')!, turn = Math.max(0, this.#stateSigners().indexOf(this.#parts.identity.id) + 1 - need)
     const left = await this.#session.signRights(Math.min(turn, MAX_RIGHTS_TURNS) * RIGHTS_TURN_MS).catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-signed'); return null })
-    if (left !== null) this.#parts.due.in('rights', left + 1, () => { void this.#parts.sync.cycle() })
+    if (left !== null) this.#parts.due.in('rights', left + 1, () => { void this.#parts.sync.cycle_() })
   }
 
   /** Publish the checkpoints owed (`#checkpointOwed`; owner and admin devices). */
-  async publishDue(): Promise<void> {
+  async publishDue_(): Promise<void> {
     // A Paranoid log's readers replay: nothing to publish for them
-    if (this.#checkpointEvery === 0 || !this.signsStates() || this.#parts.settings.allReplay()) return
+    if (this.#checkpointEvery === 0 || !this.signsStates_() || this.#parts.settings.allReplay_()) return
     let renewed = false
-    for (const { domain } of this.#session.domains) if (this.dueNow(domain) !== null) {
+    for (const { domain } of this.#session.domains) if (this.dueNow_(domain) !== null) {
       const before = this.#checkpointCut(domain)
-      await this.tryPublish(domain)
+      await this.tryPublish_(domain)
       renewed ||= this.#checkpointCut(domain) > before
     }
     // The authority's too: a cold reader then starts it from its registers instead of reading it all.
     // Last, since the domains' own say how far it may reach; and with each of theirs, or a new device
     // would first ask how the authority stood at their cut
-    const owed = this.dueNow(AUTHORITY_DOMAIN)
+    const owed = this.dueNow_(AUTHORITY_DOMAIN)
     if (owed === null && !renewed) { this.#newReader = false; return }
     // Enough authority facts to be worth a checkpoint of each domain that holds it back
     for (const _ of owed?.by === 'facts' ? this.#session.domains : []) {
       const { domain } = this.#authorityCut()
       if (domain === null || this.#lastCheckpoint(domain).triedMs >= (this.#session.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY)) break
-      await this.tryPublish(domain)
+      await this.tryPublish_(domain)
     }
-    if (this.#authorityCut().throughMs > this.#checkpointCut(AUTHORITY_DOMAIN)) await this.tryPublish(AUTHORITY_DOMAIN)
+    if (this.#authorityCut().throughMs > this.#checkpointCut(AUTHORITY_DOMAIN)) await this.tryPublish_(AUTHORITY_DOMAIN)
     this.#newReader = false
   }
 
-  dueNow(domain: string): CheckpointOwed | null {
+  dueNow_(domain: string): CheckpointOwed | null {
     const owed = this.#checkpointOwed(domain)
     return owed !== null && !owed.atOnce && this.#parts.clock() - this.#lastCheckpoint(domain).atMs < this.#checkpointSpacing(owed) ? null : owed
   }
@@ -371,20 +371,20 @@ export class LogCheckpointPublishing {
     return owed?.by === 'runs' ? Math.max(this.#checkpointMinIntervalMs, CHECKPOINT_RUNS_MS) : this.#checkpointMinIntervalMs
   }
 
-  async tryPublish(domain: string): Promise<void> {
+  async tryPublish_(domain: string): Promise<void> {
     const tip = this.#session.finality(domain)
     if (tip.finalThroughMs === null) return
-    this.noteCheckpoint(domain, { triedMs: domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs })
+    this.noteCheckpoint_(domain, { triedMs: domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs })
     try {
       if (this.#withdrawn(domain) <= this.#lastCheckpoint(domain).withdrawn && await this.#publishedElsewhere(domain)) return
       // Nothing to publish yet: asked again after as long a quiet
       if ((await this.publishCheckpoint(domain)).length === 0) this.#settledSince = { ...this.#settledSince, atMs: this.#parts.clock() }
-      this.#parts.starts.notes.delete(domain)
+      this.#parts.starts.notes_.delete(domain)
     } catch (err) {
       // A checkpoint is an optimization for readers: a failed one never fails the sync
-      this.#parts.sync.noteRetryAfter(err)
-      this.#parts.starts.notes.set(domain, err instanceof Error ? err.message : String(err))
-      this.noteCheckpoint(domain, { settled: tip.finalCount })
+      this.#parts.sync.noteRetryAfter_(err)
+      this.#parts.starts.notes_.set(domain, err instanceof Error ? err.message : String(err))
+      this.noteCheckpoint_(domain, { settled: tip.finalCount })
     }
   }
 }

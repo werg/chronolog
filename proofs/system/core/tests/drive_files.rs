@@ -15,7 +15,7 @@ fn open(size: i64) -> Result<Option<u64>, Stop> {
     let mut drive = DriveWitness { mounted: true, ..Default::default() };
     let entry = VfsEntry { kind: "file".into(), size: Some(size), ..Default::default() };
     drive.entries.insert("/f".into(), Some(entry));
-    Ok(Vfs::new(drive, Vec::new(), false, 0).open_stored("/mnt/f")?.map(|file| file.len()))
+    Ok(Vfs::new(drive, Vec::new(), 0).open_stored("/mnt/f")?.map(|file| file.len()))
 }
 
 #[test]
@@ -31,7 +31,7 @@ fn write(files: usize, last: &[u8]) -> Vec<Json> {
     for name in &names {
         drive.entries.insert(name.clone(), None);
     }
-    let mut vfs = Vfs::new(drive, Vec::new(), false, 0);
+    let mut vfs = Vfs::new(drive, Vec::new(), 0);
     for name in &names {
         assert_eq!(vfs.write_file(&format!("/mnt{name}"), Vec::new()), Ok(0));
     }
@@ -62,7 +62,7 @@ fn a_file_that_the_run_did_not_change_keeps_its_reference() {
         nodes.insert(hash, node);
     }
     let nodes = Rc::new(nodes);
-    let mut vfs = Vfs::new(DriveWitness::default(), Vec::new(), false, 0);
+    let mut vfs = Vfs::new(DriveWitness::default(), Vec::new(), 0);
     vfs.write_file_shared("/mnt/a", Stored::pages(&nodes, &cas_ref(&paged), None).unwrap().into(), true, None).unwrap();
     vfs.write_file_shared("/mnt/b", Stored::blob(&nodes, blob).unwrap().into(), true, None).unwrap();
     let said = Json::Array(vfs.staged_commands(true).unwrap()).canonical_string();

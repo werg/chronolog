@@ -11,7 +11,6 @@ import { putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi
 import {
   executeWasiProcV3,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
-  WASI_PROC_V3_PROCESSES_V1,
   WASI_PROC_V3_PROFILE,
   type WasiProcV3Descriptor,
   type WasiProcV3Output,
@@ -82,7 +81,7 @@ describe('wasi-proc-v3 persistent /tmp snapshots', () => {
     const run = async (source: string, inputs: Record<string, string | boolean>): Promise<WasiProcV3Output> => (await executeWasiProcV3({
       cas, partition: 'public', context: null, inputs: { args: ['odd'], timeMs: 1_700_000_000_000, ...inputs },
       descriptor: {
-        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1,
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
         program: casRef((await putBlobDag(cas, wat(odd(source)), 'public')).hash), maxMemoryBytes: 8 * 1024 * 1024, maxFuel: 50_000_000,
       },
     })).output as unknown as WasiProcV3Output
@@ -98,7 +97,6 @@ describe('wasi-proc-v3 persistent /tmp snapshots', () => {
     const baseDescriptor = (program: string): WasiProcV3Descriptor => ({
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
       profile: WASI_PROC_V3_PROFILE,
-      processes: WASI_PROC_V3_PROCESSES_V1,
       program,
       maxMemoryBytes: 8 * 1024 * 1024,
       maxFuel: 50_000_000,
@@ -185,7 +183,6 @@ describe('wasi-proc-v3 persistent /tmp snapshots', () => {
     const baseDescriptor = (program: string): WasiProcV3Descriptor => ({
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
       profile: WASI_PROC_V3_PROFILE,
-      processes: WASI_PROC_V3_PROCESSES_V1,
       program,
       maxMemoryBytes: 8 * 1024 * 1024,
       maxFuel: 50_000_000,

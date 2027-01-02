@@ -17,8 +17,8 @@ export interface LogDraftDeskParts {
   readonly store: BytesStore
   readonly life: LogLife
   readonly clock: () => number
-  readonly signals: Pick<LogLiveSignals, 'load'>
-  readonly writes: Pick<LogWrites, 'domainOf' | 'ranAt' | 'target'>
+  readonly signals: Pick<LogLiveSignals, 'load_'>
+  readonly writes: Pick<LogWrites, 'domainOf_' | 'ranAt_' | 'target_'>
 }
 
 /** Writes that are still open (docs/DRAFTS.md). Their code loads with the first one, whoever opens it. */
@@ -36,16 +36,16 @@ export class LogDraftDesk {
 
   get #draftsPrefix(): string { return `la/${this.#parts.genesis.logId}/draft/` }
 
-  get open(): Promise<LogDrafts<LogOperation>> {
+  get open_(): Promise<LogDrafts<LogOperation>> {
     if (this.#drafts !== null) return this.#drafts
-    const drafts = Promise.all([import(/*! @chronolog-lazy */ './log-drafts.js'), this.#parts.signals.load()]).then(([{ draftsOf }, signals]) => draftsOf(this.#parts.app, {
+    const drafts = Promise.all([import(/*! @chronolog-lazy */ './log-drafts.js'), this.#parts.signals.load_()]).then(([{ draftsOf }, signals]) => draftsOf(this.#parts.app, {
       store: this.#parts.store,
       prefix: this.#draftsPrefix,
       now: this.#parts.clock,
       signals,
-      family: this.#parts.writes.target === 'family',
-      domainOfWrite: updates => this.#parts.writes.domainOf(updates),
-      ranAt: (request, atMs) => { this.#parts.writes.ranAt(request, atMs) },
+      family: this.#parts.writes.target_ === 'family',
+      domainOfWrite: updates => this.#parts.writes.domainOf_(updates),
+      ranAt: (request, atMs) => { this.#parts.writes.ranAt_(request, atMs) },
     }))
     drafts.catch(() => { if (this.#drafts === drafts) this.#drafts = null })
     this.#session.onWritten((author, request, atMs) => { drafts.then(all => { all.written(author, request, atMs) }, () => undefined) })
@@ -53,8 +53,8 @@ export class LogDraftDesk {
   }
 
   /** Writes what an earlier session of this device left open. */
-  async takeUp(): Promise<void> {
-    if ((await this.#parts.store.keys?.(this.#draftsPrefix) ?? []).length > 0) await (await this.open).takeUp()
+  async takeUp_(): Promise<void> {
+    if ((await this.#parts.store.keys?.(this.#draftsPrefix) ?? []).length > 0) await (await this.open_).takeUp()
   }
 
   /**
@@ -64,7 +64,7 @@ export class LogDraftDesk {
   draft({ operationId = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), ...draftText }: LogDraftOptions): LogDraft<LogOperation> {
     if (this.#parts.life.closed) throw new Error('SESSION_CLOSED')
     if (!OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
-    const draft = this.open.then(drafts => drafts.open({ ...draftText, operationId })), ended = draft.then(open => open.ended)
+    const draft = this.open_.then(drafts => drafts.open({ ...draftText, operationId })), ended = draft.then(open => open.ended)
     ended.catch(() => undefined)
     return {
       operationId,
@@ -76,8 +76,8 @@ export class LogDraftDesk {
   }
 
   /** Everybody's writes that are still open, and the state as it will be once they are written. */
-  get api(): LogDraftsApi {
-    const all = () => this.open
+  get api_(): LogDraftsApi {
+    const all = () => this.open_
     return {
       list: async () => (await all()).list(),
       query: async (topic, input) => (await all()).query(topic, input),
@@ -91,13 +91,13 @@ export class LogDraftDesk {
   }
 
   /** The state moved under them. */
-  moved(): void { this.#drafts?.then(drafts => { drafts.moved() }, () => undefined) }
+  moved_(): void { this.#drafts?.then(drafts => { drafts.moved() }, () => undefined) }
   /** Somebody came who has not seen them. */
-  showAgain(): void { this.#drafts?.then(drafts => { drafts.showAgain() }, () => undefined) }
+  showAgain_(): void { this.#drafts?.then(drafts => { drafts.showAgain() }, () => undefined) }
   /** Somebody else's. */
-  receive(...given: Parameters<LogDrafts<LogOperation>['receive']>): void { this.open.then(drafts => { drafts.receive(...given) }, () => undefined) }
+  receive_(...given: Parameters<LogDrafts<LogOperation>['receive']>): void { this.open_.then(drafts => { drafts.receive(...given) }, () => undefined) }
   /** End them all, where there are any. */
-  endAll(): Promise<unknown> | undefined { return this.#drafts?.then(all => all.endAll()).catch(() => undefined) }
+  endAll_(): Promise<unknown> | undefined { return this.#drafts?.then(all => all.endAll()).catch(() => undefined) }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

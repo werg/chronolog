@@ -28,16 +28,16 @@ import { rootNamed, rootsList, showRoot } from './signed-root.js'
 
 /** What `SessionSeats` uses of the session. */
 export interface SessionSeatsParts extends Pick<SessionBase, 'authorityRoots' | 'entries' | 'genesis' | 'identity' | 'keyOf' | 'keys' | 'logId' | 'now' | 'states' | 'votes'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'hostNow'>
-  readonly changes: Pick<SessionChanges, 'change' | 'submitAuthority'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly roots: Pick<SessionRoots, 'signers' | 'voteRoot'>
-  readonly decisions: Pick<SessionDecisions, 'decide'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'hostNow_'>
+  readonly changes: Pick<SessionChanges, 'change_' | 'submitAuthority'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly roots: Pick<SessionRoots, 'signers_' | 'voteRoot'>
+  readonly decisions: Pick<SessionDecisions, 'decide_'>
   readonly status: Pick<SessionStatus, 'finality'>
-  readonly voting: Pick<SessionVoting, 'sendVotes' | 'votesRead'>
-  readonly times: Pick<SessionTimes, 'authorNow'>
-  readonly past: Pick<SessionPast, 'past'>
-  readonly life: Pick<SessionLife, 'assertOpen' | 'whileOpen'>
+  readonly voting: Pick<SessionVoting, 'sendVotes_' | 'votesRead_'>
+  readonly times: Pick<SessionTimes, 'authorNow_'>
+  readonly past: Pick<SessionPast, 'past_'>
+  readonly life: Pick<SessionLife, 'assertOpen_' | 'whileOpen_'>
 }
 
 /** What one log shows another: signed rights and state, seats held for a log, and removals said early. */
@@ -53,30 +53,30 @@ export class SessionSeats {
    * `hints`: what came beside it (`decodeCheckpointBundle`), or the base this device made it of. It goes into another log's write as `LogSubmission.shown`.
    */
   showRows(checkpoint: Pick<BootCheckpoint, 'domain' | 'votes'>, hints: SignedState, rows: readonly ShowRow[], options?: ShowRowsOptions): Promise<ShownWithKeys> {
-    return this.#parts.life.whileOpen(async () => (await import('./show-rows.js')).showRows(this.#showAccess, checkpoint, hints, rows, options))
+    return this.#parts.life.whileOpen_(async () => (await import('./show-rows.js')).showRows(this.#showAccess, checkpoint, hints, rows, options))
   }
 
   get #showAccess(): ShowRowsAccess {
     return {
       logId: this.#parts.logId, keyOf: this.#parts.keyOf, states: this.#parts.states, genesis: this.#parts.genesis,
-      registers: () => this.#parts.authority.view?.latest().registers ?? AuthorityRegisters.initial(authorityGenesisOf(this.#parts.genesis)),
+      registers: () => this.#parts.authority.view_?.latest().registers ?? AuthorityRegisters.initial(authorityGenesisOf(this.#parts.genesis)),
       authorityEntries: ids => this.#parts.entries.opened(AUTHORITY_DOMAIN, ids),
       treeOf: registers => this.#parts.authorityRoots.treeOf(registers),
-      outcomes: async domain => (await this.#parts.past.past()).outcomes(domain),
+      outcomes: async domain => (await this.#parts.past.past_()).outcomes(domain),
     }
   }
 
   /** The newest state of the authority that enough of the log's signers signed, where this device can make it too. */
   async #signedAuthority(): Promise<SignedAuthority | null> {
-    const view = this.#parts.authority.view, { signers: { step }, lists } = this.#parts.roots.signers(), list = lists.get(rootsList(lists, AUTHORITY_DOMAIN))
+    const view = this.#parts.authority.view_, { signers: { step }, lists } = this.#parts.roots.signers_(), list = lists.get(rootsList(lists, AUTHORITY_DOMAIN))
     if (view === null || list === undefined) return null
     const signers = new Map(Object.entries(list.signers).filter(([, { since }]) => since <= step.number).map(([by, { weight, until }]) => [by, { weight, untilMs: until * 60_000 }]))
-    const last = this.#parts.votes.held(AUTHORITY_DOMAIN)?.latestRoot({ under: step, signers, enough: list.need }) ?? null
+    const last = this.#parts.votes.held_(AUTHORITY_DOMAIN)?.latestRoot({ under: step, signers, enough: list.need }) ?? null
     // What this device started from has its votes in the answer that brought it
-    const offered = this.#parts.host.at.lastBoot?.bestCheckpoints[AUTHORITY_DOMAIN] ?? null, first = offered === null ? null : rootNamed(offered.votes)
+    const offered = this.#parts.host.at_.lastBoot?.bestCheckpoints[AUTHORITY_DOMAIN] ?? null, first = offered === null ? null : rootNamed(offered.votes)
     const from = first !== null && sameStep(first.under, step) && first.cut.throughMs > (last?.through ?? Number.NEGATIVE_INFINITY) ? { throughMs: first.cut.throughMs, root: first.stateRoot } : null
     const at = from ?? (last === null ? null : { throughMs: last.through, root: last.root })
-    if (at === null || at.throughMs < view.startsAtMs || at.throughMs > (this.#parts.decisions.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
+    if (at === null || at.throughMs < view.startsAtMs || at.throughMs > (this.#parts.decisions.decide_(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
     const { registers } = view.atTime(at.throughMs)
     if (this.#parts.authorityRoots.rootOf(registers) !== at.root) return null
     const votes = offered !== null && from !== null ? offered.votes : (await this.#parts.entries.opened(votesDomain(AUTHORITY_DOMAIN), new Set(last!.votes))).map(showRoot)
@@ -86,12 +86,12 @@ export class SessionSeats {
   /** What the early words of this log need of the session (`early-word.ts`). */
   get #earlyAccess(): EarlyAccess {
     return {
-      logId: this.#parts.logId, identity: this.#parts.identity, view: this.#parts.authority.view, roots: this.#parts.authorityRoots, entries: this.#parts.entries, book: this.#parts.votes.held(AUTHORITY_DOMAIN), served: this.#parts.host.host !== null, now: () => this.#parts.now(),
+      logId: this.#parts.logId, identity: this.#parts.identity, view: this.#parts.authority.view_, roots: this.#parts.authorityRoots, entries: this.#parts.entries, book: this.#parts.votes.held_(AUTHORITY_DOMAIN), served: this.#parts.host.host !== null, now: () => this.#parts.now(),
       signedMs: async () => (await this.#signedAuthority())?.throughMs ?? 0,
-      vote: async root => await this.#parts.votes.vote(AUTHORITY_DOMAIN, () => ({ root })) !== null,
+      vote: async root => await this.#parts.votes.vote_(AUTHORITY_DOMAIN, () => ({ root })) !== null,
       passKey: key => { this.#parts.keys.pass(key) },
       refresh: async () => (await this.#parts.changes.submitAuthority([{ relation: 'refresh', people: [] }])).ok,
-      sendVotes: () => this.#parts.voting.sendVotes().catch(() => undefined),
+      sendVotes: () => this.#parts.voting.sendVotes_().catch(() => undefined),
     }
   }
 
@@ -101,8 +101,8 @@ export class SessionSeats {
    * also a device that signs. Whether it is said.
    */
   async signEarly(proof?: LogPrincipalIdentity, gone: readonly PrincipalId[] = []): Promise<boolean> {
-    const registers = this.#parts.authority.view?.latest().registers
-    if (registers === undefined || registers.askedMs === 0 || !this.#parts.voting.votesRead) return false
+    const registers = this.#parts.authority.view_?.latest().registers
+    if (registers === undefined || registers.askedMs === 0 || !this.#parts.voting.votesRead_) return false
     // Everybody says it of what they took themselves. Mostly there is nothing, and this comes with every sync
     const lost = new Set([...registers.audiences.values()].map(a => a.lost)), took = this.#parts.entries.of(AUTHORITY_DOMAIN).filter(({ head }) => head.at !== null && lost.has(head.at) && bytesToHex(head.by) === this.#parts.identity.id)
     if (proof === undefined && took.length === 0) return false
@@ -114,21 +114,21 @@ export class SessionSeats {
    * those of the owner. What comes back writes each, once.
    */
   async askForRemoval(approver: Approver, gone: readonly PrincipalId[], says: readonly AuthorityAssertion[], by: PrincipalId | null): Promise<{ readonly vote: () => Promise<void>; readonly fact: () => Promise<AuthorityFactResult | null> }> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const { askForRemoval } = await import('./early-word.js'), { creator } = this.#parts.genesis
-    return askForRemoval(() => this.#earlyAccess, { approver, creator, votes: this.#parts.voting.votesRead, change: async made => this.#parts.changes.change(await made(this.#parts.times.authorNow(AUTHORITY_DOMAIN))) }, gone, says, by)
+    return askForRemoval(() => this.#earlyAccess, { approver, creator, votes: this.#parts.voting.votesRead_, change: async made => this.#parts.changes.change_(await made(this.#parts.times.authorNow_(AUTHORITY_DOMAIN))) }, gone, says, by)
   }
 
   /** How far the removal of these devices goes: whether the logs that go by this one hear of it (`RemovalStands`). */
   removalStands(gone: readonly PrincipalId[]): Promise<RemovalStands> {
-    return this.#parts.life.whileOpen(async () => {
+    return this.#parts.life.whileOpen_(async () => {
       const signed = await this.#signedAuthority()
       return (await import('./early-word.js')).removalStands(this.#earlyAccess, this.#showAccess, signed, gone)
     })
   }
 
   /** Changes whenever `#signedAuthority` may. */
-  get rightsMark(): string { return `${this.#parts.status.finality(AUTHORITY_DOMAIN).finalThroughMs}/${this.#parts.votes.held(AUTHORITY_DOMAIN)?.version ?? 0}` }
+  get rightsMark(): string { return `${this.#parts.status.finality(AUTHORITY_DOMAIN).finalThroughMs}/${this.#parts.votes.held_(AUTHORITY_DOMAIN)?.version ?? 0}` }
 
   /** Since when this device knows of a change of rights that isn't signed. */
   readonly #rightsSince: { ms: number | null } = { ms: null }
@@ -138,7 +138,7 @@ export class SessionSeats {
    * do, the others wait `waitMs` longer for the first. Returns for how long it still waits, or null.
    */
   async signRights(waitMs = 0): Promise<number | null> {
-    const view = this.#parts.authority.view, final = view === null ? null : this.#parts.decisions.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null, { lists } = this.#parts.roots.signers()
+    const view = this.#parts.authority.view_, final = view === null ? null : this.#parts.decisions.decide_(AUTHORITY_DOMAIN)?.finalThroughMs ?? null, { lists } = this.#parts.roots.signers_()
     if (view === null || final === null || !(this.#parts.identity.id in (lists.get(rootsList(lists, AUTHORITY_DOMAIN))?.signers ?? {}))) return null
     if (view.latest().registers.askedMs === 0) return null
     return (await import('./early-word.js')).signRights(this.#earlyAccess, { final, waitMs, lists, since: this.#rightsSince, signed: () => this.#signedAuthority(), sign: root => this.#parts.roots.voteRoot(AUTHORITY_DOMAIN, root) })
@@ -150,29 +150,29 @@ export class SessionSeats {
    * one is in the same seat, it shows itself for that one's place by that word. Null: nothing signed says so yet.
    */
   seatFor(source: string, audiences: readonly string[], whole = false): Promise<SaidWithRows | null> {
-    return this.#parts.life.whileOpen(async () => {
+    return this.#parts.life.whileOpen_(async () => {
       // First, or the other log would never hear that this seat lost its right
       await this.tellFollowed()
       const signed = await this.#signedAuthority()
-      return (await import('./seats-between-logs.js')).seatFor(this.#earlyAccess, this.#showAccess, this.#parts.roots.signers(), signed, source, audiences, whole)
+      return (await import('./seats-between-logs.js')).seatFor(this.#earlyAccess, this.#showAccess, this.#parts.roots.signers_(), signed, source, audiences, whole)
     })
   }
 
   /** Whether this device's person is in by a seat in another log, and their time by it is over. */
   get owesSeat(): boolean {
-    const regs = this.#parts.authority.view?.latest().registers
+    const regs = this.#parts.authority.view_?.latest().registers
     return regs !== undefined && seatOver(regs, this.#parts.identity.id, this.#parts.now())
   }
 
   /** Say in this log that others go by it, unless it says so already. */
   async tellFollowed(): Promise<void> {
-    const regs = this.#parts.authority.view?.latest().registers
+    const regs = this.#parts.authority.view_?.latest().registers
     if (regs?.askedMs === 0 && regs.devices.has(this.#parts.identity.id)) await this.#parts.changes.submitAuthority([{ relation: 'refresh', people: [] }])
   }
 
   /** What a log with these registers hasn't heard of this one yet (`newsBetween`). */
   newsFor(here: AuthorityRegisters, device?: PrincipalId): Promise<readonly SaidWithRows[]> {
-    return this.#parts.life.whileOpen(async () => {
+    return this.#parts.life.whileOpen_(async () => {
       const signed = await this.#signedAuthority()
       return (await import('./seats-between-logs.js')).newsFor(here, this.#earlyAccess, this.#showAccess, signed, device)
     })
@@ -180,7 +180,7 @@ export class SessionSeats {
 
   /** Tell this log what `there`, which it goes by, says now: who lost a right they have here by it, and that this device's person has one. Returns how many entries that took. */
   async hearFrom(there: Pick<LogSession, 'newsFor' | 'tellFollowed' | 'logId'>): Promise<number> {
-    const here = this.#parts.authority.view?.latest().registers
+    const here = this.#parts.authority.view_?.latest().registers
     if (here === undefined || ![...here.sources.values()].some(({ record }) => logOf(record).startsWith(`${there.logId}/`))) return 0
     await there.tellFollowed()
     const news = await there.newsFor(here, this.#parts.identity.id)
@@ -198,12 +198,12 @@ export class SessionSeats {
    * cohort of their own: what anybody at all may do needs no proof.
    */
   showRight(use: Use, placeMs?: number): { readonly root: Uint8Array; readonly right: NamedRight } | null {
-    this.#parts.life.assertOpen()
-    const view = this.#parts.authority.view
+    this.#parts.life.assertOpen_()
+    const view = this.#parts.authority.view_
     if (view === null) return null
     const registers = placeMs === undefined ? view.latest().registers : view.registersAt(placeMs)
     const me = deviceSubjectOf(this.#parts.identity.publicKeyHex), tree = this.#parts.authorityRoots.treeOf(registers)
-    const right = tree.show(use.question, personOf(registers, me), me, placeMs ?? this.#parts.host.hostNow())
+    const right = tree.show(use.question, personOf(registers, me), me, placeMs ?? this.#parts.host.hostNow_())
     return right === null ? null : { root: Uint8Array.from(tree.root), right: signRight(this.#parts.logId, use, right, this.#parts.identity) }
   }
 }

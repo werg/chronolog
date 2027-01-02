@@ -7,7 +7,7 @@ import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { PagedFile } from './paged-file.js'
 import { SharedMaps, type SharedMap } from './wasi-shared-maps.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 afterEach(() => { clearWarmContinuationInstances() })
 
@@ -62,7 +62,7 @@ const LIMITS = { maxMemoryBytes: 256 * 1024, maxFuel: 1_000_000_000 }
 async function oneShot(bytes: Uint8Array): Promise<unknown> {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   return (await executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: {}, descriptor: {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, program: casRef(await cas.put(bytes, [], 'public')), ...LIMITS,
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(await cas.put(bytes, [], 'public')), ...LIMITS,
   } })).output
 }
 

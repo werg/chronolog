@@ -6,7 +6,6 @@ import { EffectReleaseError, effectReleaseId, normalizeEffectOwner, normalizeEff
   normalizeEffectReleaseRecord, type EffectOwner, type EffectProgramConfig, type EffectReleaseRecord } from '../../protocol/src/effect-values.js'
 import { applicationCommand, defineCommand } from './definition.js'
 import type { LogApplicationSession, LogOperation } from './log-application.js'
-import { isSealedAt } from './log-session-rules.js'
 import type { LogSession } from './log-session.js'
 import { canBeFinal } from './log-session-types.js'
 
@@ -129,10 +128,9 @@ export function readSessionEffects(session: LogSession, options: SessionEffectsO
     if (!canBeFinal(session.finality(domain))) {
       return { kind: 'unsupported', reason: 'effect-domain-never-final' }
     }
-    const authority = session.authority?.latest().registers
-    const bound = authority?.bindingOf(topic)
-    if (authority === undefined || bound === undefined || bound.module !== EFFECTS_PROGRAM_REF || bound.exportName !== 'effects' ||
-      !isSealedAt(authority, 'rebind', topic)) return { kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' }
+    const { authority } = session, bound = authority?.latest().registers.bindingOf(topic)
+    if (authority === null || bound === undefined || bound.module !== EFFECTS_PROGRAM_REF || bound.exportName !== 'effects' ||
+      !authority.isBindSealed(topic)) return { kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' }
     let config: EffectProgramConfig
     try { config = normalizeEffectProgram(bound.config) }
     catch (error) {

@@ -334,6 +334,7 @@ at `/` by nobody, ever. `app.rule` returns `warnings` that say so, and where a r
 - `words:<name>` at `/` freezes a role's definition.
 - `admit` freezes who has what there: no grant there changes. Use it for a contract's fixed arbiter, or a sealed sovereign domain.
 - `govern` and `admit` at `/` freeze the whole authority.
+- `signers` or `govern` at `/` keeps how the signers' steps are made (§2.11), and not who they are.
 - `settings.order`, `settings.readers`, `settings.limits` and `settings.allows` keep what holds in the domain, also where it came from a topic above, which can go on changing ([sovereign domains](SOVEREIGN_DOMAINS.md) §1).
 - `rebind`, `release`, `registry:<name>`. A topic's binding is sealed by a rule at any place on its way, so one at `/` about `rebind` seals all. A rule about the word `bind` stops that and every other use of `bind` there, also by a program that asks for it.
 
@@ -758,7 +759,7 @@ who is off the page already.
 - Two proposals can be open at once, and a member may say yes to both. The first with enough yeses, in the order of the log, is the step.
 - **It says who governs, not who orders.** The same step can name who orders, and these may be other people.
 - A rule with `agree({ of: ['@signers'], need: 'signers' })` has the same devices approve proposals, and as many as a step takes. So there is one list of who governs, and only a step changes it.
-- Where the rules at `/` about `govern` or `signers` ask others than the signers, those decide first how steps are made (`signers_rule`: `need`, `by`, `waitMs`), and a step that changes any of it has to match that.
+- Where the rules at `/` about `govern` or `signers` ask others than the signers, those decide first how steps are made (`signers_rule`: `need`, `by`, `waitMs`), and a step that changes any of it has to match that. Under a rule without ways nobody decides it any more, and such a step is refused (`AUTHORITY_SEALED`) but for one to what was decided before. Who the signers are changes by their steps all the same.
 - An owner becomes a group, and a group one owner, by an ordinary step (`{ need }`), by the rule of the list before it.
 
 **Going back.** Of two steps after the same list the one with more keys behind it counts, passkey and code before any other two, for as long as `waitMs` of the list before (`goesOver`). So a thief with the phone and the passkey
@@ -950,7 +951,7 @@ judged once, at the end of the entry, by its effect (§2.6).
 | `circle` | being one of its keepers, or a member for itself and its own person's devices; to start one, `read` (page) (§2.12) |
 | `withdraw`, `hide` | `moderate` (the topic the domain begins at), `withdraw` |
 | `recovery_*`, `recover`, `signers_say` | their own proof (guardians' shares, the signers' lists) |
-| `signers_ask` | the signers' lists. Where a rule at `/` about `govern` or `signers` asks others, a change of how steps are made has to match the decided `signers_rule` |
+| `signers_ask` | the signers' lists. Where a rule at `/` about `govern` or `signers` asks others, a change of how steps are made has to match the decided `signers_rule`; under a seal there is none (`AUTHORITY_SEALED`) |
 | `propose`, `carry_out` | being let in |
 | `voice` | counting in one of its ballots, or `stop` |
 | `withdraw_proposal` | having made it |

@@ -35,11 +35,11 @@ export interface LogWritesParts {
   readonly cas: ContentAddressedStore
   readonly options: Pick<OpenLogApplicationOptions, 'writeTarget'>
   readonly life: LogLife
-  readonly entering: Pick<LogEntering, 'joinOpenPage'>
-  readonly groups: Pick<LogGroupKeys, 'epochExpired' | 'groupOfTopic' | 'holdsGroup' | 'rotateStale'>
-  readonly operations: Pick<LogOperations, 'api' | 'drop' | 'handle' | 'indexes' | 'isFree' | 'keep' | 'known' | 'outcome'>
+  readonly entering: Pick<LogEntering, 'joinOpenPage_'>
+  readonly groups: Pick<LogGroupKeys, 'epochExpired_' | 'groupOfTopic' | 'holdsGroup' | 'rotateStale_'>
+  readonly operations: Pick<LogOperations, 'api_' | 'drop_' | 'handle_' | 'indexes_' | 'isFree_' | 'keep_' | 'known_' | 'outcome_'>
   readonly rights: Pick<LogRights, 'isMember'>
-  readonly sync: Pick<LogSync, 'publicationDue'>
+  readonly sync: Pick<LogSync, 'publicationDue_'>
 }
 
 /** What an application writes and simulates, and what becomes of a write that is refused later. */
@@ -61,10 +61,10 @@ export class LogWrites {
   }
 
   readonly #writeTarget: 'log' | 'family'
-  get target(): 'log' | 'family' { return this.#writeTarget }
+  get target_(): 'log' | 'family' { return this.#writeTarget }
 
   /** The one domain of a write. A topic that isn't there needs a command in the write that introduces it, unless this device hasn't read the log's rules: the write waits for them. */
-  domainOf(updates: readonly LogTopicUpdate[]): string {
+  domainOf_(updates: readonly LogTopicUpdate[]): string {
     if (updates.length === 0) throw Object.assign(new Error('SUBMIT_EMPTY'), { code: 'SUBMIT_EMPTY' })
     const introduced = new Set(updates.filter(u => u.command === SET_REDUCER).map(u => u.topic)), topics = updates.map(u => u.topic), domain = this.#session.domainOfAll(topics)
     const unknown = !this.#session.readRules ? undefined : topics.find(topic => !introduced.has(topic) && !this.#session.hasTopic(topic))
@@ -121,8 +121,8 @@ export class LogWrites {
     const operationId = request?.id
     if (operationId !== undefined) {
       if (!OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
-      const existing = await this.#parts.operations.api.get(operationId)
-      if (existing !== null && !(submission.once !== undefined && this.#parts.operations.isFree(this.#parts.operations.known(operationId)!))) return existing
+      const existing = await this.#parts.operations.api_.get(operationId)
+      if (existing !== null && !(submission.once !== undefined && this.#parts.operations.isFree_(this.#parts.operations.known_(operationId)!))) return existing
       // Stored, but its record not (the page closed between the two): the same request, not a second one
       // It is asked for again: what was said of the earlier one is over
       if (existing !== null) await this.#own.acknowledge(operationId)
@@ -138,22 +138,22 @@ export class LogWrites {
     if (submission.rebaseOn !== undefined && (!Array.isArray(submission.rebaseOn) || submission.rebaseOn.some(c => typeof c !== 'string' || c.length === 0))) {
       throw Object.assign(new Error('REBASE_ON_INVALID'), { code: 'REBASE_ON_INVALID' })
     }
-    const domain = this.domainOf(submission.updates)
-    this.checkExpectations(domain, submission.expects)
+    const domain = this.domainOf_(submission.updates)
+    this.checkExpectations_(domain, submission.expects)
     // A member writes only to the groups it holds (others' keys never reach it)
     const group = this.#parts.groups.groupOfTopic(first.topic)
     if (group !== null && this.#session.authority !== null && this.#parts.rights.isMember() && !this.#parts.groups.holdsGroup(group)) {
       throw Object.assign(new Error(`GROUP_NOT_HELD:${first.topic}`), { code: 'GROUP_NOT_HELD' })
     }
-    this.#parts.entering.joinOpenPage()
+    this.#parts.entering.joinOpenPage_()
     // A group a removed device still reads is rekeyed before new writes go to it, when this device
     // may (where it isn't allowed to, the write goes ahead, and is rewrapped once the group rotates)
     // A group whose epoch a reader's `until` passed is rekeyed first the same way: the service and
     // peers refuse content sealed under it (`EPOCH_EXPIRED`), and a write that went out anyway (offline)
     // stays queued until the rotation after the next sync
     const latest = this.#session.authority?.latest()
-    if (group !== null && latest !== undefined && (latest.registers.staleGroups.has(group) || this.#parts.groups.epochExpired(group, latest))) {
-      await this.#parts.groups.rotateStale().catch(() => false)
+    if (group !== null && latest !== undefined && (latest.registers.staleGroups.has(group) || this.#parts.groups.epochExpired_(group, latest))) {
+      await this.#parts.groups.rotateStale_().catch(() => false)
     }
     const commandOf = commandOfUpdate
     // This device's clock, kept above all that votes have closed (no service clock is trusted)
@@ -190,7 +190,7 @@ export class LogWrites {
     let early: string | null = null
     const onFactId = (_: string, entry: LogEntry) => {
       early = entry.request!.id
-      this.#parts.operations.keep(early, recordOf(entry))
+      this.#parts.operations.keep_(early, recordOf(entry))
     }
     let resolvedShown: ShownWithKeys | undefined = submission.shown
     if (submission.refs !== undefined && submission.refs.length > 0) {
@@ -211,7 +211,7 @@ export class LogWrites {
       // Programs see it as `tx.operationId`
       ...(request !== undefined ? { request } : {}),
       // To the service at once, while its programs run here
-      onSent: () => { sent?.(); this.#parts.sync.publicationDue() },
+      onSent: () => { sent?.(); this.#parts.sync.publicationDue_() },
       ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
       ...(submission.approved !== undefined ? { approved: submission.approved } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
@@ -236,14 +236,14 @@ export class LogWrites {
       }
     } catch (error) {
       // Not stored (refused, aborted, or the store failed and the write was undone)
-      if (early !== null) this.#parts.operations.drop(early)
+      if (early !== null) this.#parts.operations.drop_(early)
       throw error
     }
     const record = recordOf(authored.entry), id = authored.entry.request!.id
-    this.#parts.operations.keep(id, record)
+    this.#parts.operations.keep_(id, record)
     // Kept by its request's id, its fact's, and those of its commands, which programs see (`tx.opId`)
     // Followed until final: refused later, it is rebased or reported, never lost unseen
-    const folded = this.#parts.operations.outcome(record)
+    const folded = this.#parts.operations.outcome_(record)
     await this.#own.track({
       operationId: id,
       domain,
@@ -260,10 +260,10 @@ export class LogWrites {
       first: folded === null ? null : folded.outcome,
       attempts: [authored.factId],
       authorTimeMs: record.authorTimeMs,
-    }, this.#parts.operations.indexes(id, record))
+    }, this.#parts.operations.indexes_(id, record))
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
-    return this.#parts.operations.handle(id, record)
+    return this.#parts.operations.handle_(id, record)
   }
 
   /**
@@ -281,18 +281,18 @@ export class LogWrites {
       authorTimeMs: entry.head.at!,
       visibility: domainLabel(this.#session.peerDomain(domain)) === 'public' ? 'public' : 'encrypted',
     }
-    this.#parts.operations.keep(operationId, record)
+    this.#parts.operations.keep_(operationId, record)
     await this.#followStored(operationId, record, entry, submission)
       .catch(error => { throw operationError(error, operationId, 'track') })
     perfCount('app.operation.recovered')
-    return this.#parts.operations.handle(operationId, record)
+    return this.#parts.operations.handle_(operationId, record)
   }
 
   /**
    * Writes of this device that were final and are open again, since another orderer goes on from before them
    * (`LogSession.givenUp`): followed again as `#submit` follows a new write, so one that is refused now is reported.
    */
-  async followGivenUp(entries: readonly GivenUp[]): Promise<void> {
+  async followGivenUp_(entries: readonly GivenUp[]): Promise<void> {
     for (const { domain, factId } of entries) {
       const entry = this.#session.ownEntry(domain, factId)
       if (entry === null || this.#own.follows(factId) || entry.commands.length === 0) continue
@@ -304,7 +304,7 @@ export class LogWrites {
   async #followStored(operationId: string, record: StoredOperation, entry: LogEntry, submission: Pick<LogSubmission, 'onLateRefusal' | 'rebaseOn' | 'content' | 'shown'>): Promise<void> {
     const { domain, factId } = record
     const updates = commandsOf(entry).map(({ topic, command, input }) => ({ topic, command, input }))
-    const folded = this.#parts.operations.outcome(record)
+    const folded = this.#parts.operations.outcome_(record)
     await this.#own.track({
       operationId,
       domain,
@@ -321,7 +321,7 @@ export class LogWrites {
       first: folded === null ? null : folded.outcome,
       attempts: [factId],
       authorTimeMs: record.authorTimeMs,
-    }, this.#parts.operations.indexes(operationId, record))
+    }, this.#parts.operations.indexes_(operationId, record))
     this.#own.schedule()
   }
 
@@ -379,7 +379,7 @@ export class LogWrites {
           : { kind: 'rejected', factId, code: refused.code, ...(refused.reason !== undefined ? { reason: refused.reason } : {}), final: true }
         continue
       }
-      const outcome = this.#parts.operations.outcome({ ...base, factId })
+      const outcome = this.#parts.operations.outcome_({ ...base, factId })
       const final = this.#session.factStatus(own.domain, factId) === 'final'
       if (outcome?.outcome === 'accepted') return { state: { kind: 'accepted', final }, attempts }
       if (outcome === null) {
@@ -392,7 +392,7 @@ export class LogWrites {
   }
 
   /** Programs that ran for `operationId` saw this time: `submit` makes that write (`ranAlready`). */
-  ranAt(operationId: string, authorTimeMs: number): void {
+  ranAt_(operationId: string, authorTimeMs: number): void {
     this.#simulated.delete(operationId)
     this.#simulated.set(operationId, authorTimeMs)
     if (this.#simulated.size > SIMULATIONS_KEPT) this.#simulated.delete(this.#simulated.keys().next().value!)
@@ -411,7 +411,7 @@ export class LogWrites {
       ...(rest.length > 0 ? { more: rest } : {}),
       ...(own.family === true ? { family: familyRootOf(this.#parts.genesis) } : {}),
       request: { id: own.operationId, ...(own.ends !== undefined ? { ends: own.ends } : {}) },
-      onSent: () => { this.#parts.sync.publicationDue() },
+      onSent: () => { this.#parts.sync.publicationDue_() },
       // Planned anew: each topic it relied on, as it stands now
       expects: own.expects.map(topic => ({ topic, entry: this.#session.topicLastOp(topic) })),
       ...(own.content !== undefined ? { content: own.content } : {}),
@@ -420,8 +420,8 @@ export class LogWrites {
       ...(own.approved === true ? { approved: true } : {}),
     })
     perfCount('app.ownWrite.rebased')
-    if (this.#parts.operations.known(own.operationId) === undefined) await this.#parts.operations.api.get(own.operationId)
-    const known = this.#parts.operations.known(own.operationId)
+    if (this.#parts.operations.known_(own.operationId) === undefined) await this.#parts.operations.api_.get(own.operationId)
+    const known = this.#parts.operations.known_(own.operationId)
     const { domain } = own, record: StoredOperation = {
       domain,
       factId: authored.factId,
@@ -431,9 +431,9 @@ export class LogWrites {
       visibility: known?.visibility ?? (domainLabel(this.#session.peerDomain(domain)) === 'public' ? 'public' : 'encrypted'),
       revisions: [...(known?.revisions ?? []), refused],
     }
-    this.#parts.operations.keep(own.operationId, record)
-    await writeBytesMany(this.#parts.store, this.#parts.operations.indexes(own.operationId, record))
-    this.#parts.sync.publicationDue()
+    this.#parts.operations.keep_(own.operationId, record)
+    await writeBytesMany(this.#parts.store, this.#parts.operations.indexes_(own.operationId, record))
+    this.#parts.sync.publicationDue_()
     return authored.factId
   }
 
@@ -451,8 +451,8 @@ export class LogWrites {
     if (submission.operationId !== undefined && !OPERATION_ID.test(submission.operationId)) {
       throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
     }
-    const domain = this.domainOf(submission.updates)
-    this.checkExpectations(domain, submission.expects)
+    const domain = this.domainOf_(submission.updates)
+    this.checkExpectations_(domain, submission.expects)
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
     const request = this.#requestOf(submission)
     const operationId = request?.id ?? `sim.${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)))}`
@@ -468,7 +468,7 @@ export class LogWrites {
       ...(submission.states !== undefined ? { states: submission.states } : {}),
     })
     submission.signal?.throwIfAborted()
-    this.ranAt(operationId, authorTimeMs)
+    this.ranAt_(operationId, authorTimeMs)
     return {
       operationId, authorTimeMs,
       outcomes: mapBranchOutcomes(parts, outcomes),
@@ -478,7 +478,7 @@ export class LogWrites {
   }
 
   /** A write relies only on topics of its own domain: not on what it cannot read. */
-  checkExpectations(domain: string, expects: readonly EntryExpectation[] | undefined): void {
+  checkExpectations_(domain: string, expects: readonly EntryExpectation[] | undefined): void {
     for (const { topic } of expects ?? []) {
       if (this.#session.domainOf(topic) !== domain) {
         throw Object.assign(new Error(`ASSUMPTION_CROSS_DOMAIN:${topic}`), { code: 'ASSUMPTION_CROSS_DOMAIN' })
@@ -507,13 +507,13 @@ export class LogWrites {
   }
 
   /** Follow again what earlier sessions left unsettled: a refusal while closed is reported now. */
-  load(): Promise<void> { return this.#own.load() }
+  load_(): Promise<void> { return this.#own.load() }
   /** A change may have refused a write of this device, or accepted it after all: it is rebased or reported. */
-  recheckSoon(): void { this.#own.schedule() }
+  recheckSoon_(): void { this.#own.schedule() }
   /** What is being done about them is over. */
-  settled(): Promise<void> { return this.#own.settled() }
+  settled_(): Promise<void> { return this.#own.settled() }
   /** Sign a write that was refused for good again on the current state. Whether it was. */
-  signAgain(operationId: string): ReturnType<OwnWrites['signAgain']> { return this.#own.signAgain(operationId) }
+  signAgain_(operationId: string): ReturnType<OwnWrites['signAgain']> { return this.#own.signAgain(operationId) }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

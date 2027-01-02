@@ -67,25 +67,25 @@ const orProposed = (res: AuthorityFactResult, asked: readonly AuthorityAssertion
 
 /** What `SessionChanges` uses of the session. */
 export interface SessionChangesParts extends Pick<SessionBase, 'claimed' | 'entries' | 'genesis' | 'identity' | 'keyOf' | 'keys' | 'logId' | 'modulePrograms' | 'now' | 'store'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'hostNow' | 'online'>
-  readonly standing: Pick<SessionStanding, 'begins' | 'refreshAuthority' | 'toldOutside'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'hostNow_' | 'online'>
+  readonly standing: Pick<SessionStanding, 'begins_' | 'refreshAuthority_' | 'toldOutside_'>
   readonly publishing: Pick<SessionPublishing, 'publishContent'>
   readonly reads: Pick<SessionReads, 'getEngine'>
-  readonly laws: Pick<SessionLaws, 'readyFor' | 'shownCheck'>
-  readonly binds: Pick<SessionBinds, 'batchProblem'>
-  readonly keyring: Pick<SessionKeyring, 'keysAskedThere' | 'setGroupKey' | 'storeLockboxChunk'>
-  readonly authority: Pick<SessionAuthority, 'authority' | 'authorityCursor' | 'ensureAuthorityView' | 'pullAfterAuthorityWrite' | 'pullAuthority' | 'trackAuthorityWrite' | 'view'>
-  readonly judging: Pick<SessionJudging, 'maxFutureSkew' | 'takeEntries'>
-  readonly decisions: Pick<SessionDecisions, 'byDomain' | 'finalityBindings'>
+  readonly laws: Pick<SessionLaws, 'readyFor_' | 'shownCheck_'>
+  readonly binds: Pick<SessionBinds, 'batchProblem_'>
+  readonly keyring: Pick<SessionKeyring, 'keysAskedThere_' | 'setGroupKey' | 'storeLockboxChunk_'>
+  readonly authority: Pick<SessionAuthority, 'authority' | 'authorityCursor_' | 'ensureAuthorityView_' | 'pullAfterAuthorityWrite_' | 'pullAuthority_' | 'trackAuthorityWrite_' | 'view_'>
+  readonly judging: Pick<SessionJudging, 'maxFutureSkew_' | 'takeEntries_'>
+  readonly decisions: Pick<SessionDecisions, 'byDomain_' | 'finalityBindings_'>
   readonly status: Pick<SessionStatus, 'factStatus'>
   readonly asks: Pick<SessionAsks, 'askClosing'>
-  readonly own: Pick<SessionOwnWrites, 'aged'>
-  readonly times: Pick<SessionTimes, 'assertAfterGenesis' | 'authorNow'>
-  readonly refolding: Pick<SessionRefolding, 'refold'>
-  readonly peers: Pick<SessionPeerAccess, 'emitPeerFacts'>
-  readonly sending: Pick<SessionSending, 'submitEntries'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'specOf'>
-  readonly life: Pick<SessionLife, 'assertOpen' | 'closed' | 'notifyChange' | 'persistenceAccess'>
+  readonly own: Pick<SessionOwnWrites, 'aged_'>
+  readonly times: Pick<SessionTimes, 'assertAfterGenesis_' | 'authorNow_'>
+  readonly refolding: Pick<SessionRefolding, 'refold_'>
+  readonly peers: Pick<SessionPeerAccess, 'emitPeerFacts_'>
+  readonly sending: Pick<SessionSending, 'submitEntries_'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'specOf_'>
+  readonly life: Pick<SessionLife, 'assertOpen_' | 'closed' | 'notifyChange_' | 'persistenceAccess_'>
 }
 
 /** Changes of the authority made on this device, until a host has them and everybody counts them. */
@@ -98,7 +98,7 @@ export class SessionChanges {
 
   async #approvedChange(approver: Approver, assertions: readonly AuthorityAssertion[]): Promise<AuthoredEntry> {
     const { creator } = this.#parts.genesis, { createApprovedAuthorityEntry, withDevice } = await import(/*! @chronolog-lazy */ './session-approvals.js')
-    return createApprovedAuthorityEntry({ logId: this.#parts.logId, creator, approver: withDevice(approver, this.#parts.authority.authority?.latest().registers, this.#parts.identity), now: () => this.#parts.times.authorNow(AUTHORITY_DOMAIN), assertions })
+    return createApprovedAuthorityEntry({ logId: this.#parts.logId, creator, approver: withDevice(approver, this.#parts.authority.authority?.latest().registers, this.#parts.identity), now: () => this.#parts.times.authorNow_(AUTHORITY_DOMAIN), assertions })
   }
 
   /** Throws where `assertions` name content by its own hash that this device knows as private alone. Anybody may read them. */
@@ -117,10 +117,10 @@ export class SessionChanges {
 
   /** Settle authority assertions signed by another principal: one whose keys this device holds (a keyring publishing its wrap key), or an approver. */
   async submitAuthorityAs(author: LogPrincipalIdentity | Approver, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const names = this.#refusePrivateNames(assertions)
     if (names !== undefined) await names
-    return orProposed(await this.change('ask' in author ? await this.#approvedChange(author, assertions) : createAuthorityEntry({ logId: this.#parts.logId, author, authorTimeMs: this.#parts.times.authorNow(AUTHORITY_DOMAIN), assertions })), assertions)
+    return orProposed(await this.change_('ask' in author ? await this.#approvedChange(author, assertions) : createAuthorityEntry({ logId: this.#parts.logId, author, authorTimeMs: this.#parts.times.authorNow_(AUTHORITY_DOMAIN), assertions })), assertions)
   }
 
   /**
@@ -129,48 +129,48 @@ export class SessionChanges {
    * first shows its epoch (no reader sees this device's own epoch without its key), and never when the entry is refused.
    */
   async submitAuthority(assertions: readonly AuthorityAssertion[], options?: SubmitAuthorityOptions): Promise<AuthorityFactResult | BatchBindRefused> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const names = this.#refusePrivateNames(assertions)
     if (names !== undefined) await names
     // A batch program is tried before it is bound, whatever else the fact says (`bindTopic`)
     for (const a of assertions) {
       // The rules don't see what a command made in a branch, so whoever begins a domain looks there first (docs/TOPIC_TREE.md)
-      if (a.relation === 'settings' && this.#parts.authority.view?.latest().registers.settings.has(a.topic) !== true) {
+      if (a.relation === 'settings' && this.#parts.authority.view_?.latest().registers.settings.has(a.topic) !== true) {
         const taken = [...this.#parts.reads.getEngine(a.topic).topics].filter(t => `${t}/`.startsWith(`${a.topic}/`)).sort()
         if (taken.length > 0) return { ok: false, code: 'DOMAIN_NAME_TAKEN', reason: `${a.topic} can't begin a domain: there is ${taken.slice(0, 5).join(', ')}${taken.length > 5 ? ', …' : ''}` }
       }
       if (a.relation !== 'bind' && a.relation !== 'rebind') continue
-      const bound = this.#parts.authority.view?.latest().registers.bindingsOf(a.topics)[0]
+      const bound = this.#parts.authority.view_?.latest().registers.bindingsOf(a.topics)[0]
       if (a.relation === 'rebind' && bound === undefined) continue
-      const problem = await this.#parts.binds.batchProblem(a, this.#parts.domains.domainOf(a.topics[0]!), a.relation === 'bind' ? undefined : bound)
+      const problem = await this.#parts.binds.batchProblem_(a, this.#parts.domains.domainOf(a.topics[0]!), a.relation === 'bind' ? undefined : bound)
       if (problem !== null) return problem
     }
-    return this.submit(assertions, options)
+    return this.submit_(assertions, options)
   }
 
-  async submit(asked: readonly AuthorityAssertion[], options?: SubmitAuthorityOptions): Promise<AuthorityFactResult> {
+  async submit_(asked: readonly AuthorityAssertion[], options?: SubmitAuthorityOptions): Promise<AuthorityFactResult> {
     // Both can't be in the authority: an invitation is given once, say
     const old = options?.insteadOf === undefined ? undefined : this.#parts.entries.row(AUTHORITY_DOMAIN, options.insteadOf)
-    if (this.#isOnlyHere(old)) this.#parts.authority.view!.forget(old!.id)
+    if (this.#isOnlyHere(old)) this.#parts.authority.view_!.forget(old!.id)
     // Who had left a group is what this device knows now, without what it says again
-    const groups = this.#parts.authority.view?.latest().registers.groups, assertions = asked.map((a): AuthorityAssertion => {
+    const groups = this.#parts.authority.view_?.latest().registers.groups, assertions = asked.map((a): AuthorityAssertion => {
       const left = a.relation === 'group_epoch' ? groups?.get(a.group)?.left ?? '' : ''
       return left === '' ? a : { ...a, left } as AuthorityAssertion
     })
-    if (options?.authorTimeMs !== undefined) this.#parts.times.assertAfterGenesis(options.authorTimeMs)
+    if (options?.authorTimeMs !== undefined) this.#parts.times.assertAfterGenesis_(options.authorTimeMs)
     const starting = (options?.epochKeys ?? []).map(k => {
       const epoch = epochKeyCommitment(k.key)
       if (!assertions.some(a => a.relation === 'group_epoch' && a.group === k.group && a.epoch === epoch)) throw new Error(`SESSION_EPOCH_KEY_UNASSERTED:${k.group}`)
       return { epoch, start: { group: k.group, key: Uint8Array.from(k.key), ...(k.pseudonymSeed !== undefined ? { pseudonymSeed: Uint8Array.from(k.pseudonymSeed) } : {}) } }
     })
     const made = options?.approved !== undefined ? await this.#approvedChange(options.approved, assertions)
-      : createAuthorityEntry({ logId: this.#parts.logId, author: this.#parts.identity, authorTimeMs: options?.authorTimeMs ?? this.#parts.times.authorNow(AUTHORITY_DOMAIN), assertions, ...(options?.shown === undefined ? {} : { shown: options.shown }), ...(options?.along === undefined ? {} : { along: options.along }) })
+      : createAuthorityEntry({ logId: this.#parts.logId, author: this.#parts.identity, authorTimeMs: options?.authorTimeMs ?? this.#parts.times.authorNow_(AUTHORITY_DOMAIN), assertions, ...(options?.shown === undefined ? {} : { shown: options.shown }), ...(options?.along === undefined ? {} : { along: options.along }) })
     // Waiting from before the entry can fold
     for (const s of starting) this.#startingKeys.set(s.epoch, s.start)
-    const res = await this.change(made, options)
+    const res = await this.change_(made, options)
     for (const s of starting) this.#startingKeys.delete(s.epoch)
     // Another log that goes by this one hears of it once it is final (`signRights`)
-    if (res.ok && (this.#parts.authority.view?.latest().registers.askedMs ?? 0) > 0) this.#parts.asks.askClosing(AUTHORITY_DOMAIN, res.factId)
+    if (res.ok && (this.#parts.authority.view_?.latest().registers.askedMs ?? 0) > 0) this.#parts.asks.askClosing(AUTHORITY_DOMAIN, res.factId)
     return orProposed(res, asked)
   }
 
@@ -184,8 +184,8 @@ export class SessionChanges {
    * stored authority after loading the stored keys), so no reader ever sees this device's own epoch
    * without its key.
    */
-  settleStartedKeys(): void {
-    const groups = this.#parts.authority.view?.latest().registers.groups
+  settleStartedKeys_(): void {
+    const groups = this.#parts.authority.view_?.latest().registers.groups
     if (groups === undefined) return
     for (const [epoch, s] of this.#startingKeys) {
       if (groups.get(s.group)?.epochs.has(epoch) !== true) continue
@@ -200,35 +200,35 @@ export class SessionChanges {
    * get it when that has answered, so that one it refuses leaves no trace. Where none answers, the links have it at once and
    * the service gets it later (`sendChanges`). `ownChanges` says how it stands until it is in force for everybody.
    */
-  async change(made: AuthoredEntry, { lockboxes = [], authorTimeMs, insteadOf }: SubmitAuthorityOptions = {}): Promise<AuthorityFactResult> {
+  async change_(made: AuthoredEntry, { lockboxes = [], authorTimeMs, insteadOf }: SubmitAuthorityOptions = {}): Promise<AuthorityFactResult> {
     checkEntrySize(made.entry)
     if (this.#parts.modulePrograms !== null) await assertNamedStored(this.#parts.modulePrograms.options.cas, made.said)
-    if (this.#parts.standing.toldOutside !== null) return this.#changeFromOutside(made, lockboxes)
-    return this.#parts.authority.trackAuthorityWrite((async () => {
-      const { said } = made, { id } = said, asks = this.#asksHost, { row } = entryRow(this.#parts.logId, this.#parts.domains.specOf(AUTHORITY_DOMAIN)!, made.entry)
+    if (this.#parts.standing.toldOutside_ !== null) return this.#changeFromOutside(made, lockboxes)
+    return this.#parts.authority.trackAuthorityWrite_((async () => {
+      const { said } = made, { id } = said, asks = this.#asksHost, { row } = entryRow(this.#parts.logId, this.#parts.domains.specOf_(AUTHORITY_DOMAIN)!, made.entry)
       const old = insteadOf === undefined ? undefined : this.#parts.entries.row(AUTHORITY_DOMAIN, insteadOf), before = old && { row: old, entry: this.#parts.entries.entry(AUTHORITY_DOMAIN, old.copy)! }
       // What it shows of another log is checked with the keys of those who signed there
       for (const [, key] of made.keys) this.#parts.keys.pass(key)
       let refused = await this.#rulesRefuse(said)
       // It may rest on what somebody else has said meanwhile
-      if (refused !== null && asks && await this.#parts.standing.refreshAuthority().catch(() => false)) refused = await this.#rulesRefuse(said)
+      if (refused !== null && asks && await this.#parts.standing.refreshAuthority_().catch(() => false)) refused = await this.#rulesRefuse(said)
       if (refused !== null) return refused
       const kept: KeptEntry = { ...row, unsent: true, mine: { ...lockboxes.length > 0 ? { boxes: lockboxes } : {}, ...authorTimeMs !== undefined ? { dated: true as const } : {} } }
       if (before !== undefined && this.#parts.store !== null && !await this.#parts.store.noteMade(before, made => made.mine === undefined ? null : doneWith(made), { row: kept, entry: said })) {
         // A sibling tab has said it again
         this.#parts.entries.forget(AUTHORITY_DOMAIN, [id])
-        await syncFromStore(this.#parts.life.persistenceAccess)
+        await syncFromStore(this.#parts.life.persistenceAccess_)
         return { ok: true, entry: receiptOf(row), factId: id, sent: false }
       }
-      if (asks) this.asking.add(id)
+      if (asks) this.asking_.add(id)
       // Whom it lets in has signed nothing here yet, so nobody has a key of theirs to give
-      for (const says of said.says) { const a = assertionOf(says); if (a?.relation === 'admit') this.#parts.keyring.keysAskedThere.add(principalOf(a.principalHex)) }
+      for (const says of said.says) { const a = assertionOf(says); if (a?.relation === 'admit') this.#parts.keyring.keysAskedThere_.add(principalOf(a.principalHex)) }
       try {
         // Once it is kept it is made. A program that isn't here and can't be fetched now keeps its domain waiting, not this change
         const fold = async (work: Promise<unknown>): Promise<void> => { try { await work } catch (err) { if (this.#parts.life.closed || this.#parts.entries.row(AUTHORITY_DOMAIN, id) === undefined) throw err } }
-        await fold(this.#parts.judging.takeEntries(AUTHORITY_DOMAIN, [{ entry: made.entry, unsent: true, mine: kept.mine! }], 'author', { keys: made.keys }))
+        await fold(this.#parts.judging.takeEntries_(AUTHORITY_DOMAIN, [{ entry: made.entry, unsent: true, mine: kept.mine! }], 'author', { keys: made.keys }))
         if (before !== undefined) this.#replaced(before.row, id)
-        await fold(this.#parts.refolding.refold([AUTHORITY_DOMAIN]))
+        await fold(this.#parts.refolding.refold_([AUTHORITY_DOMAIN]))
         if (!asks) return { ok: true, entry: receiptOf(row), factId: id, sent: false }
         // An answer that takes long is waited for, but the links get it meanwhile
         const letOut = setTimeout(() => this.#letOut(id), LINKS_WAIT_MS)
@@ -237,7 +237,7 @@ export class SessionChanges {
           if (this.#parts.life.closed) throw err
           if (namesNothing(err) && before === undefined && this.#isOnlyHere(this.#parts.entries.row(AUTHORITY_DOMAIN, id))) { await this.#takeBack(id); throw err }
           answer = null
-          this.#parts.host.at.answers = false
+          this.#parts.host.at_.answers = false
         } finally { clearTimeout(letOut) }
         if (answer?.ok === false && this.#isOnlyHere(this.#parts.entries.row(AUTHORITY_DOMAIN, id))) {
           if (before === undefined) { await this.#takeBack(id); return answer as AuthorityRefusal }
@@ -256,20 +256,20 @@ export class SessionChanges {
    */
   async #changeFromOutside(made: AuthoredEntry, lockboxes: readonly GroupLockbox[]): Promise<AuthorityFactResult> {
     if (this.#parts.host.host === null || !this.#parts.host.online) throw new Error('SESSION_NO_HOST')
-    const [answer] = await this.#parts.sending.submitEntries(AUTHORITY_DOMAIN, [{ entry: made.entry, keys: made.keys, ...(lockboxes.length > 0 ? { lockboxes } : {}) }])
+    const [answer] = await this.#parts.sending.submitEntries_(AUTHORITY_DOMAIN, [{ entry: made.entry, keys: made.keys, ...(lockboxes.length > 0 ? { lockboxes } : {}) }])
     if (answer === undefined) return { ok: false, code: 'ENTRY_INVALID', reason: 'the service gave no answer for it' }
     if (!answer.ok) return answer as AuthorityRefusal
-    await this.#parts.standing.refreshAuthority()
+    await this.#parts.standing.refreshAuthority_()
     return { ok: true, entry: answer.entry, factId: made.said.id, sent: true }
   }
 
   /** Whether a service is asked about a change made here before anybody hears of it. Where none has the log yet (`begins`), nobody can object. */
-  get #asksHost(): boolean { return this.#parts.host.host !== null && this.#parts.host.online && this.#parts.standing.begins === null }
+  get #asksHost(): boolean { return this.#parts.host.host !== null && this.#parts.host.online && this.#parts.standing.begins_ === null }
 
   /** Changes made here that the service is being asked about for the first time: nobody else hears of them until it answers. */
-  readonly asking = new Set<string>()
+  readonly asking_ = new Set<string>()
   #letOut(id: string): void {
-    if (this.asking.delete(id) && this.#parts.entries.row(AUTHORITY_DOMAIN, id) !== undefined) this.#parts.peers.emitPeerFacts({ domain: AUTHORITY_DOMAIN, copies: [id], source: 'author' })
+    if (this.asking_.delete(id) && this.#parts.entries.row(AUTHORITY_DOMAIN, id) !== undefined) this.#parts.peers.emitPeerFacts_({ domain: AUTHORITY_DOMAIN, copies: [id], source: 'author' })
   }
 
   /** Whether nobody but this device has a change made here. */
@@ -277,68 +277,68 @@ export class SessionChanges {
 
   /** Why the rules of the log don't take a change where its date puts it, by the authority held here; null: they do, or that can't be told here. */
   async #rulesRefuse(said: LogEntry): Promise<AuthorityRefusal | null> {
-    const genesis = this.#parts.genesis, view = this.#parts.authority.ensureAuthorityView(), at = said.head.at!, t = view.positionOf(said)
-    if (at > this.#parts.host.hostNow() + this.#parts.judging.maxFutureSkew(AUTHORITY_DOMAIN)) {
-      const retryAtMs = at - this.#parts.judging.maxFutureSkew(AUTHORITY_DOMAIN)
+    const genesis = this.#parts.genesis, view = this.#parts.authority.ensureAuthorityView_(), at = said.head.at!, t = view.positionOf(said)
+    if (at > this.#parts.host.hostNow_() + this.#parts.judging.maxFutureSkew_(AUTHORITY_DOMAIN)) {
+      const retryAtMs = at - this.#parts.judging.maxFutureSkew_(AUTHORITY_DOMAIN)
       return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs, reason: `FACT_FROM_FUTURE: retry at ${retryAtMs}` }
     }
     if (at < genesis.createdAtMs) return { ok: false, code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: authored at ${at}, before the log was created at ${genesis.createdAtMs}` }
     if (t - 1 < view.startsAtMs) return null
     const before = view.atTime(t - 1)
-    await this.#parts.laws.readyFor([said], before.registers)
-    const applied = applyAuthorityEntry(authorityGenesisOf(genesis), before.registers, said, t, this.#parts.laws.shownCheck ?? undefined)
+    await this.#parts.laws.readyFor_([said], before.registers)
+    const applied = applyAuthorityEntry(authorityGenesisOf(genesis), before.registers, said, t, this.#parts.laws.shownCheck_ ?? undefined)
     if (applied.ok) return null
     const { code, reason, rules, together } = applied
     return { ok: false, code, reason, ...(rules === undefined ? {} : { rules }), ...(together === undefined ? {} : { together }) }
   }
 
   /** The changes on their way to the service, whoever sends them. A service that is slow to answer is asked once. */
-  readonly underway = new Map<string, Promise<SubmitEntryResult>>()
+  readonly underway_ = new Map<string, Promise<SubmitEntryResult>>()
 
   /** Give the service a change made here: the content it names, then the entry with its lockboxes. What the log has past this device's comes back with the answer. */
   #handInChange(row: KeptEntry): Promise<SubmitEntryResult> {
-    const work = this.#giveChange(row).finally(() => { this.underway.delete(row.id) })
-    this.underway.set(row.id, work)
+    const work = this.#giveChange(row).finally(() => { this.underway_.delete(row.id) })
+    this.underway_.set(row.id, work)
     return work
   }
 
   async #giveChange(row: KeptEntry): Promise<SubmitEntryResult> {
     const content = contentOf(row), given: GivenEntry = { entry: row.entry!, keys: signerKeys([row.entry!], this.#parts.keyOf) }
-    if (content.length > 0) await this.contentAhead(content)
-    await this.hearFirst()
+    if (content.length > 0) await this.contentAhead_(content)
+    await this.hearFirst_()
     // A request stays within LOG_BATCH_BYTES: the entry takes the lockboxes that fit, the rest follow it
-    const [first = [], ...rest] = lockboxChunks(row.mine?.boxes ?? [], LOG_BATCH_BYTES - row.entry!.length), after = this.#parts.authority.authorityCursor()
-    const unsend = await this.noteSending([row])
+    const [first = [], ...rest] = lockboxChunks(row.mine?.boxes ?? [], LOG_BATCH_BYTES - row.entry!.length), after = this.#parts.authority.authorityCursor_()
+    const unsend = await this.noteSending_([row])
     if (unsend === null) return { ok: false, code: 'ENTRY_INVALID', reason: 'it was taken back' }
-    const [answer] = await this.#parts.sending.submitEntries(AUTHORITY_DOMAIN, [{ ...given, ...(first.length > 0 ? { lockboxes: first } : {}) }], { after })
+    const [answer] = await this.#parts.sending.submitEntries_(AUTHORITY_DOMAIN, [{ ...given, ...(first.length > 0 ? { lockboxes: first } : {}) }], { after })
     if (answer?.ok === false) unsend()
     if (answer === undefined || !answer.ok) return answer ?? { ok: false, code: 'ENTRY_INVALID', reason: 'the service gave no answer for it' }
     if (answer.deduplicated === true) await this.#takeBack(row.id)
-    else this.noteGiven(row)
+    else this.noteGiven_(row)
     // Whoever the change puts out (a keyring that put another in its own place) is taken, and reads and stores no more: what didn't fit follows from
     // whoever else holds it
     try {
-      for (const chunk of rest) await this.#parts.keyring.storeLockboxChunk(chunk)
-      if (rest.length === 0) await this.#parts.authority.pullAfterAuthorityWrite(after, answer)
-      else await this.#parts.authority.pullAuthority()
+      for (const chunk of rest) await this.#parts.keyring.storeLockboxChunk_(chunk)
+      if (rest.length === 0) await this.#parts.authority.pullAfterAuthorityWrite_(after, answer)
+      else await this.#parts.authority.pullAuthority_()
     } catch (err) { if (!/REQUEST_UNAUTHORIZED:read$/u.test(errorMessage(err))) throw err }
-    this.settleChanges()
-    this.tellSent(row.id, true)
+    this.settleChanges_()
+    this.tellSent_(row.id, true)
     return answer
   }
 
   /** Where the service did not answer last, a request that says nothing about what waits goes first: while it fails, all of that can be taken back. */
-  async hearFirst(): Promise<void> {
-    if (this.#parts.host.at.answers) return
-    await this.#parts.standing.refreshAuthority()
-    this.#parts.host.at.answers = true
+  async hearFirst_(): Promise<void> {
+    if (this.#parts.host.at_.answers) return
+    await this.#parts.standing.refreshAuthority_()
+    this.#parts.host.at_.answers = true
   }
 
   /**
    * Changes made here are about to be given to the service: note that durably first, so that none of them is taken back where the answer is lost.
    * Answers what to call where the service refuses them, or null where one of them was taken back or said again meanwhile, and then none goes.
    */
-  async noteSending(rows: readonly KeptEntry[]): Promise<(() => void) | null> {
+  async noteSending_(rows: readonly KeptEntry[]): Promise<(() => void) | null> {
     // A mark from an earlier request, whose answer was lost, is not this one's to take off
     const marked: string[] = [], mark = (kept: KeptEntry): KeptEntry | null => kept.mine === undefined ? null : { ...kept, mine: { ...kept.mine, sending: true } }
     const unsend = (): void => {
@@ -357,13 +357,13 @@ export class SessionChanges {
   }
 
   /** What a change names goes to a service before it. Where none answers it goes later, with the change; what this device lacks itself is its caller's mistake. */
-  async contentAhead(hashes: readonly string[]): Promise<void> {
+  async contentAhead_(hashes: readonly string[]): Promise<void> {
     if (!this.#asksHost) return
     try { await this.#parts.publishing.publishContent(hashes) } catch (err) { if (this.#parts.life.closed || /^(?:CONTENT|SESSION)_/u.test(errorMessage(err))) throw err }
   }
 
-  changesToSend(): KeptEntry[] {
-    return this.#parts.entries.mine(AUTHORITY_DOMAIN).filter(row => row.unsent === true && row.mine!.refused === undefined && !this.asking.has(row.id))
+  changesToSend_(): KeptEntry[] {
+    return this.#parts.entries.mine(AUTHORITY_DOMAIN).filter(row => row.unsent === true && row.mine!.refused === undefined && !this.asking_.has(row.id))
   }
 
   /** What says a late change again, with new keys (`LogApplicationSession`). Without it a late one goes out as it is. */
@@ -373,17 +373,17 @@ export class SessionChanges {
    * Hand in the changes made here that no service has, the oldest first and before any write, which may rest on them. One that may
    * be too late by now is judged by what the votes say since, and said again rather than sent. Returns those the service refused.
    */
-  async sendChanges(): Promise<{ factId: string; code: string; reason?: string }[]> {
+  async sendChanges_(): Promise<{ factId: string; code: string; reason?: string }[]> {
     const rejected: { factId: string; code: string; reason?: string }[] = []
-    if (this.#parts.host.host === null || !this.#parts.host.online || this.changesToSend().length === 0) return rejected
-    if (this.changesToSend().some(row => this.isPast(row))) {
-      if (!await this.#parts.standing.refreshAuthority()) return rejected
+    if (this.#parts.host.host === null || !this.#parts.host.online || this.changesToSend_().length === 0) return rejected
+    if (this.changesToSend_().some(row => this.isPast_(row))) {
+      if (!await this.#parts.standing.refreshAuthority_()) return rejected
       await this.renewChanges?.()
     }
-    for (const row of this.changesToSend()) {
-      if (this.renewChanges !== null && this.isLate(row)) continue
+    for (const row of this.changesToSend_()) {
+      if (this.renewChanges !== null && this.isLate_(row)) continue
       // Who made it hears the answer. Without one it is sent again here
-      const underway = this.underway.get(row.id)
+      const underway = this.underway_.get(row.id)
       if (underway !== undefined && await underway.then(() => true, () => false)) continue
       let answer: SubmitEntryResult
       try { answer = await this.#handInChange(row) } catch (err) {
@@ -406,7 +406,7 @@ export class SessionChanges {
   }
 
   /** The service has a change made here, with its lockboxes. */
-  noteGiven(row: KeptEntry): void {
+  noteGiven_(row: KeptEntry): void {
     this.#parts.entries.note(AUTHORITY_DOMAIN, row.copy, ({ unsent: _, mine, ...kept }) => {
       const { boxes: __, ...left } = mine ?? {}
       return { ...kept, ...(mine === undefined ? {} : { mine: { ...left, given: true } }) }
@@ -414,14 +414,14 @@ export class SessionChanges {
   }
 
   /** Whether the time a change was made at may be closed for those who sign the authority. */
-  isPast(row: KeptEntry): boolean {
-    return this.#parts.own.aged(AUTHORITY_DOMAIN, row.at, this.#parts.now())
+  isPast_(row: KeptEntry): boolean {
+    return this.#parts.own.aged_(AUTHORITY_DOMAIN, row.at, this.#parts.now())
   }
 
   /** Whether a change made here came too late: they closed its time without it. */
-  isLate(row: KeptEntry): boolean {
+  isLate_(row: KeptEntry): boolean {
     if (row.mine === undefined || row.mine.refused !== undefined) return false
-    return this.#parts.decisions.byDomain.get(AUTHORITY_DOMAIN)?.decisions.get(row.id) === 'refused'
+    return this.#parts.decisions.byDomain_.get(AUTHORITY_DOMAIN)?.decisions.get(row.id) === 'refused'
   }
 
   /** The changes made here that aren't in force for everybody yet, or never will be, the oldest first. */
@@ -429,15 +429,15 @@ export class SessionChanges {
     return this.#parts.entries.mine(AUTHORITY_DOMAIN).flatMap(row => {
       const entry = this.#parts.entries.entry(AUTHORITY_DOMAIN, row.copy), refusal = row.mine!.refused
       if (entry === undefined || (refusal === undefined && this.#parts.status.factStatus(AUTHORITY_DOMAIN, row.id) === 'final')) return []
-      const state = refusal !== undefined ? 'refused' : this.isLate(row) ? 'late' : row.unsent === true ? 'here' : 'sent'
+      const state = refusal !== undefined ? 'refused' : this.isLate_(row) ? 'late' : row.unsent === true ? 'here' : 'sent'
       return [{ id: row.id, atMs: row.at, says: entry.says.flatMap(s => assertionOf(s) ?? []), state, ...(refusal !== undefined ? { refusal } : {}) } satisfies OwnChange]
     })
   }
 
   /** The changes made here that came too late, each with what is to be said again (`submitAuthority`'s `insteadOf`): what the log would still go by today, had it had it in time. */
   lateChanges(): readonly LateChange[] {
-    const view = this.#parts.authority.view
-    return view === null ? [] : this.#parts.entries.mine(AUTHORITY_DOMAIN).filter(row => this.isLate(row)).flatMap(row => {
+    const view = this.#parts.authority.view_
+    return view === null ? [] : this.#parts.entries.mine(AUTHORITY_DOMAIN).filter(row => this.isLate_(row)).flatMap(row => {
       const entry = this.#parts.entries.entry(AUTHORITY_DOMAIN, row.copy)
       if (entry === undefined) return []
       const late = { code: 'late', reason: 'it came after those who sign had closed its time' }
@@ -446,7 +446,7 @@ export class SessionChanges {
       const all = entry.says.flatMap(s => assertionOf(s) ?? []), says = view.stillSaid(entry).flatMap(s => assertionOf(s) ?? []).filter(a => !isKey(a))
       // Keys alone are started again by whoever finds that they are due
       const gone = entry.says.filter(s => { const a = assertionOf(s); return a !== null && a !== undefined && !isKey(a) })
-      const superseded = says.length === 0 && gone.some(one => view.wouldChange({ ...entry, says: [one] }, this.#parts.host.hostNow()))
+      const superseded = says.length === 0 && gone.some(one => view.wouldChange({ ...entry, says: [one] }, this.#parts.host.hostNow_()))
       // Where somebody else has started one since, it is not this one's turn any more
       const newest = view.latest().registers.groups, groups = [...new Set(all.flatMap(a => a.relation === 'group_epoch' && (says.length > 0 || (newest.get(a.group)?.startedMs ?? 0) <= row.at) ? [a.group] : []))]
       return [{ id: row.id, says, groups, ...(entry.shown.length > 0 ? { shown: { rows: entry.shown, keys: signerKeys([row.entry!], this.#parts.keyOf) } } : {}), ...(superseded ? { moot: { code: 'superseded', reason: 'it came late, and somebody has said something else since' } } : {}) }]
@@ -460,36 +460,36 @@ export class SessionChanges {
     if (refusal === undefined) { if (this.#isOnlyHere(row)) await this.#takeBack(id); else this.#parts.entries.note(AUTHORITY_DOMAIN, row.copy, doneWith) } else {
       const onlyHere = this.#isOnlyHere(row), { code, reason } = refusal
       this.#parts.entries.note(AUTHORITY_DOMAIN, row.copy, ({ unsent: _, ...kept }) => ({ ...kept, mine: { ...(onlyHere ? {} : { given: true as const }), refused: { code, ...(reason !== undefined ? { reason } : {}) } } }))
-      if (onlyHere) { this.#parts.authority.view!.forget(id); await this.#parts.refolding.refold([AUTHORITY_DOMAIN]) }
+      if (onlyHere) { this.#parts.authority.view_!.forget(id); await this.#parts.refolding.refold_([AUTHORITY_DOMAIN]) }
     }
-    this.tellSent(id, false)
-    this.#parts.life.notifyChange([AUTHORITY_DOMAIN])
+    this.tellSent_(id, false)
+    this.#parts.life.notifyChange_([AUTHORITY_DOMAIN])
   }
 
   /** The person has seen that a change of theirs was refused (`ownChanges`). */
   async dismissChange(id: string): Promise<void> {
-    this.#parts.life.assertOpen()
+    this.#parts.life.assertOpen_()
     const row = this.#parts.entries.row(AUTHORITY_DOMAIN, id)
     if (row?.mine?.refused === undefined) return
     if (row.mine.given === true) this.#parts.entries.note(AUTHORITY_DOMAIN, row.copy, doneWith)
     else this.#parts.entries.forget(AUTHORITY_DOMAIN, [row.copy])
-    this.#parts.life.notifyChange([AUTHORITY_DOMAIN])
+    this.#parts.life.notifyChange_([AUTHORITY_DOMAIN])
   }
 
   /** Take back a change made here that nobody else has. False: somebody may have it. */
   async takeBackChange(id: string): Promise<boolean> {
     const now = this.#saidAgainAs(id)
-    if (this.asking.has(now) || !this.#isOnlyHere(this.#parts.entries.row(AUTHORITY_DOMAIN, now))) return false
+    if (this.asking_.has(now) || !this.#isOnlyHere(this.#parts.entries.row(AUTHORITY_DOMAIN, now))) return false
     await this.#takeBack(now)
-    this.tellSent(now, false)
+    this.tellSent_(now, false)
     return true
   }
 
   async #takeBack(id: string): Promise<void> {
     this.#parts.entries.forget(AUTHORITY_DOMAIN, [id])
-    this.#parts.authority.view?.forget(id)
-    this.settleStartedKeys()
-    await this.#parts.refolding.refold([AUTHORITY_DOMAIN])
+    this.#parts.authority.view_?.forget(id)
+    this.settleStartedKeys_()
+    await this.#parts.refolding.refold_([AUTHORITY_DOMAIN])
   }
 
   /** What was said again, by the id it had. */
@@ -503,7 +503,7 @@ export class SessionChanges {
   }
 
   readonly #sentWaiters = new Set<(id: string, sent: boolean) => void>()
-  tellSent(id: string, sent: boolean): void { for (const waiter of [...this.#sentWaiters]) waiter(id, sent) }
+  tellSent_(id: string, sent: boolean): void { for (const waiter of [...this.#sentWaiters]) waiter(id, sent) }
 
   /** Resolves once a service has a change made here, whenever that is, also said again. False: it never will. */
   changeSent(id: string, signal?: AbortSignal): Promise<boolean> {
@@ -521,13 +521,13 @@ export class SessionChanges {
   }
 
   /** Let go of the changes made here that are in force for everybody and that a service has. One that others kept from having any effect is named to its person. */
-  settleChanges(): void {
-    const view = this.#parts.authority.view
+  settleChanges_(): void {
+    const view = this.#parts.authority.view_
     if (view === null) return
     for (const row of this.#parts.entries.mine(AUTHORITY_DOMAIN)) {
       if (row.mine!.refused !== undefined || row.unsent === true) continue
       const behind = view.behindBase(row)
-      if (!behind && this.#parts.decisions.finalityBindings(AUTHORITY_DOMAIN).length > 0 && this.#parts.status.factStatus(AUTHORITY_DOMAIN, row.id) !== 'final') continue
+      if (!behind && this.#parts.decisions.finalityBindings_(AUTHORITY_DOMAIN).length > 0 && this.#parts.status.factStatus(AUTHORITY_DOMAIN, row.id) !== 'final') continue
       const said = this.#parts.entries.entry(AUTHORITY_DOMAIN, row.copy), without = said === undefined || behind ? null : view.whyWithout(said)
       this.#parts.entries.note(AUTHORITY_DOMAIN, row.copy, without === null ? doneWith : kept => ({ ...kept, mine: { given: true, refused: without } }))
     }

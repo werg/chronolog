@@ -64,15 +64,15 @@ export interface LogChangeNoticesParts {
   readonly identity: LogPrincipalIdentity
   readonly life: LogLife
   readonly due: DueWork
-  readonly circles: Pick<LogCircles, 'lookAgain'>
-  readonly delivery: Pick<LogKeyDelivery, 'noteStored'>
-  readonly groups: Pick<LogGroupKeys, 'missingKeys'>
-  readonly peers: Pick<LogPeers, 'linkCount'>
-  readonly publishing: Pick<LogCheckpointPublishing, 'dueNow' | 'every' | 'signsStates'>
-  readonly settings: Pick<LogPageSettings, 'allReplay'>
-  readonly starts: Pick<LogCheckpointStarts, 'takes'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
-  readonly sync: Pick<LogSync, 'kick' | 'moved' | 'running' | 'wrote'>
+  readonly circles: Pick<LogCircles, 'lookAgain_'>
+  readonly delivery: Pick<LogKeyDelivery, 'noteStored_'>
+  readonly groups: Pick<LogGroupKeys, 'missingKeys_'>
+  readonly peers: Pick<LogPeers, 'linkCount_'>
+  readonly publishing: Pick<LogCheckpointPublishing, 'dueNow_' | 'every_' | 'signsStates_'>
+  readonly settings: Pick<LogPageSettings, 'allReplay_'>
+  readonly starts: Pick<LogCheckpointStarts, 'takes_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
+  readonly sync: Pick<LogSync, 'kick_' | 'moved_' | 'running_' | 'wrote_'>
 }
 
 /** What a change notice of the service leads to: a sync at once, a little later or not at all, by what the links brought already. */
@@ -100,9 +100,9 @@ export class LogChangeNotices {
   /**
    * The log's change notice: sync, unless links already carried the change (`CHANGE_*`).
    */
-  heard(notice: unknown): void {
+  heard_(notice: unknown): void {
     if (isRecordLike(notice) && notice.voters === true) {
-      if (this.#session.votersCame()) this.#parts.sync.moved()
+      if (this.#session.votersCame()) this.#parts.sync.moved_()
       // It may say nothing else
       if (noticeTags(notice)?.length === 0 && notice.votes !== true && notice.lockboxes === undefined) return
     }
@@ -111,11 +111,11 @@ export class LogChangeNotices {
       if (Array.isArray(one) && typeof one[0] === 'string' && Number.isSafeInteger(one[1])) this.#session.heardAsk(one[0], one[1] as number, null)
     }
     if (isRecordLike(notice) && noticeTagList(notice.lockboxes)) {
-      this.#parts.delivery.noteStored(notice.lockboxes)
+      this.#parts.delivery.noteStored_(notice.lockboxes)
     }
-    if (this.#parts.peers.linkCount === 0) { this.#heardUnlinked(notice, named, about); return }
+    if (this.#parts.peers.linkCount_ === 0) { this.#heardUnlinked(notice, named, about); return }
     // Lockboxes are on the service alone: a member that lacks a key fetches them now
-    if (this.#bringsKeys(notice)) { this.#session.mayLack(about ?? undefined); this.#parts.sync.moved(); return }
+    if (this.#bringsKeys(notice)) { this.#session.mayLack(about ?? undefined); this.#parts.sync.moved_(); return }
     // Fast path: if links (or publicBatch) already delivered every named entry and no votes are
     // flagged, skip the 400 ms grace timer completely.
     if (!this.#parts.due.has('change') && named !== null && named.length > 0 && !(isRecordLike(notice) && notice.votes === true) && named.every(([, tag]) => this.#session.holdsTag(tag))) {
@@ -141,7 +141,7 @@ export class LogChangeNotices {
       if (votes || lacks?.length !== 0) this.#session.mayLack(domains)
       // Anything named that no link brought (or a notice that could not say) is fetched now
       // (a domain this member cannot read is not fetched by a sync either)
-      if (votes || (lacks?.some(([domain]) => domain === null || this.#parts.starts.takes(domain)) ?? true)) { this.#parts.sync.wrote(); return }
+      if (votes || (lacks?.some(([domain]) => domain === null || this.#parts.starts.takes_(domain)) ?? true)) { this.#parts.sync.wrote_(); return }
       this.#movedLater()
     })
   }
@@ -150,22 +150,22 @@ export class LogChangeNotices {
   #bringsKeys(notice: unknown): boolean {
     if (!isRecordLike(notice) || notice.lockboxes === undefined) return false
     const { lockboxes } = notice
-    this.#parts.circles.lookAgain()
+    this.#parts.circles.lookAgain_()
     this.#session.boxesCame()
-    return this.#session.seatSecrets.waits || this.#parts.groups.missingKeys().some(k => !noticeTagList(lockboxes) || lockboxes.includes(lockboxTag(this.#parts.genesis.logId, { ...k, recipientHex: this.#parts.identity.id })))
+    return this.#session.seatSecrets.waits || this.#parts.groups.missingKeys_().some(k => !noticeTagList(lockboxes) || lockboxes.includes(lockboxTag(this.#parts.genesis.logId, { ...k, recipientHex: this.#parts.identity.id })))
   }
 
   /** Whether this device owes the log a checkpoint, which nobody waits for. */
   #owesLater(): boolean {
-    return this.#parts.publishing.every > 0 && this.#parts.publishing.signsStates() && !this.#parts.settings.allReplay() &&
-      [AUTHORITY_DOMAIN, ...this.#session.domains.map(d => d.domain)].some(d => this.#parts.publishing.dueNow(d) !== null)
+    return this.#parts.publishing.every_ > 0 && this.#parts.publishing.signsStates_() && !this.#parts.settings.allReplay_() &&
+      [AUTHORITY_DOMAIN, ...this.#session.domains.map(d => d.domain)].some(d => this.#parts.publishing.dueNow_(d) !== null)
   }
 
   /** Sync for what can wait, at most every `CHANGE_SYNC_LINKED_MS`. */
   #movedLater(): void {
     const now = Date.now()
     if (this.#changeSyncAt <= now) this.#changeSyncAt = Math.max(now, this.#changeSyncAt + CHANGE_SYNC_LINKED_MS)
-    this.#parts.sync.kick(this.#changeSyncAt - now)
+    this.#parts.sync.kick_(this.#changeSyncAt - now)
   }
 
   /**
@@ -178,18 +178,18 @@ export class LogChangeNotices {
    */
   #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null, about: readonly string[] | null): void {
     const flagged = isRecordLike(notice) && (notice.votes === true || this.#bringsKeys(notice))
-    if (flagged || named === null) { this.#session.mayLack(about ?? undefined); this.#parts.sync.wrote(); return }
+    if (flagged || named === null) { this.#session.mayLack(about ?? undefined); this.#parts.sync.wrote_(); return }
     const lacking = (): boolean => {
       const lacks = named.filter(([, tag]) => !this.#session.holdsTag(tag))
       if (lacks.length > 0) this.#session.mayLack(about ?? undefined)
-      return lacks.some(([domain]) => domain === null || this.#parts.starts.takes(domain))
+      return lacks.some(([domain]) => domain === null || this.#parts.starts.takes_(domain))
     }
-    void Promise.all([this.#parts.sync.running, this.#session.ownWritesSettled()]).catch(() => undefined).then(() => {
+    void Promise.all([this.#parts.sync.running_, this.#session.ownWritesSettled()]).catch(() => undefined).then(() => {
       if (this.#parts.life.closed) return
-      if (lacking()) { this.#parts.sync.wrote(); return }
+      if (lacking()) { this.#parts.sync.wrote_(); return }
       // What a sync would show of its own writes shows now: an authority they advanced (who may
       // signal, whom to link) and the status
-      this.#parts.status.emit()
+      this.#parts.status.emit_()
       // Something else on this device pulled the entries: what only this session's sync does still has to come
       if (this.#owesLater()) this.#movedLater()
     })

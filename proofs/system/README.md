@@ -11,7 +11,7 @@ Sizes have 32 bits in a guest and 64 here. Each number that becomes one goes thr
 
 ## Files of packages and of the drive
 
-A run reads the files of the packages that its statement names: `/pkg`, and with `processes` also `/bin` and `/usr` (`packages.rs`, the runtime's `PackageMounts`). A prover hands over the nodes of the store that the run opened, each with the hash it claims (`content.rs`). A node is hashed when it is first looked at, and never twice. So of a package only its own node counts, a library's list once a path below `lib` is asked for, and of a long file the 64 KiB parts that were read. Files of the drive are read the same way, in pages or as a blob (`ref`), and an entry's digest binds the time that a program gave it (`mtimeNs`).
+A run reads the files of the packages that its statement names: `/pkg`, `/bin` and `/usr` (`packages.rs`, the runtime's `PackageMounts`). A prover hands over the nodes of the store that the run opened, each with the hash it claims (`content.rs`). A node is hashed when it is first looked at, and never twice. So of a package only its own node counts, a library's list once a path below `lib` is asked for, and of a long file the 64 KiB parts that were read. Files of the drive are read the same way, in pages or as a blob (`ref`), and an entry's digest binds the time that a program gave it (`mtimeNs`).
 
 | What a prover hands over | What happens |
 | --- | --- |
@@ -19,12 +19,11 @@ A run reads the files of the packages that its statement names: `/pkg`, and with
 | Nothing for a file, or for a package, that the run looks at | `WITNESS_MISSING`: it can't pass for a file that isn't there |
 | A package with a path that leads out of it, a file that its links leave out, a library that is no tree, a node that is no package | `package_form` |
 | A package in which one path is a file and a directory | `package_both` |
-| A list below `/usr` in a run without `packageInodes`, whose inodes go by the order in which files were opened | `package_inodes` |
 | Another version of a package | Another name, also when the run sees no difference |
 
 A package that holds no program can't be started (`NOEXEC`), and its node shows it. `tests/packages.rs` has each of these.
 
-The recorder in `packages/materializer` hands over these nodes from the version after 0.9.0.
+The recorder in `packages/materializer` hands over these nodes.
 
 ## The log as files
 
@@ -34,7 +33,7 @@ its answer, as for `log_query`, and an answer names its content by hash, so the 
 
 Refused by name:
 
-- `/proc`, `/sys/procs` and `/sys/info.json`, and content by `/sys/cas/<hash>` that the run was not told of.
+- What is in `/proc`, `/sys/procs` and `/sys/info.json`, and content by `/sys/cas/<hash>` that the run was not told of.
 - A change of what may be written there: `/src` with the right to its topic, and the `exec` and `ctl` files. Commands go through `/dev/chronolog` or `topic_write`. Without the right it is the runtime's error.
 - A source directory that is sealed or has another form than a push gives it, and a source topic that answers with an error.
 - A run whose fuel ends while a source directory is read. The runtime pays for it on the way, the core after the call.

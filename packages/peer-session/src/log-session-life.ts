@@ -41,34 +41,34 @@ export const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSE
 
 /** What `SessionLife` uses of the session. */
 export interface SessionLifeParts extends Pick<SessionBase, 'authorityRoots' | 'entries' | 'identity' | 'keys' | 'logId' | 'members' | 'modulePrograms' | 'seatSecrets' | 'states' | 'store'> {
-  readonly host: Pick<SessionHost, 'at' | 'host' | 'online' | 'otherHost'>
-  readonly standing: Pick<SessionStanding, 'begins'>
-  readonly claims: Pick<SessionClaims, 'derivations' | 'due' | 'ownBuilds'>
-  readonly tables: Pick<SessionTables, 'answers' | 'derivationTables' | 'disproved' | 'latestAnswers'>
-  readonly idle: Pick<SessionIdle, 'prefetcher'>
-  readonly publishing: Pick<SessionPublishing, 'codeThere' | 'declaredContent'>
-  readonly laws: Pick<SessionLaws, 'readyFor'>
-  readonly keyring: Pick<SessionKeyring, 'groupKeys' | 'pendingLockboxStores' | 'pseudonymSeeds' | 'setGroupKey'>
-  readonly copies: Pick<SessionCopies, 'restoreAdded'>
-  readonly outbox: Pick<SessionOutbox, 'pendingOutbox' | 'publishPending' | 'writers'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly bases: Pick<SessionBases, 'arriving' | 'checkpointBases' | 'keepPastCheckpoint'>
-  readonly checking: Pick<SessionChecking, 'checking' | 'setAside'>
-  readonly judging: Pick<SessionJudging, 'takeEntries'>
-  readonly lanes: Pick<SessionBatchLanes, 'readyOrders' | 'restoreLanes' | 'startAuthority' | 'startLane'>
-  readonly givenUp: Pick<SessionGivenUp, 'restoreOrderChanges'>
-  readonly decisions: Pick<SessionDecisions, 'startVotes'>
-  readonly own: Pick<SessionOwnWrites, 'noteOwnWrite' | 'noteUnsent' | 'takeMoved'>
-  readonly rewriting: Pick<SessionRewriting, 'restoreRefusal'>
-  readonly times: Pick<SessionTimes, 'running'>
-  readonly work: Pick<SessionFoldWork, 'retries'>
-  readonly folding: Pick<SessionFolding, 'domainLocks' | 'rebuildDomainEngine' | 'settledEngines' | 'shownFolds'>
-  readonly live: Pick<SessionLiveFolds, 'dropFolds' | 'runs'>
-  readonly saving: Pick<SessionFoldSaving, 'foldSnapshots' | 'foldingAnew' | 'saveFoldsWhole'>
-  readonly earlier: Pick<SessionOwnBases, 'holdEarlier' | 'ownBaseHolds' | 'publishedBase' | 'startedOwn'>
-  readonly refolding: Pick<SessionRefolding, 'deferredFoldDomains' | 'evidenceListeners' | 'votesMoved' | 'whileTaking'>
-  readonly peers: Pick<SessionPeerAccess, 'peerCheckpoints' | 'peerFactListeners'>
-  readonly domains: Pick<SessionDomains, 'engines' | 'specs'>
+  readonly host: Pick<SessionHost, 'at_' | 'host' | 'online' | 'otherHost_'>
+  readonly standing: Pick<SessionStanding, 'begins_'>
+  readonly claims: Pick<SessionClaims, 'derivations_' | 'due_' | 'ownBuilds_'>
+  readonly tables: Pick<SessionTables, 'answers_' | 'derivationTables_' | 'disproved_' | 'latestAnswers_'>
+  readonly idle: Pick<SessionIdle, 'prefetcher_'>
+  readonly publishing: Pick<SessionPublishing, 'codeThere_' | 'declaredContent_'>
+  readonly laws: Pick<SessionLaws, 'readyFor_'>
+  readonly keyring: Pick<SessionKeyring, 'groupKeys_' | 'pendingLockboxStores_' | 'pseudonymSeeds_' | 'setGroupKey'>
+  readonly copies: Pick<SessionCopies, 'restoreAdded_'>
+  readonly outbox: Pick<SessionOutbox, 'pendingOutbox_' | 'publishPending' | 'writers_'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly bases: Pick<SessionBases, 'arriving_' | 'checkpointBases_' | 'keepPastCheckpoint_'>
+  readonly checking: Pick<SessionChecking, 'checking_' | 'setAside_'>
+  readonly judging: Pick<SessionJudging, 'takeEntries_'>
+  readonly lanes: Pick<SessionBatchLanes, 'readyOrders_' | 'restoreLanes_' | 'startAuthority_' | 'startLane_'>
+  readonly givenUp: Pick<SessionGivenUp, 'restoreOrderChanges_'>
+  readonly decisions: Pick<SessionDecisions, 'startVotes_'>
+  readonly own: Pick<SessionOwnWrites, 'noteOwnWrite_' | 'noteUnsent_' | 'takeMoved_'>
+  readonly rewriting: Pick<SessionRewriting, 'restoreRefusal_'>
+  readonly times: Pick<SessionTimes, 'running_'>
+  readonly work: Pick<SessionFoldWork, 'retries_'>
+  readonly folding: Pick<SessionFolding, 'domainLocks_' | 'rebuildDomainEngine_' | 'settledEngines_' | 'shownFolds_'>
+  readonly live: Pick<SessionLiveFolds, 'dropFolds_' | 'runs_'>
+  readonly saving: Pick<SessionFoldSaving, 'foldSnapshots_' | 'foldingAnew_' | 'saveFoldsWhole_'>
+  readonly earlier: Pick<SessionOwnBases, 'holdEarlier' | 'ownBaseHolds_' | 'publishedBase_' | 'startedOwn_'>
+  readonly refolding: Pick<SessionRefolding, 'deferredFoldDomains_' | 'evidenceListeners_' | 'votesMoved_' | 'whileTaking_'>
+  readonly peers: Pick<SessionPeerAccess, 'peerCheckpoints_' | 'peerFactListeners_'>
+  readonly domains: Pick<SessionDomains, 'engines_' | 'specs_'>
 }
 
 /** The session's own life: open, changed, flushed, closed. */
@@ -79,8 +79,8 @@ export class SessionLife {
     this.#parts = parts
   }
 
-  restore(): Promise<void> {
-    return restore(this.persistenceAccess)
+  restore_(): Promise<void> {
+    return restore(this.persistenceAccess_)
   }
 
   readonly #changeListeners = new Set<(domains: readonly string[], source: LogChangeSource) => void>()
@@ -91,12 +91,12 @@ export class SessionLife {
    * taken from the device store another session wrote); returns the unsubscribe.
    */
   onChange(listener: (domains: readonly string[], source: LogChangeSource) => void): () => void {
-    this.assertOpen()
+    this.assertOpen_()
     this.#changeListeners.add(listener)
     return () => this.#changeListeners.delete(listener)
   }
 
-  notifyChange(domains: readonly string[]): void {
+  notifyChange_(domains: readonly string[]): void {
     const source = this.#changeSource
     for (const l of this.#changeListeners) {
       try {
@@ -109,32 +109,32 @@ export class SessionLife {
 
   /** Resolve once the session's local writes are durable. */
   async flush(): Promise<void> {
-    this.assertOpen()
-    await this.#parts.saving.saveFoldsWhole()
+    this.assertOpen_()
+    await this.#parts.saving.saveFoldsWhole_()
     // One that goes on is saved once it ends. Where others follow without a pause the last isn't waited for
-    for (let i = 0; i < 3 && this.#parts.saving.foldingAnew.size + this.#parts.live.runs.size > 0; i++) {
-      await Promise.all([...this.#parts.saving.foldingAnew.values(), ...[...this.#parts.live.runs.values()].map(run => run.over)])
-      await this.#parts.saving.saveFoldsWhole()
+    for (let i = 0; i < 3 && this.#parts.saving.foldingAnew_.size + this.#parts.live.runs_.size > 0; i++) {
+      await Promise.all([...this.#parts.saving.foldingAnew_.values(), ...[...this.#parts.live.runs_.values()].map(run => run.over)])
+      await this.#parts.saving.saveFoldsWhole_()
     }
     await this.#parts.store?.flush()
   }
 
-  closing: Promise<void> | null = null
+  closing_: Promise<void> | null = null
   /** Branches `openBranch` handed out and not closed yet: `close` closes them. */
-  readonly openBranches = new Set<SessionBranchEngine>()
+  readonly openBranches_ = new Set<SessionBranchEngine>()
 
   /** Whether `close` was called: every entry point then throws `SESSION_CLOSED`. */
   get closed(): boolean {
-    return this.closing !== null
+    return this.closing_ !== null
   }
 
-  assertOpen(): void {
-    if (this.closing !== null) throw sessionClosed()
+  assertOpen_(): void {
+    if (this.closing_ !== null) throw sessionClosed()
   }
 
   /** `run()`, or a rejection once closed: for entry points that answer a promise without being `async`. */
-  whileOpen<T>(run: () => Promise<T>): Promise<T> {
-    return this.closing !== null ? Promise.reject(sessionClosed()) : run()
+  whileOpen_<T>(run: () => Promise<T>): Promise<T> {
+    return this.closing_ !== null ? Promise.reject(sessionClosed()) : run()
   }
 
   /**
@@ -146,58 +146,58 @@ export class SessionLife {
    * stay for `LogSession.open`). It leaves no timer. Calling it again answers the first call's promise.
    */
   close(): Promise<void> {
-    if (this.closing !== null) return this.closing
-    this.#parts.outbox.writers?.stopWatching()
-    this.#parts.idle.prefetcher?.close()
-    this.#parts.publishing.declaredContent.close()
-    this.#parts.work.retries.close()
-    this.#parts.claims.due.end()
-    void this.#parts.checking.checking?.close()
-    this.#parts.refolding.deferredFoldDomains.clear()
-    if (this.#parts.claims.derivations !== null) {
-      this.#parts.claims.derivations.clearWarmContinuationInstances?.()
+    if (this.closing_ !== null) return this.closing_
+    this.#parts.outbox.writers_?.stopWatching()
+    this.#parts.idle.prefetcher_?.close()
+    this.#parts.publishing.declaredContent_.close()
+    this.#parts.work.retries_.close()
+    this.#parts.claims.due_.end()
+    void this.#parts.checking.checking_?.close()
+    this.#parts.refolding.deferredFoldDomains_.clear()
+    if (this.#parts.claims.derivations_ !== null) {
+      this.#parts.claims.derivations_.clearWarmContinuationInstances?.()
     }
     this.#parts.members.close()
-    for (const { end } of [...this.#parts.bases.arriving.values()]) end()
-    this.closing = (async () => {
+    for (const { end } of [...this.#parts.bases.arriving_.values()]) end()
+    this.closing_ = (async () => {
       // A write or peer ingest started before close is running from its call on (`startRunning`),
       // though it takes its domain's lock only later: a write once it is signed, with the turn's
       // other writes (`signAuthored`), an ingest once its entries are checked. Wait for every one,
       // then for whatever else holds a domain
-      while (this.#parts.times.running.size > 0) await Promise.all([...this.#parts.times.running])
-      while (this.#parts.folding.domainLocks.size > 0 || this.#parts.live.runs.size > 0) {
-        await Promise.all([...this.#parts.folding.domainLocks.values(), ...[...this.#parts.live.runs.values()].map(r => r.over)])
+      while (this.#parts.times.running_.size > 0) await Promise.all([...this.#parts.times.running_])
+      while (this.#parts.folding.domainLocks_.size > 0 || this.#parts.live.runs_.size > 0) {
+        await Promise.all([...this.#parts.folding.domainLocks_.values(), ...[...this.#parts.live.runs_.values()].map(r => r.over)])
       }
-      if (this.#parts.keyring.pendingLockboxStores.size > 0) await Promise.all([...this.#parts.keyring.pendingLockboxStores])
+      if (this.#parts.keyring.pendingLockboxStores_.size > 0) await Promise.all([...this.#parts.keyring.pendingLockboxStores_])
       // This device's own folds are kept with its writes (`SessionFoldSaving.#saveFolds`), so a reopen folds only what is new
-      await this.#parts.saving.saveFoldsWhole()
+      await this.#parts.saving.saveFoldsWhole_()
       // What was shown and is still being stored: the caller closes the store after this. Where it fails, that is said (`reportFault`), and the next page computes it again
       await this.#parts.modulePrograms?.options.cas.stored()
-      for (const branch of [...this.openBranches]) branch.close()
-      this.openBranches.clear()
+      for (const branch of [...this.openBranches_]) branch.close()
+      this.openBranches_.clear()
       this.#parts.authorityRoots.close()
       this.#changeListeners.clear()
-      this.#parts.refolding.evidenceListeners.clear()
-      this.#parts.peers.peerFactListeners.clear()
-      this.#parts.tables.derivationTables.clear()
-      this.#parts.tables.answers.clear()
-      this.#parts.tables.latestAnswers.clear()
-      this.#parts.domains.engines.clear()
-      this.#parts.folding.settledEngines.clear()
-      this.#parts.folding.shownFolds.clear()
+      this.#parts.refolding.evidenceListeners_.clear()
+      this.#parts.peers.peerFactListeners_.clear()
+      this.#parts.tables.derivationTables_.clear()
+      this.#parts.tables.answers_.clear()
+      this.#parts.tables.latestAnswers_.clear()
+      this.#parts.domains.engines_.clear()
+      this.#parts.folding.settledEngines_.clear()
+      this.#parts.folding.shownFolds_.clear()
       this.#parts.states.close()
-      try { await this.#parts.store?.close() } finally { this.#parts.outbox.writers?.release() }
+      try { await this.#parts.store?.close() } finally { this.#parts.outbox.writers_?.release() }
     })()
-    return this.closing
+    return this.closing_
   }
 
-  written: ((author: PrincipalId, request: string, atMs: number) => void) | null = null
+  written_: ((author: PrincipalId, request: string, atMs: number) => void) | null = null
 
   /** Tells `listener` of each entry that comes to be held here, by whom and for which request it is. */
-  onWritten(listener: (author: PrincipalId, request: string, atMs: number) => void): void { this.written = listener }
+  onWritten(listener: (author: PrincipalId, request: string, atMs: number) => void): void { this.written_ = listener }
 
   /** What this device played live on `topic` that the log doesn't have yet, kept beside the log (`openLiveTopic`). */
-  keepLive(topic: string, kept: LiveKept): void { if (this.closing === null) this.#parts.store?.putLive(topic, kept) }
+  keepLive(topic: string, kept: LiveKept): void { if (this.closing_ === null) this.#parts.store?.putLive(topic, kept) }
   async keptLive(topic: string): Promise<LiveKept | undefined> { return this.#parts.store?.live(topic) }
 
   /**
@@ -208,84 +208,84 @@ export class SessionLife {
    */
   syncFromStore(): Promise<readonly string[]> {
     const cas = this.#parts.modulePrograms?.options.cas
-    if (cas !== undefined) void this.#parts.work.retries.look(async hash => await cas.get(hash, 'any', { cache: false }) !== null).catch(() => undefined)
+    if (cas !== undefined) void this.#parts.work.retries_.look(async hash => await cas.get(hash, 'any', { cache: false }) !== null).catch(() => undefined)
     // It may bring entries of every domain, as a change of the authority does
-    return this.whileOpen(() => this.#parts.refolding.whileTaking(AUTHORITY_DOMAIN, () => syncFromStore(this.persistenceAccess)))
+    return this.whileOpen_(() => this.#parts.refolding.whileTaking_(AUTHORITY_DOMAIN, () => syncFromStore(this.persistenceAccess_)))
   }
 
-  async takeOutbox(writer: string): Promise<void> {
-    const took = await this.whileOpen(() => this.#parts.refolding.whileTaking(AUTHORITY_DOMAIN, () => takeOutbox(this.persistenceAccess, writer)))
+  async takeOutbox_(writer: string): Promise<void> {
+    const took = await this.whileOpen_(() => this.#parts.refolding.whileTaking_(AUTHORITY_DOMAIN, () => takeOutbox(this.persistenceAccess_, writer)))
     // Offline, or refused for now: the writes stay queued for the next sync
     if (took && this.#parts.host.online && this.#parts.host.host !== null) await this.#parts.outbox.publishPending().catch(() => {})
   }
 
   #persistenceAccessView?: LogSessionPersistenceAccess
 
-  get persistenceAccess(): LogSessionPersistenceAccess {
+  get persistenceAccess_(): LogSessionPersistenceAccess {
     if (this.#persistenceAccessView !== undefined) return this.#persistenceAccessView
     const parts = this.#parts
     const session = this
     return this.#persistenceAccessView = {
-      readyFor: (entries, registers) => parts.laws.readyFor(entries, registers),
-      states: parts.states, checkpointBases: parts.bases.checkpointBases, get serviceCursors() { return parts.host.at.cursors }, get voteCursors() { return parts.host.at.voteCursors },
-      addedToRestored: added => { parts.copies.restoreAdded(added) },
-      interpreterThere: there => { parts.publishing.codeThere({ interpreter: there }) },
-      builtinsThere: there => { parts.publishing.codeThere({ builtins: there }) },
-      get otherHost() { return parts.host.otherHost.host },
-      readElsewhere: () => { parts.host.at.unmet = true },
+      readyFor: (entries, registers) => parts.laws.readyFor_(entries, registers),
+      states: parts.states, checkpointBases: parts.bases.checkpointBases_, get serviceCursors() { return parts.host.at_.cursors }, get voteCursors() { return parts.host.at_.voteCursors },
+      addedToRestored: added => { parts.copies.restoreAdded_(added) },
+      interpreterThere: there => { parts.publishing.codeThere_({ interpreter: there }) },
+      builtinsThere: there => { parts.publishing.codeThere_({ builtins: there }) },
+      get otherHost() { return parts.host.otherHost_.host },
+      readElsewhere: () => { parts.host.at_.unmet = true },
       takeStoredVotes: async (domain, votes) => { if (votes.length > 0) await parts.entries.take(votesDomain(domain), votes, 'store') },
-      peerCheckpoints: parts.peers.peerCheckpoints,
-      foldSnapshots: parts.saving.foldSnapshots,
-      ownBuilds: parts.claims.ownBuilds,
-      keepPastCheckpoint: base => parts.bases.keepPastCheckpoint(base),
+      peerCheckpoints: parts.peers.peerCheckpoints_,
+      foldSnapshots: parts.saving.foldSnapshots_,
+      ownBuilds: parts.claims.ownBuilds_,
+      keepPastCheckpoint: base => parts.bases.keepPastCheckpoint_(base),
       takeStoredAuthority: async (entries, made = []) => {
-        const gone = parts.entries.heedStore(AUTHORITY_DOMAIN, made, entries), { added } = await parts.judging.takeEntries(AUTHORITY_DOMAIN, entries, 'store')
+        const gone = parts.entries.heedStore(AUTHORITY_DOMAIN, made, entries), { added } = await parts.judging.takeEntries_(AUTHORITY_DOMAIN, entries, 'store')
         parts.entries.forget(AUTHORITY_DOMAIN, gone)
-        for (const id of gone) parts.authority.view?.forget(id)
+        for (const id of gone) parts.authority.view_?.forget(id)
         return added.length + gone.length
       },
       changesMade: () => parts.entries.mine(AUTHORITY_DOMAIN),
-      setAside: parts.checking.setAside,
+      setAside: parts.checking.setAside_,
       startFromOwn: (domain, base, record, published) => {
-        parts.bases.checkpointBases.set(domain, base)
+        parts.bases.checkpointBases_.set(domain, base)
         const own = { record, base }
-        parts.earlier.startedOwn.set(domain, { own, published })
+        parts.earlier.startedOwn_.set(domain, { own, published })
       },
-      publishedBase: domain => parts.earlier.publishedBase(domain),
-      ownBaseHolds: domain => parts.earlier.ownBaseHolds(domain),
+      publishedBase: domain => parts.earlier.publishedBase_(domain),
+      ownBaseHolds: domain => parts.earlier.ownBaseHolds_(domain),
       holdEarlier: domain => parts.earlier.holdEarlier(domain),
-      restoreOrderChanges: (...args) => { parts.givenUp.restoreOrderChanges(...args) },
-      restoreLanes: (...args) => parts.lanes.restoreLanes(...args), readyOrders: () => parts.lanes.readyOrders(),
-      startLane: (domain, base) => parts.lanes.startLane(domain, base),
-      startVotes: (domain, throughMs) => parts.decisions.startVotes(domain, throughMs),
-      takeVotesMoved: () => { const moved = [...parts.refolding.votesMoved]; parts.refolding.votesMoved.clear(); return moved },
+      restoreOrderChanges: (...args) => { parts.givenUp.restoreOrderChanges_(...args) },
+      restoreLanes: (...args) => parts.lanes.restoreLanes_(...args), readyOrders: () => parts.lanes.readyOrders_(),
+      startLane: (domain, base) => parts.lanes.startLane_(domain, base),
+      startVotes: (domain, throughMs) => parts.decisions.startVotes_(domain, throughMs),
+      takeVotesMoved: () => { const moved = [...parts.refolding.votesMoved_]; parts.refolding.votesMoved_.clear(); return moved },
       store: parts.store,
       logId: parts.logId,
-      get begins() { return parts.standing.begins },
-      set begins(value) { parts.standing.begins = value },
-      startAuthority: base => { parts.lanes.startAuthority(base) },
-      pseudonymSeeds: parts.keyring.pseudonymSeeds,
-      groupKeys: parts.keyring.groupKeys,
+      get begins() { return parts.standing.begins_ },
+      set begins(value) { parts.standing.begins_ = value },
+      startAuthority: base => { parts.lanes.startAuthority_(base) },
+      pseudonymSeeds: parts.keyring.pseudonymSeeds_,
+      groupKeys: parts.keyring.groupKeys_,
       seatSecrets: parts.seatSecrets,
       keys: parts.keys,
-      domainSpecs: parts.domains.specs,
+      domainSpecs: parts.domains.specs_,
       entries: parts.entries,
-      restoreRefusal: item => parts.rewriting.restoreRefusal(item),
-      noteUnsent: outbox => parts.own.noteUnsent(outbox),
-      takeMoved: (moved, loaded) => parts.own.takeMoved(moved, loaded),
+      restoreRefusal: item => parts.rewriting.restoreRefusal_(item),
+      noteUnsent: outbox => parts.own.noteUnsent_(outbox),
+      takeMoved: (moved, loaded) => parts.own.takeMoved_(moved, loaded),
       restoreOwnWrite: (domain, entry, origin) => {
-        if (commandTopics(entry).length > 0 && entry.by === parts.identity.id) parts.own.noteOwnWrite(domain, entry.id, origin)
+        if (commandTopics(entry).length > 0 && entry.by === parts.identity.id) parts.own.noteOwnWrite_(domain, entry.id, origin)
       },
-      pendingOutbox: parts.outbox.pendingOutbox,
-      watchWriter: writer => parts.outbox.writers?.watch(writer),
-      disproved: parts.tables.disproved,
-      rebuildDomainEngine: (...args) => parts.folding.rebuildDomainEngine(...args),
+      pendingOutbox: parts.outbox.pendingOutbox_,
+      watchWriter: writer => parts.outbox.writers_?.watch(writer),
+      disproved: parts.tables.disproved_,
+      rebuildDomainEngine: (...args) => parts.folding.rebuildDomainEngine_(...args),
       // As an overturn here does: the kept folds took the claim now disproved
-      dropFolds: domain => { parts.live.dropFolds(domain); parts.saving.foldSnapshots.delete(domain) },
+      dropFolds: domain => { parts.live.dropFolds_(domain); parts.saving.foldSnapshots_.delete(domain) },
       setGroupKey: (...args) => parts.keyring.setGroupKey(...args),
       get changeSource() { return session.#changeSource },
       set changeSource(value) { session.#changeSource = value },
-      notifyChange: (...args) => this.notifyChange(...args),
+      notifyChange: (...args) => this.notifyChange_(...args),
     }
   }
 }

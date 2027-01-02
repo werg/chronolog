@@ -10,7 +10,7 @@
 //! take their place there while it runs. A forked process repeats their turns too, as they came.
 
 use crate::memory::Mem;
-use crate::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGCHLD, SIGXCPU};
+use crate::host::{depth_inside, Instance, Process, Shared, Spawner, Stop, Turn, SIGCHLD, SIGXCPU};
 use crate::admission::{constant, sections};
 use crate::meter::{encode_u32, Rejected, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH, WASM_TURN_END_GLOBAL_EXPORT, WASM_TURN_TABLE_EXPORT};
 use crate::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
@@ -178,6 +178,8 @@ struct Data {
     shared: Option<Shared>,
     memory: Option<Memory>,
     fuel: Option<Global>,
+    /// How deep its calls are.
+    depth: Option<Global>,
     ctx: Rc<Ctx>,
     /// The call it stopped in to make it again.
     again: Option<Call>,
@@ -384,6 +386,16 @@ impl<C: AsContextMut<Data = Data>> Instance for Within<'_, C> {
         begin(self.0, tid, arg);
         self.0.as_context_mut().data_mut().step(Step::Starts { tid, arg });
     }
+    fn call_depth(&mut self) -> Result<u64, Stop> {
+        let data = self.0.as_context();
+        if data.data().is_called() {
+            return depth_inside();
+        }
+        match data.data().depth.map(|g| g.get(&*self.0)) {
+            Some(Val::I32(units)) => Ok(units as u32 as u64),
+            _ => Err(Stop::Fault("LINK: missing depth global".to_string())),
+        }
+    }
 }
 
 struct WasmiSpawner {
@@ -391,11 +403,16 @@ struct WasmiSpawner {
 }
 
 impl Spawner for WasmiSpawner {
+    fn starts(&mut self, sh: &Shared, exe: usize) -> Result<bool, Stop> {
+        match self.ctx.child(sh, exe) {
+            Ok(program) => Ok(program.segments_fit && program.starts()),
+            Err(Stop::ModuleRejected) => Ok(false),
+            Err(stop) => Err(stop),
+        }
+    }
     fn spawn(&mut self, sh: &mut Shared, exe: usize, child: Process, caller: Option<usize>) -> Result<ProcessEnd, Stop> {
         let program = self.ctx.child(sh, exe)?;
-        let schedule = core::mem::take(&mut sh.schedule);
-        let (result, mut owned) = run_job(&self.ctx, core::mem::take(sh), program, child, caller);
-        owned.schedule = schedule;
+        let (result, owned) = run_job(&self.ctx, core::mem::take(sh), program, child, caller);
         *sh = owned;
         result
     }
@@ -581,13 +598,16 @@ pub struct ReferenceSlice {
 
 /// Executes a single-process job step by step across `quantum_fuel` boundaries using the exact
 /// `stops::asks` stop sites and `WASM_TURN_END_GLOBAL_EXPORT` check, returning every slice's
-/// delta outputs, fuel, and canonical `HostProcessState`.
-pub fn run_slices(inv: Invocation, module: &[u8], quantum_fuel: u64) -> Result<Vec<ReferenceSlice>, String> {
+/// delta outputs, fuel, and canonical `HostProcessState`. `posix`: with what no proof of a slice has yet (`Shared::as_slices_prove`).
+pub fn run_slices(inv: Invocation, module: &[u8], quantum_fuel: u64, posix: bool) -> Result<Vec<ReferenceSlice>, String> {
     if quantum_fuel == 0 {
         return Err(String::from("quantum_fuel must be positive"));
     }
     let max_memory = inv.program_memory();
     let (_header, mut sh, mut launch, stdin) = setup(inv)?;
+    if !posix {
+        sh.as_slices_prove();
+    }
     if !launch.env.iter().any(|(k, _)| k == "HOME") {
         launch.env.push((String::from("HOME"), String::from("/tmp")));
     }
@@ -775,6 +795,7 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
             shared: None,
             memory: None,
             fuel: None,
+            depth: None,
             ctx: ctx.clone(),
             again: None,
             steps: program.forks.then(|| Vec::from([Rc::new(Step::Turns(tid))])),
@@ -864,7 +885,7 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
     let fuel = instance.get_global(&store, WASM_FUEL_GLOBAL_EXPORT);
     let depth = instance.get_global(&store, WASM_DEPTH_GLOBAL_EXPORT);
     let grow = instance.get_global(&store, WASM_GROW_REFUSED_GLOBAL_EXPORT);
-    (store.data_mut().memory, store.data_mut().fuel) = (memory, fuel);
+    (store.data_mut().memory, store.data_mut().fuel, store.data_mut().depth) = (memory, fuel, depth);
     lets_ask(&mut store, &instance);
     if let Some(d) = depth {
         let _ = d.set(&mut store, Val::I32(0));
@@ -1295,7 +1316,7 @@ impl Job {
             }
             Turn::Start { exe, launch, mut table, max_fuel, group, pid_out } => {
                 let program = self.ctx.child(&self.sh, exe);
-                let program = self.sh.started(program, |p| p.segments_fit && p.starts())?;
+                let program = self.sh.started(program, |p| (p.segments_fit && p.starts(), p.whole))?;
                 let ends = self.sh.pipe_ends(&table);
                 match self.sh.schedule.start(pid, Some(&ends)) {
                     Err(refused) => {
@@ -1322,7 +1343,7 @@ impl Job {
             }
             Turn::Exec { exe, launch, mut table, max_fuel } => {
                 let program = self.ctx.child(&self.sh, exe);
-                let program = self.sh.started(program, |p| p.segments_fit && p.starts())?;
+                let program = self.sh.started(program, |p| (p.segments_fit && p.starts(), p.whole))?;
                 if self.flush_shares(pid, live, true)? {
                     self.sh.close_handles(&mut table);
                     return Ok(Some(ProcessEnd { exit_code: 0, signal: Some(SIGBUS) }));

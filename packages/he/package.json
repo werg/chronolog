@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/he",
-  "version": "0.24.0",
+  "version": "0.26.0",
   "type": "module",
   "description": "Computing on encrypted data (docs/HOMOMORPHIC.md): keys, sealing, contributions and the duties of a keyholder, over he.wasm.",
   "sideEffects": false,

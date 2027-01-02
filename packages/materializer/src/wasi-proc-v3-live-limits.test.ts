@@ -3,7 +3,7 @@ import { utf8 } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import {
-  executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE,
+  executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL, WASI_PROC_V3_PROFILE,
   type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 
@@ -88,12 +88,12 @@ const program = (body: string, pages = 2): string => `(module
   ${body})`
 
 /** Run it on two devices that share nothing, which must agree on the whole output. */
-async function run(wat: string, { processes, ...over }: Partial<Omit<WasiProcV3Descriptor, 'processes'>> & { processes?: typeof WASI_PROC_V3_PROCESSES_V1 | null } = {}, topicWrites: string[] = [], again = true) {
+async function run(wat: string, over: Partial<WasiProcV3Descriptor> = {}, topicWrites: string[] = [], again = true) {
   const once = async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const ref = casRef((await putBlobDag(cas, wasm(wat), 'public')).hash)
     const descriptor: WasiProcV3Descriptor = {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(processes === null ? {} : { processes: WASI_PROC_V3_PROCESSES_V1 }),
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
       program: ref, packages: { t: ref }, maxMemoryBytes: 64 * MiB, maxFuel: 20_000_000_000, ...over,
     }
     const { output } = await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'], writes: topicWrites }, context: { drive: null }, partition: 'public' })
@@ -316,9 +316,9 @@ describe('what the processes of a run may hold', () => {
   })
 })
 
-describe('a run without the profile', () => {
+describe('processes that start processes', () => {
   // Each process with a PID below 100 starts three: a hundred of them are one another's children, and 298 there are in all
-  it('starts as many processes, and as deep, as one with it', async () => {
+  it('are bounded by the fuel alone, in number and in depth', async () => {
     const output = await run(program(`(func (export "_start") (local $i i32) (local $pid i32)
       (drop (call $ids (i32.const 40)))
       (call $num (local.tee $pid (i32.load (i32.const 40))))
@@ -326,7 +326,7 @@ describe('a run without the profile', () => {
         (loop $again
           (if (call $spawn (i32.const 64) (i32.const 6) (i32.const 80) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 36)) (then (unreachable)))
           (br_if $again (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 3)))))))`)
-      .replace('(import "wasi_ext" "pipe"', '(import "wasi_ext" "proc_ids" (func $ids (param i32) (result i32)))\n  (import "wasi_ext" "pipe"'), { processes: null })
+      .replace('(import "wasi_ext" "pipe"', '(import "wasi_ext" "proc_ids" (func $ids (param i32) (result i32)))\n  (import "wasi_ext" "pipe"'))
     expect(output.stdout).toBe(Array.from({ length: 298 }, (_, i) => `${i + 1} `).join(''))
   })
 })

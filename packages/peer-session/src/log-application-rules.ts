@@ -1,4 +1,5 @@
 import { fallbackOf, rulesOnTheWay } from './authority-acts.js'
+import { rulesAsked, type AuthorityState } from './authority-rights.js'
 import { MAX_PROPOSAL_TTL_MS, PROPOSAL_TTL_MS, approverKey, oldestFirst, proposalIdOf, voterName, type AuthorityAssertion, type ProposalRegister } from './datalog-authority.js'
 import { beginning, type LogAuthorityWriter } from './log-application-authority.js'
 import type { LogGroupKeys } from './log-application-group-keys.js'
@@ -8,11 +9,11 @@ import type { LogViews } from './log-application-views.js'
 import type { LogWrites } from './log-application-writes.js'
 import type { LogApplicationSession } from './log-application.js'
 import type { Approver } from './log-approver.js'
-import { ruleStatement, ruleWarnings, rulesAsked, shortestWaitMs, type RuleParams, type WhoDecides } from './log-session-rules.js'
+import { ruleStatement, ruleWarnings, type RuleParams, type WhoDecides } from './log-session-rules.js'
 import type { ShownWithKeys, TopicOptions } from './log-session-types.js'
 import { withApproval, type DomainLogGenesis, type LogPrincipalIdentity, type LogSession } from './log-session.js'
 import { decisionTopic, outcomePath } from './votes-binding.js'
-import { agreesOf, decidingOf, fewest, rowIdOf, tally, voiceShard, type Held, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
+import { agreesOf, decidingOf, fewest, rowIdOf, tally, voiceShard, wayTo, type Held, type Place, type RowId, type Rule, type RuleRow, type Says } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 
@@ -75,14 +76,30 @@ export function asksRules(err: unknown): err is RuleAsksError {
   return err instanceof Error && (err as { code?: unknown }).code === 'AUTHORITY_RULE_ASKS'
 }
 
+/** Whoever has one of these can change what holds at a place. */
+const CHANGES_RULES: readonly Held[] = ['bind', 'govern', 'seal']
+/**
+ * How long it takes at least until somebody, wherever their power is from, can change who governs at `at` or what runs there: what people are promised there,
+ * from `/` down. 0 where somebody can do it at once, and null where nobody can at all.
+ */
+export function shortestWaitMs(state: AuthorityState, at: Place): number | null {
+  const way = wayTo(at)
+  const takes = (rule: RuleRow, given: Place): number => {
+    const over = way.indexOf(given) - way.indexOf(rule.at)
+    return Math.min(Number.POSITIVE_INFINITY, ...rule.ways.map(w => (typeof w === 'object' ? w.agree.waitMs ?? 0 : (w === 'here' && over >= 0) || (w === 'above' && over < 0) ? 0 : Number.POSITIVE_INFINITY)))
+  }
+  const least = Math.min(...CHANGES_RULES.flatMap(held => way.map(given => Math.max(0, ...rulesAsked(state, held, at, given).map(rule => takes(rule, given))))))
+  return least === Number.POSITIVE_INFINITY ? null : least
+}
+
 /** What `LogRules` works with. */
 export interface LogRulesParts {
   readonly session: LogSession
   readonly genesis: DomainLogGenesis
   readonly identity: LogPrincipalIdentity
-  readonly authority: Pick<LogAuthorityWriter, 'say'>
-  readonly delivery: Pick<LogKeyDelivery, 'handOnKeys'>
-  readonly groups: Pick<LogGroupKeys, 'rotateStale'>
+  readonly authority: Pick<LogAuthorityWriter, 'say_'>
+  readonly delivery: Pick<LogKeyDelivery, 'handOnKeys_'>
+  readonly groups: Pick<LogGroupKeys, 'rotateStale_'>
   readonly showing: Pick<LogShowing, 'show'>
   readonly views: Pick<LogViews, 'query'>
   readonly writes: Pick<LogWrites, 'submit'>
@@ -114,7 +131,7 @@ export class LogRules {
   }
 
   /** End a rule: it takes what the rule itself asks for, too. */
-  endRule(id: RowId, options: DecidedOptions = {}): Promise<LogProposalResult | null> { return this.say([{ relation: 'end', id }], options) }
+  endRule(id: RowId, options: DecidedOptions = {}): Promise<LogProposalResult | null> { return this.say_([{ relation: 'end', id }], options) }
 
   /** The rules in force on the way to a place, the nearest first. Without one all there are. */
   rules(at?: Place): readonly RuleRow[] {
@@ -129,8 +146,8 @@ export class LogRules {
   async whoDecides(held: Held, at: Place = '/'): Promise<WhoDecides> {
     const { registers, state, timeMs } = this.#session.authority!.latest(), { votersOf } = await import('./authority-voters.js')
     return {
-      shortestWaitMs: shortestWaitMs(registers, at),
-      rules: rulesAsked(registers, held, at).map(({ id, at, may, ways, fixed }) => ({
+      shortestWaitMs: shortestWaitMs(state, at),
+      rules: rulesAsked(state, held, at).map(({ id, at, may, ways, fixed }) => ({
         id, at, may, ...(fixed === undefined ? {} : { fixed }),
         ways: ways.map(way => {
           if (typeof way !== 'object') return { way }
@@ -148,7 +165,7 @@ export class LogRules {
    */
   async begin(topic: string, { rules = [], ...settings }: TopicOptions & { readonly rules?: readonly Omit<Rule, 'at'>[] } = {}, options: DecidedOptions = {}): Promise<LogProposalResult | null> {
     if (this.#session.domainOf(topic) === topic) throw Object.assign(new Error(`DOMAIN_NAME_TAKEN: ${topic} is a domain already`), { code: 'DOMAIN_NAME_TAKEN' })
-    return this.say([...beginning(topic, settings), ...rules.map(rule => ruleStatement({ ...rule, at: topic }))], options)
+    return this.say_([...beginning(topic, settings), ...rules.map(rule => ruleStatement({ ...rule, at: topic }))], options)
   }
 
   /**
@@ -172,16 +189,16 @@ export class LogRules {
   }
 
   /** Say something of the authority, or ask for it (`decided`). */
-  async say(says: readonly AuthorityAssertion[], options: DecidedOptions = {}): Promise<LogProposalResult | null> { return (await this.#sayAs(says, options)).proposal }
+  async say_(says: readonly AuthorityAssertion[], options: DecidedOptions = {}): Promise<LogProposalResult | null> { return (await this.#sayAs(says, options)).proposal }
 
   /** The same. `done`: the entry that says it, where nobody else had to agree. */
   async #sayAs(says: readonly AuthorityAssertion[], options: DecidedOptions): Promise<{ readonly done?: string; readonly proposal: LogProposalResult | null }> {
     let done: string | undefined
-    const proposal = await this.decided(async how => { done = (await this.#parts.authority.say(says, withApproval(how))).factId }, options)
+    const proposal = await this.decided(async how => { done = (await this.#parts.authority.say_(says, withApproval(how))).factId }, options)
     if (done === undefined) return { proposal }
     // It may leave key groups to rotate (who governs, a removed keyring), and new readers without keys
-    await this.#parts.groups.rotateStale()
-    await this.#parts.delivery.handOnKeys()
+    await this.#parts.groups.rotateStale_()
+    await this.#parts.delivery.handOnKeys_()
     return { done, proposal }
   }
 
@@ -213,7 +230,7 @@ export class LogRules {
     const says = stands === null ? assertions : [stands], asked = rules.flatMap(agreesOf)
     const until = expiresAtMs ?? this.#session.nowMs() + (fallback === true || asked.some(a => a.votes !== undefined) ? MAX_PROPOSAL_TTL_MS - 3_600_000
       : Math.min(MAX_PROPOSAL_TTL_MS - 3_600_000, PROPOSAL_TTL_MS + Math.max(0, ...asked.map(a => a.voteMs ?? 0))))
-    await this.#parts.authority.say([{ relation: 'propose', nonce, expiresAtMs: until, assertions: says, ...(at === undefined ? {} : { at }), ...(fallback === true ? { fallback } : {}) }], withApproval(options))
+    await this.#parts.authority.say_([{ relation: 'propose', nonce, expiresAtMs: until, assertions: says, ...(at === undefined ? {} : { at }), ...(fallback === true ? { fallback } : {}) }], withApproval(options))
     return this.#proposalOutcome(proposalIdOf(this.#parts.genesis.logId, nonce, says))
   }
 
@@ -225,7 +242,7 @@ export class LogRules {
   async voice(proposalId: string, says: Says | 'stop', options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> {
     const ballots = this.#proposal(proposalId)?.ballots ?? [], words: (() => Promise<unknown>)[] = []
     const elsewhere = says === 'stop' ? [] : ballots.flatMap(ballot => (ballot.passed === undefined ? this.#votesOf(ballot) : []))
-    if (elsewhere.length === 0 || ballots.some(({ rolls }) => rolls.some(roll => typeof roll !== 'number'))) words.push(() => this.#parts.authority.say([{ relation: 'voice', proposalId, says }], withApproval(options)))
+    if (elsewhere.length === 0 || ballots.some(({ rolls }) => rolls.some(roll => typeof roll !== 'number'))) words.push(() => this.#parts.authority.say_([{ relation: 'voice', proposalId, says }], withApproval(options)))
     if (elsewhere.length > 0) {
       for (const { votes, vote, at, people } of elsewhere) {
         const topic = `${decisionTopic(votes, vote)}/${voiceShard(this.voterOf(at), people)}`
@@ -262,14 +279,14 @@ export class LogRules {
     // Counted elsewhere and waiting out its time: there is nothing to say yet, and whoever asks is told when
     const waits = shown === undefined && open.length === 0 && (p?.passed?.dueMs ?? 0) > this.#session.nowMs() && p!.ballots.some(ballot => this.#votesOf(ballot).length > 0)
     if (waits) return this.#proposalOutcome(proposalId)
-    if (open.length === 0) await this.#parts.authority.say([{ relation: 'carry_out', proposalId }], shown === undefined ? {} : { shown })
+    if (open.length === 0) await this.#parts.authority.say_([{ relation: 'carry_out', proposalId }], shown === undefined ? {} : { shown })
     else {
       for (const { votes, vote } of open) {
         const topic = decisionTopic(votes, vote), counted = await this.#parts.views.query(topic, null).catch(() => null) as { readonly outcome?: string } | null
         if (counted?.outcome === undefined) await this.#lands(this.#parts.writes.submit({ updates: [{ topic, command: 'count', input: null }] }))
         const row = await this.#parts.showing.show(topic, [{ path: outcomePath(votes, vote), taker: null }])
         // The state that is signed may be from before the count
-        if (row !== null) await this.#parts.authority.say([{ relation: 'carry_out', proposalId }], { shown: row }).catch((error: unknown) => { if ((error as { code?: unknown }).code !== 'AUTHORITY_PROPOSAL_WAITS') throw error })
+        if (row !== null) await this.#parts.authority.say_([{ relation: 'carry_out', proposalId }], { shown: row }).catch((error: unknown) => { if ((error as { code?: unknown }).code !== 'AUTHORITY_PROPOSAL_WAITS') throw error })
       }
     }
     return this.#proposalOutcome(proposalId)
@@ -293,15 +310,15 @@ export class LogRules {
 
   /** Withdraw a proposal this device's account made. */
   async withdrawProposal(proposalId: string): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'withdraw_proposal', proposalId }])
+    await this.#parts.authority.say_([{ relation: 'withdraw_proposal', proposalId }])
   }
 
   async #proposalOutcome(proposalId: string): Promise<LogProposalResult> {
     const p = this.#proposal(proposalId), applied = p === undefined
     if (applied) {
       // What the proposal changed may leave key groups to rotate (a member removed, a rule written)
-      await this.#parts.groups.rotateStale()
-      await this.#parts.delivery.handOnKeys()
+      await this.#parts.groups.rotateStale_()
+      await this.#parts.delivery.handOnKeys_()
     }
     const due = applied || p.ballots.some(({ passed }) => passed === undefined) ? null : (await import('./authority-decides.js')).dueMs(this.#session.authority!.latest().registers, p)
     return { proposalId, applied, ...(due === null ? {} : { dueMs: due }) }

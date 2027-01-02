@@ -34,23 +34,23 @@ const COMPARE_AFTER_MS = 1_000, MAX_COMPARED = 16
 
 /** What `SessionRoots` uses of the session. */
 export interface SessionRootsParts extends Pick<SessionBase, 'authorityRoots' | 'genesis' | 'identity' | 'logId' | 'modulePrograms' | 'states' | 'votes'> {
-  readonly claims: Pick<SessionClaims, 'due'>
-  readonly idle: Pick<SessionIdle, 'foreground'>
-  readonly programs: Pick<SessionPrograms, 'caughtUp'>
+  readonly claims: Pick<SessionClaims, 'due_'>
+  readonly idle: Pick<SessionIdle, 'foreground_'>
+  readonly programs: Pick<SessionPrograms, 'caughtUp_'>
   readonly reads: Pick<SessionReads, 'getEngine' | 'settledEngine'>
-  readonly final: Pick<SessionFinalReads, 'answerOfModule'>
-  readonly commands: Pick<SessionCommands, 'logRows'>
-  readonly authority: Pick<SessionAuthority, 'lacksHistory' | 'view'>
-  readonly bases: Pick<SessionBases, 'checkpointBases' | 'pictureAt' | 'stale'>
-  readonly lanes: Pick<SessionBatchLanes, 'laneRecord' | 'lanes'>
-  readonly decisions: Pick<SessionDecisions, 'byDomain' | 'workedOut'>
-  readonly voting: Pick<SessionVoting, 'votesGoOut' | 'votesRead'>
-  readonly folding: Pick<SessionFolding, 'settledEngines' | 'settledHistory' | 'withDomainLock'>
-  readonly live: Pick<SessionLiveFolds, 'folding'>
-  readonly refolding: Pick<SessionRefolding, 'whileRunning'>
-  readonly past: Pick<SessionPast, 'past'>
-  readonly domains: Pick<SessionDomains, 'allDomains' | 'domainOf' | 'engines'>
-  readonly life: Pick<SessionLife, 'assertOpen'>
+  readonly final: Pick<SessionFinalReads, 'answerOfModule_'>
+  readonly commands: Pick<SessionCommands, 'logRows_'>
+  readonly authority: Pick<SessionAuthority, 'lacksHistory_' | 'view_'>
+  readonly bases: Pick<SessionBases, 'checkpointBases_' | 'pictureAt_' | 'stale_'>
+  readonly lanes: Pick<SessionBatchLanes, 'laneRecord_' | 'lanes_'>
+  readonly decisions: Pick<SessionDecisions, 'byDomain_' | 'workedOut_'>
+  readonly voting: Pick<SessionVoting, 'votesGoOut_' | 'votesRead_'>
+  readonly folding: Pick<SessionFolding, 'settledEngines_' | 'settledHistory_' | 'withDomainLock_'>
+  readonly live: Pick<SessionLiveFolds, 'folding_'>
+  readonly refolding: Pick<SessionRefolding, 'whileRunning_'>
+  readonly past: Pick<SessionPast, 'past_'>
+  readonly domains: Pick<SessionDomains, 'allDomains_' | 'domainOf' | 'engines_'>
+  readonly life: Pick<SessionLife, 'assertOpen_'>
 }
 
 /** The roots of states: computing them, signing them, and comparing others' with them. */
@@ -73,7 +73,7 @@ export class SessionRoots {
   }
 
   /** The commitments of `engines` (the live ones by default) and the authority as of `grantsAtMs`. */
-  computeCommitmentParts(engines: ReadonlyMap<string, DomainFoldEngine> = this.#parts.domains.engines, grantsAtMs = Number.MAX_SAFE_INTEGER): {
+  computeCommitmentParts_(engines: ReadonlyMap<string, DomainFoldEngine> = this.#parts.domains.engines_, grantsAtMs = Number.MAX_SAFE_INTEGER): {
     readonly authorityRoot: string | null
     readonly bindingsRoot: string
     readonly stateRoot: string
@@ -85,7 +85,7 @@ export class SessionRoots {
       bindingEntries.push([domain, this.#bindingsRootOf(engine)])
     }
     const bindingsRoot = bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bindings/v2', bindingEntries])))
-    const view = this.#parts.authority.view, whoMay = view?.whoMay(grantsAtMs)
+    const view = this.#parts.authority.view_, whoMay = view?.whoMay(grantsAtMs)
     // Everybody who is in, with their words on the page
     const authorityRoot = whoMay === undefined
       ? null
@@ -109,8 +109,8 @@ export class SessionRoots {
 
   /** Canonical SHA-256 state commitment across all domains, authority cut, bindings, and local Prolly views. */
   computeStateRoot(): string {
-    this.#parts.life.assertOpen()
-    return this.computeCommitmentParts().stateRoot
+    this.#parts.life.assertOpen_()
+    return this.computeCommitmentParts_().stateRoot
   }
 
   readonly #wrongRoots: WrongRoot[] = []
@@ -124,7 +124,7 @@ export class SessionRoots {
     return () => { this.#wrongRootListeners.delete(listener) }
   }
 
-  noteWrongRoot(wrong: WrongRoot): void {
+  noteWrongRoot_(wrong: WrongRoot): void {
     if (this.#wrongRoots.some(w => w.domain === wrong.domain && w.stateRoot === wrong.stateRoot && w.throughMs === wrong.throughMs)) return
     this.#wrongRoots.push(wrong)
     for (const listener of [...this.#wrongRootListeners]) {
@@ -140,10 +140,10 @@ export class SessionRoots {
   #rootsCompared = 0
 
   /** Compare the roots that others signed with this device's own (`#compareRoots`), once nothing else goes on. */
-  compareSoon(): void {
-    this.#parts.claims.due.in('compare', COMPARE_AFTER_MS, () => {
+  compareSoon_(): void {
+    this.#parts.claims.due_.in('compare', COMPARE_AFTER_MS, () => {
       // What it lacks today it may have at the next look
-      void this.#parts.refolding.whileRunning(() => this.#compareRoots()).catch((error: unknown) => { throwHostFault(error); perfCount('session.root.not-compared') })
+      void this.#parts.refolding.whileRunning_(() => this.#compareRoots()).catch((error: unknown) => { throwHostFault(error); perfCount('session.root.not-compared') })
     })
   }
 
@@ -153,12 +153,12 @@ export class SessionRoots {
    * signer as with a committee. Nothing waits for this. Of the past it folds one state at a time, the latest cut first.
    */
   async #compareRoots(): Promise<void> {
-    if (this.#parts.idle.foreground > 0 || this.#parts.live.folding.size > 0) { this.compareSoon(); return }
-    const { lists } = this.signers()
-    for (const domain of this.#parts.domains.allDomains()) {
+    if (this.#parts.idle.foreground_ > 0 || this.#parts.live.folding_.size > 0) { this.compareSoon_(); return }
+    const { lists } = this.signers_()
+    for (const domain of this.#parts.domains.allDomains_()) {
       const signers = Object.entries(lists.get(rootsList(lists, domain))?.signers ?? {}).filter(([by]) => by !== this.#parts.identity.id)
       const given = new Map<string, { readonly at: GivenRoot; readonly by: string[] }>()
-      for (const [by, { since, until }] of signers) for (const at of this.#parts.votes.held(domain)?.rootsBy(by) ?? []) {
+      for (const [by, { since, until }] of signers) for (const at of this.#parts.votes.held_(domain)?.rootsBy(by) ?? []) {
         if (at.under.number < since || Math.max(at.atMs, at.through) >= until * 60_000) continue
         const key = `${domain}\0${at.through}/${at.authority}/${at.root}`, one = given.get(key)
         if (one !== undefined) one.by.push(by)
@@ -171,59 +171,59 @@ export class SessionRoots {
         this.#compared.add(key)
         if (own.root !== null) this.#rootsCompared++
         if (own.root === at.root) await this.#standFor(domain, at)
-        if (own.root !== null && own.root !== at.root) this.noteWrongRoot({ domain, stateRoot: at.root, throughMs: at.through, authorityMs: at.authority, signedBy: by })
-        if (own.folded) { this.compareSoon(); return }
+        if (own.root !== null && own.root !== at.root) this.noteWrongRoot_({ domain, stateRoot: at.root, throughMs: at.through, authorityMs: at.authority, signedBy: by })
+        if (own.folded) { this.compareSoon_(); return }
       }
     }
   }
 
   /** Give this device's vote to a root that another signer gave and that it found right, where it takes more than one: each of them has the checkpoint then. */
   async #standFor(domain: string, { under, through, authority, root }: GivenRoot): Promise<void> {
-    const signers = this.signers(), list = signers.lists.get(rootsList(signers.lists, domain)), book = this.#parts.votes.held(domain), self = this.#parts.identity.id
+    const signers = this.signers_(), list = signers.lists.get(rootsList(signers.lists, domain)), book = this.#parts.votes.held_(domain), self = this.#parts.identity.id
     if (list === undefined || book === undefined || !Object.hasOwn(list.signers, self) || !sameStep(under, signers.signers.step)) return
     // It has said so already, or something of later
     if ([...book.rootsBy(self)].some(r => r.through >= through && sameStep(r.under, under))) return
     const weights = new Map(Object.entries(list.signers).map(([by, { weight, until }]) => [by, { weight, untilMs: until * 60_000 }]))
     if (book.latestRoot({ under, signers: weights, enough: list.need, only: { through, authority, root } }) !== null) return
-    const picture = await this.#parts.bases.pictureAt?.(domain, through).catch((error: unknown) => { throwHostFault(error); return undefined })
+    const picture = await this.#parts.bases.pictureAt_?.(domain, through).catch((error: unknown) => { throwHostFault(error); return undefined })
     await this.voteRoot(domain, { through, authority, root: hexToBytes(root), ...(picture === undefined ? {} : { picture: hexToBytes(contentRootOf(picture)) }) })
   }
 
   /** What this device's own entries give as `domain`'s root at a cut. Null where they never will: they lie before what it started from, or what the state left out then is not known any more. `later`: not yet. */
   async #rootAsOf(domain: string, throughMs: number, authorityMs: number): Promise<{ readonly root: string | null; readonly folded: boolean } | 'later'> {
-    const view = this.#parts.authority.view, decided = this.#parts.decisions.byDomain.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null, never = { root: null, folded: false }
+    const view = this.#parts.authority.view_, decided = this.#parts.decisions.byDomain_.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null, never = { root: null, folded: false }
     const rights = () => this.#parts.authorityRoots.rootOf(view!.atTime(throughMs).registers)
     if (domain === AUTHORITY_DOMAIN) {
       if (view === null || decided === null || decided < authorityMs) return 'later'
-      return authorityMs < view.startsAtMs || (this.#parts.bases.checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY) >= throughMs || throughMs !== authorityMs ? never
+      return authorityMs < view.startsAtMs || (this.#parts.bases.checkpointBases_.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY) >= throughMs || throughMs !== authorityMs ? never
         : { root: rights(), folded: false }
     }
-    const state = await this.stateAsOf(domain, throughMs, authorityMs)
+    const state = await this.stateAsOf_(domain, throughMs, authorityMs)
     if (state === 'later' || state === null) return state ?? never
     const { engine, count, positionMs, folded } = state
-    const exportedRows = engine.whole === engine ? await this.rowsWithExports(domain, engine, positionMs) : null
-    const root = exportedRows !== null ? this.#parts.states.signedRoot(domain, exportedRows, positionMs, this.#parts.commands.logRows(domain, count)) : null
+    const exportedRows = engine.whole === engine ? await this.rowsWithExports_(domain, engine, positionMs) : null
+    const root = exportedRows !== null ? this.#parts.states.signedRoot(domain, exportedRows, positionMs, this.#parts.commands.logRows_(domain, count)) : null
     return root === null && !folded ? 'later' : { root: root === null ? null : bytesToHex(root), folded }
   }
 
   /** The state after `domain`'s first `count` entries settled here, which are all up to a cut. `folded`: again, for this. Null and `later` as in `#rootAsOf`. */
-  async stateAsOf(domain: string, throughMs: number, authorityMs: number): Promise<{ readonly engine: DomainFoldEngine; readonly count: number; readonly positionMs: number; readonly folded: boolean } | 'later' | null> {
-    const view = this.#parts.authority.view, decided = this.#parts.decisions.byDomain.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null, never = null
+  async stateAsOf_(domain: string, throughMs: number, authorityMs: number): Promise<{ readonly engine: DomainFoldEngine; readonly count: number; readonly positionMs: number; readonly folded: boolean } | 'later' | null> {
+    const view = this.#parts.authority.view_, decided = this.#parts.decisions.byDomain_.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null, never = null
     if (view === null || decided === null || decided < authorityMs) return 'later'
-    if (authorityMs < view.startsAtMs || (this.#parts.bases.checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY) >= throughMs) return never
+    if (authorityMs < view.startsAtMs || (this.#parts.bases.checkpointBases_.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY) >= throughMs) return never
     // What was withdrawn since is in that state and not in this device's
     if (view.lastWithdrawalMs(domain) > authorityMs) return never
-    return this.#parts.folding.withDomainLock(domain, async () => {
-      const settled = this.#parts.folding.settledEngines.get(domain), rows = this.#parts.folding.settledHistory.get(domain) ?? [], through = this.#parts.decisions.workedOut(domain)?.finalThroughMs ?? null
-      if (settled === undefined || through === null || settled.applied !== rows.length || this.#parts.authority.lacksHistory(domain) !== null || this.#parts.bases.stale.has(domain)) return 'later'
-      const chain = this.#parts.lanes.laneRecord(domain) === undefined ? this.#parts.bases.checkpointBases.get(domain)?.log.chain ?? null : this.#parts.lanes.lanes.chainRow(domain), ordered = chain?.throughMs != null
+    return this.#parts.folding.withDomainLock_(domain, async () => {
+      const settled = this.#parts.folding.settledEngines_.get(domain), rows = this.#parts.folding.settledHistory_.get(domain) ?? [], through = this.#parts.decisions.workedOut_(domain)?.finalThroughMs ?? null
+      if (settled === undefined || through === null || settled.applied !== rows.length || this.#parts.authority.lacksHistory_(domain) !== null || this.#parts.bases.stale_.has(domain)) return 'later'
+      const chain = this.#parts.lanes.laneRecord_(domain) === undefined ? this.#parts.bases.checkpointBases_.get(domain)?.log.chain ?? null : this.#parts.lanes.lanes_.chainRow(domain), ordered = chain?.throughMs != null
       if (ordered ? chain.atMs < throughMs : through < throughMs) return 'later'
       const count = ordered ? (chain.atMs === throughMs ? rows.length : 0) : rows.findLastIndex(r => (r.entry.head.at ?? 0) <= throughMs) + 1, now = count === rows.length
       // Where somebody orders the domain, or did, only the state as it stands is at hand
       if (!now && chain !== null) return never
-      const positionMs = Math.max(throughMs, chain?.authorityMs ?? throughMs), at = now ? null : await (await this.#parts.past.past()).foldAt(domain, { t: throughMs, id: 'g' })
+      const positionMs = Math.max(throughMs, chain?.authorityMs ?? throughMs), at = now ? null : await (await this.#parts.past.past_()).foldAt(domain, { t: throughMs, id: 'g' })
       if (at !== null && at.pending !== null) return never
-      const engine = await this.#parts.programs.caughtUp(at?.engine ?? settled.engine, domain, throughMs, positionMs)
+      const engine = await this.#parts.programs.caughtUp_(at?.engine ?? settled.engine, domain, throughMs, positionMs)
       await engine.mergeAdds()
       return { engine, count, positionMs, folded: !now }
     })
@@ -239,7 +239,7 @@ export class SessionRoots {
   async readExport(topic: string, exportName: string): Promise<unknown> {
     const domain = this.#parts.domains.domainOf(topic)
     const engine = this.#parts.reads.settledEngine(domain) ?? this.#parts.reads.getEngine(domain)
-    const rows = await this.rowsWithExports(domain, engine, Number.MAX_SAFE_INTEGER)
+    const rows = await this.rowsWithExports_(domain, engine, Number.MAX_SAFE_INTEGER)
     const data = rows.exports.get(topic)?.get(exportName)
     if (data === undefined) return undefined
     if (data.layout === 'value') return data.value
@@ -247,7 +247,7 @@ export class SessionRoots {
   }
 
   /** Materializes any declared state-tree exports for `engine` at root/checkpoint time. */
-  async rowsWithExports(domain: string, engine: DomainFoldEngine, positionMs: number): Promise<DomainRows> {
+  async rowsWithExports_(domain: string, engine: DomainFoldEngine, positionMs: number): Promise<DomainRows> {
     const programs = this.#parts.modulePrograms
     const rows = engine.rows()
     if (programs === null || ![...rows.topics].some(topic => {
@@ -261,7 +261,7 @@ export class SessionRoots {
       hash => programs.get(hash, domain),
       async (topic, queryName, input) => {
         const envelope = queryName === null ? input : (input !== null && typeof input === 'object' && !Array.isArray(input) && 'query' in (input as Record<string, unknown>) ? input : { query: queryName, arguments: input ?? {} })
-        const answer = await this.#parts.final.answerOfModule(engine, domain, topic, envelope, positionMs)
+        const answer = await this.#parts.final.answerOfModule_(engine, domain, topic, envelope, positionMs)
         return answer?.value ?? null
       },
       this.#exportCache ??= new ExportCache(),
@@ -271,11 +271,11 @@ export class SessionRoots {
   /** What a chain of steps shown to this device came to, where that is later than what its authority says. */
   #shownSigners: LogSigners | null = null
 
-  takeSigners(signers: LogSigners): void { this.#shownSigners = signers }
+  takeSigners_(signers: LogSigners): void { this.#shownSigners = signers }
 
   /** Who signs for the log, by the last step known here. */
-  signers(): LogSigners {
-    const own = signersOf(this.#parts.logId, this.#parts.authority.view?.latest().registers ?? AuthorityRegisters.initial(authorityGenesisOf(this.#parts.genesis)))
+  signers_(): LogSigners {
+    const own = signersOf(this.#parts.logId, this.#parts.authority.view_?.latest().registers ?? AuthorityRegisters.initial(authorityGenesisOf(this.#parts.genesis)))
     return this.#shownSigners === null ? own : laterSigners(own, this.#shownSigners)
   }
 
@@ -285,17 +285,17 @@ export class SessionRoots {
    * `roots`, which has nothing to do with who closes the domain), and while another session votes for it.
    */
   async voteRoot(domain: string, root: { readonly through: number; readonly authority: number; readonly root: Uint8Array; readonly picture?: Uint8Array }): Promise<OwnVote | null> {
-    this.#parts.life.assertOpen()
-    if (!this.#parts.voting.votesRead) return null
-    const vote = await this.#parts.votes.vote(domain, atMs => {
-      const registers = this.#parts.authority.view?.latest().registers, lists = registers?.signerLists, signer = lists?.get(rootsList(lists, domain))?.signers[this.#parts.votes.self]
+    this.#parts.life.assertOpen_()
+    if (!this.#parts.voting.votesRead_) return null
+    const vote = await this.#parts.votes.vote_(domain, atMs => {
+      const registers = this.#parts.authority.view_?.latest().registers, lists = registers?.signerLists, signer = lists?.get(rootsList(lists, domain))?.signers[this.#parts.votes.self_]
       // One cut gets one root of a key (`TwoRoots`), also where a later build makes another of the same state
-      for (const r of this.#parts.votes.held(domain)?.rootsBy(this.#parts.votes.self) ?? []) {
+      for (const r of this.#parts.votes.held_(domain)?.rootsBy(this.#parts.votes.self_) ?? []) {
         if (r.through === root.through && r.authority === root.authority && sameStep(r.under, registers?.signers.step ?? NO_STEP) && r.root !== bytesToHex(root.root)) return null
       }
       return signer !== undefined && Math.max(atMs, root.through) < signer.until * 60_000 ? { root } : null
     })
-    if (vote !== null) this.#parts.voting.votesGoOut()
+    if (vote !== null) this.#parts.voting.votesGoOut_()
     return vote
   }
 }

@@ -12,7 +12,7 @@ import { bytesToHex, hexToBytes, sha256Sync, type PrincipalId } from '@chronolog
 import { COMMAND_WORD, isLogWord, isWord, PROGRAM_WORD } from '@chronolog/protocol'
 import { isLawShown, shownId } from './laws.js'
 import { agreesOf, isSomebody, NOT_HELD, PAGE, targetKind, topicTarget } from '@chronolog/authority'
-import { can as canOn, capsOf, holdsWithin, withinUntil, type AuthorityState } from './authority-rights.js'
+import { can as canOn, capsOf, holdsWithin, isBindSealed, rulesAsked, withinUntil, type AuthorityState } from './authority-rights.js'
 import { domainFactKey, factsNamedIn, signedInAs, trusting,
   AuthorityRegisters,
   applyAuthorityEntry,
@@ -47,7 +47,6 @@ import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { signersOf } from './signed-root.js'
 import { placeOfDomain, targetOfName } from './authority-acts.js'
-import { rulesAsked } from './log-session-rules.js'
 import { decisionTopic } from './votes-binding.js'
 import { kindsOf } from './authority-values.js'
 import { laneOfPolicy, settlesTopics } from './domain-records.js'
@@ -716,7 +715,7 @@ export class LogAuthorityView {
     const { regs } = state
     if (regs.rules.size === 0) return undefined
     // A second key is asked for by a rule beside that of the window (`AskedFirst.need`)
-    const rules = rulesAsked(regs, 'bind', topic).filter(rule => agreesOf(rule).some(({ together }) => together === true)), asks = rules.map(({ id }) => id)
+    const rules = rulesAsked(state, 'bind', topic).filter(rule => agreesOf(rule).some(({ together }) => together === true)), asks = rules.map(({ id }) => id)
     return !rules.some(rule => agreesOf(rule).some(({ from }) => from !== undefined)) ? undefined : entry.approved === true && this.#decides().metByEntry(state, asks, entry).length === asks.length
   }
 
@@ -737,6 +736,9 @@ export class LogAuthorityView {
     }
     return undefined
   }
+
+  /** Whether nobody at all can put another program in the place of the one that `name` has now: a topic, or one like `account/*` that stands for many. */
+  isBindSealed(name: string): boolean { return isBindSealed(this.latest().state, name) }
 
   /** Whether `principalHex` writes anything now, in `domain` or on the whole page (`holdsWithin`). */
   writes(principalHex: string, domain?: string): boolean {

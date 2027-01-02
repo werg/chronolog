@@ -86,12 +86,12 @@ export interface LogLiveSignalsParts {
   readonly options: Pick<OpenLogApplicationOptions, 'presence'>
   readonly life: LogLife
   readonly clock: () => number
-  readonly boot: Pick<LogBoot, 'answered'>
-  readonly drafts: Pick<LogDraftDesk, 'receive' | 'showAgain'>
-  readonly peers: Pick<LogPeers, 'canPeerLink' | 'enabled'>
+  readonly boot: Pick<LogBoot, 'answered_'>
+  readonly drafts: Pick<LogDraftDesk, 'receive_' | 'showAgain_'>
+  readonly peers: Pick<LogPeers, 'canPeerLink' | 'enabled_'>
   readonly rights: Pick<LogRights, 'can'>
-  readonly stream: Pick<LogSignalStream, 'pushed' | 'start'>
-  readonly sync: Pick<LogSync, 'paused'>
+  readonly stream: Pick<LogSignalStream, 'pushed_' | 'start_'>
+  readonly sync: Pick<LogSync, 'paused_'>
 }
 
 /** Live signals and presence: signed frames over links first, the service relay for the rest. The engine (`log-signals.ts`) loads on first use. */
@@ -105,7 +105,7 @@ export class LogLiveSignals {
   }
 
   #signalEngine: LogSignals | null = null
-  get engine(): LogSignals | null { return this.#signalEngine }
+  get engine_(): LogSignals | null { return this.#signalEngine }
 
   #signalEngineLoading: Promise<LogSignals> | null = null
 
@@ -124,7 +124,7 @@ export class LogLiveSignals {
   }
 
   /** Load and initialize the signal and presence engine (`log-signals.ts`) on first use. */
-  load(): Promise<LogSignals> {
+  load_(): Promise<LogSignals> {
     if (this.#signalEngine !== null) return Promise.resolve(this.#signalEngine)
     if (this.#signalEngineLoading !== null) return this.#signalEngineLoading
     const app = this
@@ -147,12 +147,12 @@ export class LogLiveSignals {
         seal: (topic, text, group) => app.#sealSignal(topic, text, group),
         open: (topic, body) => app.#openSignal(topic, body),
         relay: (frame, to) => app.#relayFrame(frame, to),
-        wakeRelay: () => app.#parts.stream.start(),
+        wakeRelay: () => app.#parts.stream.start_(),
         claimsAsked: (by, payload) => {
           const ask = readClaimAsk(payload)
           if (ask !== null) app.#session.claimsAsked(by, ask)
         },
-        drafted: (by, payload, group) => { app.#parts.drafts.receive(by, payload, group) },
+        drafted: (by, payload, group) => { app.#parts.drafts.receive_(by, payload, group) },
         affinityTopics: () => app.#session.interests.joined(),
       }, {
         session,
@@ -166,9 +166,9 @@ export class LogLiveSignals {
         this.#session.claimPeersChanged()
         const nowOnline = new Set(entries.filter(e => e.online).map(e => e.device)), came = [...nowOnline].some(device => !there.has(device))
         there = nowOnline
-        if (came) this.#parts.drafts.showAgain()
+        if (came) this.#parts.drafts.showAgain_()
       })
-      if (this.#parts.sync.paused) engine.setPaused(true)
+      if (this.#parts.sync.paused_) engine.setPaused(true)
       for (const [listener, entry] of this.#pendingPresenceListeners) {
         entry.stop = engine.presence.onChange(listener)
       }
@@ -195,13 +195,13 @@ export class LogLiveSignals {
       const engine = this.#signalEngine
       if (engine === null) {
         this.#pendingPresenceStart = true
-        void this.load().catch(() => undefined)
+        void this.load_().catch(() => undefined)
         return new Set()
       }
       const { presence } = engine
       // Whoever votes so has to be seen, and to listen
       if (!presence.active) presence.start()
-      return this.#parts.stream.pushed ? new Set(presence.online().map(e => e.device)) : new Set()
+      return this.#parts.stream.pushed_ ? new Set(presence.online().map(e => e.device)) : new Set()
     },
     send: mail => { void this.#tagMailer().then(mailer => { mailer.send(mail) }).catch(() => undefined) },
     take: async payload => {
@@ -209,14 +209,14 @@ export class LogLiveSignals {
       if (tags !== null) await tags.receiveMail(this.#tagRelay, (await import('./tag-mail.js')).openTagMail((payload as { m?: unknown } | null)?.m))
     },
   }
-  get tagRelay(): TagRelay & { take(payload: unknown): Promise<void> } { return this.#tagRelay }
+  get tagRelay_(): TagRelay & { take(payload: unknown): Promise<void> } { return this.#tagRelay }
 
   #mailer: Promise<TagMailer> | null = null
 
   #tagMailer(): Promise<TagMailer> {
     return this.#mailer ??= import('./tag-mail.js').then(({ TagMailer }) => new TagMailer({
       logId: this.#parts.genesis.logId, identity: this.#parts.identity, now: this.#parts.clock,
-      relay: async (frame, to) => { if (!this.#parts.sync.paused) await this.#relayFrame(frame, to) },
+      relay: async (frame, to) => { if (!this.#parts.sync.paused_) await this.#relayFrame(frame, to) },
     }))
   }
 
@@ -242,7 +242,7 @@ export class LogLiveSignals {
     // This device before it read the log's authority from anywhere (a cold device the service does
     // not answer): it cannot know its own admission yet, so it announces itself; every receiver (and
     // the relay) judges its frames by its own authority, so a link that brings the authority starts
-    if (author === this.#parts.identity.id && !this.#parts.boot.answered && (this.#session.authority?.size ?? 0) === 0) return true
+    if (author === this.#parts.identity.id && !this.#parts.boot.answered_ && (this.#session.authority?.size ?? 0) === 0) return true
     if (domainLabel(domainRecordOf(this.#parts.genesis, ROOT_TOPIC)) !== 'public') return false
     const regs = this.#session.authority?.latest().registers
     if (regs === undefined) return false
@@ -299,12 +299,12 @@ export class LogLiveSignals {
     const app = this
     return this.#signalsApi = {
       available: true,
-      get delivery() { return app.#parts.peers.enabled ? 'peers' : 'relay' },
+      get delivery() { return app.#parts.peers.enabled_ ? 'peers' : 'relay' },
       get session() { return app.#signalEngine?.session ?? app.#signalSession },
       get canSend() { return app.#signalEngine?.canSend ?? app.#mayUseSignals(app.#parts.identity.id) },
-      send: async (topic, payload, options = {}) => (await app.load()).send(topic, payload, options),
+      send: async (topic, payload, options = {}) => (await app.load_()).send(topic, payload, options),
       subscribe: (options = {}) => {
-        const loading = app.load()
+        const loading = app.load_()
         void loading.catch(() => undefined)
         return {
           async *[Symbol.asyncIterator]() {
@@ -322,7 +322,7 @@ export class LogLiveSignals {
         }
         app.#pendingSignalJoins.set(topic, (app.#pendingSignalJoins.get(topic) ?? 0) + 1)
         app.#pendingPresenceStart = true
-        void app.load().catch(() => undefined)
+        void app.load_().catch(() => undefined)
         return () => {
           if (left) return
           left = true
@@ -358,13 +358,13 @@ export class LogLiveSignals {
     return this.#presenceApi = {
       set: async state => {
         app.#pendingPresenceState = state
-        await (await app.load()).presence.set(state)
+        await (await app.load_()).presence.set(state)
       },
       get state() { return app.#signalEngine !== null ? app.#signalEngine.presence.state : app.#pendingPresenceState },
       start: () => {
         if (app.#signalEngine !== null) { app.#signalEngine.presence.start(); return }
         app.#pendingPresenceStart = true
-        void app.load().catch(() => undefined)
+        void app.load_().catch(() => undefined)
       },
       list: () => app.#signalEngine?.presence.entries() ?? [],
       online: () => app.#signalEngine?.presence.online() ?? [],
@@ -374,7 +374,7 @@ export class LogLiveSignals {
         if (app.#signalEngine !== null) return app.#signalEngine.presence.onChange(listener)
         const entry: { stop?: () => void } = {}
         app.#pendingPresenceListeners.set(listener, entry)
-        void app.load().catch(() => undefined)
+        void app.load_().catch(() => undefined)
         return () => {
           app.#pendingPresenceListeners.delete(listener)
           entry.stop?.()
@@ -385,11 +385,11 @@ export class LogLiveSignals {
   }
 
   /** Who could claim a step beside this device, and how they are asked (`LogSession.claimPeers`). */
-  readonly claimPeers: NonNullable<LogSession['claimPeers']> = {
+  readonly claimPeers_: NonNullable<LogSession['claimPeers']> = {
     online: () => this.#signalEngine !== null
       ? (this.#signalEngine.presence.active ? new Set(this.#signalEngine.presence.online().map(e => e.device)) : null)
       : (this.#pendingPresenceStart ? new Set() : null),
-    ask: ask => { void this.load().then(s => s.sendReserved(LOG_CLAIMS_TOPIC, ask, CLAIMS_ASKED_TTL_MS)).catch(() => undefined) },
+    ask: ask => { void this.load_().then(s => s.sendReserved(LOG_CLAIMS_TOPIC, ask, CLAIMS_ASKED_TTL_MS)).catch(() => undefined) },
   }
 }
 

@@ -79,23 +79,24 @@ async function execute(root: Uint8Array, way: { readonly resident?: boolean } = 
   return { output: output as Outcome, cas }
 }
 
-/** What `bytes` records as the root and as a child of a one-shot run, and what a resident process hears of it as its child. */
+/** What `bytes` records as the root of a one-shot run, and what a one-shot and a resident process hear of it as their child: its exit code, or why it was not started. */
 async function everyWay(bytes: Uint8Array) {
-  const record = async (...args: Parameters<typeof execute>) => (await execute(...args)).output.rejected
+  const { output } = await execute(SPAWN, {}, bytes)
+  const answer: { readonly exitCode?: number; readonly code?: string } = output.rejected === undefined ? JSON.parse(output.stdout!) : { code: output.rejected }
   return {
-    root: await record(bytes), child: await record(SPAWN, {}, bytes),
+    root: (await execute(bytes)).output.rejected, child: answer.code ?? answer.exitCode,
     residentChild: await execute(POSIX_SPAWN, { resident: true }, bytes).then(({ output }) => output.rejected ?? output.exitCode),
   }
 }
-const alike = (rejected: string | undefined) => ({ root: rejected, child: rejected })
+const RUNS = { root: undefined, child: 0 }, REFUSED = { root: 'wasi:module_rejected', child: 'proc:not_executable' }
 
 it('records a crash as wasi:trapped', async () => {
   const body = '(unreachable)'
-  // Its parent in a job hears of a signal (SIGILL), and goes on
-  expect(await everyWay(run(body))).toEqual({ ...alike('wasi:trapped'), residentChild: 100 + 4 })
+  // Its parent hears of a signal (SIGILL), and goes on
+  expect(await everyWay(run(body))).toEqual({ root: 'wasi:trapped', child: 128 + 4, residentChild: 100 + 4 })
   expect((await execute(run(body), { resident: true })).output).toMatchObject({ rejected: 'wasi:wasm_continuation_guest_trap' })
   // The same program without the crash ends as it always did
-  expect(await everyWay(run('(nop)'))).toEqual({ ...alike(undefined), residentChild: 100 })
+  expect(await everyWay(run('(nop)'))).toEqual({ ...RUNS, residentChild: 100 })
 })
 
 it('records output that is no UTF-8 text as a blob, each stream for itself, and text as text', async () => {
@@ -149,10 +150,10 @@ it('shows what a resident process writes that is no text as a terminal does, the
 
 it('refuses a module that only metering makes larger than an engine takes, wherever it runs', async () => {
   // Metering adds four locals
-  expect(await everyWay(program(locals(49_997)))).toEqual({ ...alike('wasi:module_rejected'), residentChild: 45 })
+  expect(await everyWay(program(locals(49_997)))).toEqual({ ...REFUSED, residentChild: 45 })
   // The form of a process that goes on in steps has a few more
-  expect(await everyWay(program(locals(49_996)))).toEqual({ ...alike(undefined), residentChild: 45 })
-  expect(await everyWay(program(locals(49_900)))).toEqual({ ...alike(undefined), residentChild: 100 })
+  expect(await everyWay(program(locals(49_996)))).toEqual({ ...RUNS, residentChild: 45 })
+  expect(await everyWay(program(locals(49_900)))).toEqual({ ...RUNS, residentChild: 100 })
 })
 
 it('refuses what every engine refuses, and nothing an engine takes', () => {
@@ -167,8 +168,8 @@ it('refuses what every engine refuses, and nothing an engine takes', () => {
 it('bounds the entries of all tables a program starts with, before any engine makes them', async () => {
   const half = WASM_TABLE_ENTRIES / 2
   // A process that goes on in steps has one table
-  expect(await everyWay(program(NOTHING, [half, half]))).toEqual({ ...alike(undefined), residentChild: 45 })
-  expect(await everyWay(program(NOTHING, [half, half, 1]))).toEqual({ ...alike('wasi:module_rejected'), residentChild: 45 })
+  expect(await everyWay(program(NOTHING, [half, half]))).toEqual({ ...RUNS, residentChild: 45 })
+  expect(await everyWay(program(NOTHING, [half, half, 1]))).toEqual({ ...REFUSED, residentChild: 45 })
 })
 
 /** A one-shot program that ends with the errno of its `posix_spawn` of `/pkg/p`. */

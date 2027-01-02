@@ -118,15 +118,6 @@ describe('wasi-proc-v3 process proof statements', () => {
     expect(check(more(2))).toBeNull()
   }, 60_000)
 
-  it('proves no run with an unknown processes profile', async () => {
-    const cat = { ...scenario('drive-cat'), args: ['tool', 'cat', '/mnt/f'] }
-    const st = await scenarioStore(cat)
-    const run = (descriptor: typeof st.descriptor) => runWasiProcessForProof({ cas: st.cas, descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
-    await expect(run(st.descriptor)).resolves.toBeDefined()
-    await expect(run({ ...st.descriptor, processes: 'posix-processes-v1' })).resolves.toBeDefined()
-    await expect(run({ ...st.descriptor, processes: 'unsupported-profile' as 'posix-processes-v1' })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:processes')
-  })
-
   it('names a program that throws or catches by the plain module this runtime makes of it, as the command or as a child', async () => {
     const st = await scenarioStore(scenario('pipe-no-package'))
     const source = new Uint8Array(readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url)))

@@ -111,7 +111,7 @@ pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result
         time_ms: inv.time_ms,
         intent_id: core::mem::take(&mut inv.intent_id),
         max_memory_bytes: inv.max_memory_bytes,
-        vfs: vfs::Vfs::new(core::mem::take(&mut inv.drive), inv.packages.clone(), inv.package_inodes, inv.time_ms),
+        vfs: vfs::Vfs::new(core::mem::take(&mut inv.drive), inv.packages.clone(), inv.time_ms),
         packages: core::mem::take(&mut inv.packages),
         executables: core::mem::take(&mut inv.executables),
         proven: inv.proven.filter(|_| inv.by != [0; 32]).map(|proven| (proven, inv.by)),
@@ -122,10 +122,8 @@ pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result
     sh.vfs.log.asks = inv.queries_log;
     sh.vfs.log.writes_allowed = core::mem::take(&mut inv.writes);
     sh.vfs.log.answers = core::mem::take(&mut inv.answers).into_iter().collect();
-    sh.posix_processes = inv.processes.as_deref() == Some("posix-processes-v1");
-    if sh.posix_processes {
-        sh.vfs.enable_posix();
-    }
+    sh.posix_processes = true;
+    sh.vfs.enable_posix();
     for text in inv.args.iter().chain(inv.env.iter().map(|(_, value)| value)).chain(sh.packages.iter().map(|(_, package)| package)) {
         sh.vfs.log.heard.extend(vfs::parse_cas_ref(text));
     }

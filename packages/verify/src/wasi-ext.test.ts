@@ -167,7 +167,7 @@ async function install(cas: ContentAddressedStore, continuation = false) {
     maxMemoryBytes: 131072, allowWasi: true, stackMemoryBytes: 65536,
   }), 'public') : casRef(await cas.put(source, [], 'public'))
   return { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref,
-    packages: { echo: casRef(await cas.put(wasm(child), [], 'public')) }, maxMemoryBytes: 131072, maxFuel: continuation ? 10_000_000 : 100_000 } as const
+    packages: { echo: casRef(await cas.put(wasm(child), [], 'public')) }, maxMemoryBytes: 131072, maxFuel: 10_000_000 } as const
 }
 const expected = { exitCode: 0, stdout: 'hi', stderr: '', commands: [
   { command: 'writeFile', arguments: { path: '/f', base64: 'SGloaQ==', mode: 420 } },
@@ -177,10 +177,10 @@ it('executes a child pipeline, shared file writeback and local-only stream/datag
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const descriptor = await install(cas)
   const run = (maxFuel: number) => executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { maxFuel } })
-  const first = await run(100_000)
+  const first = await run(10_000_000)
   expect(first.output).toMatchObject(expected)
   expect((await run(125)).output).toMatchObject({ rejected: 'wasi:fuel_exhausted' })
-  expect(await run(100_000)).toEqual(first)
+  expect(await run(10_000_000)).toEqual(first)
 })
 
 /** A server and its forked client, which each wait for the other. `serves`: what the first process does once it listens. */
@@ -236,7 +236,7 @@ it('lets a server wait for its client and the client for the answer, and a serve
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const run = async (serves: string) => {
     const program = casRef(await cas.put(wasm(talks(serves)), [], 'public'))
-    const descriptor = { format: 'chronolog-wasi-process-descriptor/v4', profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 131072, maxFuel: 10_000_000, processes: 'posix-processes-v1' } as const
+    const descriptor = { format: 'chronolog-wasi-process-descriptor/v4', profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 131072, maxFuel: 10_000_000 } as const
     return (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: {} })).output
   }
   const forks = '(call $ok (call $fork (i32.const 0) (i32.const 52))) (if (i32.eqz (i32.load (i32.const 52))) (then (call $client)))'

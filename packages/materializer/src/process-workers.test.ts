@@ -8,7 +8,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@ch
 import { changedIn, createProcessWorkers, serveProcessWorker, touchedBy, type ProcessWorkers } from './process-workers.js'
 import type { ReducerWorkerEndpoint } from './reducer-host.js'
 import { compileWasmContinuation, compileWasmContinuationSync } from './wasm-continuation-compiler.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 // Processes that compute in workers give what they give without (docs/FASTER_PROGRAMS.md, "At the same time, with the same result").
 
@@ -155,7 +155,7 @@ async function run(bytes: Uint8Array, workers?: ProcessWorkers, maxFuel = 100_00
   const program = casRef(await cas.put(bytes, [], 'public')), lib = (await putTreeDag(cas, { 'x.so': library }, 'public')).ref
   const result = await executeWasiProcV3({
     cas, partition: 'public', context: {}, inputs: { args: ['p'] }, ...(workers === undefined ? {} : { workers }),
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: { lib }, processes: WASI_PROC_V3_PROCESSES_V1, maxMemoryBytes: 1 << 20, maxFuel },
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: { lib }, maxMemoryBytes: 1 << 20, maxFuel },
   })
   const counts = perfCounters()
   return { result, away: counts['wasi-proc-v3.process-away'] ?? 0, home: counts['wasi-proc-v3.process-home'] ?? 0, lost: counts['wasi-proc-v3.workers-lost'] ?? 0 }

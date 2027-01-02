@@ -1,4 +1,4 @@
-;; A job inside a call, which a run with POSIX processes may start and nobody proves
+;; A job inside a call, of a program that no package has
 (module
   (import "chronolog_proc" "spawn" (func $spawn (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1)

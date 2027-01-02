@@ -476,6 +476,17 @@ describe('nothing gets around whoever decides', () => {
     expect([agree(asks({ by: [], waitMs: 30 * DAY })), log.regs.signers.waitMs]).toEqual(['ok', 30 * DAY])
   })
 
+  it('a rule without ways about `signers` or `govern` at `/` holds how signers make their steps, and not who they are', () => {
+    for (const may of ['signers', 'govern']) {
+      const log = new Log(), [phone] = some(1) as [LogPrincipalIdentity], { waitMs } = log.regs.signers
+      log.ok(ann, { relation: 'admit', principalHex: phone.id, accountId: 'ann' }).ok(ann, { relation: 'rule', at: '/', may: [may], ways: [] })
+      expect([may, log.step(ann, { by: [], waitMs: 40 * DAY }), log.regs.signers.waitMs]).toEqual([may, 'AUTHORITY_SEALED', waitMs])
+      // Nor does anybody decide on another way
+      expect(log.say(ann, [{ relation: 'signers_rule', rule: { by: [], need: null, waitMs: 40 * DAY } }])).toBe('AUTHORITY_SEALED')
+      expect([may, log.step(ann, { admit: phone.id, lists: { roots: 1, closings: 1, list: 1 } })]).toEqual([may, 'ok'])
+    }
+  })
+
   it('and a stolen key of a signer goes by the signers alone, without anybody else', () => {
     const log = new Log(), [phone] = some(1) as [LogPrincipalIdentity]
     log.ok(ann, { relation: 'admit', principalHex: phone.id, accountId: 'ann' })

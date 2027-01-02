@@ -63,10 +63,10 @@ export interface LogPeersParts {
   readonly clock: () => number
   readonly groups: Pick<LogGroupKeys, 'holdsGroup'>
   readonly rights: Pick<LogRights, 'can'>
-  readonly signals: Pick<LogLiveSignals, 'load'>
-  readonly starts: Pick<LogCheckpointStarts, 'takes'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
-  readonly sync: Pick<LogSync, 'paused'>
+  readonly signals: Pick<LogLiveSignals, 'load_'>
+  readonly starts: Pick<LogCheckpointStarts, 'takes_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
+  readonly sync: Pick<LogSync, 'paused_'>
 }
 
 /** The peer mesh of an application session (`peers` option): the links to other devices, and whom this device may link. */
@@ -118,7 +118,7 @@ export class LogPeers {
   #prepareFirstDial(signals: LogSignals): void {
     const { presence } = signals
     const prepare = (): void => {
-      if (this.#parts.life.closed || this.#parts.sync.paused || !signals.canSend || !presence.members().some(m => m.online && m.device !== this.#parts.identity.id && this.canPeerLink(m.device))) return
+      if (this.#parts.life.closed || this.#parts.sync.paused_ || !signals.canSend || !presence.members().some(m => m.online && m.device !== this.#parts.identity.id && this.canPeerLink(m.device))) return
       off()
       void import('./log-rtc.js').catch(() => undefined)
       const configuration = this.#iceConfiguration()
@@ -129,7 +129,7 @@ export class LogPeers {
     prepare()
   }
 
-  start(options: LogPeersOptions): void {
+  start_(options: LogPeersOptions): void {
     this.#peersOptions = options
     this.#ice = options.ice
     // Asked for again whenever the authority changes, if it didn't come
@@ -139,7 +139,7 @@ export class LogPeers {
   #meshed(): Promise<LogPeerMesh> {
     const options = this.#peersOptions
     if (options === null) return Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' }))
-    return this.#meshComing ??= Promise.all([import('./log-peer-mesh.js'), this.#parts.signals.load()])
+    return this.#meshComing ??= Promise.all([import('./log-peer-mesh.js'), this.#parts.signals.load_()])
       .then(([{ LogPeerMesh: Mesh }, signals]) => this.#startMesh(Mesh, options, signals))
       .catch((error: unknown) => { this.#meshComing = null; throw error })
   }
@@ -167,7 +167,7 @@ export class LogPeers {
         const label = domainLabel(app.#session.peerDomain(domain))
         return label !== undefined && app.#parts.rights.can('read', { who: device }) && app.#parts.groups.holdsGroup(label, device)
       },
-      selfReads: domain => app.#parts.starts.takes(domain) && !app.#session.heldForCheckpoint(domain),
+      selfReads: domain => app.#parts.starts.takes_(domain) && !app.#session.heldForCheckpoint(domain),
       connect: async (peer, peerSession, signal, initialPeerNonce) => {
         const [{ connectLogPeer, connectWorkerLogPeer }, configuration] = await Promise.all([
           import('./log-rtc.js'),
@@ -191,9 +191,9 @@ export class LogPeers {
       }
       if (peers.length === links || this.#parts.life.closed) return
       links = peers.length
-      this.#parts.status.emit()
+      this.#parts.status.emit_()
     })
-    if (this.#parts.sync.paused) void mesh.pause()
+    if (this.#parts.sync.paused_) void mesh.pause()
     this.#prepareFirstDial(signals)
     return mesh
   }
@@ -203,7 +203,7 @@ export class LogPeers {
    * themselves (`connection(peer)` for `app:*` streams and media; `connect(peer)` asks for a link
    * beside the neighbourhood, as a call does). Facts and signals ride the links on their own.
    */
-  get api(): LogPeersApi {
+  get api_(): LogPeersApi {
     if (this.#api !== null) return this.#api
     const app = this
     return this.#api = {
@@ -213,7 +213,7 @@ export class LogPeers {
       connection: (peer, session) => app.#mesh?.connection(principalOf(peer), session),
       connect: async (peer, options) => (await app.#meshed()).connect(principalOf(peer), options),
       attach: async (connection, options) => {
-        if (app.#peersOptions === null) app.start({})
+        if (app.#peersOptions === null) app.start_({})
         return (await app.#meshed()).attach(connection, options)
       },
       settled: async () => { if (app.#peersOptions !== null) await (await app.#meshed()).settled() },
@@ -251,29 +251,29 @@ export class LogPeers {
   }
 
   /** Whether the session has peers at all. */
-  get enabled(): boolean { return this.#peersOptions !== null }
+  get enabled_(): boolean { return this.#peersOptions !== null }
 
   /** Peer links open now. */
-  get linkCount(): number { return this.#mesh?.list().length ?? 0 }
+  get linkCount_(): number { return this.#mesh?.list().length ?? 0 }
 
   /** The devices linked now. */
-  linked(): readonly string[] { return this.#mesh?.list().map(info => info.peer) ?? [] }
+  linked_(): readonly string[] { return this.#mesh?.list().map(info => info.peer) ?? [] }
 
   /** Hand linked members their keys. Returns whom a link reached. */
-  pushLockboxes(boxes: readonly GroupLockbox[]): ReadonlySet<string> { return this.#mesh?.pushLockboxes(boxes) ?? new Set() }
+  pushLockboxes_(boxes: readonly GroupLockbox[]): ReadonlySet<string> { return this.#mesh?.pushLockboxes(boxes) ?? new Set() }
 
   /** The linked peers bring what a domain lacks. */
-  reconcileDomain(domain: string): void { this.#mesh?.reconcileDomain(domain) }
+  reconcileDomain_(domain: string): void { this.#mesh?.reconcileDomain(domain) }
 
   /** Who may be linked may have changed. A mesh that did not come is asked for again. */
-  authorityChanged(): void {
+  authorityChanged_(): void {
     if (this.#mesh !== null) this.#mesh.refresh()
     else if (this.#peersOptions !== null) this.#meshed().catch(() => undefined)
   }
 
-  async pause(): Promise<void> { await this.#mesh?.pause() }
-  resume(): void { this.#mesh?.resume() }
-  async close(): Promise<void> { await this.#mesh?.close() }
+  async pause_(): Promise<void> { await this.#mesh?.pause() }
+  resume_(): void { this.#mesh?.resume() }
+  async close_(): Promise<void> { await this.#mesh?.close() }
 }
 
 /** What of it an application calls, through `LogApplicationSession`. */

@@ -1,4 +1,4 @@
-// `/proc` of a job with `posix-processes-v1`, as one of its processes sees it (docs/WASI_PROCESSES.md, "/proc"). Which names there are and what the texts say is in
+// `/proc` of a job, as one of its processes sees it (docs/WASI_PROCESSES.md, "/proc"). Which names there are and what the texts say is in
 // `rust/kernel-parts` (`proc.rs`); here is where each value comes from, the same for one-shot runs and long-running jobs: the schedule, and what each process has.
 import type { KernelParts, ProcDescriptor, ProcPlace, ProcProcess } from './kernel-parts.js'
 import { PROCESS_PIPE_CAPACITY, type ProcessSchedule } from './process-schedule.js'
@@ -51,7 +51,7 @@ export interface ProcJobHost<F extends FileDescription> {
   readonly isTerminal: (file: F) => boolean
   /** What is mounted where, for the process. */
   readonly mounts: () => readonly { readonly at: string; readonly path: string; readonly readOnly: boolean }[]
-  /** Nothing here is in what a proof is of: refuses there. */
+  /** Nothing in `/proc` is in what a proof is of: refuses there. The directory itself is the same in every run. */
   readonly halts?: ((what: string) => void) | undefined
 }
 /** What everybody has who has no view of files of their own. */
@@ -77,7 +77,7 @@ export class ProcFs<F extends FileDescription> {
   /** What `path` is, with `self` in it left as the link that it is. Null where nothing is. */
   #at(path: string): ProcPlace | null {
     const { schedule, parts, halts } = this.host
-    halts?.('/proc')
+    if (path !== '/proc') halts?.('/proc')
     const at = parts.procWalk(path.slice(6))
     if (typeof at === 'number' || at.rest !== '') return null
     if (at.pid === undefined) return at
@@ -172,6 +172,7 @@ export class ProcFs<F extends FileDescription> {
 
   /** The names in the directory `path`; null where none is. What it costs goes by how many there are. */
   readdir(path: string): { readonly name: string; readonly kind: 'dir' | 'file' | 'symlink'; readonly ino: number }[] | null {
+    this.host.halts?.('/proc')
     const at = this.#at(path)
     if (at?.kind !== 'directory') return null
     const { schedule, parts } = this.host, below = path.slice(6)

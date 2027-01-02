@@ -155,16 +155,14 @@ export class IndexedDbBytesStore implements BytesStore {
     return new Promise((resolve, reject) => {
       let blocked = false, missing = false
       const request = indexedDB.open('chronolog-data:' + name, VERSION)
-      request.onupgradeneeded = event => {
+      request.onupgradeneeded = () => {
         if (blocked) { request.transaction?.abort(); return }
-        if (!create && event.oldVersion === 0) {
+        if (!create) {
           missing = true
           request.transaction?.abort()
           return
         }
-        for (const name of [TABLE, META, PACKS, PACK_INDEX]) {
-          if (!request.result.objectStoreNames.contains(name)) request.result.createObjectStore(name, name === PACKS ? { autoIncrement: true } : undefined)
-        }
+        for (const name of EVERY) request.result.createObjectStore(name, name === PACKS ? { autoIncrement: true } : undefined)
       }
       request.onerror = () => {
         reject(missing ? new Error('APPLICATION_DATA_STORAGE_MISSING') : request.error ?? new Error('INDEXEDDB_STORE_OPEN_FAILED'))

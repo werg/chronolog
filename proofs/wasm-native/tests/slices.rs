@@ -712,8 +712,7 @@ fn a_first_slice_looks_at_what_the_program_begins_with() {
     assert_eq!(looked.into_iter().collect::<Vec<_>>(), [0, 2]);
 }
 
-/// The runtime's job takes the lowest free descriptor, and a run in one piece counts up where the program asked for no POSIX processes.
-/// The first slice has to number as the job does, not only one that goes on from a saved state.
+/// The first slice takes the lowest free descriptor, as a run in one piece does, not only one that goes on from a saved state.
 #[test]
 fn a_first_slice_takes_the_lowest_free_descriptor() {
     // Opens two files, closes the first, opens a third, and ends with how far the third's number is from the first's
@@ -737,7 +736,7 @@ fn a_first_slice_takes_the_lowest_free_descriptor() {
     )
     .unwrap();
     let whole = exec::run(asked(b""), &module).unwrap().result;
-    assert_eq!(whole.outcome, chronolog_wasi_proof_core::statement::Outcome::Exit(2));
+    assert_eq!(whole.outcome, chronolog_wasi_proof_core::statement::Outcome::Exit(0));
     let program = slices::program(&module).unwrap();
     let slice = Slice { from: None, quantum: 1 << 20, at: &AT, salt: [1; 32] };
     let (_, _, came, _) = slices::run(&program, &module, asked(b""), &slice, MOST).unwrap();

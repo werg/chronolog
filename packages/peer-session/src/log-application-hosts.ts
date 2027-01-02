@@ -16,10 +16,10 @@ export interface LogHostDeskParts {
   readonly genesis: DomainLogGenesis
   readonly options: Pick<OpenLogApplicationOptions, 'host' | 'hosts'>
   readonly life: LogLife
-  readonly boot: Pick<LogBoot, 'again'>
-  readonly delivery: Pick<LogKeyDelivery, 'askAnew' | 'lostByService'>
-  readonly rules: Pick<LogRules, 'say'>
-  readonly sync: Pick<LogSync, 'kick' | 'sync'>
+  readonly boot: Pick<LogBoot, 'again_'>
+  readonly delivery: Pick<LogKeyDelivery, 'askAnew_' | 'lostByService_'>
+  readonly rules: Pick<LogRules, 'say_'>
+  readonly sync: Pick<LogSync, 'kick_' | 'sync'>
 }
 
 /** The hosts that keep the log: which one this device uses, and the list of them in the log's authority. */
@@ -34,18 +34,18 @@ export class LogHostDesk {
 
   /** The keys this device sealed for others went with the service's store: it seals them again. */
   #serviceLostKeys(): void {
-    this.#parts.delivery.lostByService()
-    this.#parts.boot.again()
+    this.#parts.delivery.lostByService_()
+    this.#parts.boot.again_()
   }
 
   /** Add what this device holds beyond a log that another copy gave back, once for each time the service lost it; whoever can't add all of it looks again after others wrote. */
-  async addToRestored(): Promise<void> {
+  async addToRestored_(): Promise<void> {
     if (!this.#session.owesRestored && !this.#session.onlyHereMoved) return
     const first = this.#session.owesRestored
     await this.#session.addToRestored()
     if (!first || this.#session.owesRestored) return
     this.#serviceLostKeys()
-    this.#parts.sync.kick(0)
+    this.#parts.sync.kick_(0)
   }
 
   #hosts: HostChoice | null = null
@@ -69,16 +69,16 @@ export class LogHostDesk {
       return null
     }
     const first = this.#firstHost(), list = await import('./log-host-list.js'), change = await list.hostAdded(this.#session, first, address, keeps)
-    const proposed = change === null ? null : await this.#parts.rules.say([change])
+    const proposed = change === null ? null : await this.#parts.rules.say_([change])
     if (proposed === null && keeps === 'all') await list.begin(this.#session, this.#parts.genesis, first.at!(address))
-    await this.choose()
+    await this.choose_()
     return proposed
   }
 
   /** Keep no copy at that host any more: it leaves the list, and deletes what it has. Throws where it is listed no longer and didn't answer: called again, it is asked again. */
   async removeHost(address: string): Promise<LogProposalResult | null> {
     const first = this.#firstHost(), list = await import('./log-host-list.js'), had = this.hosts?.find(h => h.address === address), change = list.hostRemoved(this.#session, first, address)
-    const proposed = change === null ? null : await this.#parts.rules.say([change])
+    const proposed = change === null ? null : await this.#parts.rules.say_([change])
     if (proposed === null && had?.keeps !== 'content') await list.deleteCopy(this.#session, first.at!(address))
     return proposed
   }
@@ -108,7 +108,7 @@ export class LogHostDesk {
   }
 
   /** Once the log has another host than the one it was opened at, this device goes there where that one fails it. A log with one host costs nothing. */
-  async choose(): Promise<void> {
+  async choose_(): Promise<void> {
     const first = this.#parts.options.host ?? null, hosts = this.#parts.options.hosts
     if (this.#hosts !== null || first?.at === undefined || [...this.#session.hosts, ...hosts?.also ?? []].every(url => url === first.url)) return
     const { HostChoice } = await import('./log-host-choice.js')
@@ -116,16 +116,16 @@ export class LogHostDesk {
   }
 
   /** `ask`, and where the host in use fails it, the same at the next one that answers. */
-  async atSome<T>(ask: () => Promise<T>): Promise<T> {
+  async atSome_<T>(ask: () => Promise<T>): Promise<T> {
     for (;;) {
       const { host } = this.#session
-      try { return await ask() } catch (err) { if (!await this.wentOn(host, err)) throw err }
+      try { return await ask() } catch (err) { if (!await this.wentOn_(host, err)) throw err }
     }
   }
 
   /** Whether this device is at another host than `host`, which failed it with `err`. */
-  async wentOn(host: LogServiceApi | null, err: unknown): Promise<boolean> {
-    await this.choose()
+  async wentOn_(host: LogServiceApi | null, err: unknown): Promise<boolean> {
+    await this.choose_()
     if (this.#hosts === null || (this.#session.host === host && !await this.#hosts.failed(err))) return false
     this.#atOtherHost()
     return true
@@ -134,13 +134,13 @@ export class LogHostDesk {
   /** This device is at another host: everything is asked and given there anew. */
   #atOtherHost(): void {
     this.#serviceLostKeys()
-    this.#parts.delivery.askAnew()
-    this.#parts.sync.kick(0)
+    this.#parts.delivery.askAnew_()
+    this.#parts.sync.kick_(0)
   }
 
   /** After a sync: take up a host the log has since, and go back to the first one where that serves again. */
-  async settle(): Promise<void> {
-    await this.choose()
+  async settle_(): Promise<void> {
+    await this.choose_()
     if (await this.#hosts?.served() === true) this.#atOtherHost()
   }
 }

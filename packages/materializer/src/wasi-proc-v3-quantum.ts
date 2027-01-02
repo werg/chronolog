@@ -6606,7 +6606,7 @@ async function runStep(
       owner, signer, held: attempts.held,
       starter: () => owner ?? (shared ? needsTimeAndId() : undefined),
       input: typed.map(({ account, chunks }) => ({ account, bytes: joinBytes(chunks) })), signals, answers,
-      packages: new PackageMounts({ cas, partition: readPart, packages: options.packages ?? {}, pathInodes: true }),
+      packages: new PackageMounts({ cas, partition: readPart, packages: options.packages ?? {} }),
       // `/tmp` holds at most what the process's memory may: the descriptor's cap
       tmp: tmp ?? emptyTmp(),
       tmpCap: options.descriptorMaxMemoryBytes,

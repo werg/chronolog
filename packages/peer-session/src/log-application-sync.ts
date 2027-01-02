@@ -55,28 +55,28 @@ export interface LogSyncParts {
   readonly clock: () => number
   readonly due: DueWork
   readonly intervalMs: number
-  readonly beside: Pick<LogBeside, 'hearFirst' | 'hearSoon'>
-  readonly boot: Pick<LogBoot, 'done' | 'needed' | 'reusable' | 'run' | 'takeBoxless'>
+  readonly beside: Pick<LogBeside, 'hearFirst_' | 'hearSoon_'>
+  readonly boot: Pick<LogBoot, 'done_' | 'needed_' | 'reusable_' | 'run_' | 'takeBoxless_'>
   readonly builtins: BuiltinRuntime
-  readonly circles: Pick<LogCircles, 'lookAgain'>
-  readonly content: Pick<LogContentStore, 'publishWaiting'>
-  readonly delivery: Pick<LogKeyDelivery, 'deliver' | 'ensureWrapKey' | 'lookLater' | 'noteAsked' | 'owed' | 'syncDelivers'>
-  readonly devices: Pick<LogDevices, 'askToSign' | 'deviceActsComing' | 'loadNeeds' | 'tendSigners'>
-  readonly entering: Pick<LogEntering, 'joinsUnderWay'>
-  readonly groups: Pick<LogGroupKeys, 'missingKeys' | 'rotateStale'>
-  readonly hosts: Pick<LogHostDesk, 'addToRestored' | 'settle' | 'wentOn'>
-  readonly operations: Pick<LogOperations, 'awaitedDomains' | 'awaitingFinality' | 'wakeFinal'>
-  readonly outbox: Pick<LogOutbox, 'schedule'>
-  readonly peers: Pick<LogPeers, 'pause' | 'resume'>
-  readonly publishing: Pick<LogCheckpointPublishing, 'publishDue' | 'scheduleDue' | 'signRights'>
-  readonly removals: Pick<LogRemovals, 'renewChanges'>
+  readonly circles: Pick<LogCircles, 'lookAgain_'>
+  readonly content: Pick<LogContentStore, 'publishWaiting_'>
+  readonly delivery: Pick<LogKeyDelivery, 'deliver_' | 'ensureWrapKey_' | 'lookLater_' | 'noteAsked_' | 'owed_' | 'syncDelivers_'>
+  readonly devices: Pick<LogDevices, 'askToSign_' | 'deviceActsComing_' | 'loadNeeds_' | 'tendSigners_'>
+  readonly entering: Pick<LogEntering, 'joinsUnderWay_'>
+  readonly groups: Pick<LogGroupKeys, 'missingKeys_' | 'rotateStale_'>
+  readonly hosts: Pick<LogHostDesk, 'addToRestored_' | 'settle_' | 'wentOn_'>
+  readonly operations: Pick<LogOperations, 'awaitedDomains_' | 'awaitingFinality_' | 'wakeFinal_'>
+  readonly outbox: Pick<LogOutbox, 'schedule_'>
+  readonly peers: Pick<LogPeers, 'pause_' | 'resume_'>
+  readonly publishing: Pick<LogCheckpointPublishing, 'publishDue_' | 'scheduleDue_' | 'signRights_'>
+  readonly removals: Pick<LogRemovals, 'renewChanges_'>
   readonly rights: Pick<LogRights, 'can' | 'isMember'>
-  readonly signals: Pick<LogLiveSignals, 'engine'>
-  readonly starts: Pick<LogCheckpointStarts, 'due' | 'finishedElsewhere' | 'historyLost' | 'installing' | 'readable' | 'startFrom' | 'startFromBoot' | 'takes' | 'trust'>
-  readonly status: Pick<LogStatusFeed, 'emit'>
-  readonly stream: Pick<LogSignalStream, 'drop' | 'expectOwnNotice' | 'pushed' | 'retryNow' | 'start' | 'wanted'>
-  readonly voting: Pick<LogVoting, 'noteAnswer' | 'noteSilent' | 'onLinks' | 'quietMs' | 'scheduleDue'>
-  readonly withdrawals: Pick<LogWithdrawals, 'forget'>
+  readonly signals: Pick<LogLiveSignals, 'engine_'>
+  readonly starts: Pick<LogCheckpointStarts, 'due_' | 'finishedElsewhere_' | 'historyLost_' | 'installing_' | 'readable_' | 'startFrom_' | 'startFromBoot_' | 'takes_' | 'trust_'>
+  readonly status: Pick<LogStatusFeed, 'emit_'>
+  readonly stream: Pick<LogSignalStream, 'drop_' | 'expectOwnNotice_' | 'pushed_' | 'retryNow_' | 'start_' | 'wanted_'>
+  readonly voting: Pick<LogVoting, 'noteAnswer_' | 'noteSilent_' | 'onLinks_' | 'quietMs_' | 'scheduleDue_'>
+  readonly withdrawals: Pick<LogWithdrawals, 'forget_'>
 }
 
 /** The sync with the log's service: one cycle at a time, when the next one comes, and whether the device is on the network. */
@@ -90,10 +90,10 @@ export class LogSync {
   }
 
   #syncing: Promise<void> | null = null
-  get running(): Promise<void> | null { return this.#syncing }
+  get running_(): Promise<void> | null { return this.#syncing }
 
   #syncAgain = false
-  get wantsMore() { return this.#syncAgain }
+  get wantsMore_() { return this.#syncAgain }
 
   /** Another cycle is asked for by something that whoever waits for a sync waits for too (`kick`): not only by a write since (`wrote`). */
   #unfinished = false
@@ -104,31 +104,31 @@ export class LogSync {
   #goesOn = false
 
   #lastSyncAtMs: number | null = null
-  get lastSyncAtMs(): number | null { return this.#lastSyncAtMs }
+  get lastSyncAtMs_(): number | null { return this.#lastSyncAtMs }
 
   /** How many syncs the service answered; how many of them in a row left the same waiting (`#waitingFor`). */
   #synced = 0
-  get synced() { return this.#synced }
+  get synced_() { return this.#synced }
 
   #broughtNothing = 0
 
   #lastWaited = ''
 
   #syncError: string | null = null
-  get error(): string | null { return this.#syncError }
+  get error_(): string | null { return this.#syncError }
 
   readonly #visibilityDocument = typeof globalThis.document?.addEventListener === 'function' ? globalThis.document : null
 
   #idleStreak = 0
 
   #retryAt = 0
-  get retryAt() { return this.#retryAt }
+  get retryAt_() { return this.#retryAt }
 
   /**
    * Whether those this device can ask were asked often enough and brought nothing, at least once since it had synced `since` times:
    * who waits is told then what is missing. Asked is the service (`#heardAll`).
    */
-  askedInVain(since: number): boolean { return this.#synced > since && this.#broughtNothing >= WAIT_PROMPT_TRIES }
+  askedInVain_(since: number): boolean { return this.#synced > since && this.#broughtNothing >= WAIT_PROMPT_TRIES }
 
   /** A sync that was answered ended: whether it left the same waiting as the one before. */
   #heardAll(): void {
@@ -146,13 +146,13 @@ export class LogSync {
    * nobody: whoever just came in can read and write before it. How it went is in the status, as for `sync`. A cycle that
    * was under way already serves as well if it read what this device waits for (`has`): the page's first one often does.
    */
-  async readOn(has: () => boolean): Promise<void> {
+  async readOn_(has: () => boolean): Promise<void> {
     await this.#askAnew()
     const before = this.#syncing
     if (before !== null) await this.#reading?.done
     if (before === null || !has()) {
       if (before !== null) { this.#syncAgain = true; await before }
-      void (this.#syncing ?? this.cycle())
+      void (this.#syncing ?? this.cycle_())
       await this.#reading?.done
     }
     await this.#session.foldsHeld()
@@ -161,7 +161,7 @@ export class LogSync {
   /** Somebody asks for the log now, whatever the last answers were. */
   async #askAnew(): Promise<void> {
     this.#session.mayLack()
-    this.#parts.circles.lookAgain()
+    this.#parts.circles.lookAgain_()
     await this.#session.flushDeferredFolds()
     this.#hostGone = false
     this.#waitStreak = 0
@@ -170,21 +170,21 @@ export class LogSync {
   /** The service doesn't let this device read the log. Where that is news, and the log was given back, it syncs once more, to add what it holds. */
   #heardOutside(known: boolean): void {
     this.#syncError = null
-    if (!known && this.#session.owesRestored) this.kick(0)
+    if (!known && this.#session.owesRestored) this.kick_(0)
   }
 
   /** Sync with the service (true) or not (false); while the network is paused, takes effect on `resume`. */
   setOnline(online: boolean): void {
     this.#wantOnline = online
     this.#session.setOnline(online && !this.#paused)
-    this.#parts.status.emit()
-    if (online && !this.#paused) this.askNow()
+    this.#parts.status.emit_()
+    if (online && !this.#paused) this.askNow_()
   }
 
   #wantOnline = true
 
   #paused = false
-  get paused() { return this.#paused }
+  get paused_() { return this.#paused }
 
   #networkApi: LogNetworkApi | null = null
 
@@ -203,23 +203,23 @@ export class LogSync {
     this.#paused = true
     this.#session.setOnline(false)
     this.#parts.due.drop('sync')
-    this.#parts.signals.engine?.setPaused(true)
+    this.#parts.signals.engine_?.setPaused(true)
     // Ends the open signal stream (or its retry wait); the loop does not start again while paused
-    this.#parts.stream.drop()
-    this.#parts.status.emit()
-    await this.#parts.peers.pause()
-    this.#parts.status.emit()
+    this.#parts.stream.drop_()
+    this.#parts.status.emit_()
+    await this.#parts.peers.pause_()
+    this.#parts.status.emit_()
   }
 
   #resumeNetwork(): void {
     if (!this.#paused || this.#parts.life.closed) return
     this.#paused = false
     this.#session.setOnline(this.#wantOnline)
-    this.#parts.signals.engine?.setPaused(false)
-    this.#parts.peers.resume()
-    if (this.#wantOnline) this.askNow()
-    if (this.#parts.stream.wanted()) this.#parts.stream.start()
-    this.#parts.status.emit()
+    this.#parts.signals.engine_?.setPaused(false)
+    this.#parts.peers.resume_()
+    if (this.#wantOnline) this.askNow_()
+    if (this.#parts.stream.wanted_()) this.#parts.stream.start_()
+    this.#parts.status.emit_()
   }
 
   /**
@@ -241,11 +241,11 @@ export class LogSync {
       // One cycle that began after this, and what it leaves to the next. Not those that only new writes and other callers ask for:
       // where somebody writes all the time there is always one more
       const enough = this.#cycles + 1
-      await this.cycle()
+      await this.cycle_()
       while (this.#syncing !== null && (this.#cycles <= enough || this.#goesOn)) await this.#syncing
     }
     await this.#session.foldsHeld()
-    await this.#parts.devices.deviceActsComing
+    await this.#parts.devices.deviceActsComing_
   }
 
   /**
@@ -255,8 +255,8 @@ export class LogSync {
    */
   async caughtUp(): Promise<void> {
     await this.sync()
-    while (this.#parts.starts.installing !== null) {
-      await this.#parts.starts.installing
+    while (this.#parts.starts.installing_ !== null) {
+      await this.#parts.starts.installing_
       // The install's finally block already requests the next cycle, even on failure.
       // Drain that cycle and any queued work without scheduling another full pull.
       while (this.#syncing !== null) await this.#syncing
@@ -270,7 +270,7 @@ export class LogSync {
   #allKeysAsked = false
 
   /** Run a sync cycle now, or once more after the one running. */
-  cycle(): Promise<void> {
+  cycle_(): Promise<void> {
     if (this.#parts.life.closed) return Promise.resolve()
     if (this.#syncing !== null) {
       this.#syncAgain = true
@@ -280,8 +280,8 @@ export class LogSync {
     this.#cycles++
     this.#goesOn = this.#unfinished
     this.#unfinished = false
-    const boot = this.#parts.boot.needed || this.#parts.starts.due()
-    this.#bootCycleRunning = boot && this.#parts.boot.needed
+    const boot = this.#parts.boot.needed_ || this.#parts.starts.due_()
+    this.#bootCycleRunning = boot && this.#parts.boot.needed_
     let end!: () => void
     const reading = this.#reading = { done: new Promise<void>(resolve => { end = resolve }), end }
     this.#syncing = this.#runSync(boot).finally(async () => {
@@ -295,30 +295,30 @@ export class LogSync {
       this.#syncing = null
       if (this.#parts.life.closed) return
       if (this.#hostGone) { this.#syncAgain = this.#unfinished = false; return }
-      this.#parts.voting.scheduleDue()
-      this.#parts.publishing.scheduleDue()
-      if (this.#parts.stream.pushed) void this.#session.takeOffers().catch(() => undefined)
+      this.#parts.voting.scheduleDue_()
+      this.#parts.publishing.scheduleDue_()
+      if (this.#parts.stream.pushed_) void this.#session.takeOffers().catch(() => undefined)
       if (this.#syncAgain) {
         this.#syncAgain = false
-        void this.cycle()
-      } else if (this.#parts.operations.awaitingFinality > 0 && this.#syncError === null && this.#session.online && this.#parts.voting.quietMs() !== null) {
+        void this.cycle_()
+      } else if (this.#parts.operations.awaitingFinality_ > 0 && this.#syncError === null && this.#session.online && this.#parts.voting.quietMs_() !== null) {
         // Finality comes with voters' closings, a moment after the last entry: a notice that is lost
         // must not hold up who waits. Share one timer
         // across callers and stop when the last one settles.
-        const delay = Math.min(5_000, this.#parts.voting.quietMs()! + 50)
-        this.#session.mayLack(this.#parts.operations.awaitedDomains())
-        this.kick(this.#parts.intervalMs > 0 && !this.#parts.stream.pushed ? Math.min(delay, this.#parts.intervalMs) : delay)
-      } else if (this.#parts.intervalMs > 0 && !this.#parts.stream.pushed) {
-        this.kick(this.#fallbackDelay())
+        const delay = Math.min(5_000, this.#parts.voting.quietMs_()! + 50)
+        this.#session.mayLack(this.#parts.operations.awaitedDomains_())
+        this.kick_(this.#parts.intervalMs > 0 && !this.#parts.stream.pushed_ ? Math.min(delay, this.#parts.intervalMs) : delay)
+      } else if (this.#parts.intervalMs > 0 && !this.#parts.stream.pushed_) {
+        this.kick_(this.#fallbackDelay())
       } else if (this.#parts.intervalMs > 0 && this.#waiting()) {
         // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs.
         // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps a timer, since
         // what unblocks it need not come with a notice; it backs off while nothing changes.
-        this.kick(this.#waitDelay())
-      } else if (this.#parts.intervalMs === 0 && this.#parts.operations.awaitingFinality > 0 && this.#session.online) {
+        this.kick_(this.#waitDelay())
+      } else if (this.#parts.intervalMs === 0 && this.#parts.operations.awaitingFinality_ > 0 && this.#session.online) {
         // Without a timer, someone awaiting a final outcome would otherwise wait for an unrelated
         // write or sync after a failed pass: keep syncing, backing off, until it lands.
-        this.kick(backoffMs(Math.min(this.#waitStreak++, 7), { baseMs: 50, maxMs: 5_000, jitter: 0 }))
+        this.kick_(backoffMs(Math.min(this.#waitStreak++, 7), { baseMs: 50, maxMs: 5_000, jitter: 0 }))
       } else {
         this.#waitStreak = 0
       }
@@ -332,15 +332,15 @@ export class LogSync {
    * waiting for content or a fault.
    */
   #waiting(): boolean {
-    return this.#syncError !== null || this.#session.outside?.waits === true || this.#session.pendingCount > this.#session.waitingCount || this.#parts.groups.missingKeys().length > 0 || this.#parts.delivery.owed.length > 0 || this.#session.settlingOwnWrites ||
-      (this.#parts.starts.trust !== 'none' && this.#session.prunedBehind().some(d => this.#parts.starts.readable(d))) ||
+    return this.#syncError !== null || this.#session.outside?.waits === true || this.#session.pendingCount > this.#session.waitingCount || this.#parts.groups.missingKeys_().length > 0 || this.#parts.delivery.owed_.length > 0 || this.#session.settlingOwnWrites ||
+      (this.#parts.starts.trust_ !== 'none' && this.#session.prunedBehind().some(d => this.#parts.starts.readable_(d))) ||
       // A step left pending for a late claim is no work undone: the claim, or the user, moves it
       [...this.#session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')
   }
 
   /** What a session that syncs still lacks: when it is another thing than before, something moved. */
   #waitingFor(): string {
-    return JSON.stringify([this.#parts.groups.missingKeys(), this.#parts.delivery.owed.map(t => t.id), this.#session.settlingOwnWrites, this.#session.prunedBehind(), [...this.#session.interruptedFolds].map(([domain, i]) => [domain, i.reason, i.factId])])
+    return JSON.stringify([this.#parts.groups.missingKeys_(), this.#parts.delivery.owed_.map(t => t.id), this.#session.settlingOwnWrites, this.#session.prunedBehind(), [...this.#session.interruptedFolds].map(([domain, i]) => [domain, i.reason, i.factId])])
   }
 
   /** Syncs in a row that left something waiting and moved nothing (`#waitDelay`). */
@@ -354,7 +354,7 @@ export class LogSync {
    * that waits for this device's own writes is taken when that wait ends, however long the next one is.
    */
   #waitDelay(): number {
-    const quiet = this.tabHidden && this.#session.pendingCount + this.#session.rewritesDue === 0 && this.#parts.operations.awaitingFinality === 0
+    const quiet = this.tabHidden_ && this.#session.pendingCount + this.#session.rewritesDue === 0 && this.#parts.operations.awaitingFinality_ === 0
     const delay = backoffMs(Math.max(0, Math.min(this.#waitStreak++, 30) - WAIT_PROMPT_TRIES + 1), { baseMs: this.#parts.intervalMs, maxMs: quiet ? 300_000 : 60_000, jitter: 0 })
     const due = (this.#session.ownWritesDueAt ?? 0) - this.#parts.clock()
     return due > 0 ? Math.min(delay, due) : delay
@@ -365,63 +365,63 @@ export class LogSync {
 
   /** The service said the log is gone (`LogApplicationStatus.hostGone`): nothing is asked until someone asks. */
   #hostGone = false
-  get hostGone() { return this.#hostGone }
+  get hostGone_() { return this.#hostGone }
 
   /** Somebody wrote: sync now, or once more. Whoever waits for a sync asked for before doesn't wait for it. */
-  wrote(): void {
+  wrote_(): void {
     this.#waitStreak = 0
-    if (this.#syncing !== null && !this.#parts.life.closed && !this.#hostGone) { this.#idleStreak = 0; this.#syncAgain = true } else this.kick(0)
+    if (this.#syncing !== null && !this.#parts.life.closed && !this.#hostGone) { this.#idleStreak = 0; this.#syncAgain = true } else this.kick_(0)
   }
 
   /** Something may have moved what waits: sync now, and try again soon if it did not. */
-  moved(): void {
+  moved_(): void {
     this.#waitStreak = 0
-    this.kick(0)
+    this.kick_(0)
   }
 
   /** The page or its user asks for the service: also one that said the log is gone is asked again. */
-  askNow(): void {
+  askNow_(): void {
     this.#hostGone = false
     this.#session.mayLack()
-    this.moved()
+    this.moved_()
   }
 
-  failed(err: unknown): void {
-    this.noteRetryAfter(err)
+  failed_(err: unknown): void {
+    this.noteRetryAfter_(err)
     this.#syncError = err instanceof Error ? err.message : String(err)
     if (!/^LOG_GONE\b/u.test(this.#syncError)) return
     this.#hostGone = true
     this.#parts.due.drop('sync')
-    this.#parts.stream.drop()
-    this.#parts.operations.wakeFinal()
+    this.#parts.stream.drop_()
+    this.#parts.operations.wakeFinal_()
   }
 
   /** What a wait for the service ends with once the log is gone: the service's own words. */
-  goneError(): Error {
+  goneError_(): Error {
     return new Error(this.#syncError !== null && /^LOG_GONE\b/u.test(this.#syncError) ? this.#syncError : 'LOG_GONE')
   }
 
   #fallbackDelay(): number {
     if (this.#waiting()) { this.#idleStreak = 0; return this.#waitDelay() }
     this.#waitStreak = 0
-    if (this.tabHidden) return 300_000
+    if (this.tabHidden_) return 300_000
     return backoffMs(Math.min(this.#idleStreak++, 30), { baseMs: this.#parts.intervalMs, maxMs: 60_000, jitter: 0 })
   }
 
   readonly #visibilityChanged = (): void => {
-    if (this.#visibilityDocument?.visibilityState === 'visible') { this.#session.mayLack(); this.moved(); this.#parts.stream.retryNow() }
+    if (this.#visibilityDocument?.visibilityState === 'visible') { this.#session.mayLack(); this.moved_(); this.#parts.stream.retryNow_() }
     else {
       // A hidden page may be ended at any moment
       void this.#session.showVotes().catch(() => undefined)
-      if (!this.#parts.stream.pushed && !this.#waiting() && this.#parts.due.has('sync')) {
+      if (!this.#parts.stream.pushed_ && !this.#waiting() && this.#parts.due.has('sync')) {
         this.#parts.due.drop('sync')
-        this.kick(this.#fallbackDelay())
+        this.kick_(this.#fallbackDelay())
       }
     }
   }
 
   /** Hold requests until a refusal's Retry-After has passed, counted from when the refused request was sent (`from`). */
-  noteRetryAfter(err: unknown, from = Date.now()): void {
+  noteRetryAfter_(err: unknown, from = Date.now()): void {
     const ms = (err as { retryAfterMs?: unknown } | null)?.retryAfterMs
     if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) this.#retryAt = Math.max(this.#retryAt, from + ms)
   }
@@ -436,11 +436,11 @@ export class LogSync {
   /** A slow read must not hold up an accepted write. Keep the normal follow-up
    * cycle for catch-up, key changes and settlement. Only new writes wake a
    * second batch, so a failed submission cannot spin on its own. */
-  publicationDue(): void {
+  publicationDue_(): void {
     this.#hostGone = false
-    this.wrote()
-    this.#parts.stream.expectOwnNotice()
-    if (this.#syncing === null || this.#parts.life.closed || this.#paused || !this.#wantOnline || this.#parts.boot.needed || this.#retryAt > Date.now()) return
+    this.wrote_()
+    this.#parts.stream.expectOwnNotice_()
+    if (this.#syncing === null || this.#parts.life.closed || this.#paused || !this.#wantOnline || this.#parts.boot.needed_ || this.#retryAt > Date.now()) return
     if (this.#cycleEnds) { this.#syncAgain = true; return }
     if (this.#foregroundPush !== null) {
       this.#pushAgain = true
@@ -450,19 +450,19 @@ export class LogSync {
       const first = result.rejected[0]
       if (first) this.#syncError = first.code
     }).catch((err: unknown) => {
-      this.failed(err)
+      this.failed_(err)
     }).finally(() => {
       this.#foregroundPush = null
       if (this.#pushAgain) {
         this.#pushAgain = false
-        if (this.#session.pendingCount > 0 && !this.#hostGone) this.publicationDue()
+        if (this.#session.pendingCount > 0 && !this.#hostGone) this.publicationDue_()
       }
-      if (!this.#parts.life.closed) this.#parts.status.emit()
+      if (!this.#parts.life.closed) this.#parts.status.emit_()
     })
   }
 
   /** Sync after `delayMs` (sooner if one is already due sooner). */
-  kick(delayMs: number, deferredAt?: number): void {
+  kick_(delayMs: number, deferredAt?: number): void {
     if (this.#parts.life.closed || this.#hostGone) return
     if (delayMs === 0) this.#idleStreak = 0
     if (this.#syncing !== null) {
@@ -474,11 +474,11 @@ export class LogSync {
     this.#parts.due.in('sync', Math.max(delayMs, this.#retryAt - Date.now()), () => {
       // Only a routine poll may yield. Pushes, reconnects, unsent writes,
       // explicit sync and settlement deadlines must keep making progress.
-      if (delayMs > 0 && this.#session.foregroundBusy && !this.#waiting() && !this.#parts.operations.awaitingFinality) {
+      if (delayMs > 0 && this.#session.foregroundBusy && !this.#waiting() && !this.#parts.operations.awaitingFinality_) {
         const since = deferredAt ?? Date.now()
-        if (Date.now() - since < 250) { this.kick(25, since); return }
+        if (Date.now() - since < 250) { this.kick_(25, since); return }
       }
-      void this.cycle()
+      void this.cycle_()
     }, { awaited: true })
   }
 
@@ -503,7 +503,7 @@ export class LogSync {
     }
     this.#checking = true
     this.#parts.due.in('check', checkAfterMs, () => {
-      void check().catch(() => undefined).finally(() => { this.#checking = false; if (!this.#parts.life.closed) this.#parts.status.emit() })
+      void check().catch(() => undefined).finally(() => { this.#checking = false; if (!this.#parts.life.closed) this.#parts.status.emit_() })
     })
   }
 
@@ -519,18 +519,18 @@ export class LogSync {
     if (this.#parts.life.closed) return
     const asked = this.#allKeysAsked
     this.#allKeysAsked = false
-    if (!this.#session.online) { this.#parts.voting.noteSilent(); await this.#parts.voting.onLinks(!asked); return }
+    if (!this.#session.online) { this.#parts.voting.noteSilent_(); await this.#parts.voting.onLinks_(!asked); return }
     const known = this.#session.outside !== null, { host } = this.#session
     let adding = false, answered = false, lookedMs = Date.now()
-    this.#parts.delivery.syncDelivers(true)
+    this.#parts.delivery.syncDelivers_(true)
     // One that opens the session delivers everything too: nobody else saw this change just now
-    const inTurnOnly = !asked && !this.#parts.boot.needed
+    const inTurnOnly = !asked && !this.#parts.boot.needed_
     try {
       // Known to be outside: its standing says when that is over, and costs less than a boot that is refused
       if (this.#session.outside !== null && !(await this.#session.standing()).reads) {
         // A restored log may not know this device yet, though it governs: its entries show that
         adding = this.#session.owesRestored
-        if (adding) await this.#parts.hosts.addToRestored()
+        if (adding) await this.#parts.hosts.addToRestored_()
         adding = false
         if (!(await this.#session.standing()).reads) { this.#syncError = null; return }
       }
@@ -539,55 +539,55 @@ export class LogSync {
       let afterBoot: BootResponse | undefined
       let reusedBoot = false
       if (boot) {
-        const reused = !this.#parts.boot.needed ? this.#parts.boot.reusable() : null
+        const reused = !this.#parts.boot.needed_ ? this.#parts.boot.reusable_() : null
         if (reused !== null) {
           reusedBoot = true
           // Install checkpoints / first-page deltas from the recent boot without re-fetching `/boot`,
           // leaving `afterBoot` undefined so `syncWithHost` below still pulls any entries written since.
           const due = this.#session.peerDomains().map(spec => spec.domain)
-            .filter(domain => this.#session.heldForCheckpoint(domain) && this.#parts.starts.takes(domain))
-          const res = await this.#parts.starts.startFromBoot(reused)
+            .filter(domain => this.#session.heldForCheckpoint(domain) && this.#parts.starts.takes_(domain))
+          const res = await this.#parts.starts.startFromBoot_(reused)
           if (res?.installing === undefined) {
             await Promise.all(due.filter(domain => !this.#session.heldForCheckpoint(domain)).map(domain => this.#session.catchUpFromBoot(reused, domain)))
           }
         } else {
-          const { response } = await this.#parts.boot.run()
+          const { response } = await this.#parts.boot.run_()
           afterBoot = response
-          this.#parts.boot.done()
+          this.#parts.boot.done_()
         }
       }
       const waited = this.#waitingFor()
-      await this.#parts.beside.hearFirst()
+      await this.#parts.beside.hearFirst_()
       // The stream tells of every change. But a connection can be dead without anybody noticing: now and then all is looked at
-      if (asked || !this.#parts.stream.pushed || Date.now() - this.#lookedAt >= CHANGE_SYNC_LINKED_MS) { this.#session.mayLack(); this.#lookedAt = Date.now() }
+      if (asked || !this.#parts.stream.pushed_ || Date.now() - this.#lookedAt >= CHANGE_SYNC_LINKED_MS) { this.#session.mayLack(); this.#lookedAt = Date.now() }
       // The notice of a box can be lost like any other: while a key is missing the timer asks for it again
-      const boxless = this.#parts.boot.takeBoxless(), keepBoxless = reusedBoot || boxless || (this.#parts.stream.pushed && !asked && this.#parts.groups.missingKeys().length === 0)
+      const boxless = this.#parts.boot.takeBoxless_(), keepBoxless = reusedBoot || boxless || (this.#parts.stream.pushed_ && !asked && this.#parts.groups.missingKeys_().length === 0)
       let res = await this.#session.syncWithHost(afterBoot, { told: true, keepBoxless })
       if (this.#session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there. So with those that lack content,
       // and those at a step this device can't finish that others did
-      const behind = [...new Set([...this.#session.prunedBehind(), ...this.#session.domains.flatMap(({ domain }) => this.#session.lacksContent(domain) ? [domain] : []), ...await this.#parts.starts.finishedElsewhere()])]
-      if (behind.length > 0 && this.#parts.starts.trust !== 'none') {
-        const { response } = await this.#session.bootFromHost({ beforeCatchUp: answer => this.#parts.starts.startFrom(answer, new Set(behind)) })
+      const behind = [...new Set([...this.#session.prunedBehind(), ...this.#session.domains.flatMap(({ domain }) => this.#session.lacksContent(domain) ? [domain] : []), ...await this.#parts.starts.finishedElsewhere_()])]
+      if (behind.length > 0 && this.#parts.starts.trust_ !== 'none') {
+        const { response } = await this.#session.bootFromHost({ beforeCatchUp: answer => this.#parts.starts.startFrom_(answer, new Set(behind)) })
         res = await this.#session.syncWithHost(response, { told: true })
       }
       this.#session.settlingOnly(new Set(behind))
       this.#reading?.end()
       this.#reading = null
-      await this.#parts.hosts.addToRestored()
-      if (this.#parts.rights.can('govern')) for (const { domain, ids, height } of this.#session.entriesToForget()) await this.#parts.withdrawals.forget(domain, ids, height)
+      await this.#parts.hosts.addToRestored_()
+      if (this.#parts.rights.can('govern')) for (const { domain, ids, height } of this.#session.entriesToForget()) await this.#parts.withdrawals.forget_(domain, ids, height)
       await this.#session.finishCheckpoints()
-      await this.#parts.publishing.publishDue()
-      this.#parts.outbox.schedule()
-      await this.#parts.removals.renewChanges()
-      await this.#parts.publishing.signRights()
-      await this.#parts.delivery.ensureWrapKey()
+      await this.#parts.publishing.publishDue_()
+      this.#parts.outbox.schedule_()
+      await this.#parts.removals.renewChanges_()
+      await this.#parts.publishing.signRights_()
+      await this.#parts.delivery.ensureWrapKey_()
       lookedMs = Date.now()
       // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
-      if (await this.#parts.groups.rotateStale(inTurnOnly && this.#session.pendingCount === 0) && this.#session.pendingCount > 0) this.kick(0)
-      const delivery = this.#parts.delivery.deliver(null, inTurnOnly)
-      this.#parts.delivery.syncDelivers(false)
+      if (await this.#parts.groups.rotateStale_(inTurnOnly && this.#session.pendingCount === 0) && this.#session.pendingCount > 0) this.kick_(0)
+      const delivery = this.#parts.delivery.deliver_(null, inTurnOnly)
+      this.#parts.delivery.syncDelivers_(false)
       // Keys that do not go out hold up nothing else this sync does
       let undelivered: unknown = null
       await within(KEY_WORK_PATIENCE_MS, delivery).catch((err: unknown) => {
@@ -595,41 +595,41 @@ export class LogSync {
         undelivered = err ?? new Error('KEYS_NOT_DELIVERED')
       })
       // What waited (put offline, or refused) goes in few requests, not one per root
-      await this.#parts.content.publishWaiting()
+      await this.#parts.content.publishWaiting_()
       await this.#session.askNamed()
       // Keys that arrived let the next pass read and send what waited for them. A device that is no
       // member yet has none sealed to it, and one joining gets its first keys in the join's answer:
       // neither asks for any (the join's own sync asks for what the answer did not bring)
-      this.#parts.delivery.noteAsked()
-      if (this.#parts.rights.isMember() && this.#parts.entering.joinsUnderWay === 0 && (await this.#session.fetchGroupKeys()) > 0) { this.#waitStreak = 0; this.kick(0) }
-      await this.#parts.devices.askToSign()
-      await this.#parts.devices.tendSigners()
-      this.#parts.devices.loadNeeds()
+      this.#parts.delivery.noteAsked_()
+      if (this.#parts.rights.isMember() && this.#parts.entering.joinsUnderWay_ === 0 && (await this.#session.fetchGroupKeys()) > 0) { this.#waitStreak = 0; this.kick_(0) }
+      await this.#parts.devices.askToSign_()
+      await this.#parts.devices.tendSigners_()
+      this.#parts.devices.loadNeeds_()
       this.#lastSyncAtMs = Date.now()
       this.#checkSoon()
-      this.#parts.voting.noteAnswer()
+      this.#parts.voting.noteAnswer_()
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
       answered = true
-      await this.#parts.hosts.settle()
-      this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : this.#parts.starts.historyLost()
+      await this.#parts.hosts.settle_()
+      this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : this.#parts.starts.historyLost_()
       // A loop that ended because the log was gone, or the service spoke another protocol
-      if (this.#parts.stream.wanted()) this.#parts.stream.start()
-      if (undelivered !== null) this.failed(undelivered)
+      if (this.#parts.stream.wanted_()) this.#parts.stream.start_()
+      if (undelivered !== null) this.failed_(undelivered)
     } catch (err) {
-      if (this.#session.outside === null && await this.#parts.hosts.wentOn(host, err)) return
+      if (this.#session.outside === null && await this.#parts.hosts.wentOn_(host, err)) return
       // Refused because it does not read the log is no fault: `status.standing` says it
-      if (this.#session.outside === null || adding) { this.failed(err); this.#parts.voting.noteSilent(); await this.#parts.voting.onLinks(!asked) }
+      if (this.#session.outside === null || adding) { this.failed_(err); this.#parts.voting.noteSilent_(); await this.#parts.voting.onLinks_(!asked) }
       else this.#heardOutside(known)
       // It answered: what a program needs is nowhere
       answered = this.#syncError?.startsWith('CONTENT_MISSING:') === true
     } finally {
-      this.#parts.delivery.syncDelivers(false)
+      this.#parts.delivery.syncDelivers_(false)
       // What this pass brought and left for a later turn (what failed keeps the timer, `#waiting`)
-      if (inTurnOnly) this.#parts.delivery.lookLater(lookedMs)
+      if (inTurnOnly) this.#parts.delivery.lookLater_(lookedMs)
       if (answered) this.#heardAll()
-      this.#parts.operations.wakeFinal()
-      this.#parts.beside.hearSoon()
-      this.#parts.status.emit()
+      this.#parts.operations.wakeFinal_()
+      this.#parts.beside.hearSoon_()
+      this.#parts.status.emit_()
     }
   }
 
@@ -637,27 +637,27 @@ export class LogSync {
    * The state moved by a write here, a link's facts or another tab's. A sync says itself what it brought: one that
    * folds a stopped domain again to the same place changes nothing.
    */
-  stateMoved(): void {
+  stateMoved_(): void {
     this.#idleStreak = 0
     if (this.#syncing === null) this.#waitStreak = 0
   }
 
   /** The service answered otherwise than it should. */
-  noteError(message: string | null): void { this.#syncError = message }
+  noteError_(message: string | null): void { this.#syncError = message }
 
   /** No stream brings notices: the timer goes on. */
-  poll(): void {
-    if (this.#parts.intervalMs > 0 && !this.#parts.stream.pushed && this.#syncing === null && !this.#parts.due.has('sync')) this.kick(this.#fallbackDelay())
+  poll_(): void {
+    if (this.#parts.intervalMs > 0 && !this.#parts.stream.pushed_ && this.#syncing === null && !this.#parts.due.has('sync')) this.kick_(this.#fallbackDelay())
   }
 
-  get tabHidden(): boolean { return this.#visibilityDocument?.visibilityState === 'hidden' }
-  watchTab(): void { this.#visibilityDocument?.addEventListener('visibilitychange', this.#visibilityChanged) }
-  leaveTab(): void { this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged) }
+  get tabHidden_(): boolean { return this.#visibilityDocument?.visibilityState === 'hidden' }
+  watchTab_(): void { this.#visibilityDocument?.addEventListener('visibilitychange', this.#visibilityChanged) }
+  leaveTab_(): void { this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged) }
 
   /** The session closed: wait for the cycle under way, then send what is left. */
-  async finish(): Promise<void> {
+  async finish_(): Promise<void> {
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
-    if (this.#session.pendingCount > 0 && this.#session.online && !this.#parts.boot.needed && this.#retryAt <= Date.now()) await this.#session.publishPending().catch(() => undefined)
+    if (this.#session.pendingCount > 0 && this.#session.online && !this.#parts.boot.needed_ && this.#retryAt <= Date.now()) await this.#session.publishPending().catch(() => undefined)
   }
 }
 

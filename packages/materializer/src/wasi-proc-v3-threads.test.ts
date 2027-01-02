@@ -66,7 +66,7 @@ async function run(body: string, maxFuel = 2_000_000_000) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const { output } = await executeWasiProcV3({
     cas, partition: 'public', context: {}, inputs: {},
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: 'posix-processes-v1', program: casRef(await cas.put(program(body), [], 'public')), maxMemoryBytes: 1 << 20, maxFuel },
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(await cas.put(program(body), [], 'public')), maxMemoryBytes: 1 << 20, maxFuel },
   })
   return output as { readonly stdout?: string; readonly exitCode?: number; readonly rejected?: string }
 }

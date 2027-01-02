@@ -1,10 +1,10 @@
 import { heardOf } from './authority-sources.js'
-import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, DEFAULT_HISTORY_RETENTION, entersNamed, guestLimitsOf, historyRetentionOf, trusting, type AuthorityAssertion, type BranchPolicy, type HistoryRetention, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, DEFAULT_HISTORY_RETENTION, entersNamed, guestLimitsOf, historyRetentionOf, trusting, waitsToEnter, type AuthorityAssertion, type BranchPolicy, type HistoryRetention, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import type { LogAuthorityWriter } from './log-application-authority.js'
 import type { LogRights } from './log-application-rights.js'
 import type { DecidedOptions, LogProposalResult, LogRules } from './log-application-rules.js'
 import type { Approver } from './log-approver.js'
-import { approvedFirst, ruleStatement, rulesAsked } from './log-session-rules.js'
+import { approvedFirst, ruleStatement } from './log-session-rules.js'
 import { withApproval, type LogSession } from './log-session.js'
 import { releaseDigest } from './named-bytes.js'
 import type { AskedFirst } from './session-approvals.js'
@@ -42,9 +42,9 @@ const STRICT_AGE_MS = 14 * 86_400_000
 /** What `LogPageSettings` works with. */
 export interface LogPageSettingsParts {
   readonly session: LogSession
-  readonly authority: Pick<LogAuthorityWriter, 'say'>
-  readonly rights: Pick<LogRights, 'authorityGenesis'>
-  readonly rules: Pick<LogRules, 'rules' | 'say'>
+  readonly authority: Pick<LogAuthorityWriter, 'say_'>
+  readonly rights: Pick<LogRights, 'authorityGenesis_'>
+  readonly rules: Pick<LogRules, 'rules' | 'say_'>
 }
 
 /** What holds for the whole page or a place: who waits to be let in, limits, sources, issuers, releases and routes. */
@@ -60,7 +60,7 @@ export class LogPageSettings {
   /** Who waits for somebody to let them in, though a sign-in service of the log speaks for them: whoever wasn't given `read` by name, everybody, or nobody (null). */
   get approvesNewcomers(): 'unnamed' | 'every' | null {
     const regs = this.#session.authority?.latest().registers
-    return regs === undefined || rulesAsked(regs, ENTERS, '/').length === 0 ? null : entersNamed(regs) ? 'unnamed' : 'every'
+    return regs === undefined || !waitsToEnter(regs, false) ? null : entersNamed(regs) ? 'unnamed' : 'every'
   }
 
   /**
@@ -75,7 +75,7 @@ export class LogPageSettings {
       ...[...(which === null && last !== undefined ? [last] : []), ...more].map(({ id }) => ({ relation: 'end', id }) as const),
       ...await Promise.all(ageless.map(async ({ name }) => this.#sourceWith(name, { age: STRICT_AGE_MS }))),
     ]
-    return says.length === 0 ? null : this.#parts.rules.say(says, options)
+    return says.length === 0 ? null : this.#parts.rules.say_(says, options)
   }
 
   /** How much settled history the log's service keeps of what is at a place (`history_retention`), defaults filled in. */
@@ -90,7 +90,7 @@ export class LogPageSettings {
    * A log that lets nobody in on a service's word keeps everything whatever this says.
    */
   async setHistoryRetention(retention: HistoryRetention | null, { at = '/' }: { readonly at?: Place } = {}): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'history_retention', at, retention }])
+    await this.#parts.authority.say_([{ relation: 'history_retention', at, retention }])
   }
 
   /**
@@ -105,7 +105,7 @@ export class LogPageSettings {
 
   /** Set the limits for guests in the domain of `name` (needs `govern`), at most what the topic above it gives; `null`: those of the topic above, for the root the defaults. */
   async setGuestLimits(limits: Partial<GuestLimits> | null, name = ROOT_TOPIC): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'settings', topic: this.#session.domainOf(name), limits: { guests: limits } }])
+    await this.#parts.authority.say_([{ relation: 'settings', topic: this.#session.domainOf(name), limits: { guests: limits } }])
   }
 
   /**
@@ -125,12 +125,12 @@ export class LogPageSettings {
   async askFirst(on: Place | readonly Place[], ask: AskedFirst | null, options: DecidedOptions = {}): Promise<LogProposalResult | null> {
     const { approvalChanges } = await import(/*! @chronolog-lazy */ './session-approvals.js'), { registers } = this.#session.authority!.latest()
     const { lets, changes } = approvalChanges(registers, typeof on === 'string' ? [on] : on, ask)
-    if (lets.length > 0) await this.#parts.authority.say(lets)
-    return changes.length === 0 ? null : this.#parts.rules.say(changes, options)
+    if (lets.length > 0) await this.#parts.authority.say_(lets)
+    return changes.length === 0 ? null : this.#parts.rules.say_(changes, options)
   }
 
   /** Whether everybody who comes in reads the log from its start: nobody is let in on a service's word (`approveNewcomers`), so nobody takes one for a checkpoint. */
-  allReplay(): boolean {
+  allReplay_(): boolean {
     const regs = this.#session.authority?.latest().registers
     return regs !== undefined && !entersNamed(regs)
   }
@@ -158,11 +158,11 @@ export class LogPageSettings {
       const { goesOnFrom, sourceValue } = await import('@chronolog/state-tree/shown'), from = ours ? null : goesOnFrom(this.#session.getEngine(reader).getTopicState(SOURCE_TOPICS + name), [logId, domain])
       said = sourceValue(name, {
         of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : [...topics?.flatMap(topic => [['topic', topic], ['export', topic]]) ?? [['topic'], ['export']], ...outcomes ? [['history']] : []],
-        need: null, who: null, sample: null, old: null, age: people && this.allReplay() ? STRICT_AGE_MS : null, stronger: 'follow', from, ...rule,
+        need: null, who: null, sample: null, old: null, age: people && this.allReplay_() ? STRICT_AGE_MS : null, stronger: 'follow', from, ...rule,
       })
     }
     const { name: _, ...rule } = said ?? { name }
-    await this.#parts.authority.say([{ relation: 'source', name, ...(ours ? {} : { domain: reader }), rule: said === null ? null : rule }], approved === undefined ? undefined : { approved })
+    await this.#parts.authority.say_([{ relation: 'source', name, ...(ours ? {} : { domain: reader }), rule: said === null ? null : rule }], approved === undefined ? undefined : { approved })
   }
 
   /** What is said of a source with another rule: it goes on from the last step seen. */
@@ -173,7 +173,7 @@ export class LogPageSettings {
   }
 
   /** Who confirms which person a device belongs to: whole keys. At first those its genesis names. */
-  get issuers(): readonly string[] { return trusting(this.#parts.rights.authorityGenesis, this.#session.authority!.latest().registers).trustedIssuers }
+  get issuers(): readonly string[] { return trusting(this.#parts.rights.authorityGenesis_, this.#session.authority!.latest().registers).trustedIssuers }
 
   /**
    * Say who confirms accounts from now on, in place of all there are (needs `govern`; where a rule asks others it is proposed). Whom one confirmed that is taken off
@@ -181,7 +181,7 @@ export class LogPageSettings {
    * Where an issuer's key was stolen, the log's signers take it off at once: `changeSigners([{ distrust: [principalOf(key)] }])`.
    */
   async setIssuers(issuers: readonly string[], { outFromMs, ...options }: { readonly outFromMs?: number } & DecidedOptions = {}): Promise<LogProposalResult | null> {
-    return this.#parts.rules.say([{ relation: 'issuers', issuers: [...new Set(issuers)].sort(), ...(outFromMs === undefined ? {} : { outFromMs }) }], options)
+    return this.#parts.rules.say_([{ relation: 'issuers', issuers: [...new Set(issuers)].sort(), ...(outFromMs === undefined ? {} : { outFromMs }) }], options)
   }
 
   /**
@@ -192,22 +192,22 @@ export class LogPageSettings {
     const branch = params.branch ?? 'main'
     // Whoever approves it is shown what changes, and that has to hold when it counts
     const replaces = params.approved === undefined ? {} : { replaces: releaseDigest(this.#session.authority?.latest().registers.releases.get(branch)) }
-    await this.#parts.authority.say([{ relation: 'release', branch, treeRoot: params.treeRoot, entry: params.entry, files: params.files, ...replaces }], withApproval(params))
+    await this.#parts.authority.say_([{ relation: 'release', branch, treeRoot: params.treeRoot, entry: params.entry, files: params.files, ...replaces }], withApproval(params))
   }
 
   /** Withdraw `branch`'s release (needs `bind`). */
   async unpublishRelease(branch: string, options: { readonly approved?: Approver } = {}): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'unrelease', branch }], withApproval(options))
+    await this.#parts.authority.say_([{ relation: 'unrelease', branch }], withApproval(options))
   }
 
   /** Route participants matching `key` (`acct:…`, `pid:…`, `invite:…`, `link:…`, `default`) to `branch`; null removes it (needs `admin`). */
   async setRoute(key: string, branch: string | null, options: { readonly approved?: Approver } = {}): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'route', key, branch }], withApproval(options))
+    await this.#parts.authority.say_([{ relation: 'route', key, branch }], withApproval(options))
   }
 
   /** Set who may read a published branch as the page host serves it (needs `admin`); null: everyone. */
   async setBranchPolicy(branch: string, policy: BranchPolicy | null): Promise<void> {
-    await this.#parts.authority.say([{ relation: 'branch_policy', branch, policy }])
+    await this.#parts.authority.say_([{ relation: 'branch_policy', branch, policy }])
   }
 
   /** Each branch's read policy (a branch without one is everyone's). */

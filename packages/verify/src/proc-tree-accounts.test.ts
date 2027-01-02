@@ -1,5 +1,5 @@
 import { expect, it, type TestContext } from 'vitest'
-import { putWasiProcV3Descriptor, putWasmContinuationProgram, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
+import { putWasiProcV3Descriptor, putWasmContinuationProgram, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import type { JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -85,7 +85,7 @@ async function fixture(context: TestContext) {
   const imports = await seedStandardModules(owner.cas)
   const descriptors: Record<string, string> = {}
   for (const [name, bytes] of Object.entries(PROGRAMS)) {
-    descriptors[name] = await putWasiProcV3Descriptor(owner.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, queriesLog: true, processes: WASI_PROC_V3_PROCESSES_V1, maxMemoryBytes: 1 << 20, maxFuel: 100_000_000,
+    descriptors[name] = await putWasiProcV3Descriptor(owner.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, queriesLog: true, maxMemoryBytes: 1 << 20, maxFuel: 100_000_000,
       program: await putWasmContinuationProgram(owner.cas, await compileWasmContinuation(bytes, { maxMemoryBytes: 1 << 20, stackMemoryBytes: 65_536, allowWasi: true })) })
   }
   expect((await owner.session.bindTopic({ topic: 'procs', module: imports['chronolog/proc-tree']!, imports, config: { derive: { descriptors: Object.values(descriptors) } } })).ok).toBe(true)

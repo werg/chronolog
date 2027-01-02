@@ -35,7 +35,7 @@ cat <&3
 It is a stream socket for all else: `fstat` says so (`stat` of the path: a character device), it blocks or answers `AGAIN` (`NONBLOCK`), works with `poll` (a write never waits), `dup`, `fork`, spawn actions and `SCM_RIGHTS`, and
 `sock_recv` and `sock_send`. `sock_shutdown` for writing ends a request that is not whole, which is `invalid`. When the last descriptor is closed the exchange is over: it leaves the record, and the device stops.
 
-- **Where.** In long-running jobs, and in [one-shot runs](#in-a-one-shot-run) with `posix-processes-v1`. In others the path is `NOENT`. A run that opens it or finds it in `/dev` can't be proved (`WASI_PROCESS_NOT_PROVABLE`). An open that isn't for both
+- **Where.** In long-running jobs, and in [one-shot runs](#in-a-one-shot-run). A one-shot run that opens it or finds it in `/dev` can't be proved (`WASI_PROCESS_NOT_PROVABLE`). An open that isn't for both
   reading and writing is `ACCES`.
 - **Limits.** The first line 64 KiB, a URL 8,192 characters, 256 headers; 256 exchanges open in a job, then `MFILE`.
 - **What is refused** (`invalid`, with a `detail` that says what): another scheme than `http` and `https` (whether `http` goes out is up to the device), a user in the URL, characters outside ASCII there, `CONNECT`, `TRACE` and `TRACK`, a body with `GET` or `HEAD`, fields that the line doesn't have, line breaks

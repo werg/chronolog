@@ -6,8 +6,8 @@
 import { agreesOf, governsItself, wayTo, type Place, type RowId } from '@chronolog/authority'
 import { holdsAt, placeKey } from '@chronolog/authority/rights'
 import { bytesToHex } from '@chronolog/canonical'
-import { inPlaces, ownOf, rulesAt, rulesOnTheWay, targetOf } from './authority-acts.js'
-import { authorityStateOf, type AuthorityState } from './authority-rights.js'
+import { inPlaces, ownOf, rulesAt, targetOf } from './authority-acts.js'
+import { authorityStateOf, rulesAsked, type AuthorityState } from './authority-rights.js'
 import { partyOf, wordOf } from './authority-rows.js'
 import { votersOf } from './authority-voters.js'
 import { domainSourceKey, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
@@ -70,8 +70,6 @@ function touched(was: AuthorityRegisters, is: AuthorityRegisters): ReadonlySet<s
   return new Set([...bound, ...keysChanged(was.domainFinality, is.domainFinality), ...keysChanged(was.domainPrivacy, is.domainPrivacy), ...keysChanged(was.domainUses, is.domainUses)])
 }
 
-/** The rules about writing where the voices of a vote below `votes` stand. */
-const writingRules = (regs: AuthorityRegisters, at: Place): readonly RowId[] => rulesOnTheWay(regs, at).filter(({ to, may }) => to === undefined && (may.includes('write') || may.includes('*'))).map(({ id }) => id)
 /** How deep on this way somebody, or whoever is in a set, was given `write` that they have now; -1: nowhere. */
 function writesAt({ rights }: AuthorityState, who: string, way: readonly Place[], atMs: number): number {
   const there = new Set(rights.given(partyOf(who), wordOf('write')).filter(({ until }) => holdsAt(until, atMs)).map(({ place }) => place))
@@ -91,10 +89,11 @@ function tookWriting(before: AuthorityState, is: AuthorityRegisters, way: readon
 }
 /** Whether somebody who counts by a rule, and still does, was kept from writing where its voices stand, or has that only from further up. */
 function keptOut(genesis: AuthorityGenesis, was: AuthorityRegisters, is: AuthorityRegisters, { by, topic }: Relied): boolean {
-  const before = authorityStateOf(genesis, was), at = `${decisionTopic(topic, '0'.repeat(64))}/0`, way = wayTo(at), had = new Set(writingRules(was, at))
-  if (writingRules(is, at).some(id => !had.has(id))) return true
+  const before = authorityStateOf(genesis, was), at = `${decisionTopic(topic, '0'.repeat(64))}/0`, way = wayTo(at)
+  const after = authorityStateOf(genesis, is), nowMs = is.timeMs, had = new Set(rulesAsked(before, 'write', at, '/').map(({ id }) => id))
+  // (all about writing on the way there: whoever was given it at `/` goes by each)
+  if (rulesAsked(after, 'write', at, '/').some(({ id }) => !had.has(id))) return true
   if (!tookWriting(before, is, way)) return false
-  const after = authorityStateOf(genesis, is), nowMs = is.timeMs
   return rulesAt(was, by).some(rule => agreesOf(rule).some(enough => {
     if (enough.votes !== topic) return false
     const still = new Set(votersOf(after, rule, enough, nowMs))

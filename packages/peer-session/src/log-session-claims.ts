@@ -43,20 +43,20 @@ function fuelRun({ usage, output }: SettledAnswer & { readonly output?: JsonValu
 
 /** What `SessionClaims` uses of the session. */
 export interface SessionClaimsParts extends Pick<SessionBase, 'claimed' | 'deriveOptions' | 'entries' | 'identity' | 'logId' | 'modulePrograms' | 'now' | 'options' | 'states' | 'store'> {
-  readonly guests: Pick<SessionGuests, 'guestCredentialNotes'>
-  readonly tables: Pick<SessionTables, 'answers' | 'derivationTables' | 'evidence' | 'latestAnswers' | 'overturnedDomains' | 'tableAnswers' | 'tableTopics'>
-  readonly steps: Pick<SessionSteps, 'actOnPending' | 'checkProofs' | 'factSteps' | 'resolvePending' | 'resolvePendingNow' | 'untilFolded' | 'verify' | 'withContent'>
-  readonly content: Pick<SessionContent, 'fetchContent' | 'fetchContentInto'>
-  readonly programs: Pick<SessionPrograms, 'bindings' | 'syncBindings' | 'trialOf'>
+  readonly guests: Pick<SessionGuests, 'guestCredentialNotes_'>
+  readonly tables: Pick<SessionTables, 'answers_' | 'derivationTables_' | 'evidence_' | 'latestAnswers_' | 'overturnedDomains_' | 'tableAnswers_' | 'tableTopics_'>
+  readonly steps: Pick<SessionSteps, 'actOnPending_' | 'checkProofs' | 'factSteps_' | 'resolvePending' | 'resolvePendingNow_' | 'untilFolded_' | 'verify' | 'withContent_'>
+  readonly content: Pick<SessionContent, 'fetchContent' | 'fetchContentInto_'>
+  readonly programs: Pick<SessionPrograms, 'bindings' | 'syncBindings_' | 'trialOf_'>
   readonly reads: Pick<SessionReads, 'hasTopic'>
-  readonly authority: Pick<SessionAuthority, 'view'>
-  readonly work: Pick<SessionFoldWork, 'fold' | 'pendingSteps' | 'retries'>
-  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine' | 'settledHistory' | 'withDomainLock'>
-  readonly live: Pick<SessionLiveFolds, 'heldByOwn' | 'nextFoldMove'>
-  readonly earlier: Pick<SessionOwnBases, 'domainOfFact' | 'foldAnew'>
-  readonly writing: Pick<SessionWriting, 'authoringAccess'>
-  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines' | 'readRules' | 'specOf' | 'specs'>
-  readonly life: Pick<SessionLife, 'closing' | 'notifyChange' | 'whileOpen'>
+  readonly authority: Pick<SessionAuthority, 'view_'>
+  readonly work: Pick<SessionFoldWork, 'fold_' | 'pendingSteps_' | 'retries_'>
+  readonly folding: Pick<SessionFolding, 'rebuildDomainEngine_' | 'settledHistory_' | 'withDomainLock_'>
+  readonly live: Pick<SessionLiveFolds, 'heldByOwn_' | 'nextFoldMove_'>
+  readonly earlier: Pick<SessionOwnBases, 'domainOfFact_' | 'foldAnew_'>
+  readonly writing: Pick<SessionWriting, 'authoringAccess_'>
+  readonly domains: Pick<SessionDomains, 'domainOf' | 'engines_' | 'readRules' | 'specOf_' | 'specs_'>
+  readonly life: Pick<SessionLife, 'closing_' | 'notifyChange_' | 'whileOpen_'>
 }
 
 /** Claims of what programs answered: which are taken, asked for, waited for and made, and what this device needs now (`demand`). */
@@ -65,12 +65,12 @@ export class SessionClaims {
 
   constructor(parts: SessionClaimsParts) {
     this.#parts = parts
-    this.claimsFromMs = parts.now() - CLAIMS_LATEST_MS
+    this.claimsFromMs_ = parts.now() - CLAIMS_LATEST_MS
     this.#claimBacklog = parts.options.modules === undefined ? null : []
-    this.owed = new OwedClaims({
+    this.owed_ = new OwedClaims({
       id: parts.identity.id, now: parts.now, online: () => this.claimPeers?.online() ?? null,
-      mayClaim: id => parts.authority.view === null || (isJoined(parts.authority.view.latest().registers, id) && parts.authority.view.canDecideDerivation(id, Number.MAX_SAFE_INTEGER)),
-      claimedBy: run => claimedBy(this.derivationAccess, run),
+      mayClaim: id => parts.authority.view_ === null || (isJoined(parts.authority.view_.latest().registers, id) && parts.authority.view_.canDecideDerivation(id, Number.MAX_SAFE_INTEGER)),
+      claimedBy: run => claimedBy(this.derivationAccess_, run),
     })
   }
 
@@ -81,22 +81,22 @@ export class SessionClaims {
    */
   readonly demand: LogDemand = new LogDemand({
     domainOf: target => {
-      const named = target.topic ?? target.domain, domain = target.factId !== undefined ? this.#parts.earlier.domainOfFact(target.factId) : named === undefined ? undefined : this.#parts.domains.domainOf(named)
+      const named = target.topic ?? target.domain, domain = target.factId !== undefined ? this.#parts.earlier.domainOfFact_(target.factId) : named === undefined ? undefined : this.#parts.domains.domainOf(named)
       const nowhere = target.topic !== undefined && this.#parts.domains.readRules && !this.#parts.reads.hasTopic(target.topic)
-      if (domain === undefined || nowhere || (target.domain !== undefined && this.#parts.domains.domainOf(target.domain) !== domain) || !this.#parts.domains.specs.has(domain)) {
+      if (domain === undefined || nowhere || (target.domain !== undefined && this.#parts.domains.domainOf(target.domain) !== domain) || !this.#parts.domains.specs_.has(domain)) {
         throw new Error(`DEMAND_UNKNOWN_TARGET:${target.factId ?? target.topic ?? target.domain ?? ''}`)
       }
       return domain
     },
-    acted: (domain, topic) => this.#parts.folding.withDomainLock(domain, async () => {
+    acted: (domain, topic) => this.#parts.folding.withDomainLock_(domain, async () => {
       const hashes = new Set<string>()
-      for (const table of this.#parts.tables.derivationTables.get(domain) ?? []) {
-        if (!table.hasPending || (topic !== undefined && !this.#parts.tables.tableAnswers(table, domain, topic))) continue
+      for (const table of this.#parts.tables.derivationTables_.get(domain) ?? []) {
+        if (!table.hasPending || (topic !== undefined && !this.#parts.tables.tableAnswers_(table, domain, topic))) continue
         for (const h of table.pending()) hashes.add(h)
       }
-      if (hashes.size > 0) await this.#parts.steps.resolvePendingNow(domain, [...hashes])
+      if (hashes.size > 0) await this.#parts.steps.resolvePendingNow_(domain, [...hashes])
       // What the target rests on besides, as for a write here
-      await this.#parts.steps.actOnPending(domain, topic === undefined ? undefined : this.#parts.steps.untilFolded(domain, [topic]))
+      await this.#parts.steps.actOnPending_(domain, topic === undefined ? undefined : this.#parts.steps.untilFolded_(domain, [topic]))
     }),
     verify: target => this.#parts.steps.verify(target),
     checkProof: target => this.#parts.steps.checkProofs(target),
@@ -104,21 +104,21 @@ export class SessionClaims {
 
  // `${group}@${epoch}` -> this member's pseudonym seed
   /** Execution claims in the entries this session knows, by derivation (`chronolog:derive`). */
-  derivationClaims: DerivationClaimIndex | null = null
+  derivationClaims_: DerivationClaimIndex | null = null
   /** Claim-carrying entries indexed by factId so replica claim filtering can verify guest credentials and withdrawals. */
-  readonly claimFacts = new Map<string, { readonly domain: string; readonly entry: LogEntry; readonly timeMs: number }>()
+  readonly claimFacts_ = new Map<string, { readonly domain: string; readonly entry: LogEntry; readonly timeMs: number }>()
   /** Entries seen before the derivation module loaded (`ensureDerivations` indexes them then). */
   #claimBacklog: { readonly entry: LogEntry; readonly label: string }[] | null = null
-  derivations: DerivationModule | null = null
+  derivations_: DerivationModule | null = null
 
   // The first missing execution result can bring its siblings with it. Bound this
   // index to recent public evidence and never traverse process-memory trees.
   readonly #claimGroups = new Map<string, readonly string[]>()
 
   /** `sealed`: of a private `domain`, where claimers say that copies lie. */
-  async fetchClaimNodes(domain: string, hashes: readonly string[], sealed: readonly (readonly [string, string])[] = []): Promise<void> {
+  async fetchClaimNodes_(domain: string, hashes: readonly string[], sealed: readonly (readonly [string, string])[] = []): Promise<void> {
     if (sealed.length > 0) return this.#parts.states.openClaimed(domain, sealed)
-    const isPublic = domainLabel(this.#parts.domains.specs.get(domain)) === 'public'
+    const isPublic = domainLabel(this.#parts.domains.specs_.get(domain)) === 'public'
     const group = hashes.length > 0 && hashes.length < 24 ? this.#claimGroups.get(hashes[0]!) : undefined
     if (group && hashes.every(h => group.includes(h))) {
       const batch = [...new Set([...hashes, ...group])].slice(0, 24)
@@ -131,24 +131,24 @@ export class SessionClaims {
   }
 
   /** What a run in `domain` lacks: the run waits for it. What nobody gives, or the service may not be asked for, its fold asks for once more. */
-  async fetchForRun(cas: ContentAddressedStore, domain: string, missing: MissingContent, signal?: AbortSignal): Promise<void> {
-    const isPublic = domainLabel(this.#parts.domains.specs.get(domain)) === 'public', hashes = 'tree' in missing ? [missing.tree] : missing.nodes
+  async fetchForRun_(cas: ContentAddressedStore, domain: string, missing: MissingContent, signal?: AbortSignal): Promise<void> {
+    const isPublic = domainLabel(this.#parts.domains.specs_.get(domain)) === 'public', hashes = 'tree' in missing ? [missing.tree] : missing.nodes
     // The run may be a trial's, which may have the name from a private domain
     if (isPublic) await this.#parts.states.refuseForeign(hashes)
-    await this.#parts.content.fetchContentInto(cas, hashes, { isPublic, ...('tree' in missing ? {} : { links: false }), ...(signal === undefined ? {} : { signal }) })
+    await this.#parts.content.fetchContentInto_(cas, hashes, { isPublic, ...('tree' in missing ? {} : { links: false }), ...(signal === undefined ? {} : { signal }) })
   }
 
   /** Brings single nodes that a live run of `topic` lacks here (`openLiveTopic`), by the rules for a step of the log. */
   async fetchForTopic(topic: string, nodes: readonly string[]): Promise<void> {
     const cas = this.#parts.modulePrograms?.options.cas
-    if (cas !== undefined) await this.fetchForRun(cas, this.#parts.domains.domainOf(topic), { nodes })
+    if (cas !== undefined) await this.fetchForRun_(cas, this.#parts.domains.domainOf(topic), { nodes })
   }
 
   /** Index an entry's execution claims (kept until the derivation module loads). */
-  ingestClaims(domain: string, entry: LogEntry): void {
-    ingestClaims(this.derivationAccess, domain, entry)
-    if (claimed(entry)) this.#parts.work.retries.lift(domain)
-    const group = domainLabel(this.#parts.domains.specs.get(domain)) === 'public' ? resultRoots([entry]) : []
+  ingestClaims_(domain: string, entry: LogEntry): void {
+    ingestClaims(this.derivationAccess_, domain, entry)
+    if (claimed(entry)) this.#parts.work.retries_.lift(domain)
+    const group = domainLabel(this.#parts.domains.specs_.get(domain)) === 'public' ? resultRoots([entry]) : []
     if (group.length > 2) {
       for (const hash of group) this.#claimGroups.set(hash, group)
       while (this.#claimGroups.size > 1024) this.#claimGroups.delete(this.#claimGroups.keys().next().value!)
@@ -156,18 +156,18 @@ export class SessionClaims {
     // A claim for a step left pending here: the domain folds again from the entry that waits on it
     const drvHashes = claimsIn(entry).map(claim => claim.derivationHash)
     if (drvHashes.length === 0) return
-    for (const [domain, tables] of this.#parts.tables.derivationTables) {
+    for (const [domain, tables] of this.#parts.tables.derivationTables_) {
       for (const table of tables) {
         if (!table.hasPending) continue
         if (drvHashes.flatMap(h => table.forgetPending(h)).length > 0) {
-          void this.#parts.folding.rebuildDomainEngine(domain).then(() => this.#parts.life.notifyChange([domain]), () => {})
+          void this.#parts.folding.rebuildDomainEngine_(domain).then(() => this.#parts.life.notifyChange_([domain]), () => {})
         }
       }
     }
   }
 
   /** Builds this device made (build key to the stored program), kept in its store. */
-  readonly ownBuilds = new Map<string, string>()
+  readonly ownBuilds_ = new Map<string, string>()
   /** The build a run's pinned packages named for a key (`ProgramBuilds.find`), to compare one made here with. */
   readonly #pinnedBuilds = new Map<string, string>()
 
@@ -187,9 +187,9 @@ export class SessionClaims {
    * The caller checks what it takes against the key (`isContinuationBuildOf`).
    */
   async programBuilds(topic: string): Promise<ProgramBuilds> {
-    await this.ensureDerivations()
+    await this.ensureDerivations_()
     const domain = this.#parts.domains.domainOf(topic)
-    return this.buildsFor(domain, [topic, templateOf(topic, domain) ?? topic])
+    return this.buildsFor_(domain, [topic, templateOf(topic, domain) ?? topic])
   }
 
   /**
@@ -200,17 +200,17 @@ export class SessionClaims {
   async buildContinuation(topic: string, source: Uint8Array, compile: WasmContinuationCompileOptions) {
     const cas = this.#parts.modulePrograms?.options.cas
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
-    const partition = domainLabel(this.#parts.domains.specOf(this.#parts.domains.domainOf(topic))) === 'public' ? 'public' as const : 'private' as const
+    const partition = domainLabel(this.#parts.domains.specOf_(this.#parts.domains.domainOf(topic))) === 'public' ? 'public' as const : 'private' as const
     const builds = await this.programBuilds(topic)
-    return this.derivations!.buildContinuationProgram({ cas, partition, source, compile, builds, fetch: async hashes => { await this.#parts.content.fetchContent(hashes) } })
+    return this.derivations_!.buildContinuationProgram({ cas, partition, source, compile, builds, fetch: async hashes => { await this.#parts.content.fetchContent(hashes) } })
   }
 
   /** `names`: what a binding names. The strictest check asked for any of them holds. */
-  buildsFor(domain: string, names: readonly string[]): ProgramBuilds {
+  buildsFor_(domain: string, names: readonly string[]): ProgramBuilds {
     const topic = names[0]!
     return {
       find: (key, pinned) => {
-        const own = this.ownBuilds.get(key)
+        const own = this.ownBuilds_.get(key)
         if (own !== undefined) return own.slice('cas:sha256-'.length)
         // A pinned build is vouched for by the run's pin, on an executing replica too; a claimed one
         // only under `trust`. The verification policy may have this device build either again.
@@ -226,29 +226,29 @@ export class SessionClaims {
         const pinned = this.#pinnedBuilds.get(key)
         const claimed = this.#claimedBuild(key)
         if (pinned !== undefined && pinned !== programRef) {
-          this.#parts.tables.evidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: pinned, executedOutputRoot: programRef, claimers: [], pinned: true })
+          this.#parts.tables.evidence_.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: pinned, executedOutputRoot: programRef, claimers: [], pinned: true })
         }
         if (claimed !== null && claimed.outputRoot !== programRef) {
-          this.#parts.tables.evidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: claimed.outputRoot, executedOutputRoot: programRef, claimers: claimed.claimers })
+          this.#parts.tables.evidence_.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: claimed.outputRoot, executedOutputRoot: programRef, claimers: claimed.claimers })
         }
-        this.ownBuilds.set(key, programRef)
+        this.ownBuilds_.set(key, programRef)
         // The next page takes it from the store alone, so it has to be there. A failed write is said there
-        const keep = (): void => { if (this.#parts.life.closing === null) this.#parts.store?.putBuild(key, programRef) }, cas = this.#parts.modulePrograms!.options.cas
+        const keep = (): void => { if (this.#parts.life.closing_ === null) this.#parts.store?.putBuild(key, programRef) }, cas = this.#parts.modulePrograms!.options.cas
         if (cas.storing) void cas.stored([parseCasRef(programRef)]).then(kept => { if (kept) keep() })
         else keep()
-        if (domainLabel(this.#parts.domains.specOf(domain)) === 'public') this.owed.built(key, { domain, programRef, format })
+        if (domainLabel(this.#parts.domains.specOf_(domain)) === 'public') this.owed_.built(key, { domain, programRef, format })
       },
-      own: key => this.ownBuilds.get(key)?.slice('cas:sha256-'.length),
+      own: key => this.ownBuilds_.get(key)?.slice('cas:sha256-'.length),
       keep: (key, programRef) => {
-        this.ownBuilds.set(key, programRef)
-        const keep = (): void => { if (this.#parts.life.closing === null) this.#parts.store?.putBuild(key, programRef) }, cas = this.#parts.modulePrograms!.options.cas
+        this.ownBuilds_.set(key, programRef)
+        const keep = (): void => { if (this.#parts.life.closing_ === null) this.#parts.store?.putBuild(key, programRef) }, cas = this.#parts.modulePrograms!.options.cas
         if (cas.storing) void cas.stored([parseCasRef(programRef)]).then(kept => { if (kept) keep() })
         else keep()
       },
       claims: key => {
         const first = new Map<string, ProgramBuildClaim>()
-        for (const c of this.derivationClaims?.claims(key) ?? []) {
-          if (c.runtime?.startsWith(this.derivations?.BUILD_FORMAT_PREFIX ?? '\0') !== true || !this.claimAllowed(c)) continue
+        for (const c of this.derivationClaims_?.claims(key) ?? []) {
+          if (c.runtime?.startsWith(this.derivations_?.BUILD_FORMAT_PREFIX ?? '\0') !== true || !this.claimAllowed_(c)) continue
           const id = `${c.signerHex}:${c.outputRoot}`
           const atMs = c.atMs ?? null
           const held = first.get(id)
@@ -265,8 +265,8 @@ export class SessionClaims {
     const policy = this.#parts.deriveOptions?.policy
     if (policy === undefined || policy.mode !== 'trust') return null
     const byOutput = new Map<string, Set<string>>()
-    for (const c of this.derivationClaims?.claims(key) ?? []) {
-      if (c.runtime?.startsWith(this.derivations?.BUILD_FORMAT_PREFIX ?? '\0') !== true || !this.claimAllowed(c)) continue
+    for (const c of this.derivationClaims_?.claims(key) ?? []) {
+      if (c.runtime?.startsWith(this.derivations_?.BUILD_FORMAT_PREFIX ?? '\0') !== true || !this.claimAllowed_(c)) continue
       if (policy.trustedSigners !== '*' && !policy.trustedSigners.has(c.signerHex)) continue
       let signers = byOutput.get(c.outputRoot)
       if (signers === undefined) byOutput.set(c.outputRoot, signers = new Set())
@@ -277,7 +277,7 @@ export class SessionClaims {
   }
 
   /** Whether `factId` is an entry of `domain` another device signed (one this replica may leave pending). */
-  othersFact(domain: string, factId: string): boolean {
+  othersFact_(domain: string, factId: string): boolean {
     const entry = this.#parts.entries.known.get(domain)?.get(factId)
     return entry !== undefined && entry.by !== this.#parts.identity.id
   }
@@ -287,23 +287,23 @@ export class SessionClaims {
   #askedAt = Number.NEGATIVE_INFINITY
 
   /** What this device ran for entries of the log and could claim. */
-  readonly owed: OwedClaims
+  readonly owed_: OwedClaims
   /** What it reads of entries older than this is history: nobody signs anything for having read it. */
-  readonly claimsFromMs: number
+  readonly claimsFromMs_: number
 
   /** The device `by` waits for what others ran (`ClaimPeers.ask`). */
   claimsAsked(by: PrincipalId, ask: ClaimAsk): void {
-    this.owed.asked(by, ask)
-    this.claimsDue()
+    this.owed_.asked(by, ask)
+    this.claimsDue_()
   }
 
   /** Others came or left (`ClaimPeers.online`). */
   claimPeersChanged(): void {
-    this.owed.peersChanged()
-    this.claimsDue()
+    this.owed_.peersChanged()
+    this.claimsDue_()
   }
 
-  askForClaims(): void {
+  askForClaims_(): void {
     const policy = this.#parts.deriveOptions?.policy
     if (this.claimPeers === null || policy === undefined || policy.mode === 'execute' || this.#parts.now() - this.#askedAt < ASKED_MS / 2) return
     this.#askedAt = this.#parts.now()
@@ -311,34 +311,36 @@ export class SessionClaims {
   }
 
   #computeSpeed: number | null = null
+  /** The fastest this device ran a step that took long enough to tell, in fuel a millisecond; null before one did. */
+  get computeSpeed(): number | null { return this.#computeSpeed }
 
-  noteSpeed(usage: UsageVector, ms: number): void {
+  noteSpeed_(usage: UsageVector, ms: number): void {
     const fuel = computingFuel(meteredUsage(usage), DEFAULT_COST_SCHEDULE)
     if (ms >= SPEED_RUN_MS) this.#computeSpeed = Math.max(this.#computeSpeed ?? 0, fuel / ms)
   }
 
   /** For how long to leave the runs of the write `factId` to its author, who is there and makes them too (`claims-needed.ts`). */
-  waitsForAuthor(domain: string, factId: string, cold: boolean): number {
+  waitsForAuthor_(domain: string, factId: string, cold: boolean): number {
     const entry = this.#parts.entries.known.get(domain)?.get(factId), policy = this.#parts.deriveOptions?.policy
     if (entry === undefined || policy?.mode !== 'trust' || policy.threshold > 1 || !(policy.trustedSigners === '*' || policy.trustedSigners.has(entry.by)) ||
-      this.claimPeers?.online()?.has(entry.by) !== true || !this.claimAllowed({ signerHex: entry.by, factId })) return 0
+      this.claimPeers?.online()?.has(entry.by) !== true || !this.claimAllowed_({ signerHex: entry.by, factId })) return 0
     const wait = waitsForClaim(this.#expectedFuel(domain, commandTopics(entry)), this.#computeSpeed, cold)
     // One of long ago whose claim never came is not waited for again
     return this.#parts.now() - entry.head.at! < wait ? wait : 0
   }
 
-  readonly due = new DueWork()
+  readonly due_ = new DueWork()
 
   /** Look again after `ms` whether a step that waits for its claim has to run here: no sync may come by then. */
-  whenDue(ms: number): void {
+  whenDue_(ms: number): void {
     // Each has its own time: the first look decides nothing for the others
-    this.due.in(`step ${Math.ceil(this.#parts.now() + ms)}`, ms + 1, () => { void this.#parts.life.whileOpen(() => this.resolveDuePending()).catch(() => undefined) })
+    this.due_.in(`step ${Math.ceil(this.#parts.now() + ms)}`, ms + 1, () => { void this.#parts.life.whileOpen_(() => this.resolveDuePending_()).catch(() => undefined) })
   }
 
   /** What the programs of these topics are expected to compute, by what they last did here or where it was claimed; 0 where nobody knows. */
   #expectedFuel(domain: string, topics: readonly string[]): number {
     const bound = new Set(this.#parts.programs.bindings().filter(b => b.domain === domain && b.topics.some(topic => topics.includes(topic))).flatMap(b => bindingDerivations(b) ?? []))
-    for (const [fn, answer] of [...this.#parts.tables.latestAnswers].reverse()) {
+    for (const [fn, answer] of [...this.#parts.tables.latestAnswers_].reverse()) {
       const fuel = fuelRun(answer)
       if (bound.has(fn) && fuel !== undefined) return fuel
     }
@@ -349,43 +351,43 @@ export class SessionClaims {
   tailFuel(domain: string, entries: number): number {
     if (entries <= 0) return 0
     let fuel = 0
-    for (const { factId } of (this.#parts.folding.settledHistory.get(domain) ?? []).slice(-entries)) for (const execKey of this.#parts.steps.factSteps.get(factId)?.keys() ?? []) {
-      const answer = this.#parts.tables.answers.get(execKey)
+    for (const { factId } of (this.#parts.folding.settledHistory_.get(domain) ?? []).slice(-entries)) for (const execKey of this.#parts.steps.factSteps_.get(factId)?.keys() ?? []) {
+      const answer = this.#parts.tables.answers_.get(execKey)
       if (answer !== undefined) fuel += fuelRun(answer) ?? 0
     }
     return fuel
   }
 
   /** Resolve pending steps that waited long enough for a claim, and those a lease acts on, on sync and when the time is over. */
-  async resolveDuePending(): Promise<void> {
+  async resolveDuePending_(): Promise<void> {
     // Who runs nothing waits on, and whoever could claim it may only have come by now
-    if (this.#parts.deriveOptions?.policy.mode === 'claims-only' && [...this.#parts.tables.derivationTables.values()].some(tables => [...tables].some(t => t.hasPending))) this.askForClaims()
-    for (const [domain, tables] of this.#parts.tables.derivationTables) {
+    if (this.#parts.deriveOptions?.policy.mode === 'claims-only' && [...this.#parts.tables.derivationTables_.values()].some(tables => [...tables].some(t => t.hasPending))) this.askForClaims_()
+    for (const [domain, tables] of this.#parts.tables.derivationTables_) {
       const due = [...tables].flatMap(t => t.hasPending ? t.pending(true) : [])
       // A long run of this device goes first, and no sync waits for that
-      if (due.length > 0 && this.#parts.live.heldByOwn(domain)) { void this.#parts.life.whileOpen(() => this.#parts.steps.resolvePending(domain, due)).catch(reportFault); continue }
+      if (due.length > 0 && this.#parts.live.heldByOwn_(domain)) { void this.#parts.life.whileOpen_(() => this.#parts.steps.resolvePending(domain, due)).catch(reportFault); continue }
       if (due.length > 0) await this.#parts.steps.resolvePending(domain, due)
       // The user acts in this domain: its fold must not stop before what they act on, as for a write
       const acting = this.demand.held().filter(l => l.acting && l.domain === domain)
-      if (acting.length > 0 && this.#parts.work.pendingSteps.has(domain)) {
+      if (acting.length > 0 && this.#parts.work.pendingSteps_.has(domain)) {
         const topics = acting.flatMap(l => l.topic ?? [])
-        await this.#parts.folding.withDomainLock(domain, () => this.#parts.steps.actOnPending(domain, topics.length < acting.length ? undefined : this.#parts.steps.untilFolded(domain, topics)))
+        await this.#parts.folding.withDomainLock_(domain, () => this.#parts.steps.actOnPending_(domain, topics.length < acting.length ? undefined : this.#parts.steps.untilFolded_(domain, topics)))
       }
     }
   }
 
   /** Whether an indexed claim's signer held `decide` on the page (`canDecideDerivation`). */
-  claimAllowed(claim: { readonly signerHex: string; readonly factId: string }): boolean {
-    return claimAllowed(this.derivationAccess, claim)
+  claimAllowed_(claim: { readonly signerHex: string; readonly factId: string }): boolean {
+    return claimAllowed(this.derivationAccess_, claim)
   }
 
   /** Load `chronolog:derive` (once), and index the claims seen so far. */
-  ensureDerivations(): Promise<void> {
-    return ensureDerivations(this.derivationAccess)
+  ensureDerivations_(): Promise<void> {
+    return ensureDerivations(this.derivationAccess_)
   }
 
   /** Writes this device prepares that an abort may stop, by entry id (`simulate`). */
-  readonly abortable = new Map<string, AbortSignal>()
+  readonly abortable_ = new Map<string, AbortSignal>()
 
   /** Per domain, how many bytes the runs were worth that this device left unclaimed since its last claim. */
   readonly #worthLeft = new Map<string, number>()
@@ -393,17 +395,17 @@ export class SessionClaims {
   readonly #claimedListeners = new Set<() => void>()
 
   /** When claims go out, by itself: `OwedClaims` says when. No sync sends them earlier. */
-  claimsDue(): void {
-    this.due.drop('claims')
-    if (this.#parts.life.closing !== null || this.owed.size === 0) return
-    const at = this.owed.dueAt(), ms = Math.max(0, at - this.#parts.now())
+  claimsDue_(): void {
+    this.due_.drop('claims')
+    if (this.#parts.life.closing_ !== null || this.owed_.size === 0) return
+    const at = this.owed_.dueAt(), ms = Math.max(0, at - this.#parts.now())
     if (at === Number.POSITIVE_INFINITY) return
-    this.due.in('claims', ms, () => {
-      this.#claim(() => this.owed.take(Math.max(at, this.#parts.now()))).then(claims => {
-        if (this.#parts.life.closing !== null) return
+    this.due_.in('claims', ms, () => {
+      this.#claim(() => this.owed_.take(Math.max(at, this.#parts.now()))).then(claims => {
+        if (this.#parts.life.closing_ !== null) return
         if (claims > 0) for (const tell of this.#claimedListeners) tell()
         // Somebody may wait for more, or it is another device's turn first
-        this.claimsDue()
+        this.claimsDue_()
         // Where it fails they are owed on, and the next fold or sync tries again
       }, () => undefined)
     }, { awaited: ms <= CLAIMS_TOGETHER_MOST_MS })
@@ -420,14 +422,14 @@ export class SessionClaims {
    * needs it (`claimsDue`), so no app calls this: it is for `close` (`leaving`: only what the others would lack), and for tests that want the claims now.
    */
   publishAttestations({ leaving = false }: { readonly leaving?: boolean } = {}): Promise<number> {
-    return this.#parts.life.whileOpen(() => this.#claim(() => this.owed.take(this.#parts.now(), leaving ? { leaving } : { all: true })))
+    return this.#parts.life.whileOpen_(() => this.#claim(() => this.owed_.take(this.#parts.now(), leaving ? { leaving } : { all: true })))
   }
 
   #claim(take: () => ClaimsTaken): Promise<number> {
     // One after the other, so that whoever asks finds those too that are being signed
     const run = this.#claiming.then(async () => {
       const taken = take()
-      return taken.runs.size + taken.builds.size === 0 ? 0 : (await import('./derivation-claims.js')).claimTaken(this.derivationAccess, this.owed, taken)
+      return taken.runs.size + taken.builds.size === 0 ? 0 : (await import('./derivation-claims.js')).claimTaken(this.derivationAccess_, this.owed_, taken)
     })
     this.#claiming = run.catch(() => 0)
     return run
@@ -437,47 +439,47 @@ export class SessionClaims {
 
   #derivationAccessView?: LogSessionDerivationsAccess
 
-  get derivationAccess(): LogSessionDerivationsAccess {
+  get derivationAccess_(): LogSessionDerivationsAccess {
     if (this.#derivationAccessView !== undefined) return this.#derivationAccessView
     const parts = this.#parts
     const session = this
     return this.#derivationAccessView = {
-      claimFacts: this.claimFacts,
+      claimFacts: this.claimFacts_,
       now: parts.now,
-      withContent: work => parts.steps.withContent(work),
-      get derivationClaims() { return session.derivationClaims },
-      set derivationClaims(value) { session.derivationClaims = value },
+      withContent: work => parts.steps.withContent_(work),
+      get derivationClaims() { return session.derivationClaims_ },
+      set derivationClaims(value) { session.derivationClaims_ = value },
       get claimBacklog() { return session.#claimBacklog },
       set claimBacklog(value) { session.#claimBacklog = value },
-      get authorityView() { return parts.authority.view },
+      get authorityView() { return parts.authority.view_ },
       identity: parts.identity,
-      get derivations() { return session.derivations },
-      set derivations(value) { session.derivations = value },
-      engines: parts.domains.engines,
-      syncBindings: (...args) => parts.programs.syncBindings(...args),
+      get derivations() { return session.derivations_ },
+      set derivations(value) { session.derivations_ = value },
+      engines: parts.domains.engines_,
+      syncBindings: (...args) => parts.programs.syncBindings_(...args),
       claimed: parts.claimed,
       worthLeft: this.#worthLeft,
-      abortable: this.abortable,
-      fold: (...args) => parts.work.fold(...args),
-      trialOf: (...args) => parts.programs.trialOf(...args),
-      domainSpecs: parts.domains.specs,
-      guestCredentialNotes: spec => parts.guests.guestCredentialNotes(spec),
+      abortable: this.abortable_,
+      fold: (...args) => parts.work.fold_(...args),
+      trialOf: (...args) => parts.programs.trialOf_(...args),
+      domainSpecs: parts.domains.specs_,
+      guestCredentialNotes: spec => parts.guests.guestCredentialNotes_(spec),
       logId: parts.logId,
       commitAuthored: (domain, draft) => authoring.now !== null
-        ? authoring.now.commitAuthored(parts.writing.authoringAccess, domain, draft, {})
-        : authoring().then(m => m.commitAuthored(parts.writing.authoringAccess, domain, draft, {})),
-      derivationTables: parts.tables.derivationTables,
-      overturnedDomains: parts.tables.overturnedDomains,
-      foldAnew: domain => parts.earlier.foldAnew(domain),
-      actOnPending: (domain, until) => parts.steps.actOnPending(domain, until),
-      pendingSteps: parts.work.pendingSteps,
-      nextFoldMove: domain => parts.live.nextFoldMove(domain),
-      withDomainLock: (domain, fn) => parts.folding.withDomainLock(domain, fn),
+        ? authoring.now.commitAuthored(parts.writing.authoringAccess_, domain, draft, {})
+        : authoring().then(m => m.commitAuthored(parts.writing.authoringAccess_, domain, draft, {})),
+      derivationTables: parts.tables.derivationTables_,
+      overturnedDomains: parts.tables.overturnedDomains_,
+      foldAnew: domain => parts.earlier.foldAnew_(domain),
+      actOnPending: (domain, until) => parts.steps.actOnPending_(domain, until),
+      pendingSteps: parts.work.pendingSteps_,
+      nextFoldMove: domain => parts.live.nextFoldMove_(domain),
+      withDomainLock: (domain, fn) => parts.folding.withDomainLock_(domain, fn),
       verifyPolicy: parts.deriveOptions?.verify,
-      topicsOf: (table, domain) => parts.tables.tableTopics(table, domain),
+      topicsOf: (table, domain) => parts.tables.tableTopics_(table, domain),
     }
   }
 }
 
 /** What `LogSession` hands on to `SessionClaims`. */
-export type SessionClaimsCalls = Pick<SessionClaims, 'demand' | 'fetchForTopic' | 'programBuilds' | 'buildContinuation' | 'claimPeers' | 'claimsAsked' | 'claimPeersChanged' | 'tailFuel' | 'onClaimed' | 'publishAttestations'>
+export type SessionClaimsCalls = Pick<SessionClaims, 'demand' | 'fetchForTopic' | 'programBuilds' | 'buildContinuation' | 'claimPeers' | 'claimsAsked' | 'claimPeersChanged' | 'tailFuel' | 'onClaimed' | 'publishAttestations' | 'computeSpeed'>

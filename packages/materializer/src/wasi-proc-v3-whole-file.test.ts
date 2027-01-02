@@ -54,10 +54,10 @@ it('a file that says it holds more than memory is not started, written to or loa
   expect(await codes(d, program(SPAWN, false), forged)).toEqual([NOEXEC, NOEXEC])
   expect(await codes(d, program(WRITE), forged)).toEqual([FBIG, FBIG])
   expect(await codes(d, program(WRITE), small)).toEqual([0, 0])
-  // It moves by reference, unread
-  for (const output of await both(d, program(RENAME, false), forged)) {
-    expect(output).toMatchObject({ exitCode: 0, commands: [{ command: 'move', arguments: { from: '/f', to: '/g' } }] })
-  }
+  // It moves by reference, unread. A one-shot run says the time that it keeps
+  const move = { command: 'move', arguments: { from: '/f', to: '/g' } }, [once, step] = await both(d, program(RENAME, false), forged)
+  expect(once).toMatchObject({ exitCode: 0, commands: [move, { command: 'utimes', arguments: { times: { '/g': '0' } } }] })
+  expect(step).toMatchObject({ exitCode: 0, commands: [move] })
   const main = new Uint8Array(readFileSync(new URL('./fixtures/dynamic-linking/main.wasm', import.meta.url)))
   for (const output of await both(d, main, forged, { LD_LIBRARY_PATH: '/mnt' }, 'aq')) {
     expect(output).toMatchObject({ exitCode: 0, stdout: 'start\ndlopen liba.so: /mnt/liba.so: file too large\n' })

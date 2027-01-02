@@ -161,7 +161,7 @@ async function ofJob(job: SlicedJob, steps: readonly RecordedStep[], cas: Conten
   const { of } = job
   const request: WasiProcessProofInput & { readonly quanta: readonly number[]; readonly at: readonly StepAt[]; readonly arrived: readonly (string | null)[]; drives?: readonly WasiProcessProofInput['drive'][] } = {
     format: WASI_PROCESS_INPUT_FORMAT, module: `base64:${bytesToBase64(module)}`, args: of.args, env: of.env, stdinBase64: bytesToBase64(of.stdin), timeMs: 0, intentId: '',
-    maxFuel: of.maxFuel, maxMemoryBytes: of.maxMemoryBytes, saltHex: bytesToHex(of.salt), placeHex: bytesToHex(job.place ?? new Uint8Array()), packageInodes: of.packageInodes, queriesLog: of.queriesLog,
+    maxFuel: of.maxFuel, maxMemoryBytes: of.maxMemoryBytes, saltHex: bytesToHex(of.salt), placeHex: bytesToHex(job.place ?? new Uint8Array()), queriesLog: of.queriesLog,
     packages: of.packages, executables: [], writes: of.writes, drive: { mounted: false, entries: {}, dirs: {}, nodes: options.content?.nodes(of.packages) ?? [] }, answers: [], users: [],
     quanta: steps.map(s => s.quantumFuel), at: steps.map(s => s.at), arrived: steps.map(s => (s.arrived === undefined ? null : bytesToBase64(s.arrived))),
   }

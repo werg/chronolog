@@ -68,7 +68,7 @@ async function session(body: string, noted = false) {
   const table = () => new DerivationTable({ cas, sandbox: jobsOnlySandbox('unexpected reducer'), allowed: new Set([fn]), policy: { mode: 'execute' }, onRun: () => { ran++ } })
   const one = table(), topics = {}
   const ask = async (t: DerivationTable, id: string, timeMs: number, files: Record<string, string>) => {
-    const request = { fn, inputs: { intentId: id.repeat(64), timeMs, quantum: { entry: '_start', tty: {}, ...(noted ? { noted: true, quantumFuel: 400 } : {}) } }, context: drive(files) }
+    const request = { fn, inputs: { intentId: id.repeat(64), timeMs, quantum: { entry: '_start', tty: {}, ...(noted ? { quantumFuel: 400 } : {}) } }, context: drive(files) }
     await t.resolve(request, { topics, topicBindings: {}, imports: {} })
     return t.known(request)!
   }
