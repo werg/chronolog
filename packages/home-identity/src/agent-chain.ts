@@ -794,6 +794,13 @@ export function evaluateStandingAgentChain(
   const rootWho = chain.parent.kind === 'zk_pseudonym'
     ? chain.parent.credential.pseudonymUuid
     : chain.parent.accountId
+  // The ids encode the powers, so their shapes are checked first
+  for (const [i, link] of chain.links.entries()) {
+    for (const [j, p] of link.powers.entries()) {
+      const problem = powerProblem(p, 'lends')
+      if (problem !== null) throw new Error(`CHAIN_POWER_INVALID: links[${i}].powers[${j}]: ${problem}`)
+    }
+  }
   const powerIds = chainPowerIds(chain)
   const links: ChainPowerLink[] = chain.links.map((link, i) => ({
     who: link.agentAccountId,
