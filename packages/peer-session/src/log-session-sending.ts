@@ -9,6 +9,7 @@ import type { SessionBase } from './log-session-parts.js'
 import type { SessionPublishing } from './log-session-publishing.js'
 import type { SessionTimes } from './log-session-times.js'
 import type { GivenEntry, SubmitEntriesParams, SubmitEntryResult, SubmittedEntry } from './log-session-types.js'
+import { PULL_HAVE_MAX } from './log-session-wire-limits.js'
 import type { NamedContent } from './named-content.js'
 
 /** What `SessionSending` uses of the session. */
@@ -32,7 +33,6 @@ export class SessionSending {
   handIn_(domain: string, copy: string, entry: Uint8Array): void {
     const on = votedOn(domain) ?? domain, own = this.#parts.host.at_.handedIn.get(on) ?? new Map<string, Uint8Array>()
     this.#parts.host.at_.handedIn.set(on, own.set(copy, entry))
-    this.#parts.host.at_.atEnd.delete(on)
   }
 
   /**
@@ -90,7 +90,7 @@ export class SessionSending {
       if (res.deduplicated !== true && votedOn(domain) === null) {
         let awaiting = this.#parts.host.at_.awaitingEcho.get(domain)
         if (awaiting === undefined) this.#parts.host.at_.awaitingEcho.set(domain, awaiting = new Set())
-        awaiting.add(res.entry.copy)
+        if (awaiting.size < PULL_HAVE_MAX) awaiting.add(res.entry.copy)
       }
       if (res.entry.wants !== undefined) wants.push(...res.entry.wants)
       this.askNowThere_(domain, res.entry.copy)

@@ -45,7 +45,7 @@ export interface LogCheckpointStartsParts {
   readonly due: DueWork
   readonly boot: Pick<LogBoot, 'again_' | 'answered_' | 'failed_'>
   readonly content: Pick<LogContentStore, 'api_' | 'store_'>
-  readonly hosts: Pick<LogHostDesk, 'choose_' | 'hasOther_' | 'noteCheckpointServed_' | 'noteFault_' | 'wentOn_'>
+  readonly hosts: Pick<LogHostDesk, 'choose_' | 'hasOther_' | 'noteCheckpointFault_' | 'noteCheckpointInstalled_' | 'wentOn_'>
   readonly peers: Pick<LogPeers, 'enabled_' | 'reconcileDomain_'>
   readonly publishing: Pick<LogCheckpointPublishing, 'noteCheckpoint_' | 'scheduleDue_'>
   readonly status: Pick<LogStatusFeed, 'emit_'>
@@ -557,12 +557,7 @@ export class LogCheckpointStarts {
         this.#parts.sync.noteRetryAfter_(err)
         if (!opened) sealed.set(domain, cp)
         else if (!this.#parts.life.closed && (err as { status?: unknown } | null)?.status !== 429 && isHostCheckpointFault(msg)) {
-          const named = rootNamed(cp.votes)
-          this.#parts.hosts.noteFault_({
-            address: hostAddr, kind: 'wrong-root', domain, reason: msg,
-            ...(named === null ? {} : { stateRoot: named.stateRoot, throughMs: named.cut.throughMs }),
-            atMs: this.#session.nowMs(),
-          })
+          this.#parts.hosts.noteCheckpointFault_(domain, cp, msg, hostAddr)
           badHost.set(domain, msg)
         }
         return { domain, error: msg }
@@ -581,18 +576,11 @@ export class LogCheckpointStarts {
       const res = await perfTimeAsync('session.checkpoint.install', () => this.install_(candidates, rebase === undefined ? undefined : { rebase, response }))
       for (const domain of res.installed) {
         const cp = candidates.find(c => c.checkpoint.domain === domain)?.checkpoint
-        const named = cp === undefined ? null : rootNamed(cp.votes)
-        if (named !== null) this.#parts.hosts.noteCheckpointServed_(domain, named.cut.throughMs, named.cut.authorityMs, named.stateRoot, hostAddr)
+        if (cp !== undefined) this.#parts.hosts.noteCheckpointInstalled_(domain, cp, hostAddr)
       }
       for (const r of res.refused) {
         if (!isHostCheckpointFault(r.reason)) continue
-        const cp = candidates.find(c => c.checkpoint.domain === r.domain)?.checkpoint
-        const named = cp === undefined ? null : rootNamed(cp.votes)
-        this.#parts.hosts.noteFault_({
-          address: hostAddr, kind: 'wrong-root', domain: r.domain, reason: r.reason,
-          ...(named === null ? {} : { stateRoot: named.stateRoot, throughMs: named.cut.throughMs }),
-          atMs: this.#session.nowMs(),
-        })
+        this.#parts.hosts.noteCheckpointFault_(r.domain, candidates.find(c => c.checkpoint.domain === r.domain)?.checkpoint, r.reason, hostAddr)
         badHost.set(r.domain, r.reason)
       }
     }

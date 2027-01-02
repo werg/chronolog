@@ -53,8 +53,8 @@ export class HostChoice implements HostWatch {
   readonly #apis = new Map<string, LogServiceApi>()
   /** The one in use. */
   #here: LogServiceApi
-  /** Those that failed since one last answered. */
-  readonly #failed = new Set<LogServiceApi>()
+  /** Addresses that failed since one last answered. */
+  readonly #failed = new Set<string>()
   /** Hosts caught serving wrong roots, withholding, lying, or selectively stalling: never preferred over clean hosts and never auto-returned to. */
   readonly #distrusted = new Set<string>()
   /** Writes refused by one host while another host remains to try: `factId -> Map<hostAddress, code>`. */
@@ -103,7 +103,11 @@ export class HostChoice implements HostWatch {
 
   /** Other known hosts besides the one in use, clean (non-distrusted) hosts first. */
   #others(exclude?: ReadonlySet<string>): readonly LogServiceApi[] {
-    const candidates = this.#allApis().filter(api => api !== this.#here && !this.#failed.has(api) && !(exclude?.has(this.#addressOf(api))))
+    const hereAddr = this.#addressOf(this.#here)
+    const candidates = this.#allApis().filter(api => {
+      const addr = this.#addressOf(api)
+      return addr !== hereAddr && !this.#failed.has(addr) && !(exclude?.has(addr))
+    })
     const clean = candidates.filter(api => !this.#distrusted.has(this.#addressOf(api)))
     return clean.length > 0 ? clean : candidates
   }
@@ -119,7 +123,7 @@ export class HostChoice implements HostWatch {
 
   writeRefused(_domain: string, factId: string, code: string): void {
     let byHost = this.#refusedWrites.get(factId)
-    if (byHost === undefined) this.#refusedWrites.set(factId, byHost = new Map())
+    if (byHost === undefined) this.#refusedWrites.set(factId, byHost = new Map<string, string>())
     byHost.set(this.#addressOf(this.#here), code)
   }
 
@@ -167,9 +171,12 @@ export class HostChoice implements HostWatch {
 
   /** Switch to `api` directly (used after cross-host verification catches the active host withholding). */
   useApi(api: LogServiceApi): void {
-    if (api === this.#here) return
-    this.#failed.add(this.#here)
-    this.#go(api)
+    const addr = this.#addressOf(api), hereAddr = this.#addressOf(this.#here)
+    if (addr === hereAddr) return
+    const canonical = addr === this.#addressOf(this.#first) ? this.#first : api
+    if (canonical !== this.#first) this.#apis.set(addr, canonical)
+    this.#failed.add(hereAddr)
+    this.#go(canonical)
   }
 
   /** If `address` is the currently active host, leave it for a clean answering host if one exists. */
@@ -179,7 +186,7 @@ export class HostChoice implements HostWatch {
     const next = await this.#answering()
     if (this.#here !== here) return true
     if (next === null) return false
-    this.#failed.add(this.#here)
+    this.#failed.add(this.#addressOf(this.#here))
     this.#go(next)
     return true
   }
@@ -193,23 +200,23 @@ export class HostChoice implements HostWatch {
   }
 
   #go(host: LogServiceApi): void {
-    if (this.#here === this.#first) this.#leftAtMs = this.#session.nowMs()
+    if (this.#addressOf(this.#here) === this.#addressOf(this.#first)) this.#leftAtMs = this.#session.nowMs()
     this.#here = host
     this.#next = null
     this.#failures = 0
     this.#session.useHost(host)
   }
 
-  silent(stalled = false): void {
-    if (this.#asking) return
+  silent(stalled = false, address?: string): void {
+    const here = this.#here, hereAddr = this.#addressOf(here)
+    if (this.#asking || (address !== undefined && address !== hereAddr)) return
     this.#asking = true
-    const here = this.#here
     const probe = stalled
       ? this.#answering().then(next => [false, next] as const)
       : Promise.all([this.#answers(here), this.#answering()] as const)
     void probe.then(([alive, next]) => {
       if (this.#here !== here || alive || next === null) return
-      if (stalled) this.distrust(this.#addressOf(here), 'stalled', 'HOST_STALLED: request remained silent while another host answered')
+      if (stalled) this.distrust(hereAddr, 'stalled', 'HOST_STALLED: request remained silent while another host answered')
       this.#next = next
       this.#session.leaveHost()
     }).finally(() => { this.#asking = false })
@@ -226,9 +233,9 @@ export class HostChoice implements HostWatch {
       }
       this.#shutOutBy.clear()
     }
-    const listed = this.#session.hosts
+    const listed = this.#session.hosts, firstAddr = this.#addressOf(this.#first)
     const firstListed = listed.length === 0 || this.#first.url === undefined || listed.includes(this.#first.url)
-    if (this.#here === this.#first || !firstListed || this.#distrusted.has(this.#addressOf(this.#first)) || this.#session.nowMs() - this.#leftAtMs < HOST_BACK_MS) return false
+    if (this.#addressOf(this.#here) === firstAddr || !firstListed || this.#distrusted.has(firstAddr) || this.#session.nowMs() - this.#leftAtMs < HOST_BACK_MS) return false
     this.#leftAtMs = this.#session.nowMs()
     if (!await this.#answers(this.#first)) return false
     this.#go(this.#first)
@@ -250,7 +257,7 @@ export class HostChoice implements HostWatch {
     if (this.#here !== here) return true
     // None of them: it stays here, and with the next failure all of them are asked again
     if (next === null) { this.#failed.clear(); return false }
-    this.#failed.add(this.#here)
+    this.#failed.add(hereAddr)
     this.#go(next)
     return true
   }

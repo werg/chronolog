@@ -10,8 +10,8 @@ const LEFT = 'HOST_LEFT: this device goes no further with this host'
 export interface HostWatch {
   /** How long a call may wait before the others are asked. */
   readonly patienceMs: number
-  /** A call has waited that long. `stalled`: it stayed silent past repeated checks even if `info()` still answers. */
-  silent(stalled?: boolean): void
+  /** A call has waited that long. `stalled`: it stayed silent past repeated checks even if `info()` still answers. `address`: the host whose call waited. */
+  silent(stalled?: boolean, address?: string): void
   /** Whether another listed host that has not refused `factId` exists (`publishOutbox`). */
   hasOtherForWrite?(factId: string): boolean
   /** The active host refused a write (`publishOutbox`). */
@@ -49,7 +49,9 @@ export class AtHost {
   /** Go no further with this host: whatever still waits for it ends now. */
   leave(): void {
     this.#left = true
-    for (const end of [...this.#calls.keys()]) end(new Error(LEFT))
+    const calls = [...this.#calls.keys()]
+    this.#calls.clear()
+    for (const end of calls) end(new Error(LEFT))
   }
 
   /** The log has another host to go to from now on: what waits already is watched too. */
@@ -57,6 +59,7 @@ export class AtHost {
 
   /** `api`, whose calls end as this device leaves. One that waits long is told to whoever watches. */
   #leavable(api: LogServiceApi, watch: () => HostWatch | null): LogServiceApi {
+    const address = api.url ?? api.address
     return new Proxy(api, {
       get: (target, prop) => {
         const value = Reflect.get(target, prop, target) as unknown
@@ -69,16 +72,32 @@ export class AtHost {
           return new Promise((resolve, reject) => {
             let timer: ReturnType<typeof setTimeout> | undefined
             let ticks = 0
+            let done = false
+            const finish = (): void => {
+              if (done) return
+              done = true
+              this.#calls.delete(stop)
+              clearTimeout(timer)
+            }
+            const stop = (err: Error): void => { finish(); reject(err) }
             const begin = (): void => {
               const watching = watch()
               // A stream of signals stays open, and says nothing for hours; `info` has its own patience bound
-              if (watching === null || timer !== undefined || prop === 'watchSignals' || prop === 'info') return
-              const again = (ms: number) => { timer = setTimeout(() => { ticks += 1; again(2 * ms); watching.silent(ticks >= 3) }, ms); (timer as { unref?: () => void }).unref?.() }
+              if (this.#left || done || watching === null || timer !== undefined || prop === 'watchSignals' || prop === 'info') return
+              const again = (ms: number) => {
+                timer = setTimeout(() => {
+                  if (this.#left || done) return
+                  ticks += 1
+                  again(2 * ms)
+                  watching.silent(ticks >= 3, address)
+                }, ms)
+                ;(timer as { unref?: () => void }).unref?.()
+              }
               again(watching.patienceMs)
             }
-            this.#calls.set(reject, begin)
+            this.#calls.set(stop, begin)
             begin()
-            answer.then(resolve, reject).finally(() => { this.#calls.delete(reject); clearTimeout(timer) })
+            void answer.then((v: unknown) => { finish(); resolve(v) }, (err: unknown) => { finish(); reject(err) })
           })
         }
       },

@@ -25,6 +25,7 @@ import type { LogStatusFeed } from './log-application-status.js'
 import type { LogVoting } from './log-application-voting.js'
 import type { LogWithdrawals } from './log-application-withdrawals.js'
 import type { BootResponse, LogSession } from './log-session.js'
+import { errorMessage } from './log-session-wire-limits.js'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 
 /**
@@ -632,7 +633,7 @@ export class LogSync {
       await this.#parts.hosts.settle_()
       this.#syncError = res.rejected.length > 0
         ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}`
-        : (this.#parts.starts.historyLost_() ?? (submitErr === null ? null : (submitErr instanceof Error ? submitErr.message : String(submitErr))))
+        : (this.#parts.starts.historyLost_() ?? (submitErr === null ? null : errorMessage(submitErr)))
       // A loop that ended because the log was gone, or the service spoke another protocol
       if (this.#parts.stream.wanted_()) this.#parts.stream.start_()
       if (undelivered !== null) this.failed_(undelivered)

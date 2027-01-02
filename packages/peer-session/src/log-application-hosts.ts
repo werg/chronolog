@@ -10,8 +10,8 @@ import type { HostChoice } from './log-host-choice.js'
 import type { HostState } from './log-host-list.js'
 import type { HostCheckResult, HostFault, LogHost } from './log-hosts.js'
 import type { CopySize } from './log-service-runtime.js'
-import type { DomainLogGenesis, LogServiceApi, LogSession } from './log-session.js'
-import type { WrongRoot } from './signed-root.js'
+import type { BootCheckpoint, DomainLogGenesis, LogServiceApi, LogSession } from './log-session.js'
+import { rootNamed, type WrongRoot } from './signed-root.js'
 
 /** Default delay before a multi-host session cross-checks other listed hosts (`HOST_CHECK_AFTER_MS`, kept local so `log-host-choice.ts` stays lazy). */
 const DEFAULT_HOST_CHECK_AFTER_MS = 30_000
@@ -95,11 +95,12 @@ export class LogHostDesk {
   }
 
   /** Remember which host served an installed checkpoint so later wrong-root or equivocation checks attribute it. */
-  noteCheckpointServed_(domain: string, throughMs: number, authorityMs: number, stateRoot: string, address: string): void {
-    if (address === '') return
+  noteCheckpointInstalled_(domain: string, cp: BootCheckpoint, address = this.activeHost_ ?? ''): void {
+    const named = address === '' ? null : rootNamed(cp.votes)
+    if (named === null) return
+    const { cut: { throughMs, authorityMs }, stateRoot } = named
     this.#servedCheckpoints.set(`${domain}\0${throughMs}\0${stateRoot}`, address)
-    const cutKey = `${domain}\0${throughMs}\0${authorityMs}`
-    const prior = this.#seenRoots.get(cutKey)
+    const cutKey = `${domain}\0${throughMs}\0${authorityMs}`, prior = this.#seenRoots.get(cutKey)
     if (prior !== undefined && prior.stateRoot !== stateRoot) {
       const atMs = this.#session.nowMs()
       this.noteFault_({ address, kind: 'wrong-root', domain, reason: 'CHECKPOINT_ROOT_EQUIVOCATION', stateRoot, throughMs, atMs })
@@ -107,6 +108,16 @@ export class LogHostDesk {
     } else {
       this.#seenRoots.set(cutKey, { stateRoot, address })
     }
+  }
+
+  /** Record a wrong-root fault against the host that served `cp`. */
+  noteCheckpointFault_(domain: string, cp: BootCheckpoint | undefined, reason: string, address = this.activeHost_ ?? ''): void {
+    const named = cp === undefined ? null : rootNamed(cp.votes)
+    this.noteFault_({
+      address, kind: 'wrong-root', domain, reason,
+      ...(named === null ? {} : { stateRoot: named.stateRoot, throughMs: named.cut.throughMs }),
+      atMs: this.#session.nowMs(),
+    })
   }
 
   /** Attribute a `WrongRoot` discovered by `checkBases` or root comparison to the host that served or signed it, and leave that host if active. */

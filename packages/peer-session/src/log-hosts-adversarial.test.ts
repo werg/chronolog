@@ -181,6 +181,13 @@ describe('adversarial multi-host defenses (U-5)', () => {
       return read(p.ben, 'a')
     }, SOON).toEqual(['before', 'past-stall'])
 
+    // Wait past the abandoned host's next backoff timer (`2 * 200ms = 400ms`) so any leaked silence
+    // timer from Host 1 would fire: Host 2 must never be falsely accused or left.
+    await new Promise(resolve => setTimeout(resolve, 500))
+    await p.ada.sync()
+    expect(p.ada.status.activeHost).toBe(p.two.listed.address)
+    expect(p.ada.status.hostFaults.some(f => f.address === p.two.listed.address)).toBe(false)
+
     // Unlike an honest outage, advancing past HOST_BACK_MS must NOT bounce back to the distrusted stalling host
     p.clock.t += HOST_BACK_MS + 10_000
     await p.ada.sync()
@@ -235,7 +242,7 @@ describe('adversarial multi-host defenses (U-5)', () => {
 
     // 2a: Poison `/` checkpoint on Host 1 with a forged state bundle
     const forged = await forgeBundleFor(p.ada, '/', 'a', '"item 1"', '"TAMPERED"')
-    await p.one.service.putContent(signHostRequest({ to: p.one.service.address, action: 'put_content', logId: p.genesis.logId, body: { nodes: forged.nodes, roots: forged.checkpoint.bundle!.roots }, issuedAtMs: p.now(), signer: p.owner }))
+    await p.one.service.putContent(signHostRequest({ to: p.one.service.address, action: 'put_content', logId: p.genesis.logId, body: { nodes: forged.nodes, roots: forged.checkpoint.bundle.roots }, issuedAtMs: p.now(), signer: p.owner }))
     poisonDomain = '/'
     forgedCp = forged.checkpoint
 
@@ -290,7 +297,7 @@ describe('adversarial multi-host defenses (U-5)', () => {
     expect((await p.ada.publishCheckpoint('/')).length).toBe(1)
     await p.ada.sync()
     const forged = await forgeBundleFor(p.ada, '/', 'a', '"before 3"', '"FORGED"')
-    await p.one.service.putContent(signHostRequest({ to: p.one.service.address, action: 'put_content', logId: p.genesis.logId, body: { nodes: forged.nodes, roots: forged.checkpoint.bundle!.roots }, issuedAtMs: p.now(), signer: p.owner }))
+    await p.one.service.putContent(signHostRequest({ to: p.one.service.address, action: 'put_content', logId: p.genesis.logId, body: { nodes: forged.nodes, roots: forged.checkpoint.bundle.roots }, issuedAtMs: p.now(), signer: p.owner }))
     forgedCp = forged.checkpoint
 
     // Write 3 tail entries after the checkpoint

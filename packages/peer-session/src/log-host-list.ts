@@ -241,13 +241,8 @@ export async function checkHosts(
       diff = await inTime(compareWith(api, info.nowMs, readableDomains), rpcMs)
     } catch (err) {
       const msg = errorMessage(err)
-      if (msg.startsWith('HOST_STALLED')) {
-        record({ address, kind: 'stalled', reason: msg, atMs: session.nowMs() })
-        otherFaulted = true
-      } else if (msg.startsWith('COMPARE_UNFINISHED')) {
-        record({ address, kind: 'invalid-response', reason: msg, atMs: session.nowMs() })
-        otherFaulted = true
-      }
+      if (msg.startsWith('HOST_STALLED')) record({ address, kind: 'stalled', reason: msg, atMs: session.nowMs() })
+      else if (msg.startsWith('COMPARE_UNFINISHED')) record({ address, kind: 'invalid-response', reason: msg, atMs: session.nowMs() })
       continue
     }
 
@@ -321,7 +316,7 @@ export async function checkHosts(
       if (spec === undefined) continue
       const { entries: held, keys } = await session.peerEntries(domain, lackedNames)
       if (held.length === 0) continue
-      if (session.canRestoreHost) {
+      if (session.canRestoreHost && domain !== AUTHORITY_DOMAIN) {
         const rows = held.map(e => entryRow(logId, spec, e.entry).row)
         try {
           await inTime(sendCopy(api, logId, domain, { entries: rows }, keysBeside(keys), step => signHostRequest({ to: api.address, action: 'give_copy', logId, body: step, issuedAtMs: info.nowMs, signer: identity })), rpcMs)
@@ -333,9 +328,11 @@ export async function checkHosts(
           }
         }
       } else {
-        const mine = held.filter(e => session.isOwnEntry(domain, e.copy))
-        for (let i = 0; i < mine.length; i += SUBMIT_BATCH_ENTRIES) {
-          const slice = mine.slice(i, i + SUBMIT_BATCH_ENTRIES)
+        const toSend = domain === AUTHORITY_DOMAIN
+          ? held.map(e => ({ e, at: entryRow(logId, spec, e.entry).row.at })).sort((a, b) => a.at - b.at).map(x => x.e)
+          : held.filter(e => session.isOwnEntry(domain, e.copy))
+        for (let i = 0; i < toSend.length; i += SUBMIT_BATCH_ENTRIES) {
+          const slice = toSend.slice(i, i + SUBMIT_BATCH_ENTRIES)
           const items = slice.map(e => ({ entry: e.entry, keys: signerKeys([e.entry], keysBeside(keys)) }))
           const taken = await inTime(api.submitEntries(logId, { domain, items }), rpcMs).catch((err: unknown) => {
             if (errorMessage(err).startsWith('HOST_STALLED')) {
@@ -399,11 +396,13 @@ export async function checkHosts(
     if (affected.length > 0) {
       let activeDiff: Awaited<ReturnType<typeof compareWith>> | null = null
       try { activeDiff = await inTime(compareWith(active, activeNow, affected), rpcMs) } catch (err) {
-        if (errorMessage(err).startsWith('HOST_STALLED')) {
-          record({ address: activeAddr, kind: 'stalled', reason: errorMessage(err), atMs: session.nowMs() })
+        const msg = errorMessage(err)
+        if (msg.startsWith('HOST_STALLED')) {
+          record({ address: activeAddr, kind: 'stalled', reason: msg, atMs: session.nowMs() })
+          activeFaulted = true
+        } else if (msg.startsWith('HOST_LEFT')) {
           activeFaulted = true
         }
-        activeDiff = null
       }
       if (activeDiff !== null) {
         for (const domain of affected) {
@@ -430,7 +429,7 @@ export async function checkHosts(
             if (missingAtActive.length > 0 && !activeFaulted) {
               let refusedReason: string | null = null
               let acceptedCopies: string[] = []
-              if (session.canRestoreHost) {
+              if (session.canRestoreHost && domain !== AUTHORITY_DOMAIN) {
                 try {
                   const rows = missingAtActive.map(p => entryRow(logId, spec, p.entry).row)
                   const allKeys = missingAtActive.flatMap(p => p.keys)
@@ -440,20 +439,27 @@ export async function checkHosts(
                   refusedReason = errorMessage(err)
                 }
               } else {
-                const items = missingAtActive.map(p => ({ entry: p.entry, keys: p.keys }))
+                const ordered = domain === AUTHORITY_DOMAIN
+                  ? [...missingAtActive].sort((a, b) => entryRow(logId, spec, a.entry).row.at - entryRow(logId, spec, b.entry).row.at)
+                  : missingAtActive
                 try {
-                  const results = await inTime(active.submitEntries(logId, { domain, items }), rpcMs)
-                  for (const [i, r] of results.entries()) {
-                    if (r.ok) acceptedCopies.push(missingAtActive[i]!.copy)
-                    else if (!HONEST_LAG_CODES.has(r.code)) refusedReason ??= r.code
+                  for (let i = 0; i < ordered.length; i += SUBMIT_BATCH_ENTRIES) {
+                    const slice = ordered.slice(i, i + SUBMIT_BATCH_ENTRIES)
+                    const results = await inTime(active.submitEntries(logId, { domain, items: slice.map(p => ({ entry: p.entry, keys: p.keys })) }), rpcMs)
+                    for (const [j, r] of results.entries()) {
+                      if (r.ok) acceptedCopies.push(slice[j]!.copy)
+                      else if (!HONEST_LAG_CODES.has(r.code)) refusedReason ??= r.code
+                    }
                   }
                 } catch (err) {
                   refusedReason = errorMessage(err)
                 }
               }
               if (refusedReason !== null) {
-                const kind = refusedReason.startsWith('HOST_STALLED') ? 'stalled' : 'withholding'
-                record({ address: activeAddr, kind, domain, reason: kind === 'stalled' ? refusedReason : `ENTRIES_WITHHELD:${refusedReason}`, atMs: session.nowMs() })
+                if (!refusedReason.startsWith('HOST_LEFT')) {
+                  const kind = refusedReason.startsWith('HOST_STALLED') ? 'stalled' : 'withholding'
+                  record({ address: activeAddr, kind, domain, reason: kind === 'stalled' ? refusedReason : `ENTRIES_WITHHELD:${refusedReason}`, atMs: session.nowMs() })
+                }
                 activeFaulted = true
               } else if (acceptedCopies.length > 0) {
                 // Verify active did not pretend ok:true and drop/hide them
@@ -489,8 +495,10 @@ export async function checkHosts(
                 for (const r of results) if (!r.ok && !HONEST_LAG_CODES.has(r.code)) refusedReason ??= r.code
               } catch (err) { refusedReason = errorMessage(err) }
               if (refusedReason !== null) {
-                const kind = refusedReason.startsWith('HOST_STALLED') ? 'stalled' : 'withholding'
-                record({ address: activeAddr, kind, domain, reason: kind === 'stalled' ? refusedReason : `VOTES_WITHHELD:${refusedReason}`, atMs: session.nowMs() })
+                if (!refusedReason.startsWith('HOST_LEFT')) {
+                  const kind = refusedReason.startsWith('HOST_STALLED') ? 'stalled' : 'withholding'
+                  record({ address: activeAddr, kind, domain, reason: kind === 'stalled' ? refusedReason : `VOTES_WITHHELD:${refusedReason}`, atMs: session.nowMs() })
+                }
                 activeFaulted = true
               }
             }

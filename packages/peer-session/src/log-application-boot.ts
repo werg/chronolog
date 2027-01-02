@@ -9,7 +9,6 @@ import { isHostCheckpointFault } from './log-hosts.js'
 import { isOpen } from './log-session-genesis.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { BootResponse, DomainLogGenesis, LogSession } from './log-session.js'
-import { rootNamed } from './signed-root.js'
 
 /** What `LogBoot` works with. */
 export interface LogBootParts {
@@ -18,7 +17,7 @@ export interface LogBootParts {
   readonly options: Pick<OpenLogApplicationOptions, 'bootAuthenticated' | 'onPictures' | 'preloadedBoot'>
   readonly due: DueWork
   readonly hints: LogBuiltinHints | null
-  readonly hosts: Pick<LogHostDesk, 'hasOther_' | 'noteCheckpointServed_' | 'noteFault_'>
+  readonly hosts: Pick<LogHostDesk, 'hasOther_' | 'noteCheckpointFault_' | 'noteCheckpointInstalled_'>
   readonly rights: Pick<LogRights, 'isMember'>
   readonly starts: Pick<LogCheckpointStarts, 'install_' | 'readBundle_' | 'startFromBoot_' | 'startFromPeers_' | 'takes_' | 'trust_'>
 }
@@ -65,36 +64,18 @@ export class LogBoot {
             beforeAuthorityCatchUp: async response => {
               const cp = response.bestCheckpoints[AUTHORITY_DOMAIN]
               if (!cp?.bundle || this.#session.checkpointBaseOf(AUTHORITY_DOMAIN) !== undefined) return
-              const hostAddr = this.#session.host?.url ?? this.#session.host?.address ?? '', named = rootNamed(cp.votes)
               const failHost = (reason: string): void => {
-                this.#parts.hosts.noteFault_({
-                  address: hostAddr, kind: 'wrong-root', domain: AUTHORITY_DOMAIN, reason,
-                  ...(named === null ? {} : { stateRoot: named.stateRoot, throughMs: named.cut.throughMs }),
-                  atMs: this.#session.nowMs(),
-                })
+                this.#parts.hosts.noteCheckpointFault_(AUTHORITY_DOMAIN, cp, reason)
                 if (this.#parts.hosts.hasOther_()) throw new Error(reason)
               }
+              const onErr = (err: unknown): null => { const msg = errorMessage(err); if (isHostCheckpointFault(msg)) failHost(msg); return null }
               let bundle: Uint8Array | null
-              try {
-                bundle = await this.#parts.starts.readBundle_(cp, false)
-              } catch (err) {
-                const msg = errorMessage(err)
-                if (isHostCheckpointFault(msg)) failHost(msg)
-                return
-              }
+              try { bundle = await this.#parts.starts.readBundle_(cp, false) } catch (err) { onErr(err); return }
               if (bundle === null) { failHost('CHECKPOINT_BUNDLE_UNAVAILABLE'); return }
-              const res = await this.#parts.starts.install_([{ checkpoint: cp, bundle }]).catch((err: unknown) => {
-                const msg = errorMessage(err)
-                if (isHostCheckpointFault(msg)) failHost(msg)
-                return null
-              })
+              const res = await this.#parts.starts.install_([{ checkpoint: cp, bundle }]).catch(onErr)
               if (res === null) return
-              if (res.installed.includes(AUTHORITY_DOMAIN)) {
-                if (named !== null) this.#parts.hosts.noteCheckpointServed_(AUTHORITY_DOMAIN, named.cut.throughMs, named.cut.authorityMs, named.stateRoot, hostAddr)
-                return
-              }
-              const bad = res.refused.find(r => isHostCheckpointFault(r.reason))
-              if (bad !== undefined) failHost(bad.reason)
+              if (res.installed.includes(AUTHORITY_DOMAIN)) this.#parts.hosts.noteCheckpointInstalled_(AUTHORITY_DOMAIN, cp)
+              else { const bad = res.refused.find(r => isHostCheckpointFault(r.reason)); if (bad !== undefined) failHost(bad.reason) }
             },
             beforeCatchUp: response => { this.#parts.hints?.bootAnswer(response); return this.#parts.starts.startFromBoot_(response) },
           }),

@@ -140,7 +140,7 @@ describe('multi-host Byzantine resilience (Layer 3)', () => {
           for (const topic of ['pub', 'priv']) expect((await setup.bindTopic({ topic, module: modRef, initialState: [] })).ok).toBe(true)
           await setup.close()
 
-          const ada = await LogApplicationSession.open({ genesis, identity: owner, host: wrap(one.listed.address), store: new MemoryBytesStore(), syncIntervalMs: 0, now, hosts: { patienceMs: 40 } })
+          const ada = await LogApplicationSession.open({ genesis, identity: owner, host: wrap(one.listed.address), store: new MemoryBytesStore(), syncIntervalMs: 0, now, hosts: { patienceMs: 80 } })
           let ben: LogApplicationSession | null = null
           try {
             ada.session.setGroupKey(GROUP, KEY)
@@ -161,7 +161,7 @@ describe('multi-host Byzantine resilience (Layer 3)', () => {
             await restoreLog({ service: reachRaw(two.listed.address), history: { genesis, entries, votes, keys }, signer: owner, now })
             await two.service.putContent(signHostRequest({ to: two.service.address, action: 'put_content', logId: genesis.logId, body: { nodes: modNodes, roots: [modHash] }, issuedAtMs: now(), signer: owner }))
 
-            ben = await LogApplicationSession.open({ genesis, identity: writer, host: wrap(two.listed.address), store: new MemoryBytesStore(), syncIntervalMs: 0, now, hosts: { patienceMs: 40 } })
+            ben = await LogApplicationSession.open({ genesis, identity: writer, host: wrap(two.listed.address), store: new MemoryBytesStore(), syncIntervalMs: 0, now, hosts: { patienceMs: 80 } })
             ben.session.setGroupKey(GROUP, KEY)
             await ben.caughtUp()
 
