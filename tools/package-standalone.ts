@@ -308,11 +308,27 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       { src: 'packages/derivations/wasm/runs.manifest.json', dest: 'wasm/runs.manifest.json' },
       { src: 'packages/derivations/wasm/engine.wasm', dest: 'wasm/engine.wasm' },
       { src: 'packages/derivations/wasm/engine.manifest.json', dest: 'wasm/engine.manifest.json' },
+      { src: 'packages/derivations/wasm/groups.wasm', dest: 'wasm/groups.wasm' },
+      { src: 'packages/derivations/wasm/groups.manifest.json', dest: 'wasm/groups.manifest.json' },
+      { src: 'packages/derivations/wasm/secret-compiler.wasm', dest: 'wasm/secret-compiler.wasm' },
+      { src: 'packages/derivations/wasm/secret-programs.wasm', dest: 'wasm/secret-programs.wasm' },
+      { src: 'packages/derivations/wasm/secret.manifest.json', dest: 'wasm/secret.manifest.json' },
     ],
-    extraExports: { './runs.wasm': './wasm/runs.wasm', './engine.wasm': './wasm/engine.wasm' },
-    extraInputs: ['rust/private/Cargo.toml', 'rust/private/Cargo.lock', 'rust/private/runs/Cargo.toml', 'rust/private/engine/Cargo.toml', 'rust/private/shares/Cargo.toml'],
-    // engine.wasm has SHA-256 from crates of others in it
-    extraNotices: root => cargoNotices(root, 'rust/private/engine/Cargo.toml', 'wasm32-unknown-unknown'),
+    extraExports: {
+      './runs.wasm': './wasm/runs.wasm', './engine.wasm': './wasm/engine.wasm', './groups.wasm': './wasm/groups.wasm',
+      './secret-compiler.wasm': './wasm/secret-compiler.wasm', './secret-programs.wasm': './wasm/secret-programs.wasm',
+    },
+    extraInputs: [
+      'rust/private/Cargo.toml', 'rust/private/Cargo.lock', ...['runs', 'engine', 'shares', 'draw', 'groups-program'].map(crate => `rust/private/${crate}/Cargo.toml`), 'rust/core/Cargo.toml', 'rust/core/tree/Cargo.toml',
+      'rust/secret/Cargo.toml', 'rust/secret/Cargo.lock', ...['wires', 'compiler', 'source', 'programs'].map(crate => `rust/secret/${crate}/Cargo.toml`),
+      'proofs/system/Cargo.toml', ...['core', 'compiler', 'run-statement'].map(crate => `proofs/system/${crate}/Cargo.toml`),
+    ],
+    // These have crates of others in them: SHA-256, and what reads WebAssembly
+    extraNotices: async root => (await Promise.all([
+      cargoNotices(root, 'rust/private/engine/Cargo.toml', 'wasm32-unknown-unknown'),
+      cargoNotices(root, 'rust/private/groups-program/Cargo.toml', 'wasm32-unknown-unknown'),
+      cargoNotices(root, 'rust/secret/compiler/Cargo.toml', 'wasm32-wasip1'),
+    ])).join('\n'),
     keywords: ['chronolog', 'derivations', 'attestations', 'clean-fork', 'sqlite'],
     async smokeTest(dir) {
       runNode(dir, `
@@ -331,6 +347,11 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
         assert.deepEqual(readRuns(runs), runs)
         import { Worker } from 'node:worker_threads'
         import { splitEngine, workerEngine } from '@chronolog/derivations/split'
+        for (const [name, from, has] of [['groups', ['state'], 'call'], ['secret-compiler', ['wasi_snapshot_preview1'], '_start'], ['secret-programs', [], 'second_price']]) {
+          const module = new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/' + name + '.wasm'))))
+          assert.deepEqual([...new Set(WebAssembly.Module.imports(module).map(i => i.module))], from)
+          assert.ok(WebAssembly.Module.exports(module).some(e => e.name === has))
+        }
         // One word of 64 bits, given back as it came
         const circuit = Uint8Array.of(...Buffer.from('clgmix01'), 1, 64, 0, 1, 64, 1, 0)
         const here = await splitEngine(new WebAssembly.Module(await readFile(new URL(import.meta.resolve('@chronolog/derivations/engine.wasm')))))

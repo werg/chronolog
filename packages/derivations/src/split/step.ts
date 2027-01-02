@@ -32,7 +32,7 @@ export interface SeatSeen {
   readonly others: number
   /** This round's own messages went out since the seat started. Once the output is on disk they are its hash. */
   readonly sent: boolean
-  /** What the engine said last. `right` comes after its check alone. */
+  /** `right` comes after the engine's check alone, and after the round in which the others said alike what the part that this seat lacks is called (output.ts). That round is like any other. */
   readonly says: 'going' | 'right' | 'wrong'
   /** The sealed output is on disk. */
   readonly closed: boolean

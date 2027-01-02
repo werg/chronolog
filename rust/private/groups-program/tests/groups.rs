@@ -2,7 +2,7 @@
 mod common;
 use chronolog_groups_program::ask::{read, MOST_JSON};
 use chronolog_groups_program::cbor::Val;
-use chronolog_groups_program::entry::done_hash;
+use chronolog_groups_program::entry::{done_hash, WHY};
 use chronolog_shares::dealing::part_name;
 use common::*;
 use sha2::{Digest, Sha256};
@@ -40,7 +40,62 @@ fn reads_one_writing_of_a_request_and_no_other() {
     assert!(large.contains("[9007199254740991,"));
     assert!(large.len() <= MOST_JSON && read(large.as_bytes()).is_some(), "{}", large.len());
     let mut w = World::serving();
-    w.asked(&large);
+    assert_eq!(w.says(&ANN, START, ask(&large)), "opens");
+    w.asked(&large.replace(&format!("\"to\":\"{}\"", hex(&ANN)), "\"to\":\"reply\""));
+}
+
+#[test]
+fn outputs_go_to_whoever_asked_and_to_nobody_else() {
+    let mut w = World::serving();
+    let to = |all: &str| request('A', &runs(&[ANN], 1).replace(r#"{"name":"out","to":"reply"}"#, all));
+    let (log, bob) = (r#"{"name":"b","to":"log"}"#.to_string(), format!(r#"{{"name":"b","to":"{}"}}"#, hex(&BOB)));
+    for other in [&log, &bob] {
+        for all in [other.clone(), format!(r#"{{"name":"a","to":"reply"}},{other}"#)] {
+            assert!(read(to(&all).as_bytes()).is_some(), "{all}");
+            assert_eq!(w.says(&ANN, START, ask(&to(&all))), "opens", "{all}");
+        }
+    }
+    w.asked(&to(r#"{"name":"a","to":"reply"},{"name":"b","to":"reply"}"#));
+}
+
+#[test]
+fn a_run_keeps_the_keys_with_which_its_seats_served_when_it_was_asked() {
+    let keys = |all: [u8; 3]| Some(Val::Array(all.iter().map(|key| Val::from(&[*key; 1_184][..])).collect()));
+    let mut w = World::serving();
+    let first = w.asked(&request('A', &runs(&[ANN], 1)));
+    assert_eq!(w.read("keys", &[&first]), keys([9, 9, 9]));
+    assert_eq!([w.says(A, START, leave()), w.says(B, START, serve_with(8, None))], ["accepted", "accepted"]);
+    assert_eq!(w.says(&ANN, START, ask(&request('E', &runs(&[ANN], 1)))), "seat");
+    assert_eq!(w.says(A, START, serve_with(7, None)), "accepted");
+    let second = w.asked(&request('E', &runs(&[ANN], 1)));
+    assert_eq!([w.read("keys", &[&first]), w.read("keys", &[&second])], [keys([9, 9, 9]), keys([7, 8, 9])]);
+    // And the first goes on, also where one of its seats left since
+    assert_eq!([w.says(&ANN, START, deal(&first, 0, 0x10)), w.says(A, START, leave())], ["accepted", "accepted"]);
+    assert_eq!([w.says(A, START, done(&first, 0, 0)), w.says(B, START, done(&first, 0, 0)), w.says(A, START, give(&first))], ["accepted", "accepted", "accepted"]);
+    assert_eq!(w.read("keys", &[&first]), keys([9, 9, 9]));
+    assert_eq!(w.says(&ANN, START, clear(&first)), "accepted");
+    assert_eq!([w.read("keys", &[&first]), w.read("keys", &[&second])], [None, keys([7, 8, 9])]);
+}
+
+#[test]
+fn a_seat_says_why_it_stops_in_words_that_are_known() {
+    for why in WHY {
+        let mut w = World::serving();
+        let id = w.asked(&request('A', &runs(&[ANN], 1)));
+        assert_eq!([w.says(A, START, fail(&id, 0, why)), w.says(B, START, fail(&id, 0, &why.to_uppercase()))], ["accepted", "malformed"]);
+        let [said, _] = w.read("words", &[&id, &[0]]).expect("words").of().expect("two");
+        assert_eq!(said, Val::Array(vec![Val::Array(vec!["fail".into(), why.into()]), Val::Null, Val::Null]));
+    }
+}
+
+#[test]
+fn everybody_can_read_the_config() {
+    let mut w = World::new();
+    w.askers = vec![BOB];
+    let Some(Val::Array(config)) = w.query("groups/config/1", Val::Null) else { panic!("a config") };
+    assert_eq!(config[..2], [Val::from(DEAL), Val::from(RUN)]);
+    assert_eq!(config[2], Val::Array(vec![Val::from(&BOB)]));
+    assert_eq!((config.len(), &config[4]), (5, &Val::from(MARGIN)));
 }
 
 #[test]

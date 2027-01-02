@@ -14,7 +14,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   to be made anew. Each start of a program costs fuel, as it did for a run with processes.
 - Fixed in `@chronolog/ui`: in Chromium a longer command, such as a payment, could not be sent (“Maximum call stack size exceeded”): the Guard's second computation counted bytes one stack frame at a time.
 - Runs on split data: `@chronolog/derivations/split` deals hidden inputs to three named seats, runs them and reads
-  what they give back. Its protocol has had no review from outside.
+  what they give back, from any two of them. The package has the modules for it: the program `groups` (`./groups.wasm`)
+  and the compiler of circuits with examples (`./secret-compiler.wasm`, `./secret-programs.wasm`). Its protocol has had
+  no review from outside.
 - Fixed: where a rule counted a named group, a keyring whose secret the host has too, enrolled by somebody of the group,
   could be removed only by somebody whom the rule would let change who counts. It has no voice, so whoever may admit and
   holds what it holds removes it, as any key. The same for a recovery code that no `agree` asks for.

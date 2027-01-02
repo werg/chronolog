@@ -16,6 +16,7 @@ import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256 } from '@chronolog/cry
 import type { BytesStore } from '@chronolog/records'
 import { packList, random, readList, tag, u32be, viewOf } from './form.js'
 import type { PairBox } from './pairs.js'
+import type { SplitStop } from './reasons.js'
 
 /** What is asked of a store: to forget, and that it can be written to only where nothing is. Those of `@chronolog/records` for Node and for browsers can. */
 export type SplitStore = Required<Pick<BytesStore, 'get' | 'put' | 'delete' | 'compareAndSwap'>>
@@ -26,8 +27,6 @@ export interface SplitStart {
   readonly dealt: Uint8Array
   readonly boxes: readonly PairBox[]
 }
-/** Why a seat stopped. `check`: somebody lied or is broken, and nobody knows who. `message`: what `who` sent is no message by its length alone. `gone`: nothing came from `who` in time. `told`: `who` said that it stopped. */
-export type SplitStop = 'check' | 'message' | 'gone' | 'told' | 'broken'
 /** The end, with what is needed to say once more what the others may lack. `keys` are `PairKeys.keys`, `last` the messages of the round before. */
 export type SplitClosed = { readonly keys: readonly Uint8Array[]; readonly round: number } & (
   | { readonly output: Uint8Array; readonly last: readonly Uint8Array[] }

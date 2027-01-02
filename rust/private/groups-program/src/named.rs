@@ -15,7 +15,7 @@ impl Fold<'_> {
         self.rows.set(row, Val::Array(vec![key.into(), provider.into()]));
         Ok(())
     }
-    /// What was asked of it before goes on. It isn't drawn any more either.
+    /// What was asked of it before goes on, with the key that it had then. It isn't drawn any more either.
     pub(crate) fn leave(&mut self) -> Result<(), No> {
         let who = self.who;
         let (named, drawn) = (self.rows.has(&at("seat", &who)), self.stands(&who));
@@ -99,6 +99,7 @@ impl Fold<'_> {
             self.rows.cut(at(table, id));
         }
         self.rows.drop_row(at("run", id));
+        self.rows.drop_row(at("keys", id));
         self.forget(&run.asker);
         Ok(())
     }

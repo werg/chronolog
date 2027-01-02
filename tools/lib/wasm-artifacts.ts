@@ -127,8 +127,10 @@ export const LEAN_CHECKER_MANIFESTS = ['program', 'second'].map(name => `specs/l
 export const HE_CARGO_MANIFEST = 'rust/he/Cargo.toml'
 /** The program of the `he` domain, which no package carries yet. */
 export const HE_PROGRAM_CARGO_MANIFEST = 'rust/he/program/Cargo.toml'
-/** The program `tasks`, which no package carries yet. */
+/** `runs.wasm`, `engine.wasm` and `groups.wasm` in `@chronolog/derivations`, and the program `tasks`, which no package carries yet. */
 export const PRIVATE_CARGO_MANIFEST = 'rust/private/Cargo.toml'
+/** What `secret-compiler.wasm` and `secret-programs.wasm` in `@chronolog/derivations` are built of. */
+export const SECRET_CARGO_MANIFEST = 'rust/secret/Cargo.toml'
 /** `he-seal` and `he-eval`. */
 export const HE_WASI_CARGO_MANIFESTS = ['rust/he/seal/Cargo.toml', 'rust/he/eval/Cargo.toml']
 
@@ -184,7 +186,7 @@ const isMain = process.argv[1] !== undefined && resolve(process.argv[1]) === res
 if (isMain) {
   const root = resolve(import.meta.dirname, '../..')
   if (process.argv.includes('--fetch')) {
-    const manifests = [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST, PRIVATE_CARGO_MANIFEST, ...HE_WASI_CARGO_MANIFESTS])]
+    const manifests = [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST, PRIVATE_CARGO_MANIFEST, SECRET_CARGO_MANIFEST, ...HE_WASI_CARGO_MANIFESTS])]
     for (const manifest of manifests) {
       process.stdout.write(`Fetching locked Cargo crates for ${manifest}...\n`)
       execFileSync(process.execPath, ['tools/protocol-cargo.ts', 'fetch', '--locked', '--manifest-path', manifest], {
@@ -193,7 +195,7 @@ if (isMain) {
       })
     }
   } else if (process.argv.includes('--list-manifests')) {
-    for (const manifest of [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST, PRIVATE_CARGO_MANIFEST, ...HE_WASI_CARGO_MANIFESTS])]) {
+    for (const manifest of [...new Set([...WASM_CARGO_MANIFESTS.map(m => m.manifest), ...LEAN_CHECKER_MANIFESTS, HE_CARGO_MANIFEST, HE_PROGRAM_CARGO_MANIFEST, PRIVATE_CARGO_MANIFEST, SECRET_CARGO_MANIFEST, ...HE_WASI_CARGO_MANIFESTS])]) {
       process.stdout.write(`${manifest}\n`)
     }
   } else {

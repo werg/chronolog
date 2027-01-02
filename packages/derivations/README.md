@@ -80,7 +80,7 @@ The sealing is our own composition and awaits a review from outside. What is che
 
 ## Computing on split data (`@chronolog/derivations/split`)
 
-Runs that three named seats do on shares of hidden inputs, so that none of them sees one: if at most one of the three lies, nobody learns an input, and the asker gets the right output or none. [Private computing, phases 2 to 4, §5](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE_PHASE2-4.md) is the specification.
+Runs that three named seats do on shares of hidden inputs, so that none of them sees one: if at most one of the three lies, nobody learns an input, and the asker gets the right output or none. Once two of them agreed on it in the log, the third can't keep it back. [Private computing, phases 2 to 4, §5](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE_PHASE2-4.md) is the specification.
 
 | | |
 |---|---|
@@ -89,9 +89,21 @@ Runs that three named seats do on shares of hidden inputs, so that none of them 
 | `sealDealing`, `openDealing`, `dealingNames` | an owner's inputs, sealed for the three seats. Every attempt needs a dealing of its own |
 | `takeSplitSeat` | a seat: it runs the engine (`splitEngine`, or `workerEngine` with `./split/worker`), talks over the ways it is given (`linkWay`, `streamWay`, `SeatWays`), keeps on disk what a restart needs, and seals its output for the asker. It ends with the hashes of the three sealed outputs, as it heard them, and hands out none |
 | `giveSplitOutput` | the seat's sealed output, once the log has the word of two seats for the same hashes |
-| `openSplitOutput` | reads the three sealed outputs, or says which seats don't fit |
+| `openSplitOutput` | reads the output from any two of the three sealed ones (null for one that didn't come). `{ values, misfits }`: `misfits` is who gave something else than it should. Without `values` two or three were there and didn't fit, or fewer than two opened: try again when another one comes |
+| `seatEntry`, `reasonOf`, `SPLIT_REASONS` | the entry of `groups` that says how a seat ended, and why a seat doesn't go on, in the words that the program takes |
 
 **Nothing goes to the asker before the log says that the attempt is done.** Until then any seat can end it, and the next one may run on other data: one request would have two outputs. The program `groups` ([§6.6](https://github.com/werg/chronolog/blob/main/docs/PRIVATE_COMPUTE_PHASE2-4.md)) is that log's side. A seat writes `done` with the hashes that it ended with, and `giveSplitOutput` takes those that the program has as agreed on, from its final state. They are never the seat's own: a liar can tell each seat another hash.
+
+**What a host takes from here:**
+
+| Module | |
+|---|---|
+| `./engine.wasm` | the engine, which `splitEngine` has in it already |
+| `./groups.wasm` | the program `groups`, to bind in a domain. A run's seats have the keys in its row `keys`, as they were when it was asked. The query `groups/config/1`, asked null, gives the config: `[dealMs, runMs, askers, minimum, marginMs]` |
+| `./secret-compiler.wasm` | a WASI program that makes a circuit of a program over hidden values ([secret programs](https://github.com/werg/chronolog/blob/main/docs/SECRET_PROGRAMS.md)) |
+| `./secret-programs.wasm` | example programs for it, such as `second_price` |
+
+They are built by `tools/build-engine-wasm.ts`, `tools/build-groups-program.ts` and `tools/build-secret-wasm.ts`, each with `--check`.
 
 Circuit and outputs are named as a log names content (`putBlobDag`), which isn't the SHA-256 of their bytes.
 

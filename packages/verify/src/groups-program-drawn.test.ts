@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { bytesToHex, type CborValue, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { createInProcessSandbox } from '@chronolog/materializer'
-import { admitAs, authorityRoot, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
+import { authorityRoot, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { canonicalJson } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterAll, beforeAll, expect, it } from 'vitest'
@@ -12,6 +12,7 @@ import type { LogCheckpointBase } from '../../peer-session/src/log-session-check
 import { afterPresence, afterStanding, askedAt, ownNumber, presenceOf, type PresentVoters, type Validators } from '../../peer-session/src/member-draw.js'
 import { nextCall, VOTING_PERIODS } from '../../peer-session/src/periods.js'
 import { preloadStateTree } from '../../state-tree/src/index.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /**
  * A group is drawn by the seed of the log's own members (docs/PRIVATE_COMPUTE_PHASE2-4.md §6.3). The program `groups` as it is built, on a log of six devices: the seeds are those of `member-draw.ts`, they stand in the registers of an
@@ -19,7 +20,7 @@ import { preloadStateTree } from '../../state-tree/src/index.js'
  *
  * The 20 who validate are made up: only their places in the registers are changed, as `present` entries would.
  */
-const PROGRAM = new Uint8Array(readFileSync(new URL('../../../rust/private/groups-program/program.wasm', import.meta.url)))
+const PROGRAM = new Uint8Array(readFileSync(new URL('../../derivations/wasm/groups.wasm', import.meta.url)))
 const HOUR = VOTING_PERIODS.periodMs, MINUTE = 60_000, START = 500_000 * HOUR, MARGIN = 10 * MINUTE
 /** Those who stand can be there for this hour first. */
 const FIRST = START + 5 * HOUR

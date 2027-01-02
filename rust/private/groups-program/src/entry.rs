@@ -5,9 +5,11 @@ use sha2::{Digest, Sha256};
 
 /// An ML-KEM-768 key.
 pub const KEY_BYTES: usize = 1_184;
-/// Why a seat doesn't go on: a check in the engine failed; its box or the body doesn't open, or isn't as the entry says; the circuit isn't that of the work's program; the work doesn't hold what it
-/// needs; more than it takes on; not on these terms; not now.
-pub const WHY: [&str; 7] = ["check", "unreadable", "other_circuit", "incomplete", "too_much", "terms", "busy"];
+/// Why a seat doesn't go on. The sessions have the same words (`SPLIT_REASONS` of `packages/derivations/src/split/reasons.ts`), and packages/verify/src/groups-program-seats.test.ts holds the two together.
+///
+/// What came of computing: a check failed, so somebody lied or is broken, and nobody knows who; what another seat sent is no message; another seat said that it stopped; its own engine broke down. What it saw before: its box or
+/// the body doesn't open, or isn't as the entry says; the circuit isn't that of the work's program; the work doesn't hold what it needs; more than it takes on; not on these terms; not now.
+pub const WHY: [&str; 10] = ["check", "message", "told", "broken", "unreadable", "other_circuit", "incomplete", "too_much", "terms", "busy"];
 
 /// What a seat says of a try.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -22,13 +22,13 @@ pub fn reading(config: usize, payload: usize) -> u64 {
 pub fn most(config: usize, payload: usize, entry: &Entry) -> u64 {
     let (rows, more) = match entry {
         Entry::Serve { .. } | Entry::Leave => (3, 0),
-        // The request, its draft, two counts, three seats, and its JSON, which is read and hashed twice
-        Entry::Ask { json } => (8 + json.len().div_ceil(PIECE) as u64, payload as u64 / 10),
+        // The request, its draft, two counts, three seats, their keys (3.5 KB, so counted as two), and its JSON, which is read and hashed twice
+        Entry::Ask { json } => (10 + json.len().div_ceil(PIECE) as u64, payload as u64 / 10),
         // With the owner's dealings for all tries
         Entry::Deal { .. } => (4 + u64::from(MOST_REDOS), 0),
         Entry::Say { .. } | Entry::Again { .. } | Entry::Give { .. } => (4, 0),
-        // The tables of the request, its row, and two counts
-        Entry::Clear { .. } => (18, 0),
+        // The tables of the request, its row, the seats' keys, and two counts
+        Entry::Clear { .. } => (19, 0),
         // Three rows each of up to three names, two counts, and if the person is barred
         Entry::Stand { .. } => (14, SHOWN),
         Entry::Lapsed { .. } => (6, SHOWN),

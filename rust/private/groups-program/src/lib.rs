@@ -28,7 +28,7 @@
 //! |---|---|---|
 //! | `["serve", key, provider]` | anybody | offers to be a seat. `key`: 1,184 bytes of ML-KEM-768, to which owners seal. `provider`: a hash that names whose machines it runs on, or null. Nobody checks that |
 //! | `["leave"]` | a seat | isn't asked any more. What it was asked before goes on |
-//! | `["ask", request]` | the asker | `request`: the bytes of the canonical JSON that its id is the hash of (ask.rs). The entry declares the work and the circuit. All three seats serve, and it isn't below the domain's minimum |
+//! | `["ask", request]` | the asker | `request`: the bytes of the canonical JSON that its id is the hash of (ask.rs). The entry declares the work and the circuit. All three seats serve, all outputs go to `reply`, and it isn't below the domain's minimum |
 //! | `["deal", id, try, [name, name, name], file]` | each owner | declares `file`, a `chronolog-split-dealing/v1` for this try. The names are those of its keys. Also ahead, for tries to come |
 //! | `["done", id, try, [hash, hash, hash]]` | a seat | all checks passed, and these are the names, as content, of what the three seats give out |
 //! | `["fail", id, try, why]` | a seat | it doesn't go on. `why` is one of `entry::WHY` |
@@ -67,6 +67,9 @@
 //! - **The same three in every try.** No entry has a place for others, and a request with others is another one, for which every owner deals again or doesn't. So a try that went wrong never lets anybody new read.
 //! - **One `fail` ends a try.** A dishonest seat can stop any run anyway, by cheating in it. `redos` says how often.
 //! - **A seat is named as gone** (`words`) only if both others miss it. Which one cheated in a failed check nobody is told: with three that can't be known.
+//! - **A seat's key is that of the ask** (`keys`). Owners seal to it and the seats know each other by it, so a seat that leaves or serves with another key since changes nothing for a run that was asked before. It needs the
+//!   secret of the old key until then.
+//! - **Two of the three outputs are enough** for whoever asked: each has in it by what the third part is known (`output.ts` of `packages/derivations/src/split`). So nobody can keep back what two agreed on.
 //! - An owner who is away holds up a try that they haven't dealt for. Whoever wants to be away deals ahead for all tries.
 //!
 //! # A drawn group
@@ -95,6 +98,7 @@
 //! | Path | What |
 //! |---|---|
 //! | `run`, id | `Run::to_val` |
+//! | `keys`, id | `[key, key, key]`: those with which the seats served when it was asked. It stays as it is |
 //! | `request`, id, piece | the JSON of the request, up to 4,096 bytes each |
 //! | `past`, draft id | it was asked once |
 //! | `count`, asker, or nothing for all, or the text `seats` | how many there are |
@@ -126,10 +130,13 @@
 //!
 //! `[dealMs, runMs, askers, [c, named, providers, risk5], marginMs]`: how long owners have for a try's dealings, and seats from the last of them to `done`; who may ask; and the domain's minimum: how many have to be withstood, whether seats may be named,
 //! and at how many declared providers they are, and the greatest risk of a drawn group, 16 bytes in parts of 2^95. A seat that declared none counts for none. No `askers`: everybody whose entries get here. That is for a private domain, since the runner asks for no right of the log.
+//! Everybody can read it all by `groups/config/1`.
 //!
 //! `marginMs`: so long after its date an entry is taken to be final, a day at most.
 //!
 //! # Not here yet
+//!
+//! Outputs for the log or for somebody else than who asked, from named seats (§5.6): no seat makes any, so a request for them is refused. A drawn group may be asked for them, and no device runs one yet.
 //!
 //! That nobody can connect a name with a person: who stands shows their account in the open. A proof that hides it (§5.7) would take the place of that row.
 pub mod ask;
@@ -170,6 +177,8 @@ pub const FULL: No = No("full");
 pub const MODE: No = No("mode");
 /// There is no seed that this could be drawn by: not yet, or the log's members don't draw.
 pub const NO_SEED: No = No("no_seed");
+/// Something of it is to go to others than who asked, and no seat does that yet.
+pub const OPENS: No = No("opens");
 /// One of the three doesn't serve.
 pub const SEAT: No = No("seat");
 /// It is below what this domain asks at least.

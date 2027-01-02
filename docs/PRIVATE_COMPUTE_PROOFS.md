@@ -193,6 +193,7 @@ One program in place of `compute`, `compute_sla`'s contract, `jobs` and `Subtask
 |---|---|
 | The check at the end finds an added error with chance at least `1 − 2^-s` | **literature**, for MP-SPDZ's protocols. We pin the version and the parameters, and prove nothing. A proof of somebody else's C++ isn't within reach |
 | Nothing opens before all checks passed; an abort shows no output | tests with an engine that is made to lie at each message of a small program; TLA (`GroupLife`) for what we do around it |
+| Of three named seats any two outputs give the right one or nothing, and the honest two always give it | TLA (`GroupOpens`, with a mutant for each rule); tests with every lie of one seat in `split.test.ts` |
 | Two members in dispute are both excluded, and an honest pair never is | Lean for the function over signed messages; `GroupLife` |
 | The abort doesn't depend on a secret | literature, for additive errors. **Rule:** no protocol with garbled circuits or OT without reopening this line |
 | Multiplication with abort on the keyholders' subsets (PC §6.6), if it is built | it would be ours: Lean that every product term has an honest member, and that a differing post stops the run, over the Rust; then outside review |

@@ -224,7 +224,7 @@ chronolog-outside-receipt/v1 { format, url, request: hash, response: ref, atMs, 
 
 **What a user gets:** `chronolog run ./score.wasm --in prefs.bin --private --with a,b,c`, and the same for `every`. None of the three can read the input alone. Two of them together can, and the command says so, with their names.
 
-**Built:** the sessions of §5.3 to §5.5 (`@chronolog/derivations/split`), the program `groups` (§6.6) and prepared secrets (§5.6). Sessions and program fit together: `packages/verify/src/groups-program-seats.test.ts` takes real seats through the program in a log, from the ask to the output. Prepared secrets aren't joined to them yet, and there are no commands: who writes a seat's entries is the caller.
+**Built:** the sessions of §5.3 to §5.5 (`@chronolog/derivations/split`), the program `groups` (§6.6) and prepared secrets (§5.6). Sessions and program fit together: `packages/verify/src/groups-program-seats.test.ts` takes real seats through the program in a log, from the ask to the output. Prepared secrets aren't joined to them yet, and there are no commands here: who posts a seat's entries is the caller. The engine, the program `groups` and the compiler of circuits come as modules in `@chronolog/derivations` (`./engine.wasm`, `./groups.wasm`, `./secret-compiler.wasm`).
 
 ### 5.1 The request
 
@@ -246,7 +246,7 @@ reply:  base64 of 1,184 B               the asker's ML-KEM key for this request 
 - `circuit` must be what the pinned compiler makes of the work's `fn`. Each seat checks the derivation's claim, or compiles itself. The request names both, so a person is shown the *program*. The sessions check only that the file is the one the request names.
 - The circuit file has no names for its outputs. They are matched with `opens` by order, and the counts must be equal.
 - The id is the hash of the canonical JSON without `format`, and the entry `ask` brings these very bytes (`splitRequestText`). Sessions and program read the same form, `gives` with one number for each owner too.
-- The sessions take `scheme: 'rep3-v1'` and `to: 'reply'` only. The program takes any `to`, so a request with another one can be asked, and no seat does it.
+- The sessions take `scheme: 'rep3-v1'` and `to: 'reply'` only. Of named seats the program takes no other either (`opens`), until a seat serves it. Of a drawn group it does, since §6.3 has rules for it, and no session runs a drawn group yet.
 - **Hashes of files are their names as content** (`putBlobDag`), for the circuit, the dealings and the outputs. An entry can declare them by no other.
 - The public part (program, sizes, public inputs) is P1's work. **Hidden inputs are never in it.** They come as dealings (§5.4).
 - `$builders` and the contract `compute` keep refusing this form. Split requests go to the program `groups` (§6.6), which phase 3 already needs for named groups.
@@ -320,7 +320,7 @@ A state machine without network, clock or random source of its own: `seat.step(m
 ### 5.5 The run, and its end
 
 ```text
-ask ─► every owner deals ─► seats: pair keys, layers, checks ─► done, done ─► give, give, give
+ask ─► every owner deals ─► seats: pair keys, layers, checks, names ─► done, done ─► give, give, give
              ▲                       └─► fail, gone, or time runs out ─► again ─┐
              └──────────────────────────────────────────────────────────────────┘ at most `redos` times
 ```
@@ -328,13 +328,18 @@ ask ─► every owner deals ─► seats: pair keys, layers, checks ─► done
 The steps are entries of the program `groups` (§6.6). Seats offer themselves beforehand; there is no `take`, and a seat that won't says `fail` with why.
 
 1. **Nobody gives out anything before the try is done, and that is final in the log.** Two seats first agree on the hashes of the three sealed outputs. After that the try can't fail and there is no other; only then does each seat `give`. Were the parts given out after each seat's own check, a cheating seat could `fail` a try whose output is known, and the redo may run on other data: one request, two outputs.
-2. **Outputs to `reply`:** each seat seals its shares to the asker's one-use key. No seat ever sees the output. The asker needs all three sealed outputs, and gets every part twice. If two don't fit, the output is refused; if the two misfits have one seat in common, that seat lied.
+2. **Outputs to `reply`:** each seat seals its shares to the asker's one-use key. No seat ever sees the output. **Any two of the three sealed outputs are enough**, so once two agreed nobody can keep the output back, and there is no need of a redo.
+   - *With the shares alone that would be unsound.* Two seats have all three parts, but only one of them twice: of the two others each comes from one seat, and a liar could change it unseen.
+   - So there is one more round, after the engine's check and before sealing. Each part `m` has a *name*, `H('chronolog-split-part/v1', context, m, blind_m, part m of all outputs)`. `blind_m` is 32 bytes that its two holders have from their pair key. Both tell it to the third seat, which lacks that part. This one goes on only if both say the same (`check` otherwise), and seals its two parts, their blinds and that name.
+   - The asker takes two outputs if the part that both have has the same name in both, and each one's other part has the name that the other one was told.
+   - *Why that is right:* at most one seat lies, so of any two outputs one is an honest seat's. Its two parts are right. Its name for the third was said alike by two seats, one of them honest. So what fits is right, as surely as nobody finds two texts with one SHA-256; that is the same certainty as for a dealing's parts. Two honest outputs always fit, and behind `done` stands an honest seat that heard of all three. Nothing of a part shows before, since whoever lacks it lacks the blind. A liar who tells a false name stops the run, as it can anyway, and knew that part already.
+   - With all three there, the one that doesn't fit the two others lied, and is named to the asker. `specs/tla/GroupOpens.tla` has these rules, each with a mutant. With two liars nothing of it holds, as before.
 3. **Outputs to the log:** §5.6. Not built.
 4. **`done`:** a seat ends with the three hashes as it heard them, and writes `["done", request, try, [the three sealed outputs' hashes]]`. Two are enough whose `H('chronolog-split-done/v1', request, try, group, circuit, hashes)` is the same, since one of them is honest. A liar can tell each honest seat another hash of its own output. Then the two honest ones don't agree, and the liar decides whether the try is done with one of them or runs out of time. It gains nothing, since nothing was given out. What stands for the run, `H(…)`, is made of the hashes that were agreed on and of no seat's own.
 5. **A try that fails:** one `fail` or `gone` ends it, since a dishonest seat can stop any run anyway. Nothing opens. `again` begins the next, with a new dealing and **the same three seats**, which `runs` fixes. Which one cheated three named seats can't tell, so a cheating seat can use up all redos. A seat is recorded as gone only if both others say so. Naming others is a new request, for which every owner deals again.
 6. Nothing is ever redone in another mode, nor with fewer seats.
 
-**In the sessions** `takeSplitSeat` ends with the hashes and never with an output. `giveSplitOutput` gives the sealed output and `H(…)` from the seat's disk, for the hashes that the caller read in the log's final state, and only if the one in the seat's own place is that of its output. So rule 1 holds as long as the caller reads them there. A seat that waited `waitMs` for another stops with `gone` and names whom it waited for. They may have waited for somebody else: it is not blame. One whose own checks passed can still give, if the two others agreed on its output.
+**In the sessions** `takeSplitSeat` ends with the hashes and never with an output. `giveSplitOutput` gives the sealed output and `H(…)` from the seat's disk, for the hashes that the caller read in the log's final state, and only if the one in the seat's own place is that of its output. So rule 1 holds as long as the caller reads them there. A seat that waited `waitMs` for another stops with `gone` and names whom it waited for. They may have waited for somebody else: it is not blame. `seatEntry` makes the entry of how a seat ended, and `reasonOf` gives the reason in an error: sessions and program have the same words for why. One whose own checks passed can still give, if the two others agreed on its output.
 
 ### 5.6 A decision that reaches the log: prepared secrets **[ours]**
 
@@ -480,22 +485,24 @@ Only after a failed check, in the group itself:
 
 ### 6.6 The life of a group: the program `groups`
 
-A batch program in Rust (`rust/private/groups-program`), in a domain of its own; its module is in no package yet. It is where split requests go, named groups (phase 3) too. An entry is a CBOR list; `seat` is 0, 1 or 2 in the order of the request, `try` counts from 0.
+A batch program in Rust (`rust/private/groups-program`), in a domain of its own. Its module is `@chronolog/derivations/groups.wasm`. It is where split requests go, named groups (phase 3) too. An entry is a CBOR list; `seat` is 0, 1 or 2 in the order of the request, `try` counts from 0.
 
 | Entry | By | Does, and what is refused |
 |---|---|---|
 | `["serve", key, provider]` | anybody | offers to be a seat: the ML-KEM-768 key to which owners seal, and a hash naming whose machines it runs on, or null. Nobody checks that |
-| `["leave"]` | a seat | isn't asked any more |
-| `["ask", request]` | the asker | the request's canonical JSON; declares work and circuit. Refused: form; not one who may ask; a sole owner who isn't the asker; a draft asked before; a seat that doesn't serve; below the minimum; more than 64 of one asker or 1,024 in all |
+| `["leave"]` | a seat | isn't asked any more. What was asked of it before goes on, with the key that it had then |
+| `["ask", request]` | the asker | the request's canonical JSON; declares work and circuit. Refused: form; not one who may ask; a sole owner who isn't the asker; of named seats an output to others than `reply` (`opens`); a draft asked before; a seat that doesn't serve; below the minimum; more than 64 of one asker or 1,024 in all |
 | `["deal", request, try, [name, name, name], file]` | each owner | declares the dealing, also ahead for later tries. Refused: not an owner; late; dealt already; a name this owner used for this request |
 | `["done", request, try, [hash, hash, hash]]` | a seat | §5.5. Refused before all owners dealt, and after `runMs` |
-| `["fail", request, try, why]` | a seat | `check`, `unreadable`, `other_circuit`, `incomplete`, `too_much`, `terms` or `busy` |
+| `["fail", request, try, why]` | a seat | after it computed `check`, `message` (what another sent is no message), `told` (another said that it stopped) or `broken` (its own engine); before it `unreadable`, `other_circuit`, `incomplete`, `too_much`, `terms` or `busy`. They are `SPLIT_REASONS` of the sessions |
 | `["gone", request, try, seat]` | another seat | ends the try, since that one is silent |
 | `["again", request, try]` | asker, owner or seat | the next try, after one that failed or ran out of time |
 | `["give", request]` | a seat | declares its sealed output, once two agreed |
 | `["clear", request]` | the asker; anybody, 30 days after the latest try's time was up | removes it. It can't be asked again |
 
 - **The program can't see inside a dealing.** The names of its three keys stand in the entry, each a hash of draft id, part and key, and a seat has to compare them with the file before it uses it (the sessions leave that to their caller, and have `dealingNames` for it). So the program can't notice a key reused for another part number or request: the owner's device draws fresh keys each time.
+- **The seats' keys are those of the ask.** The row `keys` has them as they were then, and it stays so until the request is cleared. Owners seal to them and the seats know each other by them. So a seat that leaves, or serves with another key, breaks no run that was asked before, as long as it keeps the secret of the old one.
+- **Everybody reads the config** by the query `groups/config/1`. So no host has to be told `dealMs` and `runMs`, by which it reckons when a try is over.
 - It moves nothing and gives no right.
 
 **Drawn groups add** these, and use `leave`, `ask`, `give` and `clear` as above. `epoch` counts from 0, `seat` is a place in the group:

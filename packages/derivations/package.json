@@ -12,7 +12,10 @@
     "./standing": "./src/standing/index.ts",
     "./split": "./src/split/index.ts",
     "./split/worker": "./src/split/worker.ts",
-    "./engine.wasm": "./wasm/engine.wasm"
+    "./engine.wasm": "./wasm/engine.wasm",
+    "./groups.wasm": "./wasm/groups.wasm",
+    "./secret-compiler.wasm": "./wasm/secret-compiler.wasm",
+    "./secret-programs.wasm": "./wasm/secret-programs.wasm"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",

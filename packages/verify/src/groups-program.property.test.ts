@@ -1,19 +1,20 @@
 import { readFileSync } from 'node:fs'
 import { bytesToHex, type CborValue, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { createInProcessSandbox } from '@chronolog/materializer'
-import { admitAs, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
+import { batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { canonicalJson } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import * as fc from 'fast-check'
 import { afterAll, describe, expect, it } from 'vitest'
 import { give } from '../../peer-session/src/entries.fixture.js'
 import { preloadStateTree } from '../../state-tree/src/index.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /**
  * The program `groups` as it is built (rust/private/groups-program, docs/PRIVATE_COMPUTE_PHASE2-4.md §6.6; `node tools/build-groups-program.ts`). First against a second writing of what its `lib.rs` says, on random entries: that one keeps
  * every dealing and every word of every try, and works out the rest from those each time. Then on a log of four devices. With real seats it runs in groups-program-seats.test.ts. Its rules one by one are tested in rust/private/groups-program/tests.
  */
-const WASM = new Uint8Array(readFileSync(new URL('../../../rust/private/groups-program/program.wasm', import.meta.url)))
+const WASM = new Uint8Array(readFileSync(new URL('../../derivations/wasm/groups.wasm', import.meta.url)))
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR, START = 500_000 * HOUR, DEAL = HOUR, RUN = 2 * HOUR, KEPT = 30 * DAY
 const LIMITS = { maxBytes: 1 << 20, maxDepth: 16, maxArrayItems: 10_000, maxMapItems: 1_000, maxTextBytes: 1 << 16, maxBlobBytes: 1 << 20 }
 const encode = encodeCanonicalCbor, decode = (bytes: Uint8Array) => decodeCanonicalCbor(bytes, LIMITS)
@@ -38,6 +39,8 @@ const REQUESTS = PLANS.map(({ owners, redos }) => { const json = requestOf(SEATS
 /** What the three give out if all goes well, or as somebody else has it. */
 type Kind = 0 | 1
 const outputsOf = (kind: Kind) => [0xe1, 0xe2, 0xe3].map(first => fill(first).fill(kind, 1, 2))
+/** A seat's key, of which every byte is the same. */
+const seatKey = (key: number) => new Uint8Array(1_184).fill(key)
 /** The names of a dealing's keys. Two dealings may have some in common. */
 const namesOf = (keys: number) => [0, 1, 2].map(i => fill(0x10 + keys + i))
 
@@ -85,12 +88,13 @@ class Topic {
   }
   read(table: string, ...keys: readonly Uint8Array[]): CborValue { return this.#query('groups/read/1', [table, ...keys]) }
   all(): CborValue { return this.#query('groups/all/1', null) }
+  config(): CborValue { return this.#query('groups/config/1', null) }
 }
 
 // ---- The second writing ----
 
 type Said =
-  | { readonly kind: 'serve' }
+  | { readonly kind: 'serve'; readonly key: number }
   | { readonly kind: 'leave' }
   | { readonly kind: 'ask' }
   | { readonly kind: 'give' }
@@ -111,9 +115,12 @@ interface Asked {
   readonly deals: { readonly try: number; readonly who: Who; readonly at: number; readonly keys: number }[]
   readonly words: (Word & { readonly try: number })[]
   readonly given: Set<number>
+  /** Those of the seats when it was asked. */
+  readonly seatKeys: readonly number[]
 }
 class Second {
-  readonly serving = new Set<Who>()
+  /** Each with its key. */
+  readonly serving = new Map<Who, number>()
   readonly #past = new Set<number>()
   readonly running = new Map<number, Asked>()
 
@@ -138,12 +145,12 @@ class Second {
   /** Whether it counts, and then it does. */
   takes(step: Step, now: number): boolean {
     const { who, request } = step, { owners, redos } = PLANS[request]!
-    if (step.kind === 'serve') { this.serving.add(who); return true }
+    if (step.kind === 'serve') { this.serving.set(who, step.key); return true }
     if (step.kind === 'leave') return this.serving.delete(who)
     if (step.kind === 'ask') {
       if (owners.length === 1 && who !== owners[0] || this.#past.has(request) || !SEATS.every(seat => this.serving.has(seat))) return false
       this.#past.add(request)
-      this.running.set(request, { asker: who, began: [now], deals: [], words: [], given: new Set() })
+      this.running.set(request, { asker: who, began: [now], deals: [], words: [], given: new Set(), seatKeys: SEATS.map(seat => this.serving.get(seat)!) })
       return true
     }
     const t = this.running.get(request)
@@ -188,7 +195,8 @@ const ahead = fc.constantFrom(0, 0, 0, 0, 1, 1, 2, -1), keys = fc.nat(30), aim =
 const after = fc.oneof({ weight: 14, arbitrary: fc.constantFrom(0, 1, 5 * MINUTE, 20 * MINUTE) }, { weight: 3, arbitrary: fc.constantFrom(HOUR, HOUR + 1, RUN, RUN + 1) }, { weight: 1, arbitrary: fc.constantFrom(KEPT, KEPT + RUN + 1) })
 const base = { request, after, aim }
 const steps: fc.Arbitrary<Step> = fc.oneof(
-  { weight: 1, arbitrary: fc.record({ ...base, kind: fc.constantFrom('serve' as const, 'serve' as const, 'leave' as const), who: seat }) },
+  { weight: 2, arbitrary: fc.record({ ...base, kind: fc.constant('serve' as const), who: seat, key: fc.integer({ min: 1, max: 9 }) }) },
+  { weight: 1, arbitrary: fc.record({ ...base, kind: fc.constant('leave' as const), who: seat }) },
   { weight: 2, arbitrary: fc.record({ ...base, kind: fc.constant('ask' as const), who: owner }) },
   { weight: 7, arbitrary: fc.record({ ...base, kind: fc.constant('deal' as const), who: owner, ahead, keys }) },
   { weight: 8, arbitrary: fc.record({ ...base, kind: fc.constant('done' as const), who: seat, ahead, as: fc.constantFrom<Kind>(0, 0, 0, 1) }) },
@@ -216,7 +224,7 @@ function aimed(step: Step, second: Second, now: number): Step {
 const entryOf = (step: Step, n: number): CborValue => {
   const { id, json } = REQUESTS[step.request]!, of = big(n + ('ahead' in step ? step.ahead : 0))
   switch (step.kind) {
-    case 'serve': return ['serve', new Uint8Array(1_184).fill(9), null]
+    case 'serve': return ['serve', seatKey(step.key), null]
     case 'leave': return ['leave']
     case 'ask': return ['ask', json]
     case 'deal': return ['deal', id, of, namesOf(step.keys), FILE]
@@ -231,6 +239,7 @@ const entryOf = (step: Step, n: number): CborValue => {
 /** What everybody reads of a request is what the second one has of it. */
 function same(topic: Topic, second: Second, request: number): void {
   const { id } = REQUESTS[request]!, { owners, redos } = PLANS[request]!, t = second.running.get(request), row = topic.read('run', id)
+  expect(topic.read('keys', id)).toEqual(t === undefined ? null : t.seatKeys.map(seatKey))
   if (t === undefined) {
     expect(row).toBe(null)
     for (const table of ['request', 'dealt', 'words', 'given']) expect([...topic.rows.keys()].some(key => key.startsWith(`01${bytesToHex(utf8(table))}/02${bytesToHex(id)}/`))).toBe(false)
@@ -258,7 +267,7 @@ function same(topic: Topic, second: Second, request: number): void {
 describe('the program and a second writing of it', () => {
   it('take the same entries and keep the same', () => {
     const counted = new Map<string, number>()
-    const begins: readonly Step[] = [...SEATS.map(who => ({ kind: 'serve' as const, who, request: 0, after: 0, aim: null })), ...PLANS.map((_, request) => ({ kind: 'ask' as const, who: 'ann' as const, request, after: 0, aim: null }))]
+    const begins: readonly Step[] = [...SEATS.map(who => ({ kind: 'serve' as const, key: 9, who, request: 0, after: 0, aim: null })), ...PLANS.map((_, request) => ({ kind: 'ask' as const, who: 'ann' as const, request, after: 0, aim: null }))]
     const count = (what: string) => counted.set(what, (counted.get(what) ?? 0) + 1)
     fc.assert(fc.property(fc.boolean(), fc.array(steps, { minLength: 20, maxLength: 70 }), (ready, more) => {
       const topic = new Topic(), second = new Second()
@@ -279,6 +288,7 @@ describe('the program and a second writing of it', () => {
         same(topic, second, step.request)
       }
       for (const request of REQUESTS.keys()) same(topic, second, request)
+      expect(topic.config()).toEqual(decode(configOf([])))
       expect(topic.all()).toEqual([...second.running.keys()].map(request => REQUESTS[request]!.id).sort((a, b) => bytesToHex(a) < bytesToHex(b) ? -1 : 1))
     }), { numRuns: 200, seed: 20270102 })
     // None of the rules went untried

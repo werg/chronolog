@@ -30,6 +30,7 @@ export async function makePairBoxes(context: Uint8Array, place: number, keys: re
 }
 
 const wayKey = (pair: Uint8Array, from: number, to: number): Uint8Array => hkdfSha256(pair, EMPTY, concatBytes(tag('chronolog-split-way/v1'), Uint8Array.of(from, to)), 32)
+const blindKey = (pair: Uint8Array, part: number): Uint8Array => hkdfSha256(pair, EMPTY, concatBytes(tag('chronolog-split-blind/v1'), Uint8Array.of(part)), 32)
 const proofOf = (pair: Uint8Array, by: number): Uint8Array => hmacSha256Sync(pair, concatBytes(tag('chronolog-split-proof/v1'), Uint8Array.of(by)))
 
 export class PairKeys {
@@ -52,6 +53,11 @@ export class PairKeys {
   way(other: number, direction: 'in' | 'out'): Uint8Array | undefined {
     const pair = this.#sure.get(other)
     return pair === undefined ? undefined : direction === 'out' ? wayKey(pair, this.place, other) : wayKey(pair, other, this.place)
+  }
+  /** 32 bytes that this seat and `other` alone have, for the part of the outputs that both of them hold (output.ts). */
+  blind(other: number, part: number): Uint8Array | undefined {
+    const pair = this.#sure.get(other)
+    return pair === undefined ? undefined : blindKey(pair, part)
   }
 
   /** What to send `other`: this seat's box, and once it has a box of the other's, the proof that it has the key of both. */

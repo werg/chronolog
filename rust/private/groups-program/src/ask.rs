@@ -11,8 +11,8 @@
 use crate::cbor::Val;
 use crate::fold::{Fold, ALL, MOST_OF_ALL, MOST_OF_ONE, PIECE};
 use crate::state::{at, within, Run};
-use crate::{Id, No, AUTHOR, BELOW, CONTENT, FULL, KNOWN, MALFORMED, MODE, SEAT};
-use runs::form::{Cursor, Place, Read};
+use crate::{Id, No, AUTHOR, BELOW, CONTENT, FULL, KNOWN, MALFORMED, MODE, OPENS, SEAT};
+use runs::form::{Cursor, Place, Read, To};
 use runs::readers::{meets, Seen};
 use runs::Runs;
 use sha2::{Digest, Sha256};
@@ -133,11 +133,17 @@ impl Fold<'_> {
             Runs::Drawn { .. } => return self.ask_drawn(&asked, json),
             _ => return Err(MODE),
         };
+        // No seat gives an output to anybody else yet, so such a request would only run out of time
+        if !asked.how.opens.iter().all(|open| matches!(open.to, To::Reply)) {
+            return Err(OPENS);
+        }
         let owners = self.owners(&asked)?;
         // Whoever declared no provider may be at any of them, so they count for none
         let mut providers: Vec<Id> = Vec::new();
+        let mut keys = Vec::new();
         for seat in &seats {
-            let [_, provider] = self.rows.get(&at("seat", seat)).ok_or(SEAT)?.of().expect("a seat");
+            let [key, provider] = self.rows.get(&at("seat", seat)).ok_or(SEAT)?.of().expect("a seat");
+            keys.push(key);
             if let Some(provider) = provider.maybe().and_then(Val::id) {
                 if !providers.contains(&provider) {
                     providers.push(provider);
@@ -151,6 +157,8 @@ impl Fold<'_> {
         self.take_in(&asked, json)?;
         let run = Run { asker: self.who, seats, owners, circuit: asked.circuit, redos, attempt: 0, began: self.now, dealt: None, deals: vec![0; redos as usize + 1], outputs: None };
         self.keep(&asked.id, &run);
+        // A row of its own, since that of the run is written anew with each entry
+        self.rows.set(at("keys", &asked.id), Val::Array(keys));
         Ok(())
     }
     /// Whose data it is. This draft wasn't asked before.

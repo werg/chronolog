@@ -4,6 +4,8 @@
 // The log is what the program `groups` makes of it (specs/tla/GroupLife.tla): an attempt is done when two seats say the same hashes, for good, and until then it can fail at any time. One of
 // the two is honest and has this seat's hash from this seat, so what was agreed on has the hash that was told. The asker may work with a liar, and asks this seat for its output whenever it likes.
 // An engine is a number that follows from its seed and from what it was given. A content of 2 is a lie, which the check finds.
+// The second round stands for the one after the engine's check, in which the others say what the part that this seat lacks is called: what it says there follows from what is on disk too, and it goes on only if both say
+// the same (specs/tla/GroupOpens.tla).
 import { giveDoes, messageDoes, seatDoes, type SeatSeen } from './step.js'
 
 type Other = 'p' | 'q'

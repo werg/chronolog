@@ -119,7 +119,10 @@ impl World {
     pub fn read(&mut self, table: &str, keys: &[&[u8]]) -> Option<Val> {
         let mut list: Vec<Val> = vec![table.into()];
         list.extend(keys.iter().map(|key| Val::from(*key)));
-        let Val::Map(said) = self.message("query", vec![("interface", "groups/read/1".into()), ("ask", Val::Bytes(encode(&Val::Array(list))))]) else { panic!("a map") };
+        self.query("groups/read/1", Val::Array(list))
+    }
+    pub fn query(&mut self, interface: &str, ask: Val) -> Option<Val> {
+        let Val::Map(said) = self.message("query", vec![("interface", interface.into()), ("ask", Val::Bytes(encode(&ask)))]) else { panic!("a map") };
         let bytes = said.into_iter().find(|(name, _)| name == "bytes").and_then(|(_, b)| b.bytes()).expect("bytes");
         if bytes.is_empty() { None } else { decode(&bytes) }
     }
@@ -134,7 +137,11 @@ impl World {
 }
 
 pub fn serve(provider: Option<Id>) -> Val {
-    Val::Array(vec!["serve".into(), (&[9u8; 1_184][..]).into(), provider.as_ref().into()])
+    serve_with(9, provider)
+}
+/// A key of which every byte is `key`.
+pub fn serve_with(key: u8, provider: Option<Id>) -> Val {
+    Val::Array(vec!["serve".into(), (&[key; 1_184][..]).into(), provider.as_ref().into()])
 }
 pub fn leave() -> Val {
     Val::Array(vec!["leave".into()])

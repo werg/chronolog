@@ -2,24 +2,28 @@ import { readFileSync } from 'node:fs'
 import { bytesToBase64, type CborValue, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
 import { generateMlKemKeyPair } from '@chronolog/crypto'
 import { createInProcessSandbox } from '@chronolog/materializer'
-import { admitAs, batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
+import { batchConfig, buildLogGenesis, createLogIdentity, LogSession, putGenesis, reconcilePeerSessions } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
-  dealingNames, giveSplitOutput, openSplitOutput, parseSplitRequest, sealDealing, splitDraftId, splitEngine, splitRequest, splitRequestId, splitRequestText, takeSplitSeat,
+  dealingNames, giveSplitOutput, openSplitOutput, parseSplitRequest, sealDealing, seatEntry, SPLIT_REASONS, splitDraftId, splitEngine, splitRequest, splitRequestId, splitRequestText, takeSplitSeat,
   type KeptSeat, type SplitCarrier, type SplitEnd, type SplitEngine, type SplitRequest, type SplitRun,
 } from '../../derivations/src/split/index.js'
 import { give } from '../../peer-session/src/entries.fixture.js'
 import { preloadStateTree } from '../../state-tree/src/index.js'
+import { admitAs } from '../../peer-session/src/authority-page.fixture.js'
 
 /**
  * A run on split data from the ask to what the asker reads (docs/PRIVATE_COMPUTE_PHASE2-4.md §5.5 and §6.6): the seats of `@chronolog/derivations/split` with their engine, and the program `groups` as it is
  * built, in a log of five devices. The seats know of the log only what stands in it, and say there only what they know. Each half by itself is tested in split.test.ts and groups-program.property.test.ts.
  */
-const PROGRAM = new Uint8Array(readFileSync(new URL('../../../rust/private/groups-program/program.wasm', import.meta.url)))
+const PROGRAM = new Uint8Array(readFileSync(new URL('../../derivations/wasm/groups.wasm', import.meta.url)))
 const HOUR = 3_600_000, START = 500_000 * HOUR
 const LIMITS = { maxBytes: 1 << 20, maxDepth: 16, maxArrayItems: 10_000, maxMapItems: 1_000, maxTextBytes: 1 << 16, maxBlobBytes: 1 << 20 }
 const encode = encodeCanonicalCbor, decode = (bytes: Uint8Array) => decodeCanonicalCbor(bytes, LIMITS)
+
+/** An hour for the owners and two for the seats, anybody may ask, and three named seats will do. */
+const CONFIG = encode([BigInt(HOUR), BigInt(2 * HOUR), [], [1n, true, 0n, new Uint8Array(16)], 0n])
 
 /** Two words of 64 bits and eight bits: the product of the words, the eight bits, and the product of the first two of them. */
 const CIRCUIT = concatBytes(utf8('clgmix01'), Uint8Array.of(
@@ -30,7 +34,7 @@ const CIRCUIT = concatBytes(utf8('clgmix01'), Uint8Array.of(
 /** Ann gives a word and eight bits, and Bob a word. */
 const OWNERS = [{ who: 'ann', widths: [64, 8] }, { who: 'bob', widths: [64] }] as const
 type Data = readonly [readonly [bigint, bigint], readonly [bigint]]
-const rightOf = ([[a, bits], [b]]: Data) => ({ values: [BigInt.asUintN(64, a * b), bits, bits & bits >> 1n & 1n] })
+const rightOf = ([[a, bits], [b]]: Data, misfits: readonly number[] = []) => ({ values: [BigInt.asUintN(64, a * b), bits, bits & bits >> 1n & 1n], misfits })
 
 const PEOPLE = ['ann', 'bob', 'eve', 'fay', 'gus'] as const, SEATS = ['eve', 'fay', 'gus'] as const
 type Who = typeof PEOPLE[number]
@@ -57,7 +61,7 @@ async function openLog() {
   const ann = sessions.get('ann')!, others = PEOPLE.slice(1).map(who => sessions.get(who)!)
   const put = async (bytes: Uint8Array) => (await putBlobDag(store, bytes, 'public')).hash
   t += 1
-  const config = batchConfig(encode([BigInt(HOUR), BigInt(HOUR), [], [1n, true, 0n, new Uint8Array(16)], 0n]))
+  const config = batchConfig(CONFIG)
   expect(await ann.bindTopic({ topic: 'groups', module: `cas:sha256-${await store.put(PROGRAM, [], 'public')}`, interpreter: 'batch', config, initialState: await putGenesis(store, encode(new Map())) })).toMatchObject({ ok: true })
   for (const s of others) await reconcilePeerSessions(ann, s)
 
@@ -80,6 +84,8 @@ async function openLog() {
       const bytes = await sessions.get(who)!.query('groups', { name: 'groups/read/1', ask: encode([table, ...keys]) }) as Uint8Array
       return bytes.length === 0 ? null : decode(bytes)
     },
+    /** The numbers that the program goes by. */
+    config: (who: Who): Promise<Uint8Array> => sessions.get(who)!.query('groups', { name: 'groups/config/1', ask: encode(null) }) as Promise<Uint8Array>,
     async file(ref: CborValue): Promise<Uint8Array> {
       const bytes = await readBlobDag(store, parseCasRef(ref as string), 'public')
       if (bytes === null) throw new Error('the log lacks a file')
@@ -123,9 +129,12 @@ async function asks(redos: number) {
   return { id, request, reply }
 }
 
+/** The keys with which the seats served when the request was asked. Owners seal to them, and the seats know each other by them. */
+const seatKeysOf = async (who: Who, id: Uint8Array): Promise<readonly Uint8Array[]> => await log.read(who, 'keys', id) as readonly Uint8Array[]
+
 async function deal(id: Uint8Array, attempt: number, data: Data): Promise<void> {
   const { request } = await found('ann', id), draft = splitDraftId(request)
-  const seatKeys = await Promise.all(SEATS.map(async seat => ((await log.read('ann', 'seat', hexToBytes(log.id(seat)))) as readonly CborValue[])[0] as Uint8Array))
+  const seatKeys = await seatKeysOf('ann', id)
   for (const [i, { who, widths }] of OWNERS.entries()) {
     const dealing = await sealDealing({ draft, owner: log.id(who), attempt }, widths, data[i]!, seatKeys), file = await log.put(dealing)
     expect(await log.post(who, ['deal', id, BigInt(attempt), dealingNames(dealing), hexToBytes(file)], [file])).toBe('accepted')
@@ -147,7 +156,7 @@ async function compute(id: Uint8Array): Promise<{ readonly kept: Readonly<Record
   })
   const open = await Promise.all(SEATS.map(async (who, place) => {
     const { request, attempt } = await found(who, id), run: SplitRun = { request, attempt, circuit: await log.file(request.circuit) }
-    const seatKeys = await Promise.all(request.runs.group.named.map(async seat => ((await log.read(who, 'seat', hexToBytes(seat))) as readonly CborValue[])[0] as Uint8Array))
+    const seatKeys = await seatKeysOf(who, id)
     const dealings = await Promise.all(request.runs.owners.map(async (_, owner) => {
       const [ref, names] = await log.read(who, 'dealt', id, Uint8Array.of(attempt, owner)) as readonly CborValue[], dealing = await log.file(ref!)
       expect(dealingNames(dealing)).toEqual(names)
@@ -187,7 +196,7 @@ describe('three seats and the program `groups`', () => {
     const { kept, ends } = await compute(id), heard = ends.map(hashesOf)
     expect(heard).toEqual([heard[0], heard[0], heard[0]])
 
-    const done = (place: number): CborValue => ['done', id, 0n, [...heard[place]!]]
+    const done = (place: number): CborValue => seatEntry(kept.eve.run, ends[place]!)
     expect(await gives('eve', id, kept.eve)).toBe(null)
     expect(await log.post('eve', done(0))).toBe('accepted')
     // One seat's word isn't enough
@@ -196,8 +205,10 @@ describe('three seats and the program `groups`', () => {
     expect((await found('fay', id)).agreed).toEqual(heard[0])
 
     expect(await gives('eve', id, kept.eve)).toBe('accepted')
+    expect(await reads(id, kept.eve.run, reply.secretKey)).toEqual({ misfits: [1, 2] })
+    // Two are enough, whether or not the third ever gives
     expect(await gives('fay', id, kept.fay)).toBe('accepted')
-    expect(await reads(id, kept.eve.run, reply.secretKey)).toEqual({ misfits: [2] })
+    expect(await reads(id, kept.eve.run, reply.secretKey)).toEqual(rightOf(data))
     expect(await gives('gus', id, kept.gus)).toBe('accepted')
     expect(await reads(id, kept.eve.run, reply.secretKey)).toEqual(rightOf(data))
   }, 180_000)
@@ -232,4 +243,56 @@ describe('three seats and the program `groups`', () => {
     expect(await reads(id, two.kept.eve.run, reply.secretKey)).toEqual(rightOf(second))
     expect(await reads(id, one.kept.eve.run, reply.secretKey)).toEqual({ misfits: [0, 1, 2] })
   }, 240_000)
+
+  it.each(SEATS.map((who, place) => [who, place] as const))('leave nobody without an output that was agreed on, where %s keeps its own back or makes up another', async (liar, place) => {
+    const { id, reply } = await asks(0), data: Data = [[23n, 0b111n], [29n]], honest = SEATS.filter(who => who !== liar)
+    await deal(id, 0, data)
+    const { kept, ends } = await compute(id)
+    // It agrees with one of the two, and then goes silent
+    expect(await log.post(liar, seatEntry(kept[liar].run, ends[place]!))).toBe('accepted')
+    expect(await log.post(honest[0]!, seatEntry(kept[honest[0]!].run, ends[SEATS.indexOf(honest[0]!)]!))).toBe('accepted')
+    // What it made up doesn't get into the log, and with one that isn't its own it fits nobody
+    expect(await log.post(liar, ['give', id], [await log.put(utf8(`anything of ${liar}`))])).not.toBe('accepted')
+    expect(await log.read('ann', 'given', id, Uint8Array.of(place))).toBe(null)
+    expect(await gives(honest[0]!, id, kept[honest[0]!])).toBe('accepted')
+    expect(await reads(id, kept.eve.run, reply.secretKey)).toEqual({ misfits: SEATS.map((_, i) => i).filter(i => i !== SEATS.indexOf(honest[0]!)) })
+    expect(await gives(honest[1]!, id, kept[honest[1]!])).toBe('accepted')
+    expect(await reads(id, kept.eve.run, reply.secretKey)).toEqual(rightOf(data))
+    const agreed = (await found('ann', id)).agreed, sealed = await Promise.all(SEATS.map(async who => who === liar ? utf8('anything') : (await giveSplitOutput(kept[who], agreed))!.output))
+    expect(await openSplitOutput(kept.eve.run, sealed, reply.secretKey)).toEqual(rightOf(data, [place]))
+  }, 240_000)
+
+  it('go through with the keys of the ask, whoever left or serves with another one since', async () => {
+    const { id, reply } = await asks(0), data: Data = [[31n, 0b10n], [37n]], then = await seatKeysOf('ann', id), other = generateMlKemKeyPair()
+    expect(then).toEqual(SEATS.map(who => log.keys(who).publicKey))
+    expect([await log.post('eve', ['leave']), await log.post('fay', ['serve', other.publicKey, null])]).toEqual(['accepted', 'accepted'])
+    try {
+      // Before anybody dealt, and everybody still sees the three of then
+      for (const who of PEOPLE) expect(await seatKeysOf(who, id)).toEqual(then)
+      await deal(id, 0, data)
+      const { kept, ends } = await compute(id)
+      for (const [place, who] of (['eve', 'fay'] as const).entries()) expect(await log.post(who, seatEntry(kept[who].run, ends[place]!))).toBe('accepted')
+      for (const who of SEATS) expect(await gives(who, id, kept[who])).toBe('accepted')
+      expect(await reads(id, kept.eve.run, reply.secretKey)).toEqual(rightOf(data))
+    } finally {
+      for (const who of ['eve', 'fay'] as const) await log.post(who, ['serve', log.keys(who).publicKey, null])
+    }
+  }, 180_000)
+
+  it('say why they stop in the same words', async () => {
+    // One word ends a try, and a request has eight at most
+    for (const words of [SPLIT_REASONS.slice(0, 8), SPLIT_REASONS.slice(8)]) {
+      const { id } = await asks(words.length - 1)
+      for (const [attempt, why] of words.entries()) {
+        if (attempt > 0) expect(await log.post('ann', ['again', id, BigInt(attempt - 1)])).toBe('accepted')
+        // An entry that doesn't parse names nothing, so the log refuses it before the program runs
+        expect(await log.post('eve', ['fail', id, BigInt(attempt), `${why}s`])).toBe('topic:not_named')
+        expect(await log.post('eve', ['fail', id, BigInt(attempt), why])).toBe('accepted')
+      }
+    }
+  }, 180_000)
+
+  it('can be told the times that the program goes by', async () => {
+    for (const who of PEOPLE) expect(await log.config(who)).toEqual(CONFIG)
+  })
 })
